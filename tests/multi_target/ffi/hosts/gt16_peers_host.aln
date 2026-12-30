@@ -1,0 +1,262 @@
+;;; Live x86-64 host driver for the extern_c_gt16_params 17/18/20/24/32/64-param lanes.
+;;;
+;;; Ports every check of the original C peers and g_run_all to Alien. Each C peer (17 to 64 C
+;;; params, beyond Alien's 16-param FFI limit) is served by a generated assembly stub that spills
+;;; the argument registers, probes stack alignment plus an aligned SIMD round-trip, and forwards
+;;; the (regs, stack, align) triple to an Alien checker export here; the checkers verify every
+;;; original value assertion and return the original codes (float peers as exact bit patterns).
+;;; Links statically against the real compiled `--lib` object plus the generated stubs.
+;;; Usage: gt16_host (no arguments). Prints GT16_NATIVE_ALL_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c g16-buf-addr "gt16_buf_addr" () -> u64)
+(extern-c g16-run-17 "guard_al_run_17" ((buf c-ptr)) -> int)
+(extern-c g16-run-18 "guard_al_run_18" () -> f64)
+(extern-c g16-run-20 "guard_al_run_20" ((buf c-ptr)) -> int)
+(extern-c g16-run-24 "guard_al_run_24" ((buf c-ptr)) -> f32)
+(extern-c g16-run-32 "guard_al_run_32" ((buf c-ptr) (dup int)) -> int)
+(extern-c g16-run-64 "guard_al_run_64" () -> int)
+(extern-c g16-reenter "guard_al_gc_reenter" ((seed int)) -> int)
+
+;; Fold an unsigned 64-bit pattern into the signed i64 range (same bits, passes -> i64).
+(def- g16-to-i64 ((b int)) -> int
+  (if (> b 9223372036854775807) (- b 18446744073709551616) b))
+
+;; Exact f64 bit pattern of v via scratch memory (mirrors the C float Peers).
+(def- g16-f64-bits ((v f64)) -> int (!ffi)
+  (let ((tmp (ffi-alloc-buf 8)))
+    (ffi-write-f64 tmp 0 v)
+    (let ((b (ffi-read-u64 tmp 0)))
+      (ffi-free-buf tmp 8)
+      (g16-to-i64 b))))
+
+;; Exact f32 bit pattern of v via scratch memory (low 32 bits, for the stub's movd).
+(def- g16-f32-bits ((v f64)) -> int (!ffi)
+  (let ((tmp (ffi-alloc-buf 8)))
+    (ffi-write-f32 tmp 0 v)
+    (let ((b (ffi-read-u32 tmp 0)))
+      (ffi-free-buf tmp 8)
+      b)))
+
+;; Checker for the 17-param peer: every C assertion from spilled registers/stack.
+(def gt-mix17-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (if (= align 0) -100
+    (let ((buf (g16-buf-addr)))
+      (cond
+        ((not (= (ffi-read-i64 regs 0) 1001)) -1)
+        ((not (= (ffi-read-i32 regs 8) -2002)) -2)
+        ((not (= (ffi-read-u32 regs 16) 3003)) -3)
+        ((not (= (ffi-read-u8 regs 24) 1)) -4)
+        ((not (f64= (ffi-read-f64 regs 48) 4.5)) -5)
+        ((not (= (ffi-read-f32 regs 64) 5.25)) -6)
+        ((not (= (ffi-read-u64 regs 32) buf)) -7)
+        ((not (equal (ffi-read-cstr (ffi-read-u64 regs 40) 4096) "alpha")) -8)
+        ((not (= (ffi-read-i64 stack 0) -6006)) -9)
+        ((not (= (ffi-read-i32 stack 8) 7007)) -10)
+        ((not (= (ffi-read-u32 stack 16) 8008)) -11)
+        ((not (= (ffi-read-u8 stack 24) 0)) -12)
+        ((not (f64= (ffi-read-f64 regs 80) -9.5)) -13)
+        ((not (= (ffi-read-f32 regs 96) 10.75)) -14)
+        ((not (= (ffi-read-u64 stack 32) (fx+ buf 8))) -15)
+        ((not (= (ffi-read-i64 stack 40) 11011)) -16)
+        ((not (= (ffi-read-f32 regs 112) -12.5)) -17)
+        (t 170001)))))
+(export-c "gt16_mix17_checker" gt-mix17-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; f64 half of fp18 pair j (params f0,f2,..,f16): xmm0..xmm3 then stack.
+(def- g16-fp18-f64 ((regs int) (stack int) (j i64)) -> f64 (!ffi)
+  (cond ((= j 0) (ffi-read-f64 regs 48)) ((= j 1) (ffi-read-f64 regs 80))
+        ((= j 2) (ffi-read-f64 regs 112)) ((= j 3) (ffi-read-f64 regs 144))
+        ((= j 4) (ffi-read-f64 stack 0)) ((= j 5) (ffi-read-f64 stack 16))
+        ((= j 6) (ffi-read-f64 stack 32)) ((= j 7) (ffi-read-f64 stack 48))
+        (t (ffi-read-f64 stack 64))))
+
+;; f32 half of fp18 pair j (params f1,f3,..,f17, widened exactly): xmm4..xmm7 then stack.
+(def- g16-fp18-f32 ((regs int) (stack int) (j i64)) -> f64 (!ffi)
+  (cond ((= j 0) (ffi-read-f32 regs 64)) ((= j 1) (ffi-read-f32 regs 96))
+        ((= j 2) (ffi-read-f32 regs 128)) ((= j 3) (ffi-read-f32 regs 160))
+        ((= j 4) (ffi-read-f32 stack 8)) ((= j 5) (ffi-read-f32 stack 24))
+        ((= j 6) (ffi-read-f32 stack 40)) ((= j 7) (ffi-read-f32 stack 56))
+        (t (ffi-read-f32 stack 72))))
+
+;; Checker for the 18-float peer: same groups and sum as C, returned as exact f64 bits.
+(def gt-fp18-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (cond
+    ((= align 0) (g16-f64-bits -100.0))
+    ((not (and (f64= (g16-fp18-f64 regs stack 0) 1.5) (= (g16-fp18-f32 regs stack 0) -2.25)
+               (f64= (g16-fp18-f64 regs stack 1) 3.75) (= (g16-fp18-f32 regs stack 1) -4.5)
+               (f64= (g16-fp18-f64 regs stack 2) 5.125) (= (g16-fp18-f32 regs stack 2) -6.25)))
+     (g16-f64-bits -1.0))
+    ((not (and (f64= (g16-fp18-f64 regs stack 3) 7.5) (= (g16-fp18-f32 regs stack 3) -8.75)
+               (f64= (g16-fp18-f64 regs stack 4) 9.25) (= (g16-fp18-f32 regs stack 4) -10.5)
+               (f64= (g16-fp18-f64 regs stack 5) 11.75) (= (g16-fp18-f32 regs stack 5) -12.25)))
+     (g16-f64-bits -2.0))
+    ((not (and (f64= (g16-fp18-f64 regs stack 6) 13.5) (= (g16-fp18-f32 regs stack 6) -14.75)
+               (f64= (g16-fp18-f64 regs stack 7) 15.25) (= (g16-fp18-f32 regs stack 7) -16.5)
+               (f64= (g16-fp18-f64 regs stack 8) 17.75) (= (g16-fp18-f32 regs stack 8) -18.25)))
+     (g16-f64-bits -3.0))
+    (t (g16-f64-bits (f64+ (f64+ (g16-fp18-f64 regs stack 0) (g16-fp18-f32 regs stack 0))
+                              (f64+ (g16-fp18-f64 regs stack 8) (g16-fp18-f32 regs stack 8)))))))
+(export-c "gt16_fp18_checker" gt-fp18-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; Checker for the 20-param peer: every C assertion, then the p19 callback with 200000.
+(def gt-mix20-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (if (= align 0) -100
+    (let ((buf (g16-buf-addr)))
+      (cond
+        ((not (= (ffi-read-i64 regs 0) -9223372036854775808)) -1)
+        ((not (= (ffi-read-u64 regs 8) 18446744073709551615)) -2)
+        ((not (= (ffi-read-i32 regs 16) -2147483648)) -3)
+        ((not (= (ffi-read-u32 regs 24) 4294967295)) -4)
+        ((not (and (= (ffi-read-u8 regs 32) 1) (f64= (ffi-read-f64 regs 48) 123.5)
+                   (= (ffi-read-f32 regs 64) -0.125) (= (ffi-read-u64 regs 40) buf))) -5)
+        ((not (and (equal (ffi-read-cstr (ffi-read-u64 stack 0) 4096) "str-one")
+                   (equal (ffi-read-cstr (ffi-read-u64 stack 8) 4096) "str-two"))) -6)
+        ((not (and (= (ffi-read-i64 stack 16) 9223372036854775807)
+                   (= (ffi-read-u64 stack 24) 16045690981097325927))) -7)
+        ((not (and (= (ffi-read-i32 stack 32) 123456789) (= (ffi-read-u32 stack 40) 987654321)
+                   (= (ffi-read-u8 stack 48) 0))) -8)
+        ((not (and (f64= (ffi-read-f64 regs 80) -456.25) (= (ffi-read-f32 regs 96) 3.75)
+                   (= (ffi-read-u64 stack 56) (fx+ buf 16)))) -9)
+        ((not (and (equal (ffi-read-cstr (ffi-read-u64 stack 64) 4096) "str-three")
+                   (not (= (ffi-read-u64 stack 72) 0)))) -10)
+        (t (call-c-fn (c-fn ((x i64)) -> i64) (ffi-read-u64 stack 72) 200000))))))
+(export-c "gt16_mix20_checker" gt-mix20-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; Checker for the 24-param peer: same groups as C, returned as exact f32 bits.
+(def gt-mix24-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (if (= align 0) (g16-f32-bits -100.0)
+    (let ((buf (g16-buf-addr)))
+      (cond
+        ((not (and (= (ffi-read-i64 regs 0) 10) (= (ffi-read-f32 regs 48) 1.25)
+                   (= (ffi-read-u8 regs 8) 1) (= (ffi-read-i32 regs 16) -10)
+                   (= (ffi-read-u32 regs 24) 20) (f64= (ffi-read-f64 regs 64) 2.5)
+                   (= (ffi-read-u64 regs 32) 30) (= (ffi-read-u64 regs 40) buf)))
+         (g16-f32-bits -1.0))
+        ((not (and (= (ffi-read-i64 stack 0) 40) (= (ffi-read-f32 regs 80) -3.5)
+                   (= (ffi-read-u8 stack 8) 0) (= (ffi-read-i32 stack 16) -40)
+                   (= (ffi-read-u32 stack 24) 50) (f64= (ffi-read-f64 regs 96) -4.25)
+                   (= (ffi-read-u64 stack 32) 60) (= (ffi-read-u64 stack 40) (fx+ buf 8))))
+         (g16-f32-bits -2.0))
+        ((not (and (= (ffi-read-i64 stack 48) 70) (= (ffi-read-f32 regs 112) 5.75)
+                   (= (ffi-read-u8 stack 56) 1) (= (ffi-read-i32 stack 64) -70)
+                   (= (ffi-read-u32 stack 72) 80) (f64= (ffi-read-f64 regs 128) 6.5)
+                   (= (ffi-read-u64 stack 80) 90)
+                   (equal (ffi-read-cstr (ffi-read-u64 stack 88) 4096) "mix24-ok")))
+         (g16-f32-bits -3.0))
+        (t (g16-f32-bits 24.75))))))
+(export-c "gt16_mix24_checker" gt-mix24-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; Checker for the 32-param peer: every C assertion, then al_gc_reenter(320000).
+(def gt-mix32-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (if (= align 0) -100
+    (let ((buf (g16-buf-addr)))
+      (cond
+        ((not (and (= (ffi-read-i64 regs 0) 777) (= (ffi-read-i32 regs 8) -101)
+                   (= (ffi-read-u32 regs 16) 202) (= (ffi-read-u8 regs 24) 1)
+                   (f64= (ffi-read-f64 regs 48) 1.25) (= (ffi-read-f32 regs 64) -2.5)
+                   (= (ffi-read-u64 regs 32) 303) (= (ffi-read-u64 regs 40) buf))) -1)
+        ((not (and (= (ffi-read-i64 stack 0) 777) (= (ffi-read-i32 stack 8) -404)
+                   (= (ffi-read-u32 stack 16) 505) (= (ffi-read-u8 stack 24) 0)
+                   (f64= (ffi-read-f64 regs 80) -6.75) (= (ffi-read-f32 regs 96) 7.5)
+                   (= (ffi-read-u64 stack 32) 808) (= (ffi-read-u64 stack 40) (fx+ buf 8)))) -2)
+        ((not (and (= (ffi-read-i64 stack 48) 909) (= (ffi-read-i32 stack 56) -1010)
+                   (= (ffi-read-u32 stack 64) 1111) (= (ffi-read-u8 stack 72) 1)
+                   (f64= (ffi-read-f64 regs 112) 12.25) (= (ffi-read-f32 regs 128) -13.5)
+                   (= (ffi-read-u64 stack 80) 1414) (= (ffi-read-u64 stack 88) (fx+ buf 16)))) -3)
+        ((not (and (= (ffi-read-i64 stack 96) 1515) (= (ffi-read-i32 stack 104) -1616)
+                   (= (ffi-read-u32 stack 112) 1717) (= (ffi-read-u8 stack 120) 0)
+                   (f64= (ffi-read-f64 regs 144) -18.75) (= (ffi-read-f32 regs 160) 19.5)
+                   (equal (ffi-read-cstr (ffi-read-u64 stack 128) 4096) "tail32")
+                   (= (ffi-read-i64 stack 136) 777))) -4)
+        (t (g16-reenter 320000))))))
+(export-c "gt16_mix32_checker" gt-mix32-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; Offset of mix64 param idx inside the regs spill when register-bound, else -1.
+(def- g16-64-reg-off ((idx i64)) -> i64
+  (cond ((= idx 0) 0) ((= idx 1) 8) ((= idx 2) 16) ((= idx 3) 48) ((= idx 4) 64)
+        ((= idx 5) 24) ((= idx 6) 32) ((= idx 7) 40) ((= idx 11) 80) ((= idx 12) 96)
+        ((= idx 19) 112) ((= idx 20) 128) ((= idx 27) 144) ((= idx 28) 160) (t -1)))
+
+;; Stack offset of mix64 param idx (stack-bound only): slot times eight.
+(def- g16-64-stk-off ((idx i64)) -> i64
+  (fx* (fx- idx (cond ((fx< idx 11) 8) ((fx< idx 19) 10) ((fx< idx 27) 12) (t 14))) 8))
+
+;; One integer-shaped mix64 field (i64/i32/u32/bool/u64/c-ptr) as a full word.
+(def- g16-64-word ((regs int) (stack int) (idx i64) (width i64)) -> int (!ffi)
+  (let ((ro (g16-64-reg-off idx)))
+    (cond
+      ((= ro -1)
+       (let ((o (g16-64-stk-off idx)))
+         (cond ((= width 8) (ffi-read-i64 stack o)) ((= width 4) (ffi-read-i32 stack o))
+               ((= width 44) (ffi-read-u32 stack o)) ((= width 1) (ffi-read-u8 stack o))
+               (t (ffi-read-u64 stack o)))))
+      ((= width 8) (ffi-read-i64 regs ro))
+      ((= width 4) (ffi-read-i32 regs ro))
+      ((= width 44) (ffi-read-u32 regs ro))
+      ((= width 1) (ffi-read-u8 regs ro))
+      (t (ffi-read-u64 regs ro)))))
+
+;; One f64 mix64 field (j=3).
+(def- g16-64-f64 ((regs int) (stack int) (idx i64)) -> f64 (!ffi)
+  (let ((ro (g16-64-reg-off idx)))
+    (if (= ro -1) (ffi-read-f64 stack (g16-64-stk-off idx)) (ffi-read-f64 regs ro))))
+
+;; One f32 mix64 field (j=4, widened exactly).
+(def- g16-64-f32 ((regs int) (stack int) (idx i64)) -> f64 (!ffi)
+  (let ((ro (g16-64-reg-off idx)))
+    (if (= ro -1) (ffi-read-f32 stack (g16-64-stk-off idx)) (ffi-read-f32 regs ro))))
+
+;; Expected g3[k] (C: (double)(b8+4)+0.25).
+(def- g16-64-exp-f64 ((k i64)) -> f64
+  (cond ((= k 0) 4.25) ((= k 1) 12.25) ((= k 2) 20.25) ((= k 3) 28.25)
+        ((= k 4) 36.25) ((= k 5) 44.25) ((= k 6) 52.25) (t 60.25)))
+
+;; Expected g4[k] (C: (float)(b8+5)+0.5f).
+(def- g16-64-exp-f32 ((k i64)) -> f64
+  (cond ((= k 0) 5.5) ((= k 1) 13.5) ((= k 2) 21.5) ((= k 3) 29.5)
+        ((= k 4) 37.5) ((= k 5) 45.5) ((= k 6) 53.5) (t 61.5)))
+
+;; Verify mix64 group k (params k*8..k*8+7) with the original C formulas; 0 when clean.
+(def- g16-64-group ((regs int) (stack int) (k i64)) -> int (!ffi)
+  (let ((b8 (fx* k 8)) (i0 (fx* k 8)))
+    (cond
+      ((not (= (g16-64-word regs stack i0 8) (fx+ 1000 b8))) (fx- 0 (fx+ b8 1)))
+      ((not (= (g16-64-word regs stack (fx+ i0 1) 4) (fx- 0 (fx+ 200 (fx+ b8 1))))) (fx- 0 (fx+ b8 2)))
+      ((not (= (g16-64-word regs stack (fx+ i0 2) 44) (fx+ 3000 (fx+ b8 2)))) (fx- 0 (fx+ b8 3)))
+      ((not (f64= (g16-64-f64 regs stack (fx+ i0 3)) (g16-64-exp-f64 k))) (fx- 0 (fx+ b8 4)))
+      ((not (= (g16-64-f32 regs stack (fx+ i0 4)) (g16-64-exp-f32 k))) (fx- 0 (fx+ b8 5)))
+      ((not (= (g16-64-word regs stack (fx+ i0 5) 1) (if (= (fxmod k 2) 0) 1 0))) (fx- 0 (fx+ b8 6)))
+      ((not (= (g16-64-word regs stack (fx+ i0 6) 64) (fx+ 4000 (fx+ b8 6)))) (fx- 0 (fx+ b8 7)))
+      ((not (= (g16-64-word regs stack (fx+ i0 7) 64) (fx+ 65536 (fx* (fx+ b8 7) 16)))) (fx- 0 (fx+ b8 8)))
+      (t 0))))
+
+;; Verify all eight mix64 groups; 0 when every one of the 64 params matches.
+(def- g16-64-loop ((regs int) (stack int) (k i64)) -> int (!ffi)
+  (if (fx> k 7) 0
+    (let ((rc (g16-64-group regs stack k)))
+      (if (= rc 0) (g16-64-loop regs stack (fx+ k 1)) rc))))
+
+;; Checker for the 64-param peer: every C group assertion, then al_gc_reenter(640000).
+(def gt-mix64-checker ((regs int) (stack int) (align i64)) -> int (!ffi)
+  (if (= align 0) -100
+    (let ((rc (g16-64-loop regs stack 0)))
+      (if (= rc 0) (g16-reenter 640000) rc))))
+(export-c "gt16_mix64_checker" gt-mix64-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64 :on-error -1000)
+
+;; Entry point (linked as main): g_run_all order with the original return codes.
+(def gt16-host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((buf (g16-buf-addr)))
+    (u/chk (= (u/lib-init) 0) "init rc10")
+    (u/chk (= (g16-run-17 buf) 170001) "run17 rc17")
+    (u/chk (f64= (g16-run-18) -1.25) "run18 rc18")
+    (u/chk (= (g16-run-20 buf) 800000) "run20 rc20")
+    (u/chk (= (g16-run-24 buf) 24.75) "run24 rc24")
+    (u/chk (= (g16-run-32 buf 777) 920000) "run32 rc32")
+    (u/chk (= (g16-run-64) 1240000) "run64 rc64")
+    (u/chk (= (u/lib-detach) 0) "detach rc98")
+    (u/chk (= (u/lib-shutdown) 0) "shutdown rc99")
+    (print "GT16_NATIVE_ALL_OK")
+    0))
+(export-c "gt16_host_main" gt16-host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

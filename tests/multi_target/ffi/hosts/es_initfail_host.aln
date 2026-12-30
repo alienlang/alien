@@ -1,0 +1,24 @@
+;;; Live x86-64 host driver for the exportc_strict_sentinel failed-init lane.
+;;;
+;;; Ports every check of the original C host to Alien: a library whose top-level raises
+;;; "init-boom" returns exact :on-error sentinels before and after the explicit failing
+;;; alien_lib_init, on both general and leaf exports. Links statically against the real
+;;; compiled `--lib` object. Usage: es_initfail (no arguments). Prints NATIVE_INITFAIL_OK.
+
+(import ffi_host_util :as u)
+
+(extern-c es-init-bad "guard_init_bad" () -> int)
+(extern-c es-init-leaf "guard_init_bad_leaf" ((x int)) -> int)
+(extern-c es-init-min "guard_init_bad_i64min" () -> int)
+
+;; Entry point (linked as main): verify exact sentinels across failed initialization.
+(def es-initfail-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= (es-init-bad) -42) "pre-init failed library returns -42")
+  (u/chk (u/last-err-has? "init-boom") "init-boom msg")
+  (u/chk (= (es-init-leaf 5) -99) "leaf export on failed library returns -99")
+  (u/chk (= (es-init-min) -9223372036854775808) "init fail INT64_MIN")
+  (u/chk (= (u/lib-init) -1) "explicit alien_lib_init fails")
+  (u/chk (= (es-init-bad) -42) "repeat after failed init returns -42")
+  (print "NATIVE_INITFAIL_OK")
+  0)
+(export-c "es_initfail_main" es-initfail-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

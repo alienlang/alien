@@ -1,9 +1,15 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; End-to-end tests for --strict-c-abi 64-bit integer soundness and export-c :on-error sentinels.
 ;;; Covers compile-time checks, C99 header comments, x86-64/AArch64/Android/Win64/Darwin object codegen,
-;;; live x86-64 Linux C host, optional live AArch64 QEMU host, and live Wasm32 Node host.
+;;; live x86-64 Linux Alien host drivers, optional live AArch64 QEMU host, and live Wasm32 Node host.
+;;; The x86-64 live checks run in the Alien drivers hosts/es_sentinel_host.aln, hosts/es_initfail_host.aln,
+;;; hosts/es_bool_host.aln and hosts/es_bool_initfail_host.aln (plus generated raw-bool thunk assembly),
+;;; linked statically against the real compiled `--lib` objects. The AArch64 qemu-only C harnesses keep
+;;; their C (freestanding OS boundary) since qemu-aarch64 cannot verify a conversion here.
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import ffi.hosts.guard_util :as g)
 (import mt_test_helpers :only (chk-err exec-argv out-nl-err))
 
 ;; Compile one Alien source snippet via build/alien with extra flags and return the sys-exec list.
@@ -188,7 +194,9 @@
        "(export-c \"fn_narrow\" f-narrow ((x i64)) -> i64 :on-error -77)\n"
        "(export-c \"fn_default\" f-wide ((x i64)) -> i64)\n"))
 
-;; Return the native C99 host testing lifecycle, lazy init, valid 0, 64-bit BigInts, traps, overflow, and post-shutdown.
+;; Return the native C99 host kept for the AArch64 qemu-only cross-cc lane. It tests lifecycle,
+;; lazy init, valid 0, 64-bit BigInts, traps, overflow, and post-shutdown. The x86-64 lanes run the
+;; same seven paths in hosts/es_sentinel_host.aln instead.
 (def- es-native-host-c () -> str
   (cat "#include <stdio.h>\n"
        "#include <stdint.h>\n"
@@ -243,26 +251,90 @@
        "  return 0;\n"
        "}\n"))
 
-;; Return the native C99 host testing failed library initialization (before and after explicit alien_lib_init).
-(def- es-initfail-host-c () -> str
-  (cat "#include <stdio.h>\n"
-       "#include <stdint.h>\n"
-       "#include <string.h>\n"
-       "#include \"init_fail.h\"\n"
-       "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
-       "int main(void) {\n"
-       "  CHK(init_bad() == -42, \"pre-init failed library returns -42\");\n"
-       "  { const char *e = alien_last_error(); CHK(e != NULL && strstr(e, \"init-boom\") != NULL, \"init-boom msg\"); }\n"
-       "  CHK(init_bad_leaf(5) == -99, \"leaf export on failed library returns -99\");\n"
-       "  CHK(init_bad_i64min() == INT64_MIN, \"init fail INT64_MIN\");\n"
-       "  CHK(alien_lib_init() == -1, \"explicit alien_lib_init fails\");\n"
-       "  CHK(init_bad() == -42, \"repeat after failed init returns -42\");\n"
-       "  puts(\"NATIVE_INITFAIL_OK\");\n"
-       "  return 0;\n"
-       "}\n"))
+;; Function-pointer pins for the lifecycle and ext-bytes declarations every emitted --lib header
+;; carries. Each pin assigns &sym to a pointer of the exact expected type, so a dropped, retyped
+;; or spuriously parameterized prototype fails the compile instead of passing as valid C.
+(def- es-header-common-pins () -> str
+  (cat "uint32_t (*v_abi_version)(void) = &alien_abi_version;\n"
+       "int32_t (*v_lib_init)(void) = &alien_lib_init;\n"
+       "int32_t (*v_lib_detach)(void) = &alien_lib_thread_detach;\n"
+       "int64_t (*v_lib_trim)(void) = &alien_lib_thread_trim;\n"
+       "int32_t (*v_lib_shutdown)(void) = &alien_lib_shutdown;\n"
+       "const char *(*v_last_error)(void) = &alien_last_error;\n"
+       "int32_t (*v_eb_init)(ExtBytesRegistry *, size_t, uint32_t) = &alien_ext_bytes_registry_init;\n"
+       "int32_t (*v_eb_bind)(ExtBytesRegistry *) = &alien_ext_bytes_bind_registry;\n"
+       "int32_t (*v_eb_disable)(void) = &alien_ext_bytes_disable_host_reg;\n"
+       "int32_t (*v_eb_cap)(uint64_t) = &alien_ext_bytes_set_va_cap;\n"
+       "int32_t (*v_eb_reserve)(uint64_t, uint64_t *) = &alien_ext_bytes_va_reserve;\n"
+       "int32_t (*v_eb_release)(uint64_t) = &alien_ext_bytes_va_release;\n"
+       "int32_t (*v_eb_quar)(uint64_t, uint64_t, uint64_t) = &alien_ext_bytes_va_quarantine_raw;\n"
+       "int64_t (*v_eb_r)(const void *, size_t, uint64_t, uint32_t, uint64_t) = &alien_ext_bytes_register;\n"
+       "int32_t (*v_eb_pin)(int64_t) = &alien_ext_bytes_pin;\n"
+       "int32_t (*v_eb_unpin)(int64_t) = &alien_ext_bytes_unpin;\n"
+       "int32_t (*v_eb_revoke)(int64_t) = &alien_ext_bytes_revoke;\n"
+       "int32_t (*v_eb_ftag)(uint64_t, uint32_t) = &alien_ext_bytes_force_revoke_tag;\n"
+       "int32_t (*v_eb_fthr)(uint32_t) = &alien_ext_bytes_force_revoke_thread;\n"))
+
+;; Pins for the integer and pointer sentinel exports in sentinels.h.
+(def- es-sentinel-pins () -> str
+  (cat "int64_t (*v_fn_m1)(int64_t) = &fn_m1;\n"
+       "int64_t (*v_fn_m99)(int64_t) = &fn_m99;\n"
+       "int64_t (*v_fn_i64min)(int64_t) = &fn_i64min;\n"
+       "int32_t (*v_fn_i32min)(int32_t) = &fn_i32min;\n"
+       "uint32_t (*v_fn_u32max)(int32_t) = &fn_u32max;\n"
+       "uint64_t (*v_fn_u64max)(uint64_t) = &fn_u64max;\n"
+       "void *(*v_fn_ptr_hi)(int32_t) = &fn_ptr_hi;\n"
+       "int64_t (*v_fn_narrow)(int64_t) = &fn_narrow;\n"
+       "int64_t (*v_fn_default)(int64_t) = &fn_default;\n"))
+
+;; Pins for the failed-init exports in init_fail.h, two of them taking no argument.
+(def- es-initfail-pins () -> str
+  (cat "int64_t (*v_init_bad)(void) = &init_bad;\n"
+       "int64_t (*v_init_bad_leaf)(int64_t) = &init_bad_leaf;\n"
+       "int64_t (*v_init_bad_i64min)(void) = &init_bad_i64min;\n"))
+
+;; Pins for the bool sentinel exports in the x86-64 bool_sentinels.h.
+(def- es-bool-pins () -> str
+  (cat "bool (*v_bf_nil)(int64_t) = &bf_nil;\n"
+       "bool (*v_bf_false)(int64_t) = &bf_false;\n"
+       "bool (*v_bf_t)(int64_t) = &bf_t;\n"
+       "bool (*v_bf_true)(int64_t) = &bf_true;\n"
+       "bool (*v_bf_def)(int64_t) = &bf_def;\n"
+       "bool (*v_bf_leaf_t)(int32_t, int32_t) = &bf_leaf_t;\n"
+       "bool (*v_bf_leaf_nil)(int32_t, int32_t) = &bf_leaf_nil;\n"))
+
+;; Pins for the failed-init bool exports in bool_initfail.h, both taking no argument.
+(def- es-bool-initfail-pins () -> str
+  (cat "bool (*v_bi_t)(void) = &bi_t;\n"
+       "bool (*v_bi_nil)(void) = &bi_nil;\n"))
+
+;; Strict C99 flags shared by every header check, so a header that only one compiler accepts still fails.
+(def- es-c99-flags () -> (list str)
+  (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror"))
+
+;; Verify one emitted header twice under strict C99: the header compiles on its own as a
+;; translation unit, and a compile-only pin file (at most 30 lines, at most 100 characters and one
+;; statement per line) pins every lifecycle, ext-bytes and user export to its exact type. The
+;; headers share an include guard, so each one needs its own translation unit. Compiling the
+;; header alone would not be enough, because giving a no-argument function a parameter leaves
+;; perfectly valid C that only the pins reject.
+(def- es-verify-header ((st0 i64) (dir str) (tag str) (hdr str) (exports str) (cc any)) -> i64 (!io !fs !exec)
+  (if (null cc)
+    (progn (print (cat "[SKIP] " hdr " header verifier: cc not found")) st0)
+    (let* ((proto-c (cat dir "/" tag "_proto.c"))
+           (proto-o (cat dir "/" tag "_proto.o"))
+           (_w (write-file proto-c (cat "#include \"" hdr "\"\n" (es-header-common-pins) exports)))
+           (syn (exec-argv (append cc (append (es-c99-flags)
+                             (list "-fsyntax-only" "-x" "c" (cat dir "/" hdr))))))
+           (st1 (chk-err st0 (cat hdr " compiles alone under strict C99")
+                  (= (at syn 0) 0) (s/trim (out-nl-err syn))))
+           (pin (exec-argv (append cc (append (es-c99-flags)
+                             (list "-I" dir "-c" proto-c "-o" proto-o))))))
+      (chk-err st1 (cat hdr " prototype verifier (C99 function-pointer signatures)")
+        (= (at pin 0) 0) (s/trim (out-nl-err pin))))))
 
 ;; Verify --emit-header output for both default and --lib-prefix headers.
-(def- es-test-header ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+(def- es-test-header ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((hdr (cat dir "/sentinels.h"))
          (hdr-p (cat dir "/prefixed.h"))
          (r1 (exec-argv (list "./build/alien" "--lib" "--file" src "--out-obj" (cat dir "/hdr_lib.o") "--emit-header" hdr)))
@@ -278,53 +350,101 @@
                 h1))
          (st3 (chk-err st2 "header omits sentinel comment when :on-error is default 0"
                 (s/contains h1 "int64_t fn_default(int64_t x);\n")
-                h1)))
-    (chk-err st3 "prefixed header names <pfx>alien_last_error()"
+                h1))
+         (st4 (es-verify-header st3 dir "sentinels" "sentinels.h" (es-sentinel-pins) cc)))
+    (chk-err st4 "prefixed header names <pfx>alien_last_error()"
       (s/contains h2 "/* returns -1 on runtime/lifecycle error; inspect demo_alien_last_error() */")
       h2)))
 
-;; Build and run the native x86-64 Linux --lib C host test at both -O1 and -O2.
-(def- es-test-x64-live ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !exec)
+;; True when the resolved C compiler identifies as Clang via --version output (never by path).
+(def- es-cc-is-clang ((cc (list str))) -> bool (!io !exec !try)
+  (let ((r (exec-argv (list (car cc) "--version"))))
+    (if (not (= (at r 0) 0))
+      (error (cat "CC --version failed for " (car cc)))
+      (s/contains (out-nl-err r) "clang"))))
+
+;; Compile one Alien host driver; lanes fail loudly at link when the object is missing.
+(def- es-build-driver ((dir str) (name str)) -> str (!io !fs !exec)
+  (let* ((obj (cat dir "/" name ".o"))
+         (r (exec-argv (list "./build/alien" "--lib" "--lib-tc=r15" "--lib-prefix" "h_" "--caps" "io,ffi"
+                             "-O2" "--strict-types" "--verify-ir" "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                             "--target" "x86-64-linux" "--file" (cat "tests/multi_target/ffi/hosts/" name ".aln")
+                             "--out-obj" obj))))
+    (if (= (at r 0) 0) obj
+      (progn (print-err (cat "driver " name " build failed: " (s/trim (out-nl-err r)))) obj))))
+
+;; Link a host driver and its register guards against a library object with main defined as the driver entry.
+(def- es-link-driver ((cc (list str)) (driver-o str) (lib-o str) (extra (list str)) (main str) (exe str) (gd str))
+    -> (list any) (!io !exec)
+  (exec-argv (append cc (append (list "-O2" "-pthread" (cat "-Wl,--defsym=main=" main))
+                                (append (list driver-o) (append extra (append (list lib-o gd "-o" exe)
+                                  (list "-lm" "-pthread" "-ldl"))))))))
+
+;; Build callee-saved register guards for one library; lanes fail loudly when the object is missing.
+(def- es-build-guards ((cc (list str)) (dir str) (tag str) (names (list str))) -> str (!io !fs !exec !try)
+  (let ((obj (cat dir "/guards_" tag ".o")))
+    (if (g/build-guards cc (g/plain-guards names) obj) obj
+      (progn (print-err (cat "guards " tag " build failed")) obj))))
+
+;; Link arguments (without guards object or -o) for a register-guard fault lane.
+(def- es-fault-link ((drv str) (lib-o str) (extra (list str)) (main str)) -> (list str)
+  (append (list "-O2" "-pthread" (cat "-Wl,--defsym=main=" main) drv)
+          (append extra (append (list lib-o) (list "-lm" "-pthread" "-ldl")))))
+
+;; Prove every guard of one library is reached and sees each callee-saved loss.
+(def- es-check-faults ((st i64) (cc (list str)) (dir str) (name str) (names (list str)) (link (list str))) -> i64 (!io !fs !exec !try)
+  (let ((gf (g/check-guard-faults cc (g/plain-guards names) link nil nil dir)))
+    (chk-err st name (equal gf "") gf)))
+
+;; Build and run the native x86-64 Linux --lib Alien host driver test at both -O1 and -O2.
+(def- es-test-x64-live ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !exec !try)
   (if (null cc)
-    (progn (print "[SKIP] x86-64 Linux live sentinel C host: cc not found") st0)
+    (progn (print "[SKIP] x86-64 Linux live sentinel Alien host driver: cc not found") st0)
     (let* ((hdr (cat dir "/sentinels.h"))
-           (host-c (cat dir "/host.c")))
-      (write-file host-c (es-native-host-c))
-      (let* ((o1 (cat dir "/lib_x64_o1.o"))
-             (e1 (cat dir "/host_x64_o1"))
-             (b1 (exec-argv (list "./build/alien" "--lib" "-O1" "--file" src "--out-obj" o1 "--emit-header" hdr)))
-             (l1 (if (= (at b1 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o1 "-o" e1)) b1))
-             (x1 (if (= (at l1 0) 0) (exec-argv (list e1)) l1))
-             (st1 (chk-err st0 "x86-64 Linux --lib -O1 live sentinel C host (all 7 paths)"
-                    (and (= (at x1 0) 0) (s/contains (str (at x1 1)) "NATIVE_SENTINEL_ALL_OK"))
-                    (s/trim (out-nl-err x1))))
-             (o2 (cat dir "/lib_x64_o2.o"))
-             (e2 (cat dir "/host_x64_o2"))
-             (b2 (exec-argv (list "./build/alien" "--lib" "-O2" "--file" src "--out-obj" o2)))
-             (l2 (if (= (at b2 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o2 "-o" e2)) b2))
-             (x2 (if (= (at l2 0) 0) (exec-argv (list e2)) l2))
-             (st2 (chk-err st1 "x86-64 Linux --lib -O2 live sentinel C host (all paths)"
-                    (and (= (at x2 0) 0) (s/contains (str (at x2 1)) "NATIVE_SENTINEL_ALL_OK"))
-                    (s/trim (out-nl-err x2))))
-             (fsrc (cat dir "/init_fail_x64.aln"))
-             (fhdr (cat dir "/init_fail.h"))
-             (fhost (cat dir "/host_initfail.c"))
-             (fo (cat dir "/lib_initfail.o"))
-             (fe (cat dir "/host_initfail")))
-        (write-file fsrc
-          (cat "(error \"init-boom\")\n"
-               "(def ok-fn () -> i64 0)\n"
-               "(def lf-fn ((x i64)) -> i64 (+ x 1))\n"
-               "(export-c \"init_bad\" ok-fn () -> i64 :on-error -42)\n"
-               "(export-c \"init_bad_leaf\" lf-fn ((x i64)) -> i64 :on-error -99)\n"
-               "(export-c \"init_bad_i64min\" ok-fn () -> i64 :on-error -9223372036854775808)\n"))
-        (write-file fhost (es-initfail-host-c))
-        (let* ((bf (exec-argv (list "./build/alien" "--lib" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
-               (lf (if (= (at bf 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" fhost fo "-o" fe)) bf))
-               (xf (if (= (at lf 0) 0) (exec-argv (list fe)) lf)))
-          (chk-err st2 "x86-64 Linux --lib failed-init C host returns exact :on-error sentinels"
-            (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "NATIVE_INITFAIL_OK"))
-            (s/trim (out-nl-err xf))))))))
+           (drv (es-build-driver dir "es_sentinel_host"))
+           (snames (list "fn_m1" "fn_m99" "fn_i64min" "fn_i32min" "fn_u32max" "fn_u64max" "fn_ptr_hi" "fn_narrow" "fn_default"))
+           (sgd (es-build-guards cc dir "sent" snames))
+           (o1 (cat dir "/lib_x64_o1.o"))
+           (e1 (cat dir "/host_x64_o1"))
+           (b1 (exec-argv (list "./build/alien" "--lib" "-O1" "--file" src "--out-obj" o1 "--emit-header" hdr)))
+           (l1 (if (= (at b1 0) 0) (es-link-driver cc drv o1 nil "es_host_main" e1 sgd) b1))
+           (x1 (if (= (at l1 0) 0) (exec-argv (list e1)) l1))
+           (st1 (chk-err st0 "x86-64 Linux --lib -O1 live sentinel Alien host driver (all 7 paths)"
+                  (and (= (at x1 0) 0) (s/contains (str (at x1 1)) "NATIVE_SENTINEL_ALL_OK"))
+                  (s/trim (out-nl-err x1))))
+           (o2 (cat dir "/lib_x64_o2.o"))
+           (e2 (cat dir "/host_x64_o2"))
+           (b2 (exec-argv (list "./build/alien" "--lib" "-O2" "--file" src "--out-obj" o2)))
+           (l2 (if (= (at b2 0) 0) (es-link-driver cc drv o2 nil "es_host_main" e2 sgd) b2))
+           (x2 (if (= (at l2 0) 0) (exec-argv (list e2)) l2))
+           (st2 (chk-err st1 "x86-64 Linux --lib -O2 live sentinel Alien host driver (all paths)"
+                  (and (= (at x2 0) 0) (s/contains (str (at x2 1)) "NATIVE_SENTINEL_ALL_OK"))
+                  (s/trim (out-nl-err x2))))
+           (fsrc (cat dir "/init_fail_x64.aln"))
+           (fhdr (cat dir "/init_fail.h"))
+           (fdrv (es-build-driver dir "es_initfail_host"))
+           (fnames (list "init_bad" "init_bad_leaf" "init_bad_i64min"))
+           (fgd (es-build-guards cc dir "initfail" fnames))
+           (fo (cat dir "/lib_initfail.o"))
+           (fe (cat dir "/host_initfail")))
+      (write-file fsrc
+        (cat "(error \"init-boom\")\n"
+             "(def ok-fn () -> i64 0)\n"
+             "(def lf-fn ((x i64)) -> i64 (+ x 1))\n"
+             "(export-c \"init_bad\" ok-fn () -> i64 :on-error -42)\n"
+             "(export-c \"init_bad_leaf\" lf-fn ((x i64)) -> i64 :on-error -99)\n"
+             "(export-c \"init_bad_i64min\" ok-fn () -> i64 :on-error -9223372036854775808)\n"))
+      (let* ((bf (exec-argv (list "./build/alien" "--lib" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
+             (lf (if (= (at bf 0) 0) (es-link-driver cc fdrv fo nil "es_initfail_main" fe fgd) bf))
+             (xf (if (= (at lf 0) 0) (exec-argv (list fe)) lf))
+             (st3 (chk-err st2 "x86-64 Linux --lib failed-init Alien host driver returns exact :on-error sentinels"
+                    (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "NATIVE_INITFAIL_OK"))
+                    (s/trim (out-nl-err xf))))
+             (st3h (es-verify-header st3 dir "init_fail" "init_fail.h" (es-initfail-pins) cc))
+             (st4 (es-check-faults st3h cc dir "x86-64 callee-saved guard faults trap on sentinel lib"
+                    snames (es-fault-link drv o2 nil "es_host_main"))))
+        (es-check-faults st4 cc dir "x86-64 callee-saved guard faults trap on failed-init lib"
+          fnames (es-fault-link fdrv fo nil "es_initfail_main"))))))
 
 ;; Probe an AArch64-capable objdump binary (GNU binutils or LLVM), returning its path or nil.
 (def- es-find-a64-objdump () -> any (!exec)
@@ -353,29 +473,6 @@
   (let ((g (string-find txt "0x8000000000000000,%rax" pos))
         (l (string-find txt "0x8000000000000000, %rax" pos)))
     (cond ((< g 0) l) ((< l 0) g) ((< g l) g) (t l))))
-
-;; Search absolute PATH directories for an executable regular file validated by `sh/safe-exe-p`.
-(def- es-find-in-path ((dirs (list str)) (name str)) -> any (!fs-ro !exec)
-  (if (null dirs)
-    nil
-    (let ((d (car dirs)))
-      (if (and (> (len d) 0) (= (byte d 0) 47)
-               (not (s/contains d "\n"))
-               (not (s/contains (cat d "/") "/./"))
-               (not (s/contains (cat d "/") "/../")))
-        (let ((p (sh/path-join d name)))
-          (if (and (sh/file-p p) (sh/exec-p p) (sh/safe-exe-p p))
-            p
-            (es-find-in-path (cdr dirs) name)))
-        (es-find-in-path (cdr dirs) name)))))
-
-;; Locate an optional host C compiler (`cc`/`gcc`/`clang`) on PATH, validating candidates with `sh/safe-exe-p`.
-(def- es-find-host-cc () -> any (!fs-ro !exec)
-  (let ((pv (sh/getenv "PATH")))
-    (if (stringp pv)
-      (let ((dirs (s/split-char (str pv) 58)))
-        (or (es-find-in-path dirs "cc") (es-find-in-path dirs "gcc") (es-find-in-path dirs "clang")))
-      nil)))
 
 ;; Cross-compile sentinel library to AArch64/Darwin/Android/Win64 objects, check A64 disasm, and run QEMU if cross-cc exists.
 (def- es-test-cross-and-a64 ((st0 i64) (dir str) (src str) (cc any)) -> i64 (!io !fs !fs-ro !exec)
@@ -572,22 +669,21 @@
        "  return 0;\n"
        "}\n"))
 
-;; Compile and run the strict-c-abi bool :on-error C host across -O1/-O2/-Os on x86-64 Linux.
-(def- es-test-bool-x64-opts ((st0 i64) (dir str) (src str) (thx str) (cc str) (opts (list str))) -> i64 (!io !fs !exec)
+;; Compile and run the strict-c-abi bool :on-error Alien host driver across -O1/-O2/-Os on x86-64 Linux.
+(def- es-test-bool-x64-opts ((st0 i64) (dir str) (src str) (thx str) (drv str) (gb str) (cc (list str)) (opts (list str))) -> i64 (!io !fs !exec)
   (if (null opts)
     st0
     (let* ((opt (car opts))
            (tag (sub opt 1 (len opt)))
            (obj (cat dir "/bool_x64_" tag ".o"))
-           (hc (cat dir "/bool_host_x64.c"))
            (exe (cat dir "/bool_host_x64_" tag))
            (b (exec-argv (list "./build/alien" "--lib" "--strict-c-abi" "--verify-ir" opt "--file" src "--out-obj" obj)))
-           (l (if (= (at b 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" hc thx obj "-o" exe)) b))
+           (l (if (= (at b 0) 0) (es-link-driver cc drv obj (list thx) "es_bool_main" exe gb) b))
            (x (if (= (at l 0) 0) (exec-argv (list exe)) l))
-           (st1 (chk-err st0 (cat "x86-64 --lib --strict-c-abi " opt " live bool :on-error C host")
+           (st1 (chk-err st0 (cat "x86-64 --lib --strict-c-abi " opt " live bool :on-error Alien host driver")
                   (and (= (at x 0) 0) (s/contains (str (at x 1)) "BOOL_ON_ERROR_OK"))
                   (s/trim (out-nl-err x)))))
-      (es-test-bool-x64-opts st1 dir src thx cc (cdr opts)))))
+      (es-test-bool-x64-opts st1 dir src thx drv gb cc (cdr opts)))))
 
 ;; Compile and run the strict-c-abi bool :on-error C host across -O1/-O2/-Os on AArch64 via qemu-aarch64.
 (def- es-test-bool-a64-opts ((st0 i64) (dir str) (src str) (tho str) (clang str) (lld str) (qemu str) (opts (list str))) -> i64 (!io !fs !exec)
@@ -770,10 +866,9 @@
         (s/trim (out-nl-err xn))))))
 
 ;; Verify failed-init bool :on-error on x86-64 via assembly thunks (zero C UB), skipping cleanly when cc is absent.
-(def- es-test-bool-initfail ((st0 i64) (dir str) (cc any)) -> i64 (!io !fs !exec)
+(def- es-test-bool-initfail ((st0 i64) (dir str) (cc any)) -> i64 (!io !fs !exec !try)
   (let ((fsrc (cat dir "/bool_initfail.aln"))
         (fhdr (cat dir "/bool_initfail.h"))
-        (fhc (cat dir "/bool_initfail_host.c"))
         (fth (cat dir "/bool_initfail_thunks_x64.S"))
         (fo (cat dir "/bool_initfail.o"))
         (fe (cat dir "/bool_initfail_host")))
@@ -783,30 +878,25 @@
            "(export-c \"bi_t\" ok-b () -> bool :on-error t)\n"
            "(export-c \"bi_nil\" ok-b () -> bool :on-error nil)\n"))
     (write-file fth (es-raw-bool-thunks-asm "x64" (list (cons "raw_bi_t" "bi_t") (cons "raw_bi_nil" "bi_nil"))))
-    (write-file fhc
-      (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n#include \"bool_initfail.h\"\n"
-           "extern uint64_t raw_bi_t(void);\n"
-           "extern uint64_t raw_bi_nil(void);\n"
-           "int main(void) {\n"
-           "  if (bi_t() != true || raw_bi_t() != 1ULL) return 1;\n"
-           "  const char *e = alien_last_error(); if (!e || !strstr(e, \"bool-init-boom\")) return 2;\n"
-           "  if (bi_nil() != false || raw_bi_nil() != 0ULL) return 3;\n"
-           "  puts(\"BOOL_INITFAIL_OK\"); return 0;\n"
-           "}\n"))
     (if (null cc)
-      (progn (print "[SKIP] x86-64 bool failed-init live C host: cc not found") st0)
-      (let* ((bf (exec-argv (list "./build/alien" "--lib" "--strict-c-abi" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
-             (lf (if (= (at bf 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" fhc fth fo "-o" fe)) bf))
-             (xf (if (= (at lf 0) 0) (exec-argv (list fe)) lf)))
-        (chk-err st0 "x86-64 --lib --strict-c-abi failed-init bool :on-error returns exact 1ULL/0ULL"
-          (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "BOOL_INITFAIL_OK"))
-          (s/trim (out-nl-err xf)))))))
+      (progn (print "[SKIP] x86-64 bool failed-init live Alien host driver: cc not found") st0)
+      (let* ((fdrv (es-build-driver dir "es_bool_initfail_host"))
+             (fnames (list "bi_t" "bi_nil"))
+             (fgd (es-build-guards cc dir "boolinit" fnames))
+             (bf (exec-argv (list "./build/alien" "--lib" "--strict-c-abi" "-O2" "--file" fsrc "--out-obj" fo "--emit-header" fhdr)))
+             (lf (if (= (at bf 0) 0) (es-link-driver cc fdrv fo (list fth) "es_bool_initfail_main" fe fgd) bf))
+             (xf (if (= (at lf 0) 0) (exec-argv (list fe)) lf))
+             (st1 (chk-err st0 "x86-64 --lib --strict-c-abi failed-init bool :on-error returns exact 1ULL/0ULL"
+                    (and (= (at xf 0) 0) (s/contains (str (at xf 1)) "BOOL_INITFAIL_OK"))
+                    (s/trim (out-nl-err xf)))))
+        (es-check-faults (es-verify-header st1 dir "bool_initfail" "bool_initfail.h" (es-bool-initfail-pins) cc)
+          cc dir "x86-64 callee-saved guard faults trap on failed-init bool lib"
+          fnames (es-fault-link fdrv fo (list fth) "es_bool_initfail_main"))))))
 
 ;; Verify bool :on-error end-to-end: headers, failed-init, x86-64/AArch64/Wasm32 (-O1/-O2/-Os), non-strict, and Win64/Darwin/Android.
-(def- es-test-bool-on-error ((st0 i64) (dir str) (int-src str) (cc any)) -> i64 (!io !fs !fs-ro !exec)
+(def- es-test-bool-on-error ((st0 i64) (dir str) (int-src str) (cc any)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (cat dir "/bool_sentinels.aln"))
          (hdr (cat dir "/bool_sentinels.h"))
-         (hc-x64 (cat dir "/bool_host_x64.c"))
          (hc-a64 (cat dir "/bool_host_a64.c"))
          (th-x64 (cat dir "/bool_thunks_x64.S"))
          (th-a64 (cat dir "/bool_thunks_a64.S"))
@@ -820,11 +910,6 @@
     (write-file src (es-bool-lib-source))
     (write-file th-x64 (es-raw-bool-thunks-asm "x64" pairs))
     (write-file th-a64 (es-raw-bool-thunks-asm "a64" pairs))
-    (write-file hc-x64
-      (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n"
-           "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
-           (es-bool-host-body "(alien_last_error() != NULL && strstr(alien_last_error(), \"boom-bool\") != NULL)"
-             "puts(\"BOOL_ON_ERROR_OK\");")))
     (write-file hc-a64
       (cat (es-a64-fs-head)
            (es-bool-host-body "has_sub(alien_last_error(), \"boom-bool\")"
@@ -850,17 +935,23 @@
            "chk(inst.bf_leaf_t(6, 0) === 1 && cstr(inst.alien_last_error()) !== null, 'leaf_t div0');\n"
            "chk(inst.bf_leaf_nil(6, 0) === 0 && cstr(inst.alien_last_error()) !== null, 'leaf_nil div0');\n"
            "console.log('WASM_BOOL_ON_ERROR_OK');\n"))
-    (let* ((st1 (es-test-bool-headers st0 dir int-src src hdr))
+    (let* ((st1 (es-verify-header (es-test-bool-headers st0 dir int-src src hdr)
+                  dir "bool_sentinels" "bool_sentinels.h" (es-bool-pins) cc))
            (st2 (if (null cc)
-                  (progn (print "[SKIP] x86-64 bool :on-error live C host: cc not found") st1)
-                  (let* ((s-opt (es-test-bool-x64-opts st1 dir src th-x64 cc opts))
+                  (progn (print "[SKIP] x86-64 bool :on-error live Alien host driver: cc not found") st1)
+                  (let* ((bdrv (es-build-driver dir "es_bool_host"))
+                         (bnames (list "bf_nil" "bf_false" "bf_t" "bf_true" "bf_def" "bf_leaf_t" "bf_leaf_nil"))
+                         (bgd (es-build-guards cc dir "bool" bnames))
+                         (s-opt (es-test-bool-x64-opts st1 dir src th-x64 bdrv bgd cc opts))
                          (exe-ns (cat dir "/bool_host_x64_ns"))
-                         (l-ns (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread"
-                                             hc-x64 th-x64 (cat dir "/bool_nonstrict.o") "-o" exe-ns)))
-                         (x-ns (if (= (at l-ns 0) 0) (exec-argv (list exe-ns)) l-ns)))
-                    (chk-err s-opt "x86-64 non-strict --lib -O2 live bool :on-error C host"
-                      (and (= (at x-ns 0) 0) (s/contains (str (at x-ns 1)) "BOOL_ON_ERROR_OK"))
-                      (s/trim (out-nl-err x-ns))))))
+                         (l-ns (es-link-driver cc bdrv (cat dir "/bool_nonstrict.o") (list th-x64)
+                                               "es_bool_main" exe-ns bgd))
+                         (x-ns (if (= (at l-ns 0) 0) (exec-argv (list exe-ns)) l-ns))
+                         (s-ns (chk-err s-opt "x86-64 non-strict --lib -O2 live bool :on-error Alien host driver"
+                                 (and (= (at x-ns 0) 0) (s/contains (str (at x-ns 1)) "BOOL_ON_ERROR_OK"))
+                                 (s/trim (out-nl-err x-ns)))))
+                    (es-check-faults s-ns cc dir "x86-64 callee-saved guard faults trap on bool lib"
+                      bnames (es-fault-link bdrv (cat dir "/bool_x64_O2.o") (list th-x64) "es_bool_main")))))
            (clang (if (null cc) nil (sh/which "clang")))
            (lld (sh/which "ld.lld"))
            (qemu (sh/find-qemu-aarch64))
@@ -934,15 +1025,19 @@
             (s/trim (out-nl-err xr))))))))
 
 ;; Run all --strict-c-abi and :on-error sentinel verification lanes in an isolated temp directory.
+;; CC resolves with POSIX word splitting (ch/cc-command fails loudly on an invalid explicit CC);
+;; a missing default compiler skips only the C-link-dependent live lanes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-exportc-sentinel"
     (lambda ((dir str))
       (let* ((src (cat dir "/sentinels.aln")))
         (write-file src (es-lib-source))
-        (let* ((cc (es-find-host-cc))
+        (let* ((cc (ch/cc-command))
+               (_log (if (null cc) nil
+                       (print (cat "  [CC] " (car cc) " (" (if (es-cc-is-clang cc) "clang" "gcc") ")"))))
                (st1 (es-test-strict-c-abi 0 dir))
                (st2 (es-test-on-error-validation st1 dir))
-               (st3 (es-test-header st2 dir src))
+               (st3 (es-test-header st2 dir src cc))
                (st4 (es-test-x64-live st3 dir src cc))
                (st5 (es-test-cross-and-a64 st4 dir src cc))
                (st6 (es-test-wasm st5 dir src))

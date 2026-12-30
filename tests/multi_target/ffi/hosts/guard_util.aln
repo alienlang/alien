@@ -1,0 +1,132 @@
+;;; x86-64 assembly guards checking the callee-saved register contract of C ABI functions.
+;;;
+;;; Adapted (x86-64 only) from lib/ml/cabi_callee_guard.aln on live main: guard_NAME takes the
+;;; arguments of NAME, fills every callee-saved register with a known value, calls the function,
+;;; and traps (ud2/SIGILL) unless each of them, the stack pointer, DF, the SSE MXCSR control bits
+;;; and the x87 FCW state came back intact (sticky MXCSR exception flags may be set). The trap is a signal, so it cannot be mistaken for an
+;;; exit status. Integer, pointer and floating point arguments and results pass through unchanged,
+;;; with up to 128 bytes of stack arguments.
+;;; AArch64 guards are omitted; see the live-main module if needed.
+;;; Use: declare "guard_NAME" in the calling program, link the object build-guards writes, then
+;;; let check-guard-faults prove every guard is reached and no lost register goes unseen.
+
+(module ffi.hosts.guard_util
+  (import sh :as sh)
+  (import ml.cabi_harness :only (run-step!))
+  (export plain-guards build-guards build-fault-guards guard-trapped? check-guard-faults)
+
+  ;; Guards for functions whose link names are the names themselves. A guard is a pair (NAME . SYMBOL): guard_NAME calls SYMBOL.
+  (def plain-guards ((names (list str))) -> (list (pair str str))
+    (if (null names) nil (cons (cons (car names) (car names)) (plain-guards (cdr names)))))
+
+  ;; Text of (line r) for every register number r.
+  (def- lines ((regs (list i64)) (line (fn (i64) str))) -> str
+    (if (null regs) "" (cat (line (car regs)) (lines (cdr regs) line))))
+
+  ;; Length of a list (no dependency on a length builtin).
+  (def- glen ((xs (list any))) -> i64
+    (if (null xs) 0 (fx+ 1 (glen (cdr xs)))))
+
+  ;; x86-64 guard. rbx keeps a copy of the call-time stack pointer outside the frame, and r12 keeps
+  ;; that copy xored with a constant, so rsp and rbp each compare against rbx and a callee that
+  ;; shifts rsp and rbp by the same delta (even copying the whole frame) still traps; losing rbx
+  ;; or r12 alone breaks their cross-check. r13, r14 and r15 hold known sentinels. No argument
+  ;; register changes before the call. Each push of 216(%rsp) copies one stack argument word, last
+  ;; word first; sixteen words (128 bytes) cover every guarded call in these suites (at most eleven
+  ;; overflow words). The 40-byte gap above the copies (128(%rbp) and up, 40 % 16 == 8 to keep the
+  ;; call 16-aligned) saves the incoming MXCSR and x87 FCW. DF must be clear afterwards. The MXCSR
+  ;; comparison masks out the sticky exception flags in bits 0..5 (~0x3f), because ordinary inexact
+  ;; floating point sets them, while DAZ, the exception masks, rounding and FTZ must come back intact.
+  (def- x64-guard ((name str) (symbol str) (fault str)) -> str
+    (let* ((pushed (list 12 13 14 15))
+           (saved (list 13 14 15))
+           (value (lambda ((r i64)) -> str (cat "$0x5a5a0001000000" (str r))))
+           (check (lambda ((v str) (reg str)) -> str (cat "  movabsq " v ", %rcx\n  cmpq %rcx, %" reg "\n  jne 1f\n"))))
+      (cat ".globl guard_" name "\nguard_" name ":\n  pushq %rbx\n  pushq %rbp\n"
+           (lines pushed (lambda ((r i64)) -> str (cat "  pushq %r" (str r) "\n")))
+           "  subq $40, %rsp\n"
+           (lines (list 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0) (lambda ((_w i64)) -> str "  pushq 216(%rsp)\n"))
+           "  movq %rsp, %rbp\n  movq %rsp, %rbx\n  movq %rsp, %r12\n  xorq $0x5a5a5a5a, %r12\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  movabsq " (value r) ", %r" (str r) "\n")))
+           "  stmxcsr 128(%rbp)\n  fnstcw 136(%rbp)\n  cld\n  call " symbol "\n"
+           fault "  cmpq %rsp, %rbx\n  jne 1f\n  cmpq %rbp, %rbx\n  jne 1f\n"
+           "  movq %rbx, %rcx\n  xorq $0x5a5a5a5a, %rcx\n  cmpq %rcx, %r12\n  jne 1f\n"
+           "  pushq %rax\n  pushfq\n  popq %rcx\n  popq %rax\n  testq $1024, %rcx\n  jne 1f\n"
+           "  movl 128(%rbp), %ecx\n  andl $0xffffffc0, %ecx\n  stmxcsr 144(%rbp)\n"
+           "  movl 144(%rbp), %edx\n  andl $0xffffffc0, %edx\n  cmpl %edx, %ecx\n  jne 1f\n"
+           "  movzwl 136(%rbp), %ecx\n  fnstcw 152(%rbp)\n  movzwl 152(%rbp), %edx\n  cmpl %edx, %ecx\n  jne 1f\n"
+           (lines saved (lambda ((r i64)) -> str (check (value r) (cat "r" (str r)))))
+           "  addq $168, %rsp\n"
+           (lines (list 15 14 13 12) (lambda ((r i64)) -> str (cat "  popq %r" (str r) "\n")))
+           "  popq %rbp\n  popq %rbx\n  ret\n1:\n  ud2\n")))
+
+  ;; Fault that copies the whole 224-byte guard frame (stack arguments, saved state, saved registers
+  ;; and the return address) down by 16 bytes, then shifts rsp and rbp by that same delta. Comparing
+  ;; rsp with rbp alone would accept the copy; only the saved copy in rbx exposes it.
+  (def- shifted-frame-fault () -> str
+    (cat "  xorq %rcx, %rcx\n2:\n  movq (%rbp,%rcx), %rdx\n  movq %rdx, -16(%rbp,%rcx)\n"
+         "  addq $8, %rcx\n  cmpq $224, %rcx\n  jne 2b\n  subq $16, %rsp\n  subq $16, %rbp\n"))
+
+  ;; Assembly of all guards. The code in fault runs right after the call in the guard named bad.
+  (def- guards-text ((guards (list (pair str str))) (bad str) (fault str)) -> str
+    (if (null guards) ""
+      (let* ((name (car (car guards))) (symbol (cdr (car guards))) (loss (if (equal name bad) fault "")))
+        (cat (x64-guard name symbol loss) (guards-text (cdr guards) bad fault)))))
+
+  ;; Writes the guards to obj.s and assembles them into obj with the C compiler command cc.
+  (def- assemble ((cc (list str)) (guards (list (pair str str))) (bad str) (fault str) (obj str)) -> bool (!io !fs !exec !try)
+    (let ((src (cat obj ".s")))
+      (write-file src (cat ".text\n" (guards-text guards bad fault) ".section .note.GNU-stack,\"\",%progbits\n"))
+      (run-step! "assemble register guards" (append cc (list "-c" src "-o" obj)))))
+
+  ;; Builds the x86-64 guards into obj.
+  (def build-guards ((cc (list str)) (guards (list (pair str str))) (obj str)) -> bool (!io !fs !exec !try)
+    (assemble cc guards "" "" obj))
+
+  ;; Builds the x86-64 guards into obj with fault injected right after the call in the guard named bad.
+  (def build-fault-guards ((cc (list str)) (guards (list (pair str str))) (bad str) (fault str) (obj str)) -> bool (!io !fs !exec !try)
+    (assemble cc guards bad fault obj))
+
+  ;; True for the raw sys-exec status of a program that a guard stopped: SIGILL from ud2.
+  ;; A signal is a negative status there, so an ordinary exit with 132 does not count.
+  (def guard-trapped? ((status i64)) -> bool (fx= status -4))
+
+  ;; Code that loses one register for each register that a guard watches, shifts the stack pointer
+  ;; alone or rsp and rbp together over a copied frame, sets DF, and alters one MXCSR control field
+  ;; at a time (rounding, an exception mask, DAZ, FTZ) or the x87 FCW rounding. The MXCSR faults
+  ;; clear the sticky flags first (unmasking a set flag would raise SIGFPE, not the guard trap),
+  ;; then flip one control bit, so the sticky-flag mask cannot hide the change.
+  (def- losses () -> (list str)
+    (list "  notq %rbx\n" "  notq %rbp\n" "  notq %r12\n" "  notq %r13\n" "  notq %r14\n" "  notq %r15\n" "  subq $16, %rsp\n"
+          (shifted-frame-fault)
+          "  std\n"
+          "  stmxcsr (%rsp)\n  andl $0xffffffc0, (%rsp)\n  xorl $8192, (%rsp)\n  ldmxcsr (%rsp)\n"
+          "  stmxcsr (%rsp)\n  andl $0xffffffc0, (%rsp)\n  xorl $128, (%rsp)\n  ldmxcsr (%rsp)\n"
+          "  stmxcsr (%rsp)\n  andl $0xffffffc0, (%rsp)\n  xorl $64, (%rsp)\n  ldmxcsr (%rsp)\n"
+          "  stmxcsr (%rsp)\n  andl $0xffffffc0, (%rsp)\n  xorl $32768, (%rsp)\n  ldmxcsr (%rsp)\n"
+          "  fnstcw (%rsp)\n  orw $3072, (%rsp)\n  fldcw (%rsp)\n"))
+
+  ;; Run k in guard (k mod number-of-guards) loses fault (k mod number-of-faults) from `losses`,
+  ;; and the program must die of that guard's trap.
+  (def- faults-from ((cc (list str)) (guards (list (pair str str))) (link (list str)) (run (list str)) (args (list str)) (dir str)
+                     (faults (list str)) (k i64) (n i64)) -> str (!io !fs !exec !try)
+    (if (fx= k n) ""
+      (let* ((obj (sh/path-join dir "guard_fault.o")) (exe (sh/path-join dir "guard_fault"))
+             (name (car (at guards (fxmod k (glen guards))))) (fault (at faults (fxmod k (glen faults)))))
+        (if (not (and (assemble cc guards name fault obj)
+                      (run-step! "link register guard fault" (append cc (cons obj (append link (list "-o" exe)))))))
+          "the faulty guards do not build"
+          (let* ((r (sys-exec (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append run (append (list exe) args))) "")) (status (car r)))
+            (if (guard-trapped? status) (faults-from cc guards link run args dir faults (fx+ k 1) n)
+              (cat "guard_" name " did not trap (status " (str status) ") on" fault)))))))
+
+  ;; Proves that a program calls every function in guards through its guard, and that the guards
+  ;; see the loss of each callee-saved register, a stack pointer shift with or without rbp over a
+  ;; copied frame, DF, each MXCSR control field and the x87 FCW rounding. link holds the objects
+  ;; and linker options of the program without its guards, run a command to start it with, or nil; args are appended after the program. Returns "" or what went unseen.
+  (def check-guard-faults ((cc (list str)) (guards (list (pair str str))) (link (list str)) (run (list str)) (args (list str)) (dir str))
+      -> str (!io !fs !exec !try)
+    (let* ((faults (losses)) (g (glen guards)) (f (glen faults)))
+      (if (null guards) "there is no guard to check"
+        (faults-from cc guards link run args dir faults 0 (if (fx> g f) g f)))))
+)

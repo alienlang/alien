@@ -1,0 +1,123 @@
+;;; Shared libc and Alien `--lib` lifecycle wrappers for the Wave 121 FFI host drivers.
+;;;
+;;; Every driver links statically against the real compiled `--lib` object under test. This module
+;;; owns the lifecycle wrappers (`lib-init`, `lib-detach`, `lib-shutdown`, `h-detach`, `h-shutdown`),
+;;; the error readers, malloc/calloc/free, dlsym-based global reads, argv access and the loud `chk`.
+;;; Drivers declare their own thread, file, mmap and clock `extern-c` bindings (a `c-fn` worker can
+;;; only be passed inline at an `extern-c` call site, never through a `def` parameter).
+;;; The FFI boundary always uses `c-ptr` for pointers and `u64`/`u32`/`i32` for sizes, handles and
+;;; counts (never 61-bit `i64` for an address); raw addresses are held as full-64-bit `int` solely
+;;; where the `ffi-*` builtins require it. Failure is loud: `chk` prints to stderr and `_exit(1)`s
+;;; without unwinding, so no mutant can pass as a skipped check.
+
+(module ffi_host_util
+  (export chk lib-init lib-detach lib-shutdown
+          last-err-null? last-err-str last-err-has? err-active-addr err-active-read
+          malloc-buf calloc-buf free-buf c-str-arg argv-str putenv-retained unset-env)
+
+  (extern-c c-exit "_exit" ((rc i32)) -> void)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  (extern-c c-putenv "putenv" ((kv c-ptr)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+  ;; Lifecycle of the library under test (default `--lib` prefix).
+  (extern-c c-lib-init "alien_lib_init" () -> i32)
+  (extern-c c-lib-detach "alien_lib_thread_detach" () -> i32)
+  (extern-c c-lib-shutdown "alien_lib_shutdown" () -> i32)
+  (extern-c c-last-err "alien_last_error" () -> c-ptr)
+
+  ;; Fail loudly with a stderr line and exit status 1 unless ok holds.
+  (def chk ((ok bool) (msg str)) -> bool (!io !ffi)
+    (if ok t (progn (print-err (cat "HOST_FAIL: " msg)) (c-exit 1) nil)))
+
+  ;; Initialize the library under test, returning its status word.
+  (def lib-init () -> i64 (!io !ffi)
+    (c-lib-init))
+
+  ;; Detach this thread from the library under test, returning its status word.
+  (def lib-detach () -> i64 (!io !ffi)
+    (c-lib-detach))
+
+  ;; Shut down the library under test, returning its status word.
+  (def lib-shutdown () -> i64 (!io !ffi)
+    (c-lib-shutdown))
+
+  ;; True when the library under test reports no current-thread error.
+  (def last-err-null? () -> bool !ffi
+    (= (c-last-err) 0))
+
+  ;; Current-thread library error message, or nil when no error is set.
+  (def last-err-str () -> (? str) !ffi
+    (let ((p (last-err-addr)))
+      (if (= p 0) nil (ffi-read-cstr p 4096))))
+
+  ;; Address of the current-thread library error message, or 0 when unset.
+  (def- last-err-addr () -> int !ffi
+    (c-last-err))
+
+  ;; True when the current-thread library error message contains substr.
+  (def last-err-has? ((substr str)) -> bool !ffi
+    (let ((e (last-err-str)))
+      (and (not (null e)) (fx>= (string-find e substr 0) 0))))
+
+  ;; Resolve a globalized library data symbol (e.g. rt_lib_err_active) via dlsym,
+  ;; or 0 when the link did not globalize it.
+  (def err-active-addr ((name str)) -> int (!io !ffi)
+    (dlsym-addr name))
+
+  ;; Address of a dynamically linked symbol, or 0 when absent.
+  (def- dlsym-addr ((name str)) -> int (!io !ffi)
+    (c-dlsym 0 name))
+
+  ;; Read a 64-bit globalized library word.
+  (def err-active-read ((addr int)) -> int !ffi
+    (ffi-read-i64 addr 0))
+
+  ;; malloc n bytes, failing loudly on NULL. Memory is uninitialized, matching C malloc.
+  (def malloc-buf ((n int)) -> int (!io !ffi)
+    (let ((p (malloc-raw n)))
+      (chk (not (= p 0)) "malloc returned NULL")
+      p))
+
+  ;; Address of a fresh malloc block, or 0 when allocation fails.
+  (def- malloc-raw ((n int)) -> int !ffi
+    (c-malloc n))
+
+  ;; calloc n*sz bytes, failing loudly on NULL. Memory is zeroed, matching C calloc.
+  (def calloc-buf ((n int) (sz int)) -> int (!io !ffi)
+    (let ((p (calloc-raw n sz)))
+      (chk (not (= p 0)) "calloc returned NULL")
+      p))
+
+  ;; Address of a fresh calloc block, or 0 when allocation fails.
+  (def- calloc-raw ((n int) (sz int)) -> int !ffi
+    (c-calloc n sz))
+
+  ;; Release a malloc-buf/calloc-buf allocation.
+  (def free-buf ((p int)) -> bool !ffi
+    (c-free p) t)
+
+  ;; Copy an Alien string into a fresh NUL-terminated malloc buffer for putenv-style
+  ;; calls that retain the pointer. The caller frees it with free-buf.
+  (def c-str-arg ((text str)) -> int (!io !ffi)
+    (let ((p (malloc-buf (fx+ (len text) 1))))
+      (ffi-write-bytes p (len text) text)
+      (ffi-write-u8 p (len text) 0)
+      p))
+
+  ;; Read argv[i] of a host-main entry as an Alien string (argv held as full-64-bit int).
+  (def argv-str ((argv int) (i i64)) -> str !ffi
+    (or (ffi-read-cstr (ffi-read-u64 argv (fx* i 8)) 256) ""))
+
+  ;; putenv a malloc-retained copy of kv, returning (status address): call unset-env
+  ;; plus free-buf on the address to release it afterwards.
+  (def putenv-retained ((kv str)) -> (list int) (!io !ffi)
+    (let ((p (c-str-arg kv)))
+      (list (c-putenv p) p)))
+
+  ;; Remove name from the environment, returning the unsetenv status.
+  (def unset-env ((name str)) -> i64 (!io !ffi)
+    (c-unsetenv name)))

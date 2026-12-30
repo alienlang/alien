@@ -1,0 +1,23 @@
+;;; Live x86-64 host driver for the exportc_strict_sentinel bool failed-init lane.
+;;;
+;;; Ports every check of the original C host to Alien: a library whose top-level raises
+;;; "bool-init-boom" returns exact bool :on-error sentinels (1ULL for t, 0ULL for nil) through
+;;; both the C bool and the raw 64-bit register assembly thunks. Links statically against the
+;;; real compiled `--lib` object plus the generated raw bool thunk assembly.
+;;; Usage: es_bool_initfail (no arguments). Prints BOOL_INITFAIL_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c es-bi-t "guard_bi_t" () -> bool)
+(extern-c es-bi-nil "guard_bi_nil" () -> bool)
+(extern-c es-raw-bi-t "raw_bi_t" () -> u64)
+(extern-c es-raw-bi-nil "raw_bi_nil" () -> u64)
+
+;; Entry point (linked as main): verify exact 1ULL/0ULL bool sentinels on failed init.
+(def es-bool-initfail-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (and (es-bi-t) (= (es-raw-bi-t) 1)) "bi_t returns true/1ULL")
+  (u/chk (u/last-err-has? "bool-init-boom") "bool-init-boom msg")
+  (u/chk (and (not (es-bi-nil)) (= (es-raw-bi-nil) 0)) "bi_nil returns false/0ULL")
+  (print "BOOL_INITFAIL_OK")
+  0)
+(export-c "es_bool_initfail_main" es-bool-initfail-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -1,0 +1,88 @@
+;;; Live x86-64 host driver for the export_c_jit_bool slow-bool lanes.
+;;;
+;;; Ports every check of the original C host to Alien: an Alien error is raised before each bool
+;;; call (via b_boom) so every leaf export re-enters through its slow trampoline, then the ten
+;;; result bits (register bool, nil, t, heap truthy, stack bools, string parse, allocating lane)
+;;; print as one line for the suite to compare byte-exactly against "1001110101". Links statically
+;;; against the real compiled `--lib` object. Usage: ej_bool (no arguments).
+
+(import ffi_host_util :as u)
+
+(extern-c ej-b-id "guard_b_id" ((b bool)) -> bool)
+(extern-c ej-b-any "guard_b_any" ((x int)) -> bool)
+(extern-c ej-b-wide "guard_b_wide" ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (x bool) (y bool)) -> bool)
+(extern-c ej-b-str "guard_b_str" ((s c-str)) -> bool)
+(extern-c ej-b-alloc "guard_b_alloc" ((x int)) -> bool)
+(extern-c ej-b-boom "guard_b_boom" ((x int)) -> int)
+;; Dirty-upper-bits caller wrappers for every bool export parameter (64-bit slots).
+(extern-c ej-b-id-dirty "guard_b_id" ((b int)) -> bool)
+(extern-c ej-b-wide-dirty "guard_b_wide" ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (x int) (y int)) -> bool)
+;; Raw full-register readings of the bool result (same guard symbols as int words).
+(extern-c ej-b-id-raw "guard_b_id" ((b bool)) -> int)
+(extern-c ej-b-any-raw "guard_b_any" ((x int)) -> int)
+(extern-c ej-b-wide-raw "guard_b_wide" ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (x bool) (y bool)) -> int)
+(extern-c ej-b-str-raw "guard_b_str" ((s c-str)) -> int)
+(extern-c ej-b-alloc-raw "guard_b_alloc" ((x int)) -> int)
+
+;; One result bit: '1' for true and '0' for false.
+(def- ej-bit ((v bool)) -> str
+  (if v "1" "0"))
+
+;; Dirty bool parameters (0xdeadbeef00000000 | 0/1) must not change the narrowed result.
+(def- ej-dirty () -> i64 (!io !ffi)
+  (let ((_0 (ej-b-boom 0)))
+    (u/chk (ej-b-id-dirty -2401053092612145151) "dirty b_id true"))
+  (let ((_1 (ej-b-boom 0)))
+    (u/chk (not (ej-b-id-dirty -2401053092612145152)) "dirty b_id false"))
+  (let ((_2 (ej-b-boom 0)))
+    (u/chk (ej-b-wide-dirty 1 2 3 4 5 6 7 8 -2401053092612145151 -2401053092612145151) "dirty b_wide tt"))
+  (let ((_3 (ej-b-boom 0)))
+    (u/chk (not (ej-b-wide-dirty 1 2 3 4 5 6 7 8 -2401053092612145151 -2401053092612145152)) "dirty b_wide tf"))
+  0)
+
+;; Raw low-byte check: every bool result must be exactly 0 or 1 in the low byte
+;; (a truthy/C-bool cast where 0x80 or 2 would pass does not count; dirty upper
+;; bytes above the low byte, like 0xdeadbeef01, still pass).
+(def- ej-raw-checks () -> i64 (!io !ffi)
+  (let ((_0 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-id-raw t) 255) 1) "raw b_id true low byte"))
+  (let ((_1 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-id-raw nil) 255) 0) "raw b_id false low byte"))
+  (let ((_2 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-any-raw 0) 255) 0) "raw b_any 0 low byte"))
+  (let ((_3 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-any-raw 1) 255) 1) "raw b_any 1 low byte"))
+  (let ((_4 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-any-raw 2) 255) 1) "raw b_any heap low byte"))
+  (let ((_5 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-wide-raw 1 2 3 4 5 6 7 8 t t) 255) 1) "raw b_wide tt low byte"))
+  (let ((_6 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-wide-raw 1 2 3 4 5 6 7 8 t nil) 255) 0) "raw b_wide tf low byte"))
+  (let ((_7 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-str-raw "yes") 255) 1) "raw b_str yes low byte"))
+  (let ((_8 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-str-raw "no") 255) 0) "raw b_str no low byte"))
+  (let ((_9 (ej-b-boom 0)))
+    (u/chk (= (fxand (ej-b-alloc-raw 1) 255) 1) "raw b_alloc low byte"))
+  0)
+
+;; Entry point (linked as main): raise before each call so every leaf export re-enters through
+;; its slow trampoline, then print the ten result bits in C order.
+(def ej-bool-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= (u/lib-init) 0) "alien_lib_init")
+  (let* ((_0 (ej-b-boom 0)) (b0 (ej-b-id t))
+         (_1 (ej-b-boom 0)) (b1 (ej-b-id nil))
+         (_2 (ej-b-boom 0)) (b2 (ej-b-any 0))
+         (_3 (ej-b-boom 0)) (b3 (ej-b-any 1))
+         (_4 (ej-b-boom 0)) (b4 (ej-b-any 2))
+         (_5 (ej-b-boom 0)) (b5 (ej-b-wide 1 2 3 4 5 6 7 8 t t))
+         (_6 (ej-b-boom 0)) (b6 (ej-b-wide 1 2 3 4 5 6 7 8 t nil))
+         (_7 (ej-b-boom 0)) (b7 (ej-b-str "yes"))
+         (_8 (ej-b-boom 0)) (b8 (ej-b-str "no"))
+         (_9 (ej-b-boom 0)) (b9 (ej-b-alloc 1)))
+    (ej-dirty)
+    (ej-raw-checks)
+    (print (cat (ej-bit b0) (cat (ej-bit b1) (cat (ej-bit b2) (cat (ej-bit b3) (cat (ej-bit b4)
+             (cat (ej-bit b5) (cat (ej-bit b6) (cat (ej-bit b7) (cat (ej-bit b8) (ej-bit b9)))))))))))
+    0))
+(export-c "ej_bool_main" ej-bool-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

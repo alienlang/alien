@@ -1,0 +1,241 @@
+;;; Live x86-64 host driver for export_c_fast_tramp_test (scenarios 1-4).
+;;;
+;;; Ports every check of the original C host to Alien: leaf fixnum-boundary fallbacks (S1),
+;;; rt_lib_err_active transitions across errors, detach and shutdown (S2, when argv[1] is "1"),
+;;; fast -> reentrant callback -> fast TC-slot restoration (S3), and nested-arena fast-catch
+;;; unwinds with a /proc/self/maps leak bound (S4). Links statically against the real compiled
+;;; `--lib` object under test; `c_reent_cb`/`c_reent_err_cb` are provided here via `export-c`.
+;;; Usage: ft_host <check-err-active: 0|1>. Prints SCEN[1234]_OK and ALL_LIVE_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c ft-create "pthread_create"
+  ((th c-ptr) (attr c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c ft-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c ft-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c ft-fgetc "fgetc" ((f c-ptr)) -> i32)
+(extern-c ft-fclose "fclose" ((f c-ptr)) -> i32)
+
+(extern-c ft-leaf-id "guard_leaf_id" ((x int)) -> int)
+(extern-c ft-leaf-add1 "guard_leaf_add1" ((x int)) -> int)
+(extern-c ft-leaf-u64 "guard_leaf_u64_id" ((x u64)) -> int)
+(extern-c ft-leaf-bool "guard_leaf_bool" ((b bool)) -> bool)
+;; Dirty-upper-bits caller wrapper for the bool parameter (64-bit slot).
+(extern-c ft-leaf-bool-dirty "guard_leaf_bool" ((b int)) -> bool)
+(extern-c ft-do-err "guard_do_err" ((tag int)) -> int)
+(extern-c ft-inner-reent "guard_inner_reent" ((x int)) -> int)
+(extern-c ft-inner-err "guard_inner_err" ((x int)) -> int)
+(extern-c ft-outer-fast "guard_outer_fast" ((x int)) -> int)
+(extern-c ft-arena-then-err "guard_arena_then_err" ((x int)) -> int)
+(extern-c ft-arena-ok "guard_arena_ok" ((x int)) -> int)
+
+;; Fixnum and 64-bit boundary constants shared by scenario 1.
+(def- ft-fx-max () -> int 1152921504606846975)
+(def- ft-fx-min () -> int -1152921504606846976)
+(def- ft-pow60 () -> int 1152921504606846976)
+(def- ft-i64-max () -> int 9223372036854775807)
+(def- ft-i64-min () -> int -9223372036854775808)
+(def- ft-u64-max () -> int 18446744073709551615)
+
+;; Reentrant success callback for outer_fast: inner_reent must succeed with no error.
+(def ft-c-reent-cb ((x int)) -> int (!io !ffi)
+  (let ((r (ft-inner-reent x)))
+    (if (u/last-err-null?) r -999999)))
+(export-c "c_reent_cb" ft-c-reent-cb ((x int)) -> int)
+
+;; Reentrant error callback: inner_err must fail with reent-err-, then leaf recovers.
+(def ft-c-reent-err-cb ((x int)) -> int (!io !ffi)
+  (ft-inner-err x)
+  (if (not (u/last-err-has? "reent-err-"))
+    -888888
+    (let ((ok (ft-leaf-id (+ x 3))))
+      (if (u/last-err-null?) ok -777777))))
+(export-c "c_reent_err_cb" ft-c-reent-err-cb ((x int)) -> int)
+
+;; Error worker: raise on this thread, leave the error set, detach (TC free must drop
+;; rt_lib_err_active), and return NULL. The arg buffer holds the id at offset 0.
+(def ft-err-worker ((arg int)) -> int (!io !ffi)
+  (let ((id (ffi-read-i64 arg 0)))
+    (ft-do-err id)
+    (if (u/last-err-null?)
+      1
+      (progn (u/lib-detach) 0))))
+
+;; Leaf spin worker: 50000 leaf_id identity calls over base..base+49999, returning 0/1.
+(def ft-leaf-worker ((arg int)) -> int (!io !ffi)
+  (ft-leaf-loop 0 (ffi-read-i64 arg 0)))
+
+;; Tail loop for ft-leaf-worker; returns 0 when every identity call matches.
+(def- ft-leaf-loop ((i i64) (base int)) -> i64 (!io !ffi)
+  (if (fx>= i 50000)
+    0
+    (let ((v (+ base i)))
+      (if (= (ft-leaf-id v) v)
+        (ft-leaf-loop (fx+ i 1) base)
+        1))))
+
+;; Count the lines of /proc/self/maps, or -1 when it cannot be opened.
+(def- ft-count-maps () -> i64 (!io !ffi)
+  (let ((f (ft-fopen "/proc/self/maps" "r")))
+    (if (= f 0)
+      -1
+      (let ((n (ft-maps-loop f 0)))
+        (ft-fclose f)
+        n))))
+
+;; Tail loop for ft-count-maps counting newline bytes until EOF.
+(def- ft-maps-loop ((f c-ptr) (n i64)) -> i64 (!io !ffi)
+  (let ((c (ft-fgetc f)))
+    (if (= c -1)
+      n
+      (ft-maps-loop f (if (= c 10) (fx+ n 1) n)))))
+
+;; Scenario 1 over one boundary value: leaf_id identity plus a clear error gate.
+(def- ft-scen1-one ((xs (list int))) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let ((x (car xs)))
+      (u/chk (= (ft-leaf-id x) x) "S1 leaf_id identity")
+      (u/chk (u/last-err-null?) "S1 leaf_id error gate")
+      (ft-scen1-one (cdr xs)))))
+
+;; Scenario 1: leaf-path fallback boundary values and fixnum wrap with a NULL error.
+(def- ft-scen1 () -> i64 (!io !ffi)
+  (ft-scen1-one (list 0 1 -1 (ft-fx-max) (ft-pow60) (ft-fx-min)
+                      (+ (ft-fx-min) -1) (ft-i64-max) (ft-i64-min)))
+  (u/chk (= (ft-leaf-add1 (ft-fx-max)) (ft-fx-min)) "S1 leaf_add1 wraps fx_max to fx_min")
+  (u/chk (u/last-err-null?) "S1 wrap error gate")
+  (ft-leaf-add1 (ft-i64-max))
+  (u/chk (not (u/last-err-null?)) "S1 leaf_add1 INT64_MAX traps")
+  (u/chk (= (ft-leaf-add1 41) 42) "S1 leaf_add1 recovers")
+  (u/chk (u/last-err-null?) "S1 recover error gate")
+  (u/chk (and (= (ft-leaf-u64 0) 0) (u/last-err-null?)) "S1 u64 0")
+  (u/chk (and (= (ft-leaf-u64 1) 1) (u/last-err-null?)) "S1 u64 1")
+  (u/chk (and (= (ft-leaf-u64 (+ (ft-fx-max) 0)) (ft-fx-max)) (u/last-err-null?)) "S1 u64 2^60-1")
+  (u/chk (and (= (ft-leaf-u64 (ft-pow60)) (ft-pow60)) (u/last-err-null?)) "S1 u64 2^60")
+  (ft-leaf-u64 9223372036854775808)
+  (u/chk (not (u/last-err-null?)) "S1 u64 2^63 overflows")
+  (u/chk (and (= (ft-leaf-id 99) 99) (u/last-err-null?)) "S1 leaf recovers after u64 trap")
+  (ft-leaf-u64 (ft-u64-max))
+  (u/chk (not (u/last-err-null?)) "S1 u64 UINT64_MAX overflows")
+  (u/chk (and (= (ft-leaf-id 100) 100) (u/last-err-null?)) "S1 leaf recovers after u64max trap")
+  (u/chk (and (not (ft-leaf-bool nil)) (u/last-err-null?)) "S1 leaf_bool(false)")
+  (u/chk (and (ft-leaf-bool t) (u/last-err-null?)) "S1 leaf_bool(true)")
+  (u/chk (and (not (ft-leaf-bool-dirty -2401053092612145152)) (u/last-err-null?)) "S1 leaf_bool dirty false")
+  (u/chk (and (ft-leaf-bool-dirty -2401053092612145151) (u/last-err-null?)) "S1 leaf_bool dirty true")
+  (print "SCEN1_OK")
+  0)
+
+;; Scenario 2 error/clear pairs with optional rt_lib_err_active transition checks.
+(def- ft-scen2-pairs ((i i64) (ea int)) -> i64 (!io !ffi)
+  (if (fx>= i 32)
+    0
+    (progn
+      (ft-do-err i)
+      (u/chk (u/last-err-has? "boom-") "S2 boom message")
+      (if (not (= ea 0)) (u/chk (= (u/err-active-read ea) 1) "S2 err_active == 1") nil)
+      (u/chk (= (ft-leaf-id (+ 1000 i)) (+ 1000 i)) "S2 leaf after boom")
+      (u/chk (u/last-err-null?) "S2 leaf clears error")
+      (if (not (= ea 0)) (u/chk (= (u/err-active-read ea) 0) "S2 err_active == 0") nil)
+      (ft-scen2-pairs (fx+ i 1) ea))))
+
+;; Spawn an error worker on a 32-byte buffer: [0]=id, [8]=pthread_t, [16]=join result.
+(def- ft-spawn-err ((id int)) -> int (!io !ffi)
+  (let ((b (ffi-alloc-buf 32)))
+    (ffi-write-i64 b 0 id)
+    (u/chk (= (ft-create (ffi-ptr-add b 8) 0 (ffi-callback ft-err-worker ((arg c-ptr)) -> c-ptr) b) 0)
+           "S2 pthread_create")
+    b))
+
+;; Spawn a leaf spin worker on a 32-byte buffer: [0]=base, [8]=pthread_t, [16]=join result.
+(def- ft-spawn-leaf ((base int)) -> int (!io !ffi)
+  (let ((b (ffi-alloc-buf 32)))
+    (ffi-write-i64 b 0 base)
+    (u/chk (= (ft-create (ffi-ptr-add b 8) 0 (ffi-callback ft-leaf-worker ((arg c-ptr)) -> c-ptr) b) 0)
+           "S2 pthread_create")
+    b))
+
+;; Join one worker buffer, requiring join success and a NULL thread result.
+(def- ft-join-one ((b int)) -> i64 (!io !ffi)
+  (u/chk (= (ft-join (ffi-read-u64 b 8) (ffi-ptr-add b 16)) 0) "S2 pthread_join")
+  (u/chk (= (ffi-read-u64 b 16) 0) "S2 worker returned NULL")
+  (ffi-free-buf b 32)
+  0)
+
+;; Join every worker buffer in order.
+(def- ft-join-all ((bs (list int))) -> i64 (!io !ffi)
+  (if (null bs) 0 (progn (ft-join-one (car bs)) (ft-join-all (cdr bs)))))
+
+;; Scenario 2: err_active transitions plus threaded detach accounting under leaf load.
+(def- ft-scen2 ((ea int)) -> i64 (!io !ffi)
+  (ft-scen2-pairs 0 ea)
+  (let* ((ew0 (ft-spawn-err 1))
+         (ew1 (ft-spawn-err 2))
+         (ew2 (ft-spawn-err 3))
+         (ew3 (ft-spawn-err 4))
+         (lw0 (ft-spawn-leaf 0))
+         (lw1 (ft-spawn-leaf 100000)))
+    (ft-join-all (list ew0 ew1 ew2 ew3 lw0 lw1)))
+  (u/chk (and (= (ft-leaf-id 777) 777) (u/last-err-null?)) "S2 leaf after threads")
+  (if (not (= ea 0)) (u/chk (= (u/err-active-read ea) 0) "S2 err_active settled") nil)
+  (print "SCEN2_OK")
+  0)
+
+;; Scenario 3 iterations: outer_fast exact values with leaf and arena recovery probes.
+(def- ft-scen3-loop ((i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20)
+    0
+    (progn
+      (u/chk (= (ft-outer-fast i) (+ (fx* 2 i) 75)) "S3 outer_fast == 2i+75")
+      (u/chk (u/last-err-null?) "S3 outer error gate")
+      (u/chk (and (= (ft-leaf-id (fx* i 3)) (fx* i 3)) (u/last-err-null?)) "S3 leaf probe")
+      (u/chk (and (= (ft-arena-ok i) (+ i (if (fx< i 10) 4 5))) (u/last-err-null?)) "S3 arena probe")
+      (ft-scen3-loop (fx+ i 1)))))
+
+;; Scenario 3: fast -> reentrant callback -> fast TC-slot restoration on one thread.
+(def- ft-scen3 () -> i64 (!io !ffi)
+  (ft-scen3-loop 0)
+  (print "SCEN3_OK")
+  0)
+
+;; Scenario 4 iterations: exact arena-boom errors with arena and leaf recovery probes.
+(def- ft-scen4-loop ((i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 200)
+    0
+    (let ((want-len
+            (cond
+              ((fx< i 10) 4)
+              ((fx< i 100) 5)
+              (t 6))))
+      (ft-arena-then-err i)
+      (u/chk (equal (u/last-err-str) "arena-boom") "S4 exact arena-boom")
+      (u/chk (= (ft-arena-ok i) (+ i want-len)) "S4 arena recovery")
+      (u/chk (u/last-err-null?) "S4 arena error gate")
+      (u/chk (and (= (ft-leaf-id i) i) (u/last-err-null?)) "S4 leaf probe")
+      (ft-scen4-loop (fx+ i 1)))))
+
+;; Scenario 4: fast catch unwinding nested with-arena frames without leaking mappings.
+(def- ft-scen4 () -> i64 (!io !ffi)
+  (let ((before (ft-count-maps)))
+    (ft-scen4-loop 0)
+    (let ((after (ft-count-maps)))
+      (u/chk (and (fx> before 0) (fx<= after (fx+ before 8))) "S4 maps leak bound")
+      (print "SCEN4_OK")
+      0)))
+
+;; Entry point (linked as main): run scenarios 1-4, detach, shut down, exit 0.
+(def ft-host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= argc 2) "usage: ft_host <check-err-active: 0|1>")
+  (let* ((check (equal (u/argv-str argv 1) "1"))
+         (ea (if check (u/err-active-addr "rt_lib_err_active") 0)))
+    (if check (u/chk (not (= ea 0)) "rt_lib_err_active not globalized") nil)
+    (u/chk (= (u/lib-init) 0) "alien_lib_init")
+    (ft-scen1)
+    (ft-scen2 ea)
+    (ft-scen3)
+    (ft-scen4)
+    (u/chk (= (u/lib-detach) 0) "alien_lib_thread_detach")
+    (u/chk (= (u/lib-shutdown) 0) "alien_lib_shutdown")
+    (print "ALL_LIVE_OK")
+    0))
+(export-c "ft_host_main" ft-host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -1,0 +1,678 @@
+;;; Live x86-64 host driver for the export_c_mut_bytes main lanes (sections 1-16).
+;;;
+;;; Ports every check of the original C host to Alien: basic fill/copy/set, LE word access,
+;;; overlap-safe copy, swizzle4, YUV420->RGBA parity, PNG unfilter, stash/revocation/ABA,
+;;; trap unwind, xa-try survival, GC stress, reentrant nested export-c, OOB/hash traps,
+;;; 8-thread pthreads stress, strided I420/NV12 modes with exact pixel formulas, hostile
+;;; bounds, and the 720p benchmark. Buffers pass as raw (ptr, len) pairs exactly like C.
+;;; Links statically against the real compiled `--lib` object plus the generated inner
+;;; buffer assembly. Usage: mb_host (no arguments). Prints MB_X64_ALL_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c mb-basic "guard_mb_basic" ((sptr c-ptr) (slen u64) (dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-words "guard_mb_words" ((dptr c-ptr) (dlen u64)) -> int)
+(extern-c mb-overlap "guard_mb_copy_overlap" ((dptr c-ptr) (dlen u64) (doff i32) (soff i32) (cnt i32)) -> i32)
+(extern-c mb-swizzle "guard_mb_swizzle" ((sptr c-ptr) (slen u64) (dptr c-ptr) (dlen u64) (perm i32) (cnt i32)) -> i32)
+(extern-c mb-yuv "guard_mb_yuv420_rgba" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (dptr c-ptr) (dlen u64) (w i32) (h i32) (bpp i32)) -> i32)
+(extern-c mb-i420 "guard_mb_i420_direct" ((yptr c-ptr) (ylen u64) (uptr c-ptr) (ulen u64) (vptr c-ptr) (vlen u64) (dptr c-ptr) (dlen u64) (yoff i32) (yst i32) (uoff i32) (uvst i32) (voff i32) (dstst i32) (w i32) (h i32) (mode i32)) -> i32)
+(extern-c mb-nv12 "guard_mb_nv12_direct" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (dptr c-ptr) (dlen u64) (doff i32) (yoff i32) (yst i32) (uoff i32) (uvst i32) (dstst i32) (w i32) (h i32) (mode i32)) -> i32)
+(extern-c mb-alias "guard_mb_nv12_alias" ((yptr c-ptr) (ylen u64) (dptr c-ptr) (dlen u64) (w i32) (h i32) (mode i32)) -> i32)
+(extern-c mb-refhash "guard_mb_yuv420_ref_hash" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (w i32) (h i32) (bpp i32)) -> int)
+(extern-c mb-png "guard_mb_png_unfilter" ((rptr c-ptr) (rlen u64) (dptr c-ptr) (dlen u64) (w i32) (h i32) (bpp i32)) -> i32)
+(extern-c mb-make "guard_mb_make_slot" () -> int)
+(extern-c mb-free "guard_mb_free_slot" ((h int)) -> i32)
+(extern-c mb-stash "guard_mb_stash" ((h int) (dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-stashtrap "guard_mb_stash_and_trap" ((h int) (dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-usestash "guard_mb_use_stashed" ((h int) (fptr c-ptr) (flen u64)) -> i32)
+(extern-c mb-try "guard_mb_try_survive" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-gc "guard_mb_gc_stress" ((dptr c-ptr) (dlen u64) (seed i32)) -> i32)
+(extern-c mb-outer "guard_mb_reenter_outer" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-inner "guard_mb_reenter_inner" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-oob "guard_mb_oob_write" ((dptr c-ptr) (dlen u64) (off i32) (v i32)) -> i32)
+(extern-c mb-hashrej "guard_mb_hash_reject" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mb-thr "guard_mb_thr_worker" ((dptr c-ptr) (dlen u64) (tid i32)) -> i32)
+(extern-c mb-inner-addr "mb_inner_addr" () -> u64)
+(extern-c mb-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c mb-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c mb-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+;; Dirty-upper-bits caller wrappers for every i32 export parameter (64-bit slots).
+(extern-c mb-overlap-dirty "guard_mb_copy_overlap" ((dptr c-ptr) (dlen u64) (doff int) (soff int) (cnt int)) -> i32)
+(extern-c mb-swizzle-dirty "guard_mb_swizzle" ((sptr c-ptr) (slen u64) (dptr c-ptr) (dlen u64) (perm int) (cnt int)) -> i32)
+(extern-c mb-yuv-dirty "guard_mb_yuv420_rgba" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (dptr c-ptr) (dlen u64) (w int) (h int) (bpp int)) -> i32)
+(extern-c mb-i420-dirty "guard_mb_i420_direct" ((yptr c-ptr) (ylen u64) (uptr c-ptr) (ulen u64) (vptr c-ptr) (vlen u64) (dptr c-ptr) (dlen u64) (yoff int) (yst int) (uoff int) (uvst int) (voff int) (dstst int) (w int) (h int) (mode int)) -> i32)
+(extern-c mb-nv12-dirty "guard_mb_nv12_direct" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (dptr c-ptr) (dlen u64) (doff int) (yoff int) (yst int) (uoff int) (uvst int) (dstst int) (w int) (h int) (mode int)) -> i32)
+(extern-c mb-alias-dirty "guard_mb_nv12_alias" ((yptr c-ptr) (ylen u64) (dptr c-ptr) (dlen u64) (w int) (h int) (mode int)) -> i32)
+(extern-c mb-refhash-dirty "guard_mb_yuv420_ref_hash" ((yptr c-ptr) (ylen u64) (uvptr c-ptr) (uvlen u64) (w int) (h int) (bpp int)) -> int)
+(extern-c mb-png-dirty "guard_mb_png_unfilter" ((rptr c-ptr) (rlen u64) (dptr c-ptr) (dlen u64) (w int) (h int) (bpp int)) -> i32)
+(extern-c mb-gc-dirty "guard_mb_gc_stress" ((dptr c-ptr) (dlen u64) (seed int)) -> i32)
+(extern-c mb-oob-dirty "guard_mb_oob_write" ((dptr c-ptr) (dlen u64) (off int) (v int)) -> i32)
+(extern-c mb-thr-dirty "guard_mb_thr_worker" ((dptr c-ptr) (dlen u64) (tid int)) -> i32)
+
+;; Reentrant callback for mb_reenter_outer: zero the inner buffer, run the inner export.
+(def mb-reenter-cb ((tag i64)) -> int (!ffi)
+  (let ((inner (mb-inner-addr)))
+    (ffi-memset inner 0 16)
+    (mb-inner inner 16)))
+(export-c "c_host_reenter_cb" mb-reenter-cb ((tag i32)) -> i32 :on-error -1)
+
+;; Fill n bytes at bb with (i*mul+add) mod 256, matching every C pattern fill.
+(def- mb-fill-linear ((bb int) (n i64) (i i64) (mm i64) (aa i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 bb i (fxand (fx+ (fx* i mm) aa) 255))
+           (mb-fill-linear bb n (fx+ i 1) mm aa))))
+
+;; Fill n bytes at bb with i+1 (the overlap fixture pattern).
+(def- mb-fill-inc ((bb int) (n i64) (i i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 bb i (fx+ i 1)) (mb-fill-inc bb n (fx+ i 1)))))
+
+;; Copy the n bytes of a short ASCII string into bb.
+(def- mb-fill-str ((bb int) (s str) (n i64) (i i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 bb i (byte s i)) (mb-fill-str bb s n (fx+ i 1)))))
+
+;; The C hash_buf: h = (h*131 + p[i]) mod 2^31, in exact integer arithmetic.
+(def- mb-hash ((bb int) (n i64) (i i64) (h int)) -> int (!ffi)
+  (if (fx>= i n) h
+    (mb-hash bb n (fx+ i 1) (mod (+ (* h 131) (ffi-read-u8 bb i)) 2147483648))))
+
+;; True when the n bytes at bb+off equal the string s (a memcmp against a literal).
+(def- mb-mem-str? ((bb int) (off i64) (s str) (n i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i n) t
+    (and (= (ffi-read-u8 bb (fx+ off i)) (byte s i))
+         (mb-mem-str? bb off s n (fx+ i 1)))))
+
+;; True when two n-byte regions are identical (a memcmp of two buffers).
+(def- mb-mem-cmp? ((a int) (b int) (n i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i n) t
+    (and (= (ffi-read-u8 a i) (ffi-read-u8 b i)) (mb-mem-cmp? a b n (fx+ i 1)))))
+
+;; True when the n bytes at bb+off all equal v (a canary sweep).
+(def- mb-all? ((bb int) (off i64) (n i64) (v i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i n) t
+    (and (= (ffi-read-u8 bb (fx+ off i)) v) (mb-all? bb off n v (fx+ i 1)))))
+
+;; Clamp an integer pixel channel into 0..255 (the C ternary clamp).
+(def- mb-clamp ((v int)) -> int
+  (cond ((< v 0) 0) ((> v 255) 255) (t v)))
+
+;; One hex digit of a nibble value.
+(def- mb-hex-digit ((v int)) -> str
+  (cond ((= v 0) "0") ((= v 1) "1") ((= v 2) "2") ((= v 3) "3")
+        ((= v 4) "4") ((= v 5) "5") ((= v 6) "6") ((= v 7) "7")
+        ((= v 8) "8") ((= v 9) "9") ((= v 10) "a") ((= v 11) "b")
+        ((= v 12) "c") ((= v 13) "d") ((= v 14) "e") (t "f")))
+
+;; Lowercase zero-padded hex of v, exactly `digits` digits (the %llx fields).
+(def- mb-hex ((v int) (digits i64)) -> str
+  (if (fx<= digits 0) ""
+    (cat (mb-hex (/ v 16) (fx- digits 1)) (mb-hex-digit (mod v 16)))))
+
+;; XOR of two nonnegative ints below 2^64 via binary longhand (floored / and mod).
+(def- mb-int-xor ((a int) (b int) (k i64) (mul int) (acc int)) -> int
+  (if (fx>= k 64) acc
+    (mb-int-xor (/ a 2) (/ b 2) (fx+ k 1) (* mul 2)
+                (if (= (mod a 2) (mod b 2)) acc (+ acc mul)))))
+
+;; Section 1: basic fill, copy-from str, set-u8, empty (NULL, 0), NULL/len and huge-len traps.
+(def- mb-s01 () -> i64 (!io !ffi)
+  (let ((b1 (u/malloc-buf 16))
+        (src1 (u/malloc-buf 10)))
+    (mb-fill-str src1 "HelloWorld" 10 0)
+    (u/chk (= (mb-basic src1 10 b1 16) 88) "rc2 basic")
+    (u/chk (mb-mem-str? b1 0 "HelloWorld" 10 0) "rc2 memcmp")
+    (u/chk (= (ffi-read-u8 b1 10) 170) "rc2 fill")
+    (u/chk (= (ffi-read-u8 b1 15) 90) "rc2 set")
+    (u/chk (= (mb-basic src1 10 0 0) 0) "rc3 empty")
+    (u/chk (= (mb-basic src1 10 0 8) -77) "rc4 null")
+    (u/chk (= (mb-basic src1 10 b1 2147483648) -77) "rc5 huge")
+    (u/free-buf b1)
+    (u/free-buf src1)
+    0))
+
+;; Section 2: LE u8/u16/u32/i64 words with a negative BigInt round-trip.
+(def- mb-s02 () -> i64 (!io !ffi)
+  (let ((wbuf (u/calloc-buf 16 1)))
+    (u/chk (= (mb-words wbuf 16) 1) "rc6 words")
+    (u/chk (= (ffi-read-u8 wbuf 0) 18) "rc7 u8")
+    (u/chk (= (ffi-read-u8 wbuf 2) 52) "rc7 u16lo")
+    (u/chk (= (ffi-read-u8 wbuf 3) 18) "rc7 u16hi")
+    (u/chk (= (ffi-read-u32 wbuf 4) 305419896) "rc8 u32")
+    (u/chk (= (ffi-read-i64 wbuf 8) -123456789012345678) "rc9 i64")
+    (u/free-buf wbuf)
+    0))
+
+;; Verify the 20-byte forward/backward overlap window holds 1..20.
+(def- mb-overlap-win? ((ov int) (off i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i 20) t
+    (and (= (ffi-read-u8 ov (fx+ off i)) (fx+ i 1)) (mb-overlap-win? ov off (fx+ i 1)))))
+
+;; Section 3: overlap-safe self copy, forward then backward.
+(def- mb-s03 () -> i64 (!io !ffi)
+  (let ((ov (u/malloc-buf 32)))
+    (mb-fill-inc ov 32 0)
+    (u/chk (= (mb-overlap ov 32 3 0 20) 32) "rc10 fwd")
+    (u/chk (mb-overlap-win? ov 3 0) "rc11 fwd bytes")
+    (mb-fill-inc ov 32 0)
+    (u/chk (= (mb-overlap-dirty ov 32 -2401053092612145149 -2401053092612145152 -2401053092612145132) 32) "rc10 fwd dirty")
+    (u/chk (mb-overlap-win? ov 3 0) "rc11 fwd dirty bytes")
+    (u/chk (= (mb-overlap ov 32 0 3 20) 32) "rc12 bwd")
+    (u/chk (mb-overlap-win? ov 0 0) "rc13 bwd bytes")
+    (u/free-buf ov)
+    0))
+
+;; Verify the 16 swizzled RGBA->BGRA pixels against the source pattern.
+(def- mb-swizzle-px? ((ssrc int) (sdst int) (p i64)) -> bool (!ffi)
+  (if (fx>= p 16) t
+    (and (= (ffi-read-u8 sdst (fx* p 4)) (ffi-read-u8 ssrc (fx+ (fx* p 4) 2)))
+         (= (ffi-read-u8 sdst (fx+ (fx* p 4) 1)) (ffi-read-u8 ssrc (fx+ (fx* p 4) 1)))
+         (= (ffi-read-u8 sdst (fx+ (fx* p 4) 2)) (ffi-read-u8 ssrc (fx* p 4)))
+         (= (ffi-read-u8 sdst (fx+ (fx* p 4) 3)) (ffi-read-u8 ssrc (fx+ (fx* p 4) 3)))
+         (mb-swizzle-px? ssrc sdst (fx+ p 1)))))
+
+;; Section 4: zero-copy SIMD swizzle4 RGBA -> BGRA (perm 1546). The destination is poisoned
+;; before each call and checked right after it, so neither call can hide behind the other.
+(def- mb-s04 () -> i64 (!io !ffi)
+  (let ((ssrc (u/malloc-buf 64))
+        (sdst (u/malloc-buf 64)))
+    (mb-fill-linear ssrc 64 0 3 5)
+    (ffi-memset sdst 165 64)
+    (u/chk (= (mb-swizzle ssrc 64 sdst 64 1546 16) 16) "rc14 swizzle")
+    (u/chk (mb-swizzle-px? ssrc sdst 0) "rc15 pixels")
+    (ffi-memset sdst 165 64)
+    (u/chk (= (mb-swizzle-dirty ssrc 64 sdst 64 -2401053092612143606 -2401053092612145136) 16) "rc14 swizzle dirty")
+    (u/chk (mb-swizzle-px? ssrc sdst 0) "rc15 pixels dirty")
+    (u/free-buf ssrc)
+    (u/free-buf sdst)
+    0))
+
+;; Section 5: zero-copy YUV420->RGBA exact parity against the u8-vec reference hash.
+(def- mb-s05 () -> i64 (!io !ffi)
+  (let ((w 192) (h 64) (cw 96)
+        (yp (u/malloc-buf 12288))
+        (uvp (u/malloc-buf 12288))
+        (rgba (u/calloc-buf 49152 1)))
+    (mb-fill-linear yp 12288 0 37 13)
+    (mb-fill-linear uvp 12288 0 73 29)
+    (ffi-memset rgba 165 49152)
+    (u/chk (= (mb-yuv yp 12288 uvp 12288 rgba 49152 w h 5) 49152) "rc16 yuv420")
+    (u/chk (= (mb-refhash yp 12288 uvp 12288 w h 5) (mb-hash rgba 49152 0 0)) "rc17 refhash")
+    (ffi-memset rgba 165 49152)
+    (u/chk (= (mb-yuv-dirty yp 12288 uvp 12288 rgba 49152 -2401053092612144960 -2401053092612145088 -2401053092612145147) 49152) "rc16 yuv420 dirty")
+    (u/chk (= (mb-refhash-dirty yp 12288 uvp 12288 -2401053092612144960 -2401053092612145088 -2401053092612145147) (mb-hash rgba 49152 0 0)) "rc17 refhash dirty")
+    (u/free-buf yp)
+    (u/free-buf uvp)
+    (u/free-buf rgba)
+    0))
+
+;; Fill one PNG raw row: filter byte y, then (y*19+x*7+3) pattern bytes.
+(def- mb-png-row ((praw int) (rb i64) (y i64) (x i64)) -> i64 (!ffi)
+  (if (fx>= x rb) 0
+    (progn (ffi-write-u8 praw (fx+ (fx+ (fx* y (fx+ rb 1)) 1) x)
+                         (fxand (fx+ (fx+ (fx* y 19) (fx* x 7)) 3) 255))
+           (mb-png-row praw rb y (fx+ x 1)))))
+
+;; Fill all PNG raw rows with filter bytes and pattern data.
+(def- mb-png-rows ((praw int) (rb i64) (ph i64) (y i64)) -> i64 (!ffi)
+  (if (fx>= y ph) 0
+    (progn (ffi-write-u8 praw (fx* y (fx+ rb 1)) y)
+           (mb-png-row praw rb y 0)
+           (mb-png-rows praw rb ph (fx+ y 1)))))
+
+;; Check the four pinned unfiltered PNG bytes under a label suffix.
+(def- mb-png-bytes ((pdst int) (tag str)) -> i64 (!io !ffi)
+  (u/chk (= (ffi-read-u8 pdst 0) 3) (cat "rc19 b0" tag))
+  (u/chk (= (ffi-read-u8 pdst 4) 31) (cat "rc19 b4" tag))
+  (u/chk (= (ffi-read-u8 pdst 128) 22) (cat "rc19 r1b0" tag))
+  (u/chk (= (ffi-read-u8 pdst 132) 72) (cat "rc19 r1b4" tag))
+  0)
+
+;; Section 6: zero-copy PNG row unfilter (Sub + Up + Avg + Paeth with prev==dst).
+(def- mb-s06 () -> i64 (!io !ffi)
+  (let ((pw 32) (ph 5) (pbpp 4) (prb 128)
+        (praw (u/calloc-buf 645 1))
+        (pdst (u/calloc-buf 640 1)))
+    (mb-png-rows praw prb ph 0)
+    (ffi-memset pdst 165 640)
+    (u/chk (= (mb-png praw 645 pdst 640 pw ph pbpp) 640) "rc18 png")
+    (mb-png-bytes pdst "")
+    (ffi-memset pdst 165 640)
+    (u/chk (= (mb-png-dirty praw 645 pdst 640 -2401053092612145120 -2401053092612145147 -2401053092612145148) 640) "rc18 png dirty")
+    (mb-png-bytes pdst " dirty")
+    (u/free-buf praw)
+    (u/free-buf pdst)
+    0))
+
+;; Sections 7-9: stash revocation + ABA, trap unwind, inner xa-try survival.
+(def- mb-s07-09 () -> i64 (!io !ffi)
+  (let ((st1 (u/malloc-buf 16))
+        (st2 (u/malloc-buf 16))
+        (hslot (mb-make)))
+    (u/chk (fx> hslot 0) "rc20 slot")
+    (u/chk (= (mb-stash hslot st1 16) 16) "rc20 stash")
+    (u/chk (= (ffi-read-u8 st1 0) 42) "rc20 stashed byte")
+    (u/chk (= (mb-usestash hslot st2 16) -99) "rc21 revoked")
+    (u/chk (u/last-err-has? "revoked") "rc22 revoked msg")
+    (u/chk (= (mb-stashtrap hslot st1 16) -88) "rc23 trap")
+    (u/chk (= (ffi-read-u8 st1 0) 99) "rc23 trap byte")
+    (u/chk (= (mb-usestash hslot st2 16) -99) "rc24 revoked after trap")
+    (mb-free hslot)
+    (ffi-write-u8 st1 0 0)
+    (u/chk (= (mb-try st1 16) 77) "rc25 survive")
+    (u/chk (= (ffi-read-u8 st1 0) 77) "rc25 survive byte")
+    (u/free-buf st1)
+    (u/free-buf st2)
+    0))
+
+;; Section 10: moving-GC stress during an active mut-bytes call.
+(def- mb-s10 () -> i64 (!io !ffi)
+  (let ((gcb (u/malloc-buf 64)))
+    (ffi-memset gcb 165 64)
+    (u/chk (= (mb-gc gcb 64 5) 305419901) "rc26 gc stress")
+    (u/chk (= (ffi-read-u8 gcb 63) 5) "rc27 gc fill")
+    (ffi-memset gcb 165 64)
+    (u/chk (= (mb-gc-dirty gcb 64 -2401053092612145147) 305419901) "rc26 gc stress dirty")
+    (u/chk (= (ffi-read-u8 gcb 63) 5) "rc27 gc fill dirty")
+    (u/free-buf gcb)
+    0))
+
+;; Section 11: reentrant nested export-c (inner revokes slot 1, outer slot 0 stays live).
+(def- mb-s11 () -> i64 (!io !ffi)
+  (let ((rebuf (u/calloc-buf 16 1))
+        (inner (mb-inner-addr)))
+    (u/chk (= (mb-outer rebuf 16) 33) "rc28 reenter")
+    (u/chk (= (ffi-read-u8 rebuf 0) 11) "rc28 outer b0")
+    (u/chk (= (ffi-read-u8 rebuf 1) 22) "rc28 outer b1")
+    (u/chk (= (ffi-read-u8 inner 0) 33) "rc28 inner b0")
+    (u/free-buf rebuf)
+    0))
+
+;; Section 12: bounds and value-range traps plus the non-hashable trap.
+(def- mb-s12 () -> i64 (!io !ffi)
+  (let ((st1 (u/malloc-buf 16)))
+    (u/chk (= (mb-oob st1 16 -1 1) -66) "rc29 oob neg")
+    (u/chk (= (mb-oob-dirty st1 16 -2401053088317177857 -2401053092612145151) -66) "rc29 oob neg dirty")
+    (u/chk (= (mb-oob st1 16 16 1) -66) "rc30 oob high")
+    (u/chk (= (mb-oob-dirty st1 16 -2401053092612145136 -2401053092612145151) -66) "rc30 oob high dirty")
+    (u/chk (= (mb-oob st1 16 0 256) -66) "rc31 oob value")
+    (u/chk (= (mb-oob-dirty st1 16 -2401053092612145152 -2401053092612144896) -66) "rc31 oob value dirty")
+    (u/chk (= (mb-oob st1 0 0 1) -66) "rc32 oob empty")
+    (u/chk (= (mb-oob-dirty st1 0 -2401053092612145152 -2401053092612145151) -66) "rc32 oob empty dirty")
+    (u/chk (= (mb-hashrej st1 16) -55) "rc33 hash reject")
+    (u/free-buf st1)
+    0))
+
+;; One pthread worker iteration: 200 rounds of thr_worker with byte checks.
+(def- mb-thr-loop ((bb int) (tid i64) (it i64)) -> int (!ffi)
+  (if (fx>= it 200) 0
+    (let ((r (mb-thr bb 256 (fx+ tid it))))
+      (cond
+        ((not (= r (fx+ 1000 (fx+ tid it)))) 1)
+        ((not (= (ffi-read-u8 bb 4) (fxand (fx+ (fx+ tid it) 17) 255))) 2)
+        (t (mb-thr-loop bb tid (fx+ it 1)))))))
+
+;; Pthread worker entry: private 256-byte buffer, 200 checked iterations, detach.
+(def mb-thr-entry ((arg int)) -> int (!io !ffi)
+  (let* ((bb (u/malloc-buf 256))
+         (rc (mb-thr-loop bb (ffi-read-i64 arg 0) 0)))
+    (if (not (= rc 0)) (print (cat "THR_FAIL rc=" (str rc))) nil)
+    (u/free-buf bb)
+    (u/lib-detach)
+    rc))
+
+;; Spawn one worker on a 32-byte buffer ([0]=tid, [8]=pthread_t).
+(def- mb-spawn ((tid i64)) -> int (!io !ffi)
+  (let ((b (ffi-alloc-buf 32)))
+    (ffi-write-i64 b 0 tid)
+    (ffi-write-u64 b 8 0)
+    (u/chk (= (mb-create (ffi-ptr-add b 8) 0
+                         (ffi-callback mb-thr-entry ((arg c-ptr)) -> c-ptr) b) 0)
+           "rc34 create")
+    b))
+
+;; Spawn all 8 workers, collecting their buffers.
+(def- mb-spawn-all ((tid i64) (acc (list int))) -> (list int) (!io !ffi)
+  (if (fx>= tid 8) acc (mb-spawn-all (fx+ tid 1) (cons (mb-spawn tid) acc))))
+
+;; Join one worker, requiring join success and a NULL (0) thread retval.
+(def- mb-join-one ((b int)) -> i64 (!io !ffi)
+  (let ((resp (ffi-alloc-buf 8)))
+    (ffi-write-u64 resp 0 0)
+    (u/chk (= (mb-join (ffi-read-u64 b 8) resp) 0) "rc35 join")
+    (u/chk (= (ffi-read-u64 resp 0) 0) "rc35 retval")
+    (ffi-free-buf resp 8)
+    (ffi-free-buf b 32)
+    0))
+
+;; Join every worker buffer in order.
+(def- mb-join-all ((bs (list int))) -> i64 (!io !ffi)
+  (if (null bs) 0 (progn (mb-join-one (car bs)) (mb-join-all (cdr bs)))))
+
+;; Section 13: 8-thread concurrent c-mut-bytes stress.
+(def- mb-s13 () -> i64 (!io !ffi)
+  (let ((bb (u/malloc-buf 256)))
+    (ffi-memset bb 165 256)
+    (u/chk (= (mb-thr-dirty bb 256 -2401053092612145147) 1005) "rc thr dirty")
+    (u/chk (= (ffi-read-u8 bb 4) 22) "rc thr dirty byte")
+    (u/free-buf bb))
+  (mb-join-all (mb-spawn-all 0 nil))
+  0)
+
+;; Packed VP8 fancy RGB of one pixel (R + G*256 + B*65536), video range.
+(def- mb-vp8-packed ((u int) (v int) (yv int)) -> int
+  (let* ((ym (/ (* 19077 yv) 256))
+         (r (mb-clamp (/ (- (+ ym (/ (* 26149 v) 256)) 14234) 64)))
+         (g (mb-clamp (/ (+ (- (- ym (/ (* 6419 u) 256)) (/ (* 13320 v) 256)) 8708) 64)))
+         (b (mb-clamp (/ (- (+ ym (/ (* 33050 u) 256)) 17685) 64))))
+    (+ r (+ (* g 256) (* b 65536)))))
+
+;; Packed JPEG IJG RGB of one pixel from biased cb/cr, full range.
+(def- mb-jpeg-packed ((cb int) (cr int) (yv int)) -> int
+  (let* ((r (mb-clamp (+ yv (/ (+ (* 91881 cr) 32768) 65536))))
+         (g (mb-clamp (+ yv (/ (+ (- (* -22554 cb) (* 46802 cr)) 32768) 65536))))
+         (b (mb-clamp (+ yv (/ (+ (* 116130 cb) 32768) 65536)))))
+    (+ r (+ (* g 256) (* b 65536)))))
+
+;; Fancy second-tap column/row index (the C cx1/cy1 expressions).
+(def- mb-fancy1 ((x i64) (c i64) (cmax i64)) -> i64
+  (cond
+    ((= (fxand x 1) 1) (if (fx< (fx+ c 1) cmax) (fx+ c 1) c))
+    ((fx> c 0) (fx- c 1))
+    (t 0)))
+
+;; Verify one mode-0 VP8 fancy pixel; offsets into the y/u/v planes and dst row.
+(def- mb-v0-px? ((yr int) (u0 int) (u1 int) (v0 int) (v1 int) (cx i64) (cx1 i64) (x i64) (px int)) -> bool (!ffi)
+  (let* ((u (/ (+ (+ (+ (+ (* 9 (ffi-read-u8 u0 cx)) (* 3 (ffi-read-u8 u0 cx1))) (* 3 (ffi-read-u8 u1 cx))) (ffi-read-u8 u1 cx1)) 8) 16))
+         (v (/ (+ (+ (+ (+ (* 9 (ffi-read-u8 v0 cx)) (* 3 (ffi-read-u8 v0 cx1))) (* 3 (ffi-read-u8 v1 cx))) (ffi-read-u8 v1 cx1)) 8) 16))
+         (exp (mb-vp8-packed u v (ffi-read-u8 yr x)))
+         (act (+ (ffi-read-u8 px 0) (+ (* (ffi-read-u8 px 1) 256) (* (ffi-read-u8 px 2) 65536)))))
+    (and (= act exp) (= (ffi-read-u8 px 3) 255))))
+
+;; Verify one mode-0 row across all columns.
+(def- mb-v0-col ((yr int) (u0 int) (u1 int) (v0 int) (v1 int) (drow int) (cw i64) (x i64) (w i64)) -> bool (!ffi)
+  (if (fx>= x w) t
+    (let ((cx (fxshr x 1)))
+      (and (mb-v0-px? yr u0 u1 v0 v1 cx (mb-fancy1 x cx cw) x (+ drow (* x 4)))
+           (mb-v0-col yr u0 u1 v0 v1 drow cw (fx+ x 1) w)))))
+
+;; Verify all mode-0 VP8 fancy rows (95x35).
+(def- mb-v0-row ((iy int) (iu int) (iv int) (id4 int) (w i64) (h i64) (cw i64) (ch i64) (iys i64) (iuvs i64) (idst4 i64) (r i64)) -> bool (!ffi)
+  (if (fx>= r h) t
+    (let* ((cy (fxshr r 1))
+           (cy1 (mb-fancy1 r cy ch)))
+      (and (mb-v0-col (+ iy (+ 7 (* r iys)))
+                      (+ iu (+ 5 (* cy iuvs))) (+ iu (+ 5 (* cy1 iuvs)))
+                      (+ iv (+ 3 (* cy iuvs))) (+ iv (+ 3 (* cy1 iuvs)))
+                      (+ id4 (* r idst4)) cw 0 w)
+           (mb-v0-row iy iu iv id4 w h cw ch iys iuvs idst4 (fx+ r 1))))))
+
+;; Verify one mode-1 JPEG pixel.
+(def- mb-v1-px? ((yr int) (u0 int) (u1 int) (v0 int) (v1 int) (cx i64) (cx1 i64) (x i64) (px int)) -> bool (!ffi)
+  (let* ((bias (if (= (fxand x 1) 1) 7 8))
+         (cb (- (/ (+ (+ (+ (+ (* 9 (ffi-read-u8 u0 cx)) (* 3 (ffi-read-u8 u0 cx1))) (* 3 (ffi-read-u8 u1 cx))) (ffi-read-u8 u1 cx1)) bias) 16) 128))
+         (cr (- (/ (+ (+ (+ (+ (* 9 (ffi-read-u8 v0 cx)) (* 3 (ffi-read-u8 v0 cx1))) (* 3 (ffi-read-u8 v1 cx))) (ffi-read-u8 v1 cx1)) bias) 16) 128))
+         (exp (mb-jpeg-packed cb cr (ffi-read-u8 yr x)))
+         (act (+ (ffi-read-u8 px 0) (+ (* (ffi-read-u8 px 1) 256) (* (ffi-read-u8 px 2) 65536)))))
+    (= act exp)))
+
+;; Verify one mode-1 row across all columns.
+(def- mb-v1-col ((yr int) (u0 int) (u1 int) (v0 int) (v1 int) (drow int) (cw i64) (x i64) (w i64)) -> bool (!ffi)
+  (if (fx>= x w) t
+    (let ((cx (fxshr x 1)))
+      (and (mb-v1-px? yr u0 u1 v0 v1 cx (mb-fancy1 x cx cw) x (+ drow (* x 3)))
+           (mb-v1-col yr u0 u1 v0 v1 drow cw (fx+ x 1) w)))))
+
+;; Verify every 7th mode-1 JPEG row.
+(def- mb-v1-row ((iy int) (iu int) (iv int) (id3 int) (w i64) (h i64) (cw i64) (ch i64) (iys i64) (iuvs i64) (idst3 i64) (r i64)) -> bool (!ffi)
+  (if (fx>= r h) t
+    (let* ((cy (fxshr r 1))
+           (cy1 (mb-fancy1 r cy ch)))
+      (and (mb-v1-col (+ iy (+ 7 (* r iys)))
+                      (+ iu (+ 5 (* cy iuvs))) (+ iu (+ 5 (* cy1 iuvs)))
+                      (+ iv (+ 3 (* cy iuvs))) (+ iv (+ 3 (* cy1 iuvs)))
+                      (+ id3 (* r idst3)) cw 0 w)
+           (mb-v1-row iy iu iv id3 w h cw ch iys iuvs idst3 (fx+ r 7))))))
+
+;; Verify one mode-2 nearest pixel.
+(def- mb-v2-px? ((yr int) (u0 int) (v0 int) (cx i64) (x i64) (px int)) -> bool (!ffi)
+  (let* ((exp (mb-vp8-packed (ffi-read-u8 u0 cx) (ffi-read-u8 v0 cx) (ffi-read-u8 yr x)))
+         (act (+ (ffi-read-u8 px 0) (+ (* (ffi-read-u8 px 1) 256) (* (ffi-read-u8 px 2) 65536)))))
+    (and (= act exp) (= (ffi-read-u8 px 3) 255))))
+
+;; Verify one mode-2 row across all columns.
+(def- mb-v2-col ((yr int) (u0 int) (v0 int) (drow int) (x i64) (w i64)) -> bool (!ffi)
+  (if (fx>= x w) t
+    (and (mb-v2-px? yr u0 v0 (fxshr x 1) x (+ drow (* x 4)))
+         (mb-v2-col yr u0 v0 drow (fx+ x 1) w))))
+
+;; Verify all mode-2 nearest rows.
+(def- mb-v2-row ((iy int) (iu int) (iv int) (id4 int) (w i64) (h i64) (iys i64) (iuvs i64) (idst4 i64) (r i64)) -> bool (!ffi)
+  (if (fx>= r h) t
+    (let ((cy (fxshr r 1)))
+      (and (mb-v2-col (+ iy (+ 7 (* r iys)))
+                      (+ iu (+ 5 (* cy iuvs))) (+ iv (+ 3 (* cy iuvs)))
+                      (+ id4 (* r idst4)) 0 w)
+           (mb-v2-row iy iu iv id4 w h iys iuvs idst4 (fx+ r 1))))))
+
+;; Section 14: strided I420 modes 0/1/2 with exact pixel formulas, OOB and bad-mode traps.
+(def- mb-s14 () -> i64 (!io !ffi)
+  (let ((iw 95) (ih 35) (icw 48) (ich 18) (iys 111) (iuvs 56) (idst4 412) (idst3 297)
+        (iy (u/malloc-buf 3892)) (iu (u/malloc-buf 1013)) (iv (u/malloc-buf 1011))
+        (id4 (u/calloc-buf 14420 1)) (id3 (u/calloc-buf 10395 1)))
+    (mb-fill-linear iy 3892 0 31 7)
+    (mb-fill-linear iu 1013 0 47 19)
+    (mb-fill-linear iv 1011 0 61 41)
+    (ffi-memset id4 165 14420)
+    (u/chk (= (mb-i420 iy 3892 iu 1013 iv 1011 id4 14420 7 111 5 56 3 412 95 35 0) 14420) "rc36 i420 m0")
+    (u/chk (mb-v0-row iy iu iv id4 iw ih icw ich iys iuvs idst4 0) "rc38 fancy clean")
+    (ffi-memset id4 165 14420)
+    (u/chk (= (mb-i420-dirty iy 3892 iu 1013 iv 1011 id4 14420 -2401053092612145145 -2401053092612145041 -2401053092612145147 -2401053092612145096 -2401053092612145149 -2401053092612144740 -2401053092612145057 -2401053092612145117 -2401053092612145152) 14420) "rc36 i420 m0 dirty")
+    (u/chk (= (mb-i420 iy 3892 iu 1013 iv 1011 id3 10395 7 111 5 56 3 297 95 35 1) 10395) "rc37 i420 m1")
+    (u/chk (mb-v0-row iy iu iv id4 iw ih icw ich iys iuvs idst4 0) "rc38 fancy")
+    (u/chk (mb-v1-row iy iu iv id3 iw ih icw ich iys iuvs idst3 0) "rc38 jpeg")
+    (u/chk (= (mb-i420 iy 3892 iu 1013 iv 1011 id4 14420 7 111 5 56 3 412 95 35 2) 14420) "rc42 i420 m2")
+    (u/chk (mb-v2-row iy iu iv id4 iw ih iys iuvs idst4 0) "rc43 nearest")
+    (u/chk (= (mb-i420 iy 3892 iu 1013 iv 1011 id4 14387 7 111 5 56 3 412 95 35 0) -77) "rc39 oob")
+    (u/chk (= (mb-i420 iy 3892 iu 1013 iv 1011 id4 14420 7 111 5 56 3 412 95 35 7) -77) "rc40 bad mode")
+    (u/free-buf iy)
+    (u/free-buf iu)
+    (u/free-buf iv)
+    (u/free-buf id4)
+    (u/free-buf id3)
+    0))
+
+;; Verify one NV12/NV21 pixel in the row loop.
+(def- mb-nv-px? ((ny int) (nu int) (nd int) (yoff i64) (yst i64) (uoff i64) (uvst i64) (doff i64) (dstst i64) (swp bool) (ful bool) (r i64) (x i64)) -> bool (!ffi)
+  (let* ((cy (fxshr r 1)) (cx (fxshr x 1))
+         (yv (ffi-read-u8 ny (fx+ (fx+ yoff (fx* r yst)) x)))
+         (b0 (ffi-read-u8 nu (fx+ (fx+ uoff (fx* cy uvst)) (fx* 2 cx))))
+         (b1 (ffi-read-u8 nu (fx+ (fx+ (fx+ uoff (fx* cy uvst)) (fx* 2 cx)) 1)))
+         (uu (if swp b1 b0)) (vv (if swp b0 b1))
+         (exp (if ful (mb-jpeg-packed (- uu 128) (- vv 128) yv) (mb-vp8-packed uu vv yv)))
+         (px (+ (+ nd (+ doff (* r dstst))) (* x 4)))
+         (act (+ (ffi-read-u8 px 0) (+ (* (ffi-read-u8 px 1) 256) (* (ffi-read-u8 px 2) 65536)))))
+    (and (= act exp) (= (ffi-read-u8 px 3) 255))))
+
+;; Verify one NV12/NV21 row across all columns.
+(def- mb-nv-col ((ny int) (nu int) (nd int) (yoff i64) (yst i64) (uoff i64) (uvst i64) (doff i64) (dstst i64) (swp bool) (ful bool) (r i64) (x i64) (w i64)) -> bool (!ffi)
+  (if (fx>= x w) t
+    (and (mb-nv-px? ny nu nd yoff yst uoff uvst doff dstst swp ful r x)
+         (mb-nv-col ny nu nd yoff yst uoff uvst doff dstst swp ful r (fx+ x 1) w))))
+
+;; Verify all NV12/NV21 rows.
+(def- mb-nv-row ((ny int) (nu int) (nd int) (yoff i64) (yst i64) (uoff i64) (uvst i64) (doff i64) (dstst i64) (swp bool) (ful bool) (r i64) (h i64) (w i64)) -> bool (!ffi)
+  (if (fx>= r h) t
+    (and (mb-nv-col ny nu nd yoff yst uoff uvst doff dstst swp ful r 0 w)
+         (mb-nv-row ny nu nd yoff yst uoff uvst doff dstst swp ful (fx+ r 1) h w))))
+
+;; Split one interleaved UV row into planar pu/pv for mode=2 parity.
+(def- mb-nv-split-col ((nu int) (pu int) (pv int) (uoff i64) (uvst i64) (cy i64) (cw i64) (swp bool) (cx i64)) -> i64 (!ffi)
+  (if (fx>= cx cw) 0
+    (let ((b0 (ffi-read-u8 nu (fx+ (fx+ uoff (fx* cy uvst)) (fx* 2 cx))))
+          (b1 (ffi-read-u8 nu (fx+ (fx+ (fx+ uoff (fx* cy uvst)) (fx* 2 cx)) 1))))
+      (ffi-write-u8 pu (fx+ (fx* cy cw) cx) (if swp b1 b0))
+      (ffi-write-u8 pv (fx+ (fx* cy cw) cx) (if swp b0 b1))
+      (mb-nv-split-col nu pu pv uoff uvst cy cw swp (fx+ cx 1)))))
+
+;; Split all interleaved UV rows into planar pu/pv.
+(def- mb-nv-split-row ((nu int) (pu int) (pv int) (uoff i64) (uvst i64) (cw i64) (ch i64) (swp bool) (cy i64)) -> i64 (!ffi)
+  (if (fx>= cy ch) 0
+    (progn (mb-nv-split-col nu pu pv uoff uvst cy cw swp 0)
+           (mb-nv-split-row nu pu pv uoff uvst cw ch swp (fx+ cy 1)))))
+
+;; Run NV12/NV21 modes 3..6 for one width, threading the FNV aggregate; returns it.
+(def- mb-nv-modes ((ny int) (nu int) (nd int) (nd2 int) (pu int) (pv int) (ylen i64) (ulen i64) (dlen i64) (doff i64) (yoff i64) (yst i64) (uoff i64) (uvst i64) (dstst i64) (w i64) (h i64) (cw i64) (ch i64) (mode i64) (agg int)) -> int (!io !ffi)
+  (if (fx> mode 6) agg
+    (let ((swp (fx>= mode 5)) (ful (or (= mode 4) (= mode 6))))
+      (ffi-memset nd 165 dlen)
+      (u/chk (= (mb-nv12 ny ylen nu ulen nd dlen doff yoff yst uoff uvst dstst w h mode) dlen) "rc44 nv12")
+      (u/chk (mb-all? nd 0 doff 165 0) "rc45 head canary")
+      (u/chk (mb-all? nd (fx+ (fx+ doff (fx* (fx- h 1) dstst)) (fx* w 4)) (fx- dlen (fx+ (fx+ doff (fx* (fx- h 1) dstst)) (fx* w 4))) 165 0) "rc46 tail canary")
+      (u/chk (mb-nv-row ny nu nd yoff yst uoff uvst doff dstst swp ful 0 h w) "rc47 pixels")
+      (if (and (not ful) (= doff 0))
+        (let ((pl (fx* ch cw)))
+          (mb-nv-split-row nu pu pv uoff uvst cw ch swp 0)
+          (ffi-memset nd2 165 dlen)
+          (u/chk (= (mb-i420 ny ylen pu pl pv pl nd2 dlen yoff yst 0 cw 0 dstst w h 2) dlen) "rc48 parity")
+          (u/chk (mb-mem-cmp? nd nd2 dlen 0) "rc49 memcmp"))
+        nil)
+      (mb-nv-modes ny nu nd nd2 pu pv ylen ulen dlen doff yoff yst uoff uvst dstst w h cw ch (fx+ mode 1)
+                   (mod (* (mb-int-xor agg (mb-hash nd dlen 0 0) 0 1 0) 1099511628211) 18446744073709551616)))))
+
+;; Run the widths 1..65 NV12/NV21 sweep, threading the FNV aggregate; returns it.
+(def- mb-nv-widths ((w i64) (agg int)) -> int (!io !ffi)
+  (if (fx> w 65) agg
+    (let* ((h (fx+ (fxmod w 5) 1)) (cw (fxshr (fx+ w 1) 1)) (ch (fxshr (fx+ h 1) 1))
+           (yst (fx+ w (fxmod w 7))) (uvst (fx+ (fx* 2 cw) (fxmod w 5))) (dstst (fx+ (fx* w 4) (fx* (fxmod w 3) 4)))
+           (doff (fx* (fxmod w 4) 3)) (yoff (fxmod w 5)) (uoff (fxmod w 6))
+           (ylen (fx+ (fx+ yoff (fx* (fx- h 1) yst)) w))
+           (ulen (fx+ (fx+ uoff (fx* (fx- ch 1) uvst)) (fx* 2 cw)))
+           (dlen (fx+ (fx+ (fx+ doff (fx* (fx- h 1) dstst)) (fx* w 4)) 32))
+           (ny (u/malloc-buf ylen)) (nu (u/malloc-buf ulen)) (nd (u/malloc-buf dlen))
+           (nd2 (u/malloc-buf dlen)) (pu (u/malloc-buf (fx* ch cw))) (pv (u/malloc-buf (fx* ch cw))))
+      (mb-fill-linear ny ylen 0 37 (fx+ (fx+ (fx* w 13) 7) 0))
+      (mb-fill-linear nu ulen 0 53 (fx+ (fx* w 29) 19))
+      (let ((agg2 (mb-nv-modes ny nu nd nd2 pu pv ylen ulen dlen doff yoff yst uoff uvst dstst w h cw ch 3 agg)))
+        (u/free-buf ny)
+        (u/free-buf nu)
+        (u/free-buf nd)
+        (u/free-buf nd2)
+        (u/free-buf pu)
+        (u/free-buf pv)
+        (mb-nv-widths (fx+ w 1) agg2)))))
+
+;; Section 14b hostile NV12/NV21 bounds, stride, aliasing, and invalid mode traps.
+(def- mb-s14b-hostile () -> i64 (!io !ffi)
+  (let ((w 95) (h 35) (cw 48) (ch 18) (yst 104) (uvst 104) (dstst 396)
+        (ysz 3640) (uvsz 1864) (tot 5504) (dsz 13844)
+        (cb (u/malloc-buf 5504)) (cd (u/calloc-buf 13860 1)))
+    (mb-fill-linear cb 5504 0 29 3)
+    (ffi-memset cd 165 13860)
+    (u/chk (= (mb-i420 cb tot cb tot cb tot cd dsz 0 104 3640 104 0 396 95 35 3) 13844) "rc50 contiguous")
+    (let ((clean-hash (mb-hash cd dsz 0 0)))
+      (ffi-memset cd 165 13860)
+      (u/chk (not (= clean-hash (mb-hash cd dsz 0 0))) "rc50 contiguous wrote")
+      (u/chk (= (mb-i420-dirty cb tot cb tot cb tot cd dsz -2401053092612145152 -2401053092612145048 -2401053092612141512 -2401053092612145048 -2401053092612145152 -2401053092612144756 -2401053092612145057 -2401053092612145117 -2401053092612145149) 13844) "rc50 contiguous dirty")
+      (u/chk (= (mb-hash cd dsz 0 0) clean-hash) "rc50 contiguous dirty bytes"))
+    (u/chk (= (mb-nv12 cb tot cb 5503 cd dsz 0 0 104 3640 104 396 95 35 3) -77) "rc51 short uv")
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz 0 0 104 3640 95 396 95 35 4) -77) "rc52 stride")
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz 0 0 0 0 0 0 0 35 3) -77) "rc53 zero w")
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz 0 0 0 0 0 0 95 0 5) -77) "rc54 zero h")
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz -1 0 104 3640 104 396 95 35 6) -77) "rc55 neg doff")
+    (u/chk (= (mb-nv12 cb tot cb tot cd 13843 0 0 104 3640 104 396 95 35 6) -77) "rc56 short dst")
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz 0 0 104 3640 104 396 95 35 7) -77) "rc57 mode7")
+    (u/chk (= (mb-nv12-dirty cb tot cb 5503 cd dsz -2401053092612145152 -2401053092612145152 -2401053092612145048 -2401053092612141512 -2401053092612145048 -2401053092612144756 -2401053092612145057 -2401053092612145117 -2401053092612145149) -77) "rc51 short uv dirty")
+    (u/chk (= (mb-alias cb tot cd dsz 8 4 3) -77) "rc58 alias")
+    (u/chk (= (mb-alias-dirty cb tot cd dsz -2401053092612145144 -2401053092612145148 -2401053092612145149) -77) "rc58 alias dirty")
+    (ffi-memset cd 165 13860)
+    (u/chk (= (mb-nv12 cb tot cb tot cd dsz 0 0 104 3640 104 396 8 4 3) dsz) "rc nv12 clean success")
+    (let ((nv-hash (mb-hash cd dsz 0 0)))
+      (ffi-memset cd 165 13860)
+      (u/chk (not (= nv-hash (mb-hash cd dsz 0 0))) "rc nv12 clean wrote")
+      (u/chk (= (mb-nv12-dirty cb tot cb tot cd dsz -2401053092612145152 -2401053092612145152 -2401053092612145048 -2401053092612141512 -2401053092612145048 -2401053092612144756 -2401053092612145144 -2401053092612145148 -2401053092612145149) dsz) "rc nv12 dirty success")
+      (u/chk (= (mb-hash cd dsz 0 0) nv-hash) "rc nv12 dirty bytes"))
+    (u/free-buf cb)
+    (u/free-buf cd)
+    0))
+
+;; Section 14b: widths sweep plus hostile traps; returns the FNV aggregate for the marker.
+(def- mb-s14b () -> int (!io !ffi)
+  (let ((agg (mb-nv-widths 1 14695981039346656037)))
+    (mb-s14b-hostile)
+    agg))
+
+;; Snapshot CLOCK_MONOTONIC nanoseconds into the 16-byte timespec at ts.
+(def- mb-now-ns ((ts int)) -> int (!io !ffi)
+  (u/chk (= (mb-clock 1 ts) 0) "clock_gettime")
+  (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+;; Run the timed 10-iteration I420 loop, returning elapsed nanoseconds.
+(def- mb-bench-i420 ((fy int) (fu int) (fv int) (frgba int) (fw i64) (fh i64) (ts int) (r i64)) -> int (!io !ffi)
+  (if (fx>= r 0)
+    (let ((t0 (mb-now-ns ts)))
+      (mb-bench-i420-loop fy fu fv frgba fw fh 0)
+      (- (mb-now-ns ts) t0))
+    0))
+
+;; The 10 timed I420 iterations, each asserting the full-frame return code.
+(def- mb-bench-i420-loop ((fy int) (fu int) (fv int) (frgba int) (fw i64) (fh i64) (r i64)) -> i64 (!io !ffi)
+  (if (fx>= r 10) 0
+    (progn
+      (u/chk (= (mb-i420 fy 921600 fu 230400 fv 230400 frgba 3686400 0 0 0 0 0 0 fw fh 0) 3686400) "rc41 bench i420")
+      (mb-bench-i420-loop fy fu fv frgba fw fh (fx+ r 1)))))
+
+;; The 10 timed NV12 iterations, each asserting the full-frame return code.
+(def- mb-bench-nv12-loop ((fy int) (fuv int) (frgba int) (fw i64) (fh i64) (r i64)) -> i64 (!io !ffi)
+  (if (fx>= r 10) 0
+    (progn
+      (u/chk (= (mb-nv12 fy 921600 fuv 460800 frgba 3686400 0 0 0 0 0 0 fw fh 3) 3686400) "rc59 bench nv12")
+      (mb-bench-nv12-loop fy fuv frgba fw fh (fx+ r 1)))))
+
+;; Section 15: 720p direct whole-frame I420->RGBA and NV12->RGBA benchmark + marker.
+(def- mb-s15 ((nvagg int)) -> i64 (!io !ffi)
+  (let ((fw 1280) (fh 720)
+        (fy (u/malloc-buf 921600)) (fu (u/malloc-buf 230400)) (fv (u/malloc-buf 230400))
+        (fuv (u/malloc-buf 460800)) (frgba (u/malloc-buf 3686400)) (ts (u/malloc-buf 16)))
+    (mb-fill-linear fy 921600 0 17 5)
+    (ffi-memset fu 128 230400)
+    (ffi-memset fv 128 230400)
+    (mb-fill-linear fuv 460800 0 31 11)
+    (mb-i420 fy 921600 fu 230400 fv 230400 frgba 3686400 0 0 0 0 0 0 fw fh 0)
+    (let ((ns1 (mb-bench-i420 fy fu fv frgba fw fh ts 0)))
+      (mb-nv12 fy 921600 fuv 460800 frgba 3686400 0 0 0 0 0 0 fw fh 3)
+      (let ((h720 (mb-hash frgba 3686400 0 0))
+            (t0 (mb-now-ns ts)))
+        (mb-bench-nv12-loop fy fuv frgba fw fh 0)
+        (let ((ns2 (- (mb-now-ns ts) t0)))
+          (u/free-buf fy)
+          (u/free-buf fu)
+          (u/free-buf fv)
+          (u/free-buf fuv)
+          (u/free-buf frgba)
+          (u/free-buf ts)
+          (print (cat "MB_X64_ALL_OK 720p_i420=" (str ns1) "ns 720p_nv12=" (str ns2) "ns nv12_h=" (mb-hex nvagg 16) " h720=" (mb-hex h720 8)))
+          0)))))
+
+;; Entry point (linked as main): sections 1-16 in C order with the original return codes.
+(def mb-host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= (u/lib-init) 0) "init rc1")
+  (mb-s01)
+  (mb-s02)
+  (mb-s03)
+  (mb-s04)
+  (mb-s05)
+  (mb-s06)
+  (mb-s07-09)
+  (mb-s10)
+  (mb-s11)
+  (mb-s12)
+  (mb-s13)
+  (mb-s14)
+  (let ((agg (mb-s14b)))
+    (mb-s15 agg))
+  ;; Like the C host, ignore shutdown's return: without a main-thread detach it is -1
+  ;; (verified identical from pure C), and the original test never asserted it.
+  (u/lib-shutdown)
+  0)
+(export-c "mb_host_main" mb-host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

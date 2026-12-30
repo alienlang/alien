@@ -1,0 +1,401 @@
+;;; Live x86-64 host driver for export_c_zerocopy_cstr_test.
+;;;
+;;; Ports every check of the original C host to Alien: basic leaf calls, i32/u32/u64 return
+;;; range bailouts (M3), empty/embedded-NUL/non-UTF-8 inputs, PROT_NONE page-boundary strnlen
+;;; safety, non-tail mutual-recursion stack overflow (H1), the 16MiB missing-NUL bail, NULL/OOB
+;;; traps, non-leaf slow exports, 8-thread pthreads stress, and post-shutdown sentinels. Links
+;;; statically against the real compiled `--lib` object. Buffers with precise layouts use
+;;; `c-ptr` bindings to the same C symbols; string literals use `c-str` bindings.
+;;; Usage: zc_host (no arguments). Prints ZC_X64_ALL_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c zc-create "pthread_create"
+  ((th c-ptr) (attr c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c zc-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+(extern-c zc-attr-init "pthread_attr_init" ((a c-ptr)) -> i32)
+(extern-c zc-attr-destroy "pthread_attr_destroy" ((a c-ptr)) -> i32)
+(extern-c zc-attr-stacksize "pthread_attr_setstacksize" ((a c-ptr) (n u64)) -> i32)
+(extern-c zc-map "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c zc-unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c zc-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c zc-sysconf "sysconf" ((name i32)) -> i64)
+
+(extern-c zc-find-at "guard_zc_find_at" ((s c-str)) -> int)
+(extern-c zc-scan-at "guard_zc_scan_at" ((s c-str)) -> int)
+(extern-c zc-find-byte "guard_zc_find_byte" ((s c-str)) -> int)
+(extern-c zc-find-byte-in "guard_zc_find_byte_in" ((s c-str) (lo i32) (hi i32) (ch u32)) -> int)
+(extern-c zc-eq-at "guard_zc_eq_at" ((s c-str) (idx i32) (sub c-str)) -> bool)
+(extern-c zc-skip-ws "guard_zc_skip_ws" ((s c-str) (off i32)) -> u32)
+(extern-c zc-json-sp "guard_zc_json_sp" ((s c-str)) -> i32)
+(extern-c zc-html-sp "guard_zc_html_sp" ((s c-str)) -> int)
+(extern-c zc-mix-lit "guard_zc_mix_lit" ((s c-str) (use-s bool) (i i32)) -> int)
+(extern-c zc-oob-byte "guard_zc_oob_byte" ((s c-str) (i i32)) -> int)
+(extern-c zc-ret-u32 "guard_zc_ret_u32_find" ((s c-str)) -> u32)
+(extern-c zc-len-u64 "guard_zc_len_u64" ((s c-str)) -> int)
+(extern-c zc-foo "guard_foo" ((s c-str)) -> int)
+(extern-c zc-bail-foo "guard_bail_foo" ((x i32)) -> int)
+(extern-c zc-slow-cat "guard_slow_alloc_cat" ((s c-str)) -> int)
+(extern-c zc-slow-eq "guard_slow_eq_ptr" ((a c-str) (b c-str)) -> bool)
+(extern-c zc-slow-f64 "guard_slow_ret_f64" ((s c-str)) -> f64)
+(extern-c zc-slow-bail "guard_slow_bail_rec" ((s c-str) (k i32)) -> int)
+
+;; Raw-buffer bindings to the same C symbols for precisely laid out inputs.
+(extern-c zc-find-at-raw "guard_zc_find_at" ((s c-ptr)) -> int)
+(extern-c zc-scan-at-raw "guard_zc_scan_at" ((s c-ptr)) -> int)
+(extern-c zc-find-byte-raw "guard_zc_find_byte" ((s c-ptr)) -> int)
+(extern-c zc-len-raw "guard_zc_len_u64" ((s c-ptr)) -> int)
+(extern-c zc-oob-raw "guard_zc_oob_byte" ((s c-ptr) (i i32)) -> int)
+(extern-c zc-json-raw "guard_zc_json_sp" ((s c-ptr)) -> i32)
+(extern-c zc-mul-i32-raw "guard_zc_mul_i32" ((s c-ptr) (x i32)) -> i32)
+(extern-c zc-mul-u32-raw "guard_zc_mul_u32" ((s c-ptr) (x i32)) -> u32)
+(extern-c zc-mul-u64-raw "guard_zc_mul_u64" ((s c-ptr) (x i32)) -> u64)
+(extern-c zc-nest-raw "guard_slow_nest" ((s c-ptr) (i i32)) -> int)
+(extern-c zc-skip-ws-raw "guard_zc_skip_ws" ((s c-ptr) (off i32)) -> u32)
+(extern-c zc-slow-eq-raw "guard_slow_eq_ptr" ((a c-ptr) (b c-ptr)) -> bool)
+(extern-c zc-same-ptr "guard_zc_same_ptr" ((a c-ptr) (b c-ptr)) -> bool)
+;; Dirty-upper-bits caller wrappers for every i32/bool export parameter (64-bit slots).
+(extern-c zc-find-byte-in-dirty "guard_zc_find_byte_in" ((s c-str) (lo int) (hi int) (ch u32)) -> int)
+(extern-c zc-eq-at-dirty "guard_zc_eq_at" ((s c-str) (idx int) (sub c-str)) -> bool)
+(extern-c zc-skip-ws-dirty "guard_zc_skip_ws" ((s c-str) (off int)) -> u32)
+(extern-c zc-mix-lit-dirty "guard_zc_mix_lit" ((s c-str) (use-s int) (i int)) -> int)
+(extern-c zc-oob-dirty "guard_zc_oob_byte" ((s c-str) (i int)) -> int)
+(extern-c zc-mul-i32-dirty "guard_zc_mul_i32" ((s c-ptr) (x int)) -> i32)
+(extern-c zc-mul-u32-dirty "guard_zc_mul_u32" ((s c-ptr) (x int)) -> u32)
+(extern-c zc-mul-u64-dirty "guard_zc_mul_u64" ((s c-ptr) (x int)) -> u64)
+(extern-c zc-bail-foo-dirty "guard_bail_foo" ((x int)) -> int)
+(extern-c zc-nest-dirty "guard_slow_nest" ((s c-str) (i int)) -> int)
+(extern-c zc-slow-bail-dirty "guard_slow_bail_rec" ((s c-str) (k int)) -> int)
+
+;; The shared 30-byte fixture string ('@' at offset 18).
+(def- zc-s30 () -> str "123456789012345:12@example.org")
+
+;; Anonymous mmap mapping of n bytes, failing loudly on MAP_FAILED.
+(def- zc-mmap-anon ((n int)) -> int (!io !ffi)
+  (let (((m int) (zc-map 0 n 3 34 -1 0)))
+    (u/chk (not (= m -1)) "mmap failed")
+    m))
+
+;; Zero-pad n to 4 digits for the pthread stress item names.
+(def- zc-pad4 ((n i64)) -> str
+  (cond ((fx< n 10) (cat "000" (str n)))
+        ((fx< n 100) (cat "00" (str n)))
+        ((fx< n 1000) (cat "0" (str n)))
+        (t (str n))))
+
+;; H1 stack worker: deep mutual recursion must raise Stack overflow, never SIGSEGV.
+(def zc-h1-worker ((arg int)) -> int (!io !ffi)
+  (let ((deep (ffi-read-i64 arg 0)))
+    (u/chk (and (= (zc-nest-raw deep 0) -77) (u/last-err-has? "Stack")) "H1 slow_nest raises Stack overflow"))
+  (u/chk (= (u/lib-detach) 0) "H1 worker detach")
+  0)
+
+;; One pthread stress iteration over "thr<id>-item<iiii>:key=12@host;end".
+(def- zc-mt-iter ((id int) (it i64)) -> i64 (!io !ffi)
+  (let* ((buf (cat "thr" (cat (str id) (cat "-item" (cat (zc-pad4 it) ":key=12@host;end")))))
+         (p (zc-find-at buf)))
+    (u/chk (and (> p 0) (= (byte buf p) 64)) "mt find_at points at @")
+    (u/chk (= (zc-scan-at buf) p) "mt scan_at matches")
+    (u/chk (= (zc-find-byte buf) p) "mt find_byte matches")
+    (u/chk (zc-eq-at buf p "@host") "mt eq_at @host")
+    (u/chk (= (zc-mix-lit buf t 0) 116) "mt mix_lit true")
+    (u/chk (= (zc-mix-lit buf nil 0) 102) "mt mix_lit false")
+    (if (fx= (fxand it 63) 0)
+      (u/chk (= (zc-slow-cat buf) (+ (len buf) 1)) "mt slow_alloc_cat") nil)
+    (if (fx= (fxand it 255) 0)
+      (progn
+        (u/chk (and (= (zc-oob-byte buf 999) -88) (not (u/last-err-null?))) "mt oob trap")
+        (u/chk (and (= (zc-find-at buf) p) (u/last-err-null?)) "mt recover after oob"))
+      nil)
+    0))
+
+;; Tail loop of 2000 stress iterations for one pthread worker.
+(def- zc-mt-loop ((id int) (it i64)) -> i64 (!io !ffi)
+  (if (fx>= it 2000)
+    0
+    (progn (zc-mt-iter id it) (zc-mt-loop id (fx+ it 1)))))
+
+;; Pthread stress worker: 2000 iterations, then detach.
+(def zc-mt-worker ((arg int)) -> int (!io !ffi)
+  (zc-mt-loop (ffi-read-i64 arg 0) 0)
+  (u/chk (= (u/lib-detach) 0) "mt worker detach")
+  0)
+
+;; Spawn a worker on a 32-byte buffer ([0]=arg, [8]=pthread_t); attr 0 means default.
+(def- zc-spawn ((cb int) (arg int) (attr int)) -> int (!io !ffi)
+  (let ((b (ffi-alloc-buf 32)))
+    (ffi-write-i64 b 0 arg)
+    (ffi-write-u64 b 8 0)
+    (zc-spawn-cb b cb attr)
+    b))
+
+;; Create the thread for a prepared buffer. Separate so each callback stays inline.
+(def- zc-spawn-cb ((b int) (cb int) (attr int)) -> i64 (!io !ffi)
+  (if (= cb 0)
+    (u/chk (= (zc-create (ffi-ptr-add b 8) attr
+                         (ffi-callback zc-h1-worker ((arg c-ptr)) -> c-ptr) b) 0)
+           "pthread_create")
+    (u/chk (= (zc-create (ffi-ptr-add b 8) attr
+                         (ffi-callback zc-mt-worker ((arg c-ptr)) -> c-ptr) b) 0)
+           "pthread_create"))
+  0)
+
+;; Join one worker buffer, requiring join success.
+(def- zc-join-one ((b int)) -> i64 (!io !ffi)
+  (u/chk (= (zc-join (ffi-read-u64 b 8) 0) 0) "pthread_join")
+  (ffi-free-buf b 32)
+  0)
+
+;; Join every worker buffer in order.
+(def- zc-join-all ((bs (list int))) -> i64 (!io !ffi)
+  (if (null bs) 0 (progn (zc-join-one (car bs)) (zc-join-all (cdr bs)))))
+
+;; Basic leaf calls over the shared fixture string.
+(def- zc-basic () -> i64 (!io !ffi)
+  (let ((s30 (zc-s30)))
+    (u/chk (= (zc-find-at s30) 18) "find_at s30")
+    (u/chk (= (zc-scan-at s30) 18) "scan_at s30")
+    (u/chk (= (zc-find-byte s30) 18) "find_byte s30")
+    (u/chk (= (zc-foo s30) 18) "foo s30")
+    (u/chk (= (zc-bail-foo 427) 171) "bail_foo masks")
+    (u/chk (= (zc-find-byte-in s30 5 25 64) 18) "find_byte_in hit")
+    (u/chk (= (zc-find-byte-in s30 0 10 64) -1) "find_byte_in miss")
+    (u/chk (zc-eq-at s30 18 "@example.org") "eq_at match")
+    (u/chk (not (zc-eq-at s30 18 "@wrong")) "eq_at mismatch")
+    (u/chk (= (zc-skip-ws "   " 0) 3) "skip_ws spaces")
+    (u/chk (= (zc-json-sp "plain\"quote") 5) "json_sp quote")
+    (u/chk (= (zc-json-sp "clean_ascii") 11) "json_sp clean")
+    (u/chk (= (zc-html-sp "hello<world>") 5) "html_sp tag")
+    (u/chk (= (zc-html-sp "plain") -1) "html_sp clean")
+    (u/chk (= (zc-mix-lit "XYZ" t 1) 89) "mix_lit Y")
+    (u/chk (= (zc-mix-lit "XYZ" t -1) 90) "mix_lit Z from end")
+    (u/chk (= (zc-mix-lit "XYZ" nil 0) 102) "mix_lit fallback")
+    (u/chk (= (zc-oob-byte "XYZ" -1) 90) "oob_byte Z from end")
+    (u/chk (= (zc-len-u64 s30) 30) "len s30")
+    (u/chk (= (zc-ret-u32 s30) 18) "ret_u32 s30")
+    0))
+
+;; Live i32, u32, and u64 return range-check bailouts (M3) over a 100-byte buffer.
+;; The buffer is padded to 128 initialized bytes: the SUT's page-safe SIMD strnlen reads whole
+;; 16-byte vectors past the NUL, which Memcheck flags past an exact-size malloc block. Page safety
+;; itself is proven separately by the unpadded PROT_NONE tests below.
+(def- zc-ranges () -> i64 (!io !ffi)
+  (let ((s100 (u/malloc-buf 128)))
+    (ffi-memset s100 120 128)
+    (ffi-write-u8 s100 100 0)
+    (u/chk (= (zc-mul-i32-raw s100 7) 700) "mul_i32 exact")
+    (u/chk (= (zc-mul-u32-raw s100 7) 700) "mul_u32 exact")
+    (u/chk (= (zc-mul-u64-raw s100 7) 700) "mul_u64 exact")
+    (u/chk (and (= (zc-mul-i32-raw s100 30000000) -2147483648) (not (u/last-err-null?))) "mul_i32 high")
+    (u/chk (and (= (zc-mul-i32-raw s100 3) 300) (u/last-err-null?)) "mul_i32 recover")
+    (u/chk (and (= (zc-mul-i32-raw s100 -30000000) -2147483648) (not (u/last-err-null?))) "mul_i32 low")
+    (u/chk (and (= (zc-mul-u32-raw s100 50000000) 4294967295) (not (u/last-err-null?))) "mul_u32 high")
+    (u/chk (and (= (zc-mul-u32-raw s100 -1) 4294967295) (not (u/last-err-null?))) "mul_u32 neg")
+    (u/chk (and (= (zc-mul-u64-raw s100 -1) 18446744073709551615) (not (u/last-err-null?))) "mul_u64 neg")
+    (u/chk (and (= (zc-find-at (zc-s30)) 18) (u/last-err-null?)) "find_at clears range errors")
+    (u/free-buf s100)
+    0))
+
+;; Empty, embedded-NUL, and non-UTF-8 raw inputs. Small raw buffers are padded to 16
+;; initialized bytes for the same SIMD-overread reason as zc-ranges.
+(def- zc-empty-emb-raw () -> i64 (!io !ffi)
+  (u/chk (= (zc-find-at "") -1) "find_at empty")
+  (u/chk (= (zc-scan-at "") -1) "scan_at empty")
+  (u/chk (= (zc-find-byte "") -1) "find_byte empty")
+  (u/chk (= (zc-len-u64 "") 0) "len empty")
+  (u/chk (zc-eq-at "" 0 "") "eq_at empty")
+  (u/chk (= (zc-skip-ws "" 0) 0) "skip_ws empty")
+  (u/chk (= (zc-json-sp "") 0) "json_sp empty")
+  (u/chk (= (zc-html-sp "") -1) "html_sp empty")
+  (let ((emb (u/malloc-buf 16)))
+    (ffi-memset emb 0 16)
+    (ffi-write-u8 emb 0 97) (ffi-write-u8 emb 1 98) (ffi-write-u8 emb 2 0) (ffi-write-u8 emb 3 64)
+    (ffi-write-u8 emb 4 99) (ffi-write-u8 emb 5 100) (ffi-write-u8 emb 6 0) (ffi-write-u8 emb 7 0)
+    (u/chk (= (zc-len-raw emb) 2) "len stops at embedded NUL")
+    (u/chk (= (zc-find-at-raw emb) -1) "find_at embedded NUL")
+    (u/chk (= (zc-scan-at-raw emb) -1) "scan_at embedded NUL")
+    (u/free-buf emb))
+  (let ((raw (u/malloc-buf 16)))
+    (ffi-memset raw 0 16)
+    (ffi-write-u8 raw 0 128) (ffi-write-u8 raw 1 254) (ffi-write-u8 raw 2 255) (ffi-write-u8 raw 3 192)
+    (ffi-write-u8 raw 4 1) (ffi-write-u8 raw 5 64) (ffi-write-u8 raw 6 255) (ffi-write-u8 raw 7 0)
+    (u/chk (= (zc-len-raw raw) 7) "len raw bytes")
+    (u/chk (= (zc-find-at-raw raw) 5) "find_at raw bytes")
+    (u/chk (= (zc-scan-at-raw raw) 5) "scan_at raw bytes")
+    (u/chk (= (zc-find-byte-raw raw) 5) "find_byte raw bytes")
+    (u/chk (= (zc-json-raw raw) 0) "json_sp raw control")
+    (u/chk (= (zc-oob-raw raw 2) 255) "oob_byte raw 0xFF")
+    (u/free-buf raw))
+  (let ((ws (u/malloc-buf 16)))
+    (ffi-memset ws 0 16)
+    (ffi-write-u8 ws 0 32) (ffi-write-u8 ws 1 32) (ffi-write-u8 ws 2 9) (ffi-write-u8 ws 3 10)
+    (ffi-write-u8 ws 4 13) (ffi-write-u8 ws 5 97) (ffi-write-u8 ws 6 98) (ffi-write-u8 ws 7 99)
+    (ffi-write-u8 ws 8 0)
+    (u/chk (= (zc-skip-ws-raw ws 0) 5) "skip_ws mixed whitespace")
+    (u/free-buf ws))
+  0)
+
+;; One PROT_NONE page-boundary length: NUL hugs the guard page, '@' sits at n-2 when n > 2.
+(def- zc-guard-one ((mem int) (span int) (n i64)) -> i64 (!io !ffi)
+  (let ((p (+ mem (- span (fx+ n 1)))))
+    (if (fx> n 0) (ffi-memset p 97 n) nil)
+    (ffi-write-u8 p n 0)
+    (if (fx> n 2) (ffi-write-u8 p (fx- n 2) 64) nil)
+    (u/chk (= (zc-len-raw p) n) "guard len")
+    (let ((want (if (fx> n 2) (fx- n 2) -1)))
+      (u/chk (= (zc-find-at-raw p) want) "guard find_at")
+      (u/chk (= (zc-scan-at-raw p) want) "guard scan_at")
+      (u/chk (= (zc-find-byte-raw p) want) "guard find_byte"))
+    0))
+
+;; Guard lengths from 0 bytes through 70000 (past 64 KiB).
+(def- zc-guard-lens ((mem int) (span int) (ns (list i64))) -> i64 (!io !ffi)
+  (if (null ns) 0 (progn (zc-guard-one mem span (car ns)) (zc-guard-lens mem span (cdr ns)))))
+
+;; Page-safe SIMD strnlen against a PROT_NONE guard page for lengths 0..65 and 70000.
+(def- zc-guard-pages () -> i64 (!io !ffi)
+  (let* ((pg (zc-sysconf 30))
+         (span (fx* 20 pg))
+         (mem (zc-mmap-anon (+ span pg))))
+    (u/chk (= (zc-protect (+ mem span) pg 0) 0) "mprotect guard page")
+    (zc-guard-lens mem span (list 0 1 2 3 7 14 15 16 17 29 30 31 32 33 47 48 49
+                                      63 64 65 200 4095 4096 65536 70000))
+    (u/chk (= (zc-unmap mem (+ span pg)) 0) "munmap guard span")
+    0))
+
+;; H1: mutual non-tail recursion raises Stack overflow on a 1MB stack, never SIGSEGV.
+;; The 200000-byte input is padded past its NUL for the SIMD-overread reason above.
+(def- zc-h1 () -> i64 (!io !ffi)
+  (let ((deep (u/malloc-buf 200016)))
+    (ffi-memset deep 91 200016)
+    (ffi-write-u8 deep 200000 0)
+    (let ((attr (ffi-alloc-buf 64)))
+      (u/chk (= (zc-attr-init attr) 0) "H1 attr_init")
+      (u/chk (= (zc-attr-stacksize attr 1048576) 0) "H1 setstacksize 1MB")
+      (let ((th (zc-spawn 0 deep attr)))
+        (zc-join-one th))
+      (u/chk (= (zc-attr-destroy attr) 0) "H1 attr_destroy")
+      (ffi-free-buf attr 64))
+    (u/chk (and (= (zc-slow-bail "abc" 0) -77) (u/last-err-has? "Stack")) "slow_bail_rec Stack overflow")
+    (u/chk (and (= (zc-find-at (zc-s30)) 18) (u/last-err-null?)) "find_at clears H1 errors")
+    (u/free-buf deep)
+    0))
+
+;; 16MiB missing-NUL boundary bails to the slow path and traps cleanly.
+(def- zc-big16 () -> i64 (!io !ffi)
+  (let* ((big (fx+ (fx* 16 1048576) 4096))
+         (b16 (zc-mmap-anon big)))
+    (ffi-memset b16 65 (fx- big 1))
+    (ffi-write-u8 b16 (fx- big 1) 0)
+    (u/chk (and (= (zc-find-at-raw b16) -77) (not (u/last-err-null?))) "16MiB overlong bails")
+    (u/chk (and (= (zc-find-at (zc-s30)) 18) (u/last-err-null?)) "find_at clears 16MiB error")
+    (u/chk (= (zc-unmap b16 big) 0) "munmap 16MiB span")
+    0))
+
+;; NULL, OOB, u32 overflow bailout, and non-leaf slow exports.
+(def- zc-null-oob-slow () -> i64 (!io !ffi)
+  (let ((s30 (zc-s30)))
+    (u/chk (and (= (zc-find-at-raw 0) -77) (not (u/last-err-null?))) "find_at NULL traps")
+    (u/chk (and (= (zc-scan-at s30) 18) (u/last-err-null?)) "scan_at clears NULL error")
+    (u/chk (and (= (zc-oob-byte s30 999) -88) (not (u/last-err-null?))) "oob_byte high traps")
+    (u/chk (and (= (zc-find-at s30) 18) (u/last-err-null?)) "find_at clears oob error")
+    (u/chk (and (= (zc-ret-u32 "no-at-sign") 4294967295) (not (u/last-err-null?))) "ret_u32 miss bails")
+    (u/chk (and (= (zc-ret-u32 s30) 18) (u/last-err-null?)) "ret_u32 recovers")
+    (u/chk (= (zc-slow-cat s30) 31) "guard_slow_alloc_cat")
+    (u/chk (f64= (zc-slow-f64 "hello") 5.0) "guard_slow_ret_f64")
+    (u/chk (not (zc-slow-eq s30 s30)) "slow_eq_ptr rejects identity")
+    0))
+
+;; Dirty upper bits (0xdeadbeef00000000 | val) on every i32/bool export parameter: the
+;; narrowed result must match the clean call. Signed literals are the 64-bit dirty patterns.
+;; The mul buffer is padded past its NUL for the SIMD-overread reason in zc-ranges.
+(def- zc-dirty () -> i64 (!io !ffi)
+  (let ((s30 (zc-s30)))
+    (u/chk (= (zc-find-byte-in-dirty s30 -2401053092612145147 -2401053092612145127 64) 18) "dirty find_byte_in")
+    (u/chk (zc-eq-at-dirty s30 -2401053092612145134 "@example.org") "dirty eq_at")
+    (u/chk (= (zc-skip-ws-dirty "   " -2401053092612145152) 3) "dirty skip_ws")
+    (u/chk (= (zc-mix-lit-dirty "XYZ" -2401053092612145151 -2401053092612145151) 89) "dirty mix_lit true")
+    (u/chk (= (zc-mix-lit-dirty "XYZ" -2401053092612145152 -2401053092612145152) 102) "dirty mix_lit false")
+    (u/chk (= (zc-oob-dirty s30 -2401053092612144153) -88) "dirty oob_byte"))
+  (let ((s100 (u/malloc-buf 128)))
+    (ffi-memset s100 120 128)
+    (ffi-write-u8 s100 100 0)
+    (u/chk (= (zc-mul-i32-dirty s100 -2401053092612145145) 700) "dirty mul_i32")
+    (u/chk (= (zc-mul-u32-dirty s100 -2401053092612145145) 700) "dirty mul_u32")
+    (u/chk (= (zc-mul-u64-dirty s100 -2401053092612145145) 700) "dirty mul_u64")
+    (u/free-buf s100))
+  (u/chk (= (zc-bail-foo-dirty -2401053092612144725) 171) "dirty bail_foo")
+  (let ((deep (u/malloc-buf 200016)))
+    (ffi-memset deep 91 200016)
+    (ffi-write-u8 deep 200000 0)
+    (let ((attr (ffi-alloc-buf 64)))
+      (u/chk (= (zc-attr-init attr) 0) "dirty nest attr_init")
+      (u/chk (= (zc-attr-stacksize attr 1048576) 0) "dirty nest setstacksize")
+      (let ((th (ffi-alloc-buf 32)))
+        (ffi-write-i64 th 0 deep)
+        (ffi-write-u64 th 8 0)
+        (u/chk (= (zc-create (ffi-ptr-add th 8) attr
+                             (ffi-callback zc-h1-worker ((arg c-ptr)) -> c-ptr) th) 0) "dirty nest spawn")
+        (zc-join-one th))
+      (u/chk (= (zc-attr-destroy attr) 0) "dirty nest attr_destroy")
+      (ffi-free-buf attr 64))
+    (u/free-buf deep))
+  (u/chk (= (zc-nest-dirty "abc" -2401053092612145152) 0) "dirty slow_nest")
+  (u/chk (= (zc-slow-bail-dirty "abc" -2401053092612145152) -77) "dirty slow_bail_rec")
+  0)
+
+;; Aliasing: one buffer address passed twice must be observed as the same address.
+;; zc_same_ptr compares the raw addresses, so same==true and different==false; the
+;; slow_eq_ptr raw checks keep the original copy-semantics expectation (false).
+(def- zc-alias () -> i64 (!io !ffi)
+  (let ((b1 (u/malloc-buf 32)))
+    (ffi-memset b1 0 32)
+    (ffi-write-bytes b1 30 (zc-s30))
+    (ffi-write-u8 b1 30 0)
+    (u/chk (zc-same-ptr b1 b1) "same_ptr one buffer twice")
+    (u/chk (not (zc-slow-eq-raw b1 b1)) "slow_eq_ptr rejects identity (raw same buffer)")
+    (u/free-buf b1))
+  (let ((b1 (u/malloc-buf 32)) (b2 (u/malloc-buf 32)))
+    (ffi-memset b1 0 32)
+    (ffi-memset b2 0 32)
+    (ffi-write-bytes b1 30 (zc-s30))
+    (ffi-write-bytes b2 30 (zc-s30))
+    (ffi-write-u8 b1 30 0)
+    (ffi-write-u8 b2 30 0)
+    (u/chk (not (zc-same-ptr b1 b2)) "same_ptr two buffers differ")
+    (u/free-buf b1)
+    (u/free-buf b2))
+  (let ((s30 (zc-s30)))
+    (u/chk (not (zc-slow-eq s30 s30)) "slow_eq_ptr rejects identity"))
+  0)
+
+;; Spawn one stress worker per id in ids, collecting buffers.
+(def- zc-spawn-all ((ids (list int))) -> (list int) (!io !ffi)
+  (if (null ids) nil (cons (zc-spawn 1 (car ids) 0) (zc-spawn-all (cdr ids)))))
+
+;; Multi-threaded pthreads stress: 8 threads times 2000 iterations plus GC and errors.
+(def- zc-threads () -> i64 (!io !ffi)
+  (zc-join-all (zc-spawn-all (list 0 1 2 3 4 5 6 7)))
+  0)
+
+;; Entry point (linked as main): run every group, shut down, verify post-shutdown sentinels.
+(def zc-host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= (u/lib-init) 0) "alien_lib_init")
+  (zc-basic)
+  (zc-ranges)
+  (zc-empty-emb-raw)
+  (zc-guard-pages)
+  (zc-h1)
+  (zc-big16)
+  (zc-null-oob-slow)
+  (zc-dirty)
+  (zc-alias)
+  (zc-threads)
+  (u/chk (= (u/lib-detach) 0) "alien_lib_thread_detach")
+  (u/chk (= (u/lib-shutdown) 0) "alien_lib_shutdown")
+  (let ((s30 (zc-s30)))
+    (u/chk (and (= (zc-find-at s30) -77) (not (u/last-err-null?))) "post-shutdown find_at")
+    (u/chk (and (= (zc-scan-at s30) -77) (not (u/last-err-null?))) "post-shutdown scan_at"))
+  (print "ZC_X64_ALL_OK")
+  0)
+(export-c "zc_host_main" zc-host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

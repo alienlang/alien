@@ -1,0 +1,36 @@
+;;; Live x86-64 host driver for the export_c_mut_bytes runtime type guard lanes.
+;;;
+;;; Ports every check of the original C guard host to Alien: param/let/return/
+;;; rt_tail_guard enforcement across the eight mg_* exports at -O1 and -O2. Links
+;;; statically against the real compiled `--lib` objects. Usage: mb_guard_host
+;;; (no arguments). Prints MG_X64_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c mg-param "guard_mg_param" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-let "guard_mg_let" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-ret-nontail "guard_mg_ret_nontail" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-ret-tail-bad "guard_mg_ret_tail_bad" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-ret-tail-ok "guard_mg_ret_tail_ok" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-lam-tail-bad "guard_mg_lam_tail_bad" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-nested-fix-mb "guard_mg_nested_fix_mb" ((dptr c-ptr) (dlen u64)) -> i32)
+(extern-c mg-nested-mb-fix "guard_mg_nested_mb_fix" ((dptr c-ptr) (dlen u64)) -> i32)
+
+;; Entry point (linked as main): init, the eight guard calls, shutdown.
+(def mb-guard-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (u/chk (= (u/lib-init) 0) "init rc1")
+  (let ((b (u/calloc-buf 16 1)))
+    (u/chk (= (mg-param b 16) -77) "rc2 param")
+    (u/chk (= (mg-let b 16) -77) "rc3 let")
+    (u/chk (= (mg-ret-nontail b 16) -77) "rc4 ret nontail")
+    (u/chk (= (mg-ret-tail-bad b 16) -77) "rc5 ret tail bad")
+    (u/chk (= (mg-ret-tail-ok b 16) 16) "rc6 ret tail ok")
+    (u/chk (= (mg-lam-tail-bad b 16) -77) "rc7 lam tail bad")
+    (u/chk (= (mg-nested-fix-mb b 16) -77) "rc8 nested fix mb")
+    (u/chk (= (mg-nested-mb-fix b 16) -77) "rc9 nested mb fix")
+    (u/free-buf b))
+  ;; Like the C host, ignore shutdown's return (see mb_main_host.aln).
+  (u/lib-shutdown)
+  (print "MG_X64_OK")
+  0)
+(export-c "mb_guard_main" mb-guard-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

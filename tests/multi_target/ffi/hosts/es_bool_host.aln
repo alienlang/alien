@@ -1,0 +1,95 @@
+;;; Live x86-64 host driver for the exportc_strict_sentinel bool :on-error lanes.
+;;;
+;;; Ports every check of the original C host to Alien: normal true/false returns (both the C bool
+;;; and the raw 64-bit register normalization via assembly thunks, zero C UB), exact :on-error
+;;; sentinels on explicit throws, on OOB and leaf div-by-zero traps, and on post-shutdown attach
+;;; failures. Links statically against the real compiled `--lib` object plus the generated raw
+;;; bool thunk assembly. Usage: es_bool (no arguments). Prints BOOL_ON_ERROR_OK on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c es-bf-nil "guard_bf_nil" ((x int)) -> bool)
+(extern-c es-bf-false "guard_bf_false" ((x int)) -> bool)
+(extern-c es-bf-t "guard_bf_t" ((x int)) -> bool)
+(extern-c es-bf-true "guard_bf_true" ((x int)) -> bool)
+(extern-c es-bf-def "guard_bf_def" ((x int)) -> bool)
+(extern-c es-bf-leaf-t "guard_bf_leaf_t" ((a i32) (b i32)) -> bool)
+(extern-c es-bf-leaf-nil "guard_bf_leaf_nil" ((a i32) (b i32)) -> bool)
+(extern-c es-raw-nil "raw_bf_nil" ((x int)) -> u64)
+(extern-c es-raw-false "raw_bf_false" ((x int)) -> u64)
+(extern-c es-raw-t "raw_bf_t" ((x int)) -> u64)
+(extern-c es-raw-true "raw_bf_true" ((x int)) -> u64)
+(extern-c es-raw-def "raw_bf_def" ((x int)) -> u64)
+(extern-c es-raw-leaf-t "raw_bf_leaf_t" ((a i32) (b i32)) -> u64)
+(extern-c es-raw-leaf-nil "raw_bf_leaf_nil" ((a i32) (b i32)) -> u64)
+;; Dirty-upper-bits caller wrappers: same C symbols via 64-bit slots so 0xdeadbeef00000000 upper
+;; bits reach the export and an export that reads the full register instead of narrowing turns RED.
+(extern-c es-bf-leaf-t-dirty "guard_bf_leaf_t" ((a int) (b int)) -> bool)
+(extern-c es-bf-leaf-nil-dirty "guard_bf_leaf_nil" ((a int) (b int)) -> bool)
+(extern-c es-raw-leaf-t-dirty "raw_bf_leaf_t" ((a int) (b int)) -> u64)
+(extern-c es-raw-leaf-nil-dirty "raw_bf_leaf_nil" ((a int) (b int)) -> u64)
+
+;; Normal true/false returns with raw 0ULL/1ULL register normalization.
+(def- es-bool-normal () -> i64 (!io !ffi)
+  (u/chk (and (es-bf-nil 5) (= (es-raw-nil 5) 1) (u/last-err-null?)) "bf_nil true")
+  (u/chk (and (not (es-bf-nil 0)) (= (es-raw-nil 0) 0) (= (es-raw-nil -1) 0) (u/last-err-null?)) "bf_nil false")
+  (u/chk (and (es-bf-false 5) (= (es-raw-false 0) 0) (u/last-err-null?)) "bf_false normal")
+  (u/chk (and (es-bf-t 5) (= (es-raw-t 5) 1) (not (es-bf-t 0)) (= (es-raw-t 0) 0)) "bf_t normal")
+  (u/chk (and (es-bf-true 5) (= (es-raw-true 0) 0) (u/last-err-null?)) "bf_true normal")
+  (u/chk (and (es-bf-def 5) (= (es-raw-def 0) 0) (u/last-err-null?)) "bf_def normal")
+  (u/chk (and (es-bf-leaf-t 6 2) (= (es-raw-leaf-t 6 2) 1)
+              (not (es-bf-leaf-t -6 2)) (= (es-raw-leaf-t -6 2) 0)) "leaf_t normal")
+  (u/chk (and (es-bf-leaf-nil 6 2) (= (es-raw-leaf-nil 6 2) 1)
+              (not (es-bf-leaf-nil -6 2)) (= (es-raw-leaf-nil -6 2) 0)) "leaf_nil normal")
+  0)
+
+;; Dirty upper bits (0xdeadbeef00000000 | val) on every i32 export parameter: the narrowed
+;; result must match the clean call. Signed literals are the 64-bit dirty patterns.
+(def- es-bool-dirty () -> i64 (!io !ffi)
+  (u/chk (and (es-bf-leaf-t-dirty -2401053092612145146 -2401053092612145150)
+              (= (es-raw-leaf-t-dirty -2401053092612145146 -2401053092612145150) 1)
+              (not (es-bf-leaf-t-dirty -2401053088317177862 -2401053092612145150))
+              (= (es-raw-leaf-t-dirty -2401053088317177862 -2401053092612145150) 0)) "leaf_t dirty upper bits")
+  (u/chk (and (es-bf-leaf-nil-dirty -2401053092612145146 -2401053092612145150)
+              (= (es-raw-leaf-nil-dirty -2401053092612145146 -2401053092612145150) 1)
+              (not (es-bf-leaf-nil-dirty -2401053088317177862 -2401053092612145150))
+              (= (es-raw-leaf-nil-dirty -2401053088317177862 -2401053092612145150) 0)) "leaf_nil dirty upper bits")
+  0)
+
+;; Explicit throws return exact :on-error sentinels and set alien_last_error().
+(def- es-bool-boom () -> i64 (!io !ffi)
+  (u/chk (and (not (es-bf-nil 13)) (= (es-raw-nil 13) 0) (u/last-err-has? "boom-bool")) "bf_nil boom")
+  (u/chk (and (not (es-bf-false 13)) (= (es-raw-false 13) 0) (u/last-err-has? "boom-bool")) "bf_false boom")
+  (u/chk (and (es-bf-t 13) (= (es-raw-t 13) 1) (u/last-err-has? "boom-bool")) "bf_t boom")
+  (u/chk (and (es-bf-true 13) (= (es-raw-true 13) 1) (u/last-err-has? "boom-bool")) "bf_true boom")
+  (u/chk (and (not (es-bf-def 13)) (= (es-raw-def 13) 0) (u/last-err-has? "boom-bool")) "bf_def boom")
+  (u/chk (and (not (es-bf-t 0)) (u/last-err-null?)) "normal call clears err")
+  0)
+
+;; Runtime OOB and leaf div-by-zero traps return exact :on-error sentinels.
+(def- es-bool-traps () -> i64 (!io !ffi)
+  (u/chk (and (= (es-raw-nil 17) 0) (not (u/last-err-null?))) "bf_nil oob")
+  (u/chk (and (= (es-raw-t 17) 1) (not (u/last-err-null?))) "bf_t oob")
+  (u/chk (and (es-bf-leaf-t 6 0) (= (es-raw-leaf-t -6 0) 1) (not (u/last-err-null?))) "leaf_t div0")
+  (u/chk (and (not (es-bf-leaf-nil 6 0)) (= (es-raw-leaf-nil -6 0) 0) (not (u/last-err-null?))) "leaf_nil div0")
+  (u/chk (and (es-bf-leaf-t 6 2) (u/last-err-null?)) "leaf recover")
+  0)
+
+;; Post-shutdown attach failures return exact :on-error sentinels.
+(def- es-bool-shutdown () -> i64 (!io !ffi)
+  (u/chk (and (= (u/lib-detach) 0) (= (u/lib-shutdown) 0)) "shutdown")
+  (u/chk (and (= (es-raw-nil 5) 0) (not (u/last-err-null?))) "sd bf_nil")
+  (u/chk (and (= (es-raw-false 5) 0) (= (es-raw-def 5) 0) (= (es-raw-leaf-nil 6 2) 0)) "sd false variants")
+  (u/chk (and (= (es-raw-t 0) 1) (= (es-raw-true 0) 1) (= (es-raw-leaf-t -6 2) 1)) "sd true variants")
+  0)
+
+;; Entry point (linked as main): normal, dirty, throw, trap and post-shutdown bool sentinels.
+(def es-bool-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (es-bool-normal)
+  (es-bool-dirty)
+  (es-bool-boom)
+  (es-bool-traps)
+  (es-bool-shutdown)
+  (print "BOOL_ON_ERROR_OK")
+  0)
+(export-c "es_bool_main" es-bool-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

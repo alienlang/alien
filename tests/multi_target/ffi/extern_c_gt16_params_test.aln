@@ -1,8 +1,14 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/extern_c_gt16_params_test.aln -- End-to-end verification of >16-parameter (extern-c ...) calls.
 ;;; Covers compile-time bounds (17..64 accepted, 65 rejected; export-c/ffi-callback/c-fn remain max 16),
-;;; live C99 host links and executions at -O1/-O2/-Os with --lib --caps ffi --strict-c-abi --verify-ir on:
-;;;   - x86-64 Linux (SysV gs: and --lib-tc=r15, SSE2 16-byte stack alignment, GC-safe live locals + reentry)
+;;; live x86-64 Linux Alien host driver links and executions at -O1/-O2/-Os with --lib --caps ffi
+;;; --strict-c-abi --verify-ir (SysV gs: and --lib-tc=r15, SSE2 16-byte stack alignment, GC-safe live
+;;; locals + reentry), AArch64/Wasm32 live executions, and cross-target ABI audits (see below).
+;;; The x86-64 live checks run in the Alien driver hosts/gt16_peers_host.aln plus generated assembly
+;;; stubs (17 to 64 C params exceed Alien's 16-param FFI limit, so the stubs spill the argument
+;;; registers and forward them to Alien checker exports), linked against the real compiled `--lib`
+;;; objects. The AArch64 qemu-only C harness keeps its C (freestanding OS boundary) since
+;;; qemu-aarch64 cannot verify a conversion here.
 ;;;   - AArch64 Linux (clang + ld.lld + qemu-aarch64, NEON 16-byte stack alignment, GC-safe live locals + reentry)
 ;;;   - Wasm32 (Node.js host imports for 17/18/20/24/32/64 mixed params + reentrant GC local preservation)
 ;;; and cross-target --verify-ir + object/disassembly ABI audits on:
@@ -11,6 +17,8 @@
 ;;;   - x86-64-linux-android (ELF64 tc-r15, zero %gs:)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import ffi.hosts.guard_util :as g)
 (import runner_fixtures :only (safe-home-glob))
 (import mt_test_helpers :only (a64-start-s chk-err exec-argv out-nl-err))
 
@@ -383,17 +391,6 @@
     "  return 0;\n"
     "}\n"))
 
-;; Complete x86-64 Linux C99 host source.
-(def- ex-x64-host-c () -> str
-  (cat "#include <stdio.h>\n"
-       (ex-c-peers-body)
-       "int main(void) {\n"
-       "  int rc = g_run_all();\n"
-       "  if (rc != 0) { printf(\"FAIL:%d\\n\", rc); return rc; }\n"
-       "  printf(\"GT16_NATIVE_ALL_OK\\n\");\n"
-       "  return 0;\n"
-       "}\n"))
-
 ;; Freestanding AArch64 Linux host C source (minimal raw syscalls + single-thread pthread stubs + all checks).
 (def- ex-a64-host-c () -> str
   (cat
@@ -540,19 +537,79 @@
     (ex-expect-fail f9 dir "neg_fs" ext17 (list "--lib" "--freestanding" "--caps" "ffi")
       "--freestanding forbids extern-c" "17-param extern-c rejected under --freestanding")))
 
-;; Run one x86-64 Linux C99 compile+link+execute variant and return updated failure count.
-(def- ex-run-x64-one ((st i64) (dir str) (aln-path str) (c-path str) (cc str) (tag str) (extra (list str))) -> i64 (!io !exec)
+;; True when the resolved C compiler identifies as Clang via --version output (never by path).
+(def- ex-cc-is-clang ((cc (list str))) -> bool (!io !exec !try)
+  (let ((r (exec-argv (list (car cc) "--version"))))
+    (if (not (= (at r 0) 0))
+      (error (cat "CC --version failed for " (car cc)))
+      (s/contains (out-nl-err r) "clang"))))
+
+;; Compile the Alien host driver; lanes fail loudly at link when the object is missing.
+(def- ex-build-driver ((dir str)) -> str (!io !fs !exec)
+  (let* ((obj (cat dir "/gt16_driver.o"))
+         (r (exec-argv (list "./build/alien" "--lib" "--lib-tc=r15" "--lib-prefix" "h_" "--caps" "io,ffi"
+                             "-O2" "--strict-types" "--verify-ir" "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
+                             "--target" "x86-64-linux" "--file" "tests/multi_target/ffi/hosts/gt16_peers_host.aln"
+                             "--out-obj" obj))))
+    (if (= (at r 0) 0) obj
+      (progn (print-err (cat "driver gt16_peers_host build failed: " (s/trim (out-nl-err r)))) obj))))
+
+;; Spill all six GPR and eight SSE argument registers into the 192-byte area at the stack pointer.
+(def- ex-stub-spills () -> str
+  (cat "  mov %rdi, 0(%rsp)\n  mov %rsi, 8(%rsp)\n  mov %rdx, 16(%rsp)\n  mov %rcx, 24(%rsp)\n"
+       "  mov %r8, 32(%rsp)\n  mov %r9, 40(%rsp)\n"
+       "  movdqu %xmm0, 48(%rsp)\n  movdqu %xmm1, 64(%rsp)\n  movdqu %xmm2, 80(%rsp)\n  movdqu %xmm3, 96(%rsp)\n"
+       "  movdqu %xmm4, 112(%rsp)\n  movdqu %xmm5, 128(%rsp)\n  movdqu %xmm6, 144(%rsp)\n  movdqu %xmm7, 160(%rsp)\n"))
+
+;; One peer stub: spill, probe (rsp is 16-aligned right before the call, so the callee entry sees
+;; rsp % 16 == 8, plus an aligned SIMD round-trip), forward (regs, stack, align). `sub $376` makes
+;; rsp % 16 == 0 before `call`; the probe buffer stays 16-aligned at 192(%rsp).
+(def- ex-stub-one ((name str) (checker str) (ret str)) -> str
+  (cat ".globl " name "\n.type " name ", @function\n" name ":\n"
+       "  sub $376, %rsp\n" (ex-stub-spills)
+       "  mov %rsp, %rax\n  and $15, %rax\n  cmp $0, %rax\n  sete %al\n  movzbq %al, %rdx\n"
+       "  pxor %xmm7, %xmm7\n  movaps %xmm7, 192(%rsp)\n  movaps 192(%rsp), %xmm7\n"
+       "  lea 384(%rsp), %rsi\n  mov %rsp, %rdi\n  call guard_" checker "\n"
+       (cond ((equal ret "f32") "  movd %eax, %xmm0\n")
+             ((equal ret "f64") "  movq %rax, %xmm0\n")
+             (t ""))
+       "  add $376, %rsp\n  ret\n.size " name ", .-" name "\n"))
+
+;; Assembly of every (name checker retkind) peer stub triple.
+(def- ex-stubs-loop ((peers (list (list str))) (acc str)) -> str
+  (if (null peers)
+    (cat acc ".section .note.GNU-stack,\"\",@progbits\n")
+    (let ((p (car peers)))
+      (ex-stubs-loop (cdr peers) (cat acc (ex-stub-one (at p 0) (at p 1) (at p 2)))))))
+
+;; Assembly source for every peer stub; with-buf adds the shared 64-byte host buffer + getter.
+(def- ex-stubs-text ((peers (list (list str))) (with-buf bool)) -> str
+  (cat ".text\n"
+       (if with-buf
+         ".bss\n.align 8\n.globl gt16_host_buf\ngt16_host_buf:\n.space 64\n.text\n.globl gt16_buf_addr\n.type gt16_buf_addr, @function\ngt16_buf_addr:\nlea gt16_host_buf(%rip), %rax\nret\n.size gt16_buf_addr, .-gt16_buf_addr\n"
+         "")
+       (ex-stubs-loop peers "")))
+
+;; The six (peer checker retkind) triples of the native library lanes.
+(def- ex-x64-peers () -> (list (list str))
+  (list (list "gt16_mix17" "gt16_mix17_checker" "int") (list "gt16_fp18" "gt16_fp18_checker" "f64")
+        (list "gt16_mix20" "gt16_mix20_checker" "int") (list "gt16_mix24" "gt16_mix24_checker" "f32")
+        (list "gt16_mix32" "gt16_mix32_checker" "int") (list "gt16_mix64" "gt16_mix64_checker" "int")))
+
+;; Run one x86-64 Linux Alien host driver compile+link+execute variant and return updated failure count.
+(def- ex-run-x64-one ((st i64) (dir str) (aln-path str) (drv str) (stubs str) (cc any) (tag str) (extra (list str)) (gd1 str) (gd2 str)) -> i64 (!io !exec)
   (let* ((obj (cat dir "/x64_" tag ".o"))
          (exe (cat dir "/x64_" tag ".exe"))
          (cr (exec-argv (append (list "./build/alien" "--file" aln-path "--out-obj" obj
                                "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir") extra)))
          (s1 (chk-err st (cat "x86-64-linux " tag " compiles with --verify-ir")
                (= (at cr 0) 0) (s/trim (out-nl-err cr))))
-         (live-nm (cat "x86-64-linux " tag " live C99 host 17/18/20/24/32/64 params + SSE2 align + GC")))
-    (if (= (len cc) 0)
+         (live-nm (cat "x86-64-linux " tag " live Alien host driver 17/18/20/24/32/64 params + SSE2 align + GC")))
+    (if (null cc)
       (ex-skip s1 live-nm "cc not found")
       (let* ((lr (if (= (at cr 0) 0)
-                   (exec-argv (list cc "-std=c99" "-O2" "-pthread" c-path obj "-o" exe "-lm"))
+                   (exec-argv (append cc (list "-O2" "-pthread" "-Wl,--defsym=main=gt16_host_main"
+                                               drv stubs obj gd1 gd2 "-o" exe "-lm" "-pthread" "-ldl")))
                    cr))
              (xr (if (and (= (at cr 0) 0) (= (at lr 0) 0)) (exec-argv (list "timeout" "30" exe)) lr)))
         (chk-err s1 live-nm
@@ -571,9 +628,11 @@
         (if (numberp n) (int n) 0)))))
 
 ;; Build a standalone --caps ffi,io 64-param + callback GC stress executable and verify real rt_gc_run hits > 0.
-(def- ex-test-x64-gc-count ((st i64) (dir str) (cc str)) -> i64 (!io !fs !exec)
-  (let* ((c-p (cat dir "/sa_gc64.c"))
-         (c-o (cat dir "/sa_gc64.o"))
+;; The 64-param C peer is served by a generated assembly stub plus an Alien checker inside the
+;; standalone program (sums a0..a62, calls the callback through the pointer); zero C either way.
+(def- ex-test-x64-gc-count ((st i64) (dir str) (cc any)) -> i64 (!io !fs !exec !try)
+  (let* ((s-p (cat dir "/sa_gc64.S"))
+         (s-o (cat dir "/sa_gc64.o"))
          (a-p (cat dir "/libsa_gc64.a"))
          (aln-p (cat dir "/sa_gc64.aln"))
          (exe (cat dir "/sa_gc64.exe"))
@@ -581,27 +640,15 @@
          (gdb (ex-find-tool "gdb" nil))
          (sa-nm "x86-64 standalone --link-exe 64-param + callback GC stress passes")
          (gc-nm "x86-64 --lib -O2 20/32/64-param GC stress triggers real rt_gc_run collections > 0")
-         (c-src
-           (cat "typedef long i64;\n"
-                "i64 gt16_sa64_cb(i64 a0,i64 a1,i64 a2,i64 a3,i64 a4,i64 a5,i64 a6,i64 a7,"
-                "i64 a8,i64 a9,i64 a10,i64 a11,i64 a12,i64 a13,i64 a14,i64 a15,"
-                "i64 a16,i64 a17,i64 a18,i64 a19,i64 a20,i64 a21,i64 a22,i64 a23,"
-                "i64 a24,i64 a25,i64 a26,i64 a27,i64 a28,i64 a29,i64 a30,i64 a31,"
-                "i64 a32,i64 a33,i64 a34,i64 a35,i64 a36,i64 a37,i64 a38,i64 a39,"
-                "i64 a40,i64 a41,i64 a42,i64 a43,i64 a44,i64 a45,i64 a46,i64 a47,"
-                "i64 a48,i64 a49,i64 a50,i64 a51,i64 a52,i64 a53,i64 a54,i64 a55,"
-                "i64 a56,i64 a57,i64 a58,i64 a59,i64 a60,i64 a61,i64 a62,i64 (*cb)(i64)) {\n"
-                "  i64 s = a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15"
-                "+a16+a17+a18+a19+a20+a21+a22+a23+a24+a25+a26+a27+a28+a29+a30+a31"
-                "+a32+a33+a34+a35+a36+a37+a38+a39+a40+a41+a42+a43+a44+a45+a46+a47"
-                "+a48+a49+a50+a51+a52+a53+a54+a55+a56+a57+a58+a59+a60+a61+a62;\n"
-                "  return cb(s);\n}\n"))
          (p63 (ex-mk-i64-params 0 63 nil))
          (p64 (cat (sub p63 0 (- (len p63) 1)) " (cb (c-fn ((x i64)) -> i64)))"))
          (aln-src
            (cat "(extern-c c-sa64 \"gt16_sa64_cb\" " p64 " -> i64)\n"
                 "(def churn ((n i64) (acc (list i64))) -> i64 (if (<= n 0) (len acc) (churn (- n 1) (cons n acc))))\n"
                 "(def cb64 ((x int)) -> int (let ((n (churn 600000 nil)) (_t (gc-trim!))) (+ x n)))\n"
+                "(def sa64-sum ((regs int) (stack int) (i i64) (acc int)) -> int (!ffi) (if (fx> i 62) acc (sa64-sum regs stack (fx+ i 1) (+ acc (if (fx< i 6) (ffi-read-i64 regs (fx* i 8)) (ffi-read-i64 stack (fx* (fx- i 6) 8)))))))\n"
+                "(def sa64-checker ((regs int) (stack int) (align i64)) -> int (!ffi) (call-c-fn (c-fn ((x i64)) -> i64) (ffi-read-u64 stack 456) (sa64-sum regs stack 0 0)))\n"
+                "(export-c \"gt16_sa64_checker\" sa64-checker ((regs c-ptr) (stack c-ptr) (align i64)) -> i64)\n"
                 "(def run-sa () -> int (!ffi !io)\n"
                 "  (let* ((live-s (cat \"sa64-\" \"survives-gc\"))\n"
                 "         (live-v (vec 10 20 30 40))\n"
@@ -611,25 +658,43 @@
                 "    (if (and (= rc 601953) (equal live-s \"sa64-survives-gc\") (= (+ (at live-v 0) (at live-v 3)) 50))\n"
                 "      (progn (print \"SA64_GC_OK\") 0) 1)))\n"
                 "(run-sa)\n"))
-         (_w1 (write-file c-p c-src))
+         (_w1 (write-file s-p (ex-stubs-text (list (list "gt16_sa64_cb" "gt16_sa64_checker" "int")) nil)))
          (_w2 (write-file aln-p aln-src))
          (f1 (cond
-               ((= (len cc) 0) (ex-skip st sa-nm "cc not found"))
+               ((null cc) (ex-skip st sa-nm "cc not found"))
                ((= (len ar) 0) (ex-skip st sa-nm "ar not found"))
                (t
-                (let* ((rc1 (exec-argv (list cc "-std=c99" "-O2" "-c" c-p "-o" c-o)))
-                       (rc2 (if (= (at rc1 0) 0) (exec-argv (list ar "rcs" a-p c-o)) rc1))
+                (let* ((gd-sa (cat dir "/sa_gc64_guards.o"))
+                       (_gb (g/build-guards cc (g/plain-guards (list "gt16_sa64_checker")) gd-sa))
+                       (rc1 (exec-argv (append cc (list "-O2" "-c" s-p "-o" s-o))))
+                       (rc2 (if (= (at rc1 0) 0) (exec-argv (list ar "rcs" a-p s-o gd-sa)) rc1))
                        (rc3 (if (= (at rc2 0) 0)
                               (exec-argv (list "./build/alien" "--file" aln-p "--caps" "ffi,io" "--verify-ir" "-O2"
                                         "--link-exe" exe "--link-dir" dir "--link-lib" "sa_gc64"))
                               rc2))
-                       (rx (if (= (at rc3 0) 0) (exec-argv (list "timeout" "30" exe)) rc3)))
-                  (chk-err st sa-nm
-                    (and (= (at rx 0) 0) (s/contains (str (at rx 1)) "SA64_GC_OK"))
-                    (s/trim (out-nl-err rx)))))))
+                       (rx (if (= (at rc3 0) 0) (exec-argv (list "timeout" "30" exe)) rc3))
+                       (s-live (chk-err st sa-nm
+                                 (and (= (at rx 0) 0) (s/contains (str (at rx 1)) "SA64_GC_OK"))
+                                 (s/trim (out-nl-err rx))))
+                       (f-gd (cat dir "/sa_gc64_fault_guards.o"))
+                       (f-a (cat dir "/libsa_gc64f.a"))
+                       (f-exe (cat dir "/sa_gc64f.exe"))
+                       (f-b (g/build-fault-guards cc (g/plain-guards (list "gt16_sa64_checker"))
+                              "gt16_sa64_checker" "  notq %rbx\n" f-gd))
+                       (f-ar (if f-b (exec-argv (list ar "rcs" f-a s-o f-gd)) (list 1 "" "fault guards build failed")))
+                       (f-lx (if (= (at f-ar 0) 0)
+                               (exec-argv (list "./build/alien" "--file" aln-p "--caps" "ffi,io" "--verify-ir" "-O2"
+                                         "--link-exe" f-exe "--link-dir" dir "--link-lib" "sa_gc64f"))
+                               f-ar))
+                       (f-rx (if (= (at f-lx 0) 0)
+                               (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" f-exe) "")
+                               f-lx)))
+                  (chk-err s-live "x86-64 standalone 64-param guard clobber fault traps (SIGILL)"
+                    (and (= (at f-lx 0) 0) (g/guard-trapped? (at f-rx 0)))
+                    (cat "status=" (str (at f-rx 0)) " out=" (s/trim (out-nl-err f-rx))))))))
          (lib-exe (cat dir "/x64_O2.exe")))
     (cond
-      ((= (len cc) 0) (ex-skip f1 gc-nm "cc not found"))
+      ((null cc) (ex-skip f1 gc-nm "cc not found"))
       ((= (len gdb) 0) (ex-skip f1 gc-nm "gdb not found"))
       (t
        (let* ((rg (exec-argv (list "timeout" "30" gdb "-batch" "-nx" "-ex" "break rt_gc_run"
@@ -639,19 +704,34 @@
            (and (= (at rg 0) 0) (s/contains (out-nl-err rg) "GT16_NATIVE_ALL_OK") (> hits 0))
            (cat "rt_gc_run hits=" (str hits) " out=" (s/trim (out-nl-err rg)))))))))
 
-;; Group 2: Live x86-64 Linux C99 host links & executions at -O1, -O2, -Os (gs: and --lib-tc=r15) + GC count check.
-(def- ex-test-x64-live ((fails0 i64) (dir str) (aln-path str)) -> i64 (!io !fs !exec)
-  (let* ((cc (let ((c1 (ex-which-path "cc")))
-               (if (> (len c1) 0) c1
-                 (let ((c2 (ex-which-path "gcc")))
-                   (if (> (len c2) 0) c2 (ex-which-path "clang"))))))
-         (c-path (cat dir "/host_x64.c"))
-         (_w (write-file c-path (ex-x64-host-c)))
-         (f1 (ex-run-x64-one fails0 dir aln-path c-path cc "O1" (list "-O1")))
-         (f2 (ex-run-x64-one f1 dir aln-path c-path cc "O2" (list "-O2")))
-         (f3 (ex-run-x64-one f2 dir aln-path c-path cc "Os" (list "-Os")))
-         (f4 (ex-run-x64-one f3 dir aln-path c-path cc "O2_tcr15" (list "-O2" "--lib-tc=r15"))))
-    (ex-test-x64-gc-count f4 dir cc)))
+;; Group 2: Live x86-64 Linux Alien host driver links & executions at -O1, -O2, -Os (gs: and --lib-tc=r15) + GC count check.
+(def- ex-test-x64-live ((fails0 i64) (dir str) (aln-path str) (cc any)) -> i64 (!io !fs !exec !try)
+  (let* ((drv (ex-build-driver dir))
+         (stubs (cat dir "/gt16_stubs.S"))
+         (_w (write-file stubs (ex-stubs-text (ex-x64-peers) t)))
+         (alnames (list "al_run_17" "al_run_18" "al_run_20" "al_run_24" "al_run_32" "al_run_64" "al_gc_reenter"))
+         (cknames (list "gt16_mix17_checker" "gt16_fp18_checker" "gt16_mix20_checker" "gt16_mix24_checker" "gt16_mix32_checker" "gt16_mix64_checker"))
+         (gd1 (cat dir "/gt16_lib_guards.o"))
+         (gd2 (cat dir "/gt16_checker_guards.o"))
+         (_g1 (if (null cc) nil (g/build-guards cc (g/plain-guards alnames) gd1)))
+         (_g2 (if (null cc) nil (g/build-guards cc (g/plain-guards cknames) gd2)))
+         (f1 (ex-run-x64-one fails0 dir aln-path drv stubs cc "O1" (list "-O1") gd1 gd2))
+         (f2 (ex-run-x64-one f1 dir aln-path drv stubs cc "O2" (list "-O2") gd1 gd2))
+         (f3 (ex-run-x64-one f2 dir aln-path drv stubs cc "Os" (list "-Os") gd1 gd2))
+         (f4 (ex-run-x64-one f3 dir aln-path drv stubs cc "O2_tcr15" (list "-O2" "--lib-tc=r15") gd1 gd2))
+         (f5 (if (null cc) (ex-skip f4 "x86-64 callee-saved guard faults trap on gt16 lib" "cc not found")
+               (let ((gf (g/check-guard-faults cc (g/plain-guards alnames)
+                           (list "-O2" "-pthread" "-Wl,--defsym=main=gt16_host_main"
+                                 drv stubs (cat dir "/x64_O2.o") gd2 "-lm" "-pthread" "-ldl")
+                           nil nil dir)))
+                 (chk-err f4 "x86-64 callee-saved guard faults trap on gt16 lib" (equal gf "") gf))))
+         (f6 (if (null cc) (ex-skip f5 "x86-64 callee-saved guard faults trap on gt16 checkers" "cc not found")
+               (let ((gf (g/check-guard-faults cc (g/plain-guards cknames)
+                           (list "-O2" "-pthread" "-Wl,--defsym=main=gt16_host_main"
+                                 drv stubs (cat dir "/x64_O2.o") gd1 "-lm" "-pthread" "-ldl")
+                           nil nil dir)))
+                 (chk-err f5 "x86-64 callee-saved guard faults trap on gt16 checkers" (equal gf "") gf)))))
+    (ex-test-x64-gc-count f6 dir cc)))
 
 ;; Run one AArch64 Linux freestanding compile+link+QEMU variant; skips only link+QEMU when `skip-why` is non-empty.
 (def- ex-run-a64-one ((st i64) (dir str) (aln-path str) (s-obj str) (c-obj str) (lld str) (qemu str) (opt str) (skip-why str) (h-ok bool)) -> i64 (!io !exec)
@@ -1073,18 +1153,29 @@
       (= (at r-sa 0) 0) (s/trim (out-nl-err r-sa)))))
 
 ;; Entry point: run all 6 groups in a private scratch directory and remove it before exiting.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+;; CC resolves with POSIX word splitting (ch/cc-command fails loudly on an invalid explicit CC);
+;; a missing default compiler skips only the C-link-dependent live lanes. The scratch directory is
+;; always removed (try/finally), including on invalid explicit CC.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (cat "/tmp/alien_extgt16_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
-         (aln-path (cat dir "/gt16_native.aln"))
-         (_w (write-file aln-path (ex-native-aln-src)))
-         (f1 (ex-test-validation 0 dir))
-         (f2 (ex-test-x64-live f1 dir aln-path))
-         (f3 (ex-test-a64-live f2 dir aln-path))
-         (f4 (ex-test-wasm-live f3 dir))
-         (f5 (ex-test-cross-targets f4 dir aln-path))
-         (f6 (ex-test-tools-and-std-ffi f5 dir aln-path))
-         (_rm (exec-argv (list "rm" "-rf" dir))))
-    (if (= f6 0)
-      (progn (print "=== extern_c_gt16_params_test: ALL PASSED ===") 0)
-      (progn (print-err (cat "=== extern_c_gt16_params_test: " (str f6) " FAILED ===")) 1))))
+         (aln-path (cat dir "/gt16_native.aln")))
+    (write-file aln-path (ex-native-aln-src))
+    (let ((r (xa-try (lambda ()
+                       (let* ((cc (ch/cc-command))
+                              (_log (if (null cc) nil
+                                      (print (cat "  [CC] " (car cc) " (" (if (ex-cc-is-clang cc) "clang" "gcc") ")"))))
+                              (f1 (ex-test-validation 0 dir))
+                              (f2 (ex-test-x64-live f1 dir aln-path cc))
+                              (f3 (ex-test-a64-live f2 dir aln-path))
+                              (f4 (ex-test-wasm-live f3 dir))
+                              (f5 (ex-test-cross-targets f4 dir aln-path))
+                              (f6 (ex-test-tools-and-std-ffi f5 dir aln-path)))
+                         (if (= f6 0)
+                           (print "=== extern_c_gt16_params_test: ALL PASSED ===")
+                           (print-err (cat "=== extern_c_gt16_params_test: " (str f6) " FAILED ===")))
+                         f6)))))
+      (exec-argv (list "rm" "-rf" dir))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (progn (print-err (cat "FAIL: " (str (at r 1)))) 1)))))

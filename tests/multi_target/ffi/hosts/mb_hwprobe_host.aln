@@ -1,0 +1,50 @@
+;;; Live x86-64 host driver for the export_c_mut_bytes ALIEN_NO_HW_MEDIA lane.
+;;;
+;;; Ports every check of the original C hw-probe host to Alien: with TEST_GUARD_EMPTY
+;;; set, it maps two pages, guards the second with PROT_NONE, plants "ALIEN_NO_HW_MEDIA="
+;;; (empty value) at the guard edge via the exact pointer, zeroes rt_media_hw_flags, and
+;;; prints rt_w1f_media_hw_flags(); otherwise it just prints the flags. Links statically
+;;; against the real objcopy-globalized `--lib` object (with -rdynamic for dlsym).
+;;; Usage: mb_hwprobe_host (no arguments). Prints the flags on stdout.
+
+(import ffi_host_util :as u)
+
+(extern-c mh-getenv "getenv" ((n c-str)) -> c-ptr)
+(extern-c mh-sysconf "sysconf" ((n i32)) -> i64)
+(extern-c mh-map "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c mh-unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c mh-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c mh-putenv "putenv" ((s c-ptr)) -> i32)
+(extern-c mh-dlsym "dlsym" ((h c-ptr) (n c-str)) -> c-ptr)
+
+;; Call rt_w1f_media_hw_flags through dlsym (rt_ symbols cannot be extern-c declared).
+(def- mh-hwflags () -> u64 (!io !ffi)
+  (let (((p int) (mh-dlsym 0 "rt_w1f_media_hw_flags")))
+    (u/chk (not (= p 0)) "dlsym hwflags")
+    (call-c-fn (c-fn () -> u64) p)))
+
+;; Copy the 18 bytes of "ALIEN_NO_HW_MEDIA=" plus the NUL terminator to ep.
+(def- mh-fill-env ((ep int) (i i64)) -> i64 (!ffi)
+  (if (fx>= i 18) (progn (ffi-write-u8 ep 18 0) 0)
+    (progn (ffi-write-u8 ep i (byte "ALIEN_NO_HW_MEDIA=" i))
+           (mh-fill-env ep (fx+ i 1)))))
+
+;; Entry point (linked as main): optional guard page plus exact-pointer putenv, then flags.
+(def mh-hwprobe-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((guarded (not (= (mh-getenv "TEST_GUARD_EMPTY") 0))))
+    (if guarded
+      (let* (((pg i64) (mh-sysconf 30))
+             ((m int) (mh-map 0 (* pg 2) 3 34 -1 0)))
+        (u/chk (not (= m -1)) "mmap ok")
+        (u/chk (= (mh-protect (+ m pg) pg 0) 0) "mprotect guard")
+        (let ((ep (+ (+ m pg) -19)))
+          (mh-fill-env ep 0)
+          (u/chk (= (mh-putenv ep) 0) "putenv edge")
+          (let (((flagaddr int) (mh-dlsym 0 "rt_media_hw_flags")))
+            (u/chk (not (= flagaddr 0)) "dlsym flags")
+            (ffi-write-u64 flagaddr 0 0))
+          (print (str (mh-hwflags)))
+          (mh-unmap m (* pg 2))
+          0))
+      (progn (print (str (mh-hwflags))) 0))))
+(export-c "mb_hwprobe_main" mh-hwprobe-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
