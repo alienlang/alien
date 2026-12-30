@@ -252,7 +252,7 @@
              (finite-num (f64- x (f64* y (t/xlsx-f64-floor (f64/ x y)))))))
           (t (let ((fl (fx= code 16)) (q (f64/ x y)))
                (cond
-                 ((f64= y 0.0) (if (and fl (not (f64= x 0.0))) (t/XErr "#DIV/0!") (t/XNum 0.0)))
+                 ((f64= y 0.0) (if fl (t/XErr "#DIV/0!") (t/XNum 0.0)))
                  ((and (f64> x 0.0) (f64< y 0.0)) (t/XErr "#NUM!"))
                  (t (finite-num (f64* (if fl (t/xlsx-f64-floor q) (t/xlsx-f64-ceil q)) y))))))))))
 
