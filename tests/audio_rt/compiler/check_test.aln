@@ -198,9 +198,20 @@
   (and (null (frame2 4096 (out-body 4096 nil)))
        (equal (frame2 4097 (out-body 4097 nil)) (list "n (frame step): port counts must be from 0 to 4096"))))
 
+;; An independent step may introduce a delay line before it is added to the kernel's step list.
+(def- t-detached-delay-line () -> bool
+  (let* ((k (kern2 nil)) (f (f32)) (at0 (ir/IConst 0))
+         (st (ir/make-step "n" (ir/SKFrame) 0 1
+               (list (ir/SDelayWrite "st" (one)) (ir/SOut 0 (ir/XLoad f "st" at0)))))
+         (other (ir/make-step "n" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XLoad f "st" at0)))))
+         (want (list "n (frame step): delay line 'st' is reached only through the delay primitives")))
+    (and (req (equal (ck/step-check k st) want) "standalone step mixes raw and primitive delay accesses")
+         (req (null (ck/step-check k other)) "ordinary state stays readable when no delay uses it")
+         (req (equal (ck/step-check (kern2 (list st)) other) want) "another step's delay declaration also applies"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles) (t-limits) (t-scope) (t-scratch3)
                     (t-edges2) (t-memory-diagnostics) (t-conversion-signatures) (t-diagnostic-order)
                     (t-each-operand) (t-integer-domains) (t-float-domains) (t-conversion-domains) (t-lane-shapes) (t-region-roles)
-                    (t-dominance-sources) (t-strided-fills) (t-output-limit)) 1))
+                    (t-dominance-sources) (t-strided-fills) (t-output-limit) (t-detached-delay-line)) 1))

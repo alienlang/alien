@@ -5,11 +5,13 @@
 
 (import audio_rt_test_helpers :only (first-fail))
 (import bounds_test_mods.bounds_ranges_access :only (t-exact t-modular t-align t-access t-straddle t-data t-elem))
-(import bounds_test_mods.bounds_loops_sites :only (t-block-loops t-deep-o1-stack t-operands t-sites t-limits t-edges t-trip1-stride))
+(import bounds_test_mods.bounds_loops_sites :only
+        (t-block-loops t-deep-o1-stack t-operands t-sites t-limits t-edges t-trip1-stride t-unsafe-sites t-primitive-byte-limit))
 (import bounds_test_mods.bounds_edges_messages :only (t-sums t-causes t-straddle-forms t-stride-cap t-smallest t-site-scope))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)
                     (t-operands) (t-sites) (t-limits) (t-edges) (t-trip1-stride)
-                    (t-sums) (t-causes) (t-straddle-forms) (t-stride-cap) (t-smallest) (t-site-scope)) 1))
+                    (t-sums) (t-causes) (t-straddle-forms) (t-stride-cap) (t-smallest) (t-site-scope)
+                    (t-unsafe-sites) (t-primitive-byte-limit)) 1))

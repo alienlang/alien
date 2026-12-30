@@ -375,10 +375,12 @@
 
   ;; ---- Slot Aliasing, Dying-Register Reuse & Dest-Coalescing Helpers ----
 
-  ;; True when two `LocSlot`s refer to the exact same register or stack spill slot.
+  ;; Register numbers overlap between banks. Widths within a bank, and within a spill slot, alias.
   (def same-slot-p ((a LocSlot) (b LocSlot)) -> bool
     (and (equal (LocSlot-is-reg a) (LocSlot-is-reg b))
-         (fx= (LocSlot-idx a) (LocSlot-idx b))))
+         (fx= (LocSlot-idx a) (LocSlot-idx b))
+         (or (not (LocSlot-is-reg a))
+             (equal (ir/ty-vreg-p (LocSlot-ty a)) (ir/ty-vreg-p (LocSlot-ty b))))))
 
   ;; True when `target` appears in slot list `sls`.
   (def- slot-in-list-p ((sls (list LocSlot)) (target LocSlot)) -> bool
