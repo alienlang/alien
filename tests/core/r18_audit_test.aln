@@ -6,6 +6,8 @@
 ;;;     symlink loop (ELOOP) or an unsearchable directory (EACCES; skipped when running with CAP_DAC_OVERRIDE)
 ;;;   - env-pairs apply in order: the last pair for a name wins in exec-env, exec-in-dir, exec-timeout, run-parallel
 ;;;     and in the PATH used to resolve a bare command, while validation still reports the first bad pair
+;;;   - testkit/skip-scan keeps detailed encoder skips ahead of legacy summaries without rescanning every
+;;;     explicit skip for every summary in a large log
 
 (import sh :as sh)
 (import testkit :as tk)
@@ -194,6 +196,38 @@
       (check "run-parallel non-string cwd -> rc=127"
         (and (fx= (at r6 1) 127) (fx>= (string-find (at r6 3) "invalid cwd" 0) 0))))))
 
+;; Builds a log with n distinct explicit skips followed by n distinct legacy summaries in linear time.
+(def skip-log (i n acc)
+  (cond
+    ((fx< i n) (skip-log (fx+ i 1) n (cons (cat "[SKIP] check" (str i) ": reason\n") acc)))
+    ((fx< i (fx* n 2)) (skip-log (fx+ i 1) n (cons (cat "elf_vs_gas=SKIPPED(r" (str (fx- i n)) ")\n") acc)))
+    (t (bytes-concat (reverse acc)))))
+
+;; Detailed encoder skips win via the normalized seen map on both small and larger logs, and a 64,000-skip log stays far inside a budget that the old explicit-by-legacy rescan missed by seconds.
+(def test-skip-scan (acc) !io
+  (let* ((detailed
+           (cat "[SKIP] encoder ELF64-vs-GAS cross-check: /tmp/shard/as not found\n"
+                "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: ld not found\n"
+                "elf_vs_gas=SKIPPED(as not found)\n"
+                "elf_vs_gas=SKIPPED(ld not found)\n"
+                "elf_vs_gas=SKIPPED(objcopy not found)\n"
+                "elf_vs_gas=SKIPPED(objcopy not found)\n"))
+         (kept (list "[SKIP] elf_vs_gas cross-check: objcopy not found"
+                     "[SKIP] encoder ELF64-vs-GAS cross-check: as not found"
+                     "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: ld not found"))
+         (a1 (check "skip-scan detailed skips win for a small log" (equal (tk/skip-scan detailed) kept) acc))
+         (a2 (check "skip-scan detailed skips win past the small-log bound"
+                    (equal (tk/skip-scan (cat "[SKIP] a\n[SKIP] b\n[SKIP] c\n" detailed))
+                           (append (list "[SKIP] a" "[SKIP] b" "[SKIP] c") kept))
+                    a1))
+         (txt (skip-log 0 32000 nil))
+         (t0 (sys-time-ns))
+         (rows (tk/skip-scan txt))
+         (elapsed (fx- (sys-time-ns) t0)))
+    (check "skip-scan 32000 explicit + 32000 legacy skips is not quadratic"
+           (and (fx= (len rows) 64000) (fx< elapsed 5000000000))
+           a2)))
+
 ;; Builds the fixtures, runs every group, cleans up, and prints ALL_TESTS_PASSED or raises on any failure.
 (def main () (!io !fs !exec !actors !try)
   (let ((td (sh/mktemp-dir "alien_r18_audit")))
@@ -207,7 +241,7 @@
              (a1 (test-eloop td a0))
              (a2 (test-eacces td a1))
              (a3 (test-env-order td a2))
-             (a4 (test-sh-bad-args td a3))
+             (a4 (test-skip-scan (test-sh-bad-args td a3)))
              (_ch (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" td) ""))
              (_rm (sh/rm-rf td)))
         (print (cat "EXP_R18_AUDIT_TEST: " (str (car a4)) " passed, " (str (cdr a4)) " failed"))

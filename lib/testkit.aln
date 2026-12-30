@@ -355,13 +355,14 @@
            (line-leading-hws-p text (fx- i 1)))
           (t nil)))))
 
-  ;; Collects unique normalized `[SKIP]` lines by jumping directly to "[SKIP]" markers via SIMD string-find. Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
-  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (prev-len i64) (seen (map str bool)) (acc StrList)) -> StrList
+  ;; Collects unique normalized `[SKIP]` lines and their seen map by jumping directly to "[SKIP]" markers via SIMD string-find. Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
+  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (prev-len i64) (seen (map str bool)) (acc StrList))
+    -> (pair StrList (map str bool))
     (if (fx>= pos n)
-      acc
+      (cons acc seen)
       (let ((hit (string-find text "[SKIP]" pos)))
         (if (fx< hit 0)
-          acc
+          (cons acc seen)
           (let ((leading-ok
                   (cond
                     ((fx= hit 0) t)
@@ -373,7 +374,7 @@
             (cond
               ((not leading-ok)
                (let ((nl (bytes-find-byte text (fx+ hit 6) 10)))
-                 (if (fx< nl 0) acc (collect-explicit-skips text (fx+ nl 1) n prev prev-len seen acc))))
+                 (if (fx< nl 0) (cons acc seen) (collect-explicit-skips text (fx+ nl 1) n prev prev-len seen acc))))
               ((and (fx> prev-len 0)
                     (let ((cand-end (fx+ hit prev-len)))
                       (and (fx<= cand-end n)
@@ -394,10 +395,10 @@
                    (collect-explicit-skips text next n raw raw-len seen acc)
                    (collect-explicit-skips text next n raw raw-len (put seen norm t) (cons norm acc)))))))))))
 
-  ;; Recognizes the explicit encoder skip that the legacy summary repeats, without dropping unrelated skips.
-  (def- detailed-gas-skip-p ((reason str) (explicit StrList)) -> bool
-    (or (not (null (member (cat "[SKIP] encoder ELF64-vs-GAS cross-check: " reason) explicit)))
-        (not (null (member (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: " reason) explicit)))))
+  ;; Recognizes an explicit encoder skip matching reason via the normalized seen map in O(1).
+  (def- detailed-gas-skip-p ((reason str) (seen (map str bool))) -> bool
+    (or (has seen (cat "[SKIP] encoder ELF64-vs-GAS cross-check: " reason))
+        (has seen (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: " reason))))
 
   ;; Finds the closing parenthesis or the end of the physical log line, whichever comes first.
   (def- legacy-gas-reason-end ((text str) (i i64) (n i64)) -> i64
@@ -407,7 +408,7 @@
         (if (or (fx= b 41) (fx= b 10) (fx= b 13)) i (legacy-gas-reason-end text (fx+ i 1) n)))))
 
   ;; Synthesizes missing GAS skip lines from legacy summaries; detailed messages win and partial lines are ignored.
-  (def- collect-gas-skips-loop ((text str) (pos i64) (explicit StrList) (acc StrList)) -> StrList
+  (def- collect-gas-skips-loop ((text str) (pos i64) (seen (map str bool)) (acc StrList)) -> StrList
     (let ((hit (string-find text "elf_vs_gas=SKIPPED(" pos)))
       (if (fx< hit 0)
         acc
@@ -416,20 +417,20 @@
                (end (legacy-gas-reason-end text inner-start n)))
           (cond
             ((fx>= end n) acc)
-            ((not (fx= (byte text end) 41)) (collect-gas-skips-loop text (fx+ end 1) explicit acc))
+            ((not (fx= (byte text end) 41)) (collect-gas-skips-loop text (fx+ end 1) seen acc))
             (t
              (let* ((reason (sub text inner-start end))
-                    (next (if (detailed-gas-skip-p reason explicit)
+                    (next (if (detailed-gas-skip-p reason seen)
                             acc
                             (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
-               (collect-gas-skips-loop text (fx+ end 1) explicit next))))))))
+               (collect-gas-skips-loop text (fx+ end 1) seen next))))))))
 
   ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting. Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
   (def skip-scan ((text CheckValue)) -> StrList
     (if (not (stringp text))
       (error "testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
-      (let ((explicit (collect-explicit-skips text 0 (len text) "" 0 (map) nil)))
-        (sort-uniq-strs (collect-gas-skips-loop text 0 explicit explicit)))))
+      (let ((found (collect-explicit-skips text 0 (len text) "" 0 (map) nil)))
+        (sort-uniq-strs (collect-gas-skips-loop text 0 (cdr found) (car found))))))
 
   ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.
   (def- tool-char-p ((c i64)) -> bool
