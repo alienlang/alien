@@ -199,13 +199,12 @@
         (if (<= (Section-top-q4 (at xs mid)) y) (section-end xs y (fx+ mid 1) hi)
           (section-end xs y lo mid)))))
 
-  ;; Pin the active header at zero until the next header pushes its bottom out of the way.
-  ;; Checks distance against h without overflowing 61-bit fx- across wide signed section offsets.
+  ;; Pin the active header until the next pushes it; guard the 61-bit distance subtraction.
   (def sticky-header ((xs (vec Section)) (y i64)) -> (? PinnedHeader)
-    (let ((i (section-end xs y 0 (len xs))))
+    (let* ((n (len xs)) (i (section-end xs y 0 n)))
       (if (= i 0) nil
         (let* ((current (at xs (fx- i 1))) (h (extent (Section-height-q4 current)))
-               (push (if (= i (len xs)) 0
+               (push (if (= i n) 0
                        (let ((ntop (Section-top-q4 (at xs i))))
                          (cond
                            ((and (fx>= ntop (fx+ -1152921504606846976 h)) (fx<= y (fx- ntop h))) 0)
@@ -368,8 +367,7 @@
                (reverse (cons (make-TextLine end end 0 blank nil) lines)))))
           (t (measure-lines next limit max-lines count width height lines))))))
 
-  ;; Lay out the canonical text-clusters stream. Trim edge whitespace, clip oversized clusters,
-  ;; and treat nonpositive max-lines as unlimited.
+  ;; Trim and clip the cluster stream; nonpositive max-lines means unlimited.
   (def measure-clusters ((cs (list TextCluster)) (width i64) (max-lines i64)) -> TextMeasure
     (measure-lines cs (extent width) max-lines 0 0 0 nil))
 
@@ -393,16 +391,13 @@
           ((res/Err e) (res/Err e))
           ((res/Ok m) (res/Ok (make-TextCache spans w n m)))))))
 
-  ;; Lower three bits hold the phase/detent, upper bits hold a nonnegative Q4 offset.
+  ;; Allocation-free gesture state: low three bits encode the phase, high bits the Q4 offset or snap target.
   (type Gesture i64)
-
-  ;; Access the scalar phase without allocating a tuple or return record.
+  ;; Read the phase/detent.
   (def state-kind ((state Gesture)) -> i64 (fxand state 7))
-
-  ;; Access the display offset (or the snap target during a settling phase).
+  ;; Read the display offset or snap target when settling.
   (def state-offset ((state Gesture)) -> i64 (fxshr state 3))
-
-  ;; Pack a bounded offset and a phase into an immediate fixnum.
+  ;; Pack the bounded offset and phase.
   (def- gesture ((kind i64) (offset i64)) -> Gesture (fxor (fxshl offset 3) kind))
 
   ;; Idle=0, pulling=1, armed=2, refreshing=3, settling=4. A refresh starts only on release.
@@ -518,50 +513,43 @@
       (let* ((mid (fx/ n 2)) (parts (a11y-split xs mid nil)))
         (a11y-merge (a11y-sort (car parts) mid) (a11y-sort (cdr parts) (fx- n mid)) nil))))
 
-  ;; Explicit-stack traversal selecting the first (topmost) visible trap, preferring nested overlays (O(1) stack).
+  ;; Explicit-stack search for the topmost visible trap, preferring nested overlays within that branch.
   (def- find-trap-loop ((stk (list (pair (? A11yNode) (list A11yNode))))) -> (? A11yNode)
     (if (null stk) nil
       (let* ((top (car stk)) (self (car top)) (xs (cdr top)) (rest (cdr stk)))
         (if (null xs)
           (if (and (not (null self)) (A11yNode-trap self)) self (find-trap-loop rest))
-          (let ((n (car xs)))
-            (if (pruned? n)
-              (find-trap-loop (cons (cons self (cdr xs)) rest))
+          (let* ((n (car xs)) (siblings (cons (cons self (cdr xs)) rest)))
+            (if (pruned? n) (find-trap-loop siblings)
               (let ((kids (A11yNode-children n)))
-                (find-trap-loop
-                  (cons (cons n (a11y-sort kids (len kids)))
-                        (cons (cons self (cdr xs)) rest))))))))))
+                (cond (kids (find-trap-loop (cons (cons n (a11y-sort kids (len kids))) siblings)))
+                      ((A11yNode-trap n) n)
+                      (t (find-trap-loop siblings))))))))))
 
-  ;; Select the first (topmost) visible trap, preferring nested overlays within that branch.
-  (def- find-trap ((xs (list A11yNode))) -> (? A11yNode)
-    (find-trap-loop (list (cons nil xs))))
+  ;; Seed the trap traversal with no enclosing node.
+  (def- find-trap ((xs (list A11yNode))) -> (? A11yNode) (find-trap-loop (list (cons nil xs))))
 
-  ;; Explicit-stack traversal visiting focus stops parent-first in each sorted subtree (O(1) stack).
+  ;; Explicit-stack traversal of focus stops, parent-first in sorted order; structural nodes are not stops.
   (def- focus-loop ((stk (list (list A11yNode))) (acc (list i64))) -> (list i64)
     (if (null stk) acc
       (let ((xs (car stk)) (rest (cdr stk)))
-        (if (null xs)
-          (focus-loop rest acc)
-          (let ((n (car xs)))
-            (if (pruned? n)
-              (focus-loop (cons (cdr xs) rest) acc)
-              (let* ((a (if (or (A11yNode-focusable n) (A11yNode-interactive n) (eq (A11yNode-role n) 'heading)
-                                (control-role? (A11yNode-role n)))
+        (if (null xs) (focus-loop rest acc)
+          (let ((n (car xs)) (tail (cdr xs)))
+            (if (pruned? n) (focus-loop (cons tail rest) acc)
+              (let* ((a (if (or (A11yNode-focusable n) (A11yNode-interactive n)
+                                (eq (A11yNode-role n) 'heading) (control-role? (A11yNode-role n)))
                           (cons (A11yNode-id n) acc) acc))
-                     (kids (A11yNode-children n))
-                     (r1 (if (null (cdr xs)) rest (cons (cdr xs) rest))))
-                (if (null kids)
-                  (focus-loop r1 a)
-                  (focus-loop (cons (a11y-sort kids (len kids)) r1) a)))))))))
+                     (kids (A11yNode-children n)) (siblings (if (null tail) rest (cons tail rest))))
+                (if (null kids) (focus-loop siblings a)
+                  (focus-loop (cons (a11y-sort kids (len kids)) siblings) a)))))))))
 
-  ;; Visit focus stops parent-first in each sorted subtree; structural nodes are not stops.
-  (def- focus-go ((xs (list A11yNode)) (acc (list i64))) -> (list i64)
-    (focus-loop (list xs) acc))
+  ;; Seed the focus traversal with the selected siblings.
+  (def- focus-go ((xs (list A11yNode)) (acc (list i64))) -> (list i64) (focus-loop (list xs) acc))
 
   ;; Restrict logical focus stops to the active modal subtree when it traps accessibility focus.
   (def focus-order ((root A11yNode)) -> (list i64)
-    (let ((trap (find-trap (list root))))
-      (reverse (focus-go (if (null trap) (list root) (list trap)) nil))))
+    (let* ((roots (list root)) (trap (find-trap roots)))
+      (reverse (focus-go (if (null trap) roots (list trap)) nil))))
 
   ;; Recognize the actionable roles expected from an adapter rather than generic visual roles.
   (def- control-role? ((r sym)) -> bool
@@ -615,12 +603,11 @@
                             stk)))
                 (lint-loop (a11y-sort kids (len kids)) kid-lvl b stk1))))))))
 
-  ;; Lint an entire outline, retaining the last valid heading level across structural groups.
-  ;; Dialog descendants have their own outline and do not supply the page's heading.
+  ;; Start a fresh outline; dialog descendants do not supply a page heading.
   (def- lint-go ((xs (list A11yNode)) (level i64) (issues (list A11yIssue))) -> (pair i64 (list A11yIssue))
     (lint-loop xs level issues nil))
 
-  ;; Audit active and background screens; a non-modal page must provide a heading.
+  ;; Audit the whole tree; a non-modal page must provide a heading.
   (def lint-a11y ((root A11yNode)) -> (list A11yIssue)
     (let* ((out (lint-go (list root) 0 nil)) (issues (cdr out)))
       (reverse (if (and (not (pruned? root)) (not (A11yNode-modal root)) (= (car out) 0))

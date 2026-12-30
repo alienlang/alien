@@ -33,87 +33,41 @@
     project-resting pick-detent snap-detent
     hero-eval interp-piecewise interp-piecewise-table to-q4 to-q8)
 
-  ;; Standard iOS UIScrollView normal deceleration rate per millisecond.
+  ;; Standard UIScrollView normal and fast deceleration rates per millisecond.
   (def DECEL-NORMAL () -> f64 0.998)
-  ;; Standard iOS UIScrollView fast deceleration rate per millisecond.
   (def DECEL-FAST () -> f64 0.990)
   ;; Standard Apple rubber-band overscroll resistance factor.
   (def RUBBER-COEFF () -> f64 0.55)
-  ;; Default spring position rest tolerance in user units.
+  ;; Spring rest tolerances in user units and units per second.
   (def DEFAULT-POS-EPS () -> f64 0.01)
-  ;; Default spring velocity rest tolerance in units per second.
   (def DEFAULT-VEL-EPS () -> f64 0.01)
-  ;; Tighter position tolerance for normalized [0, 1] hero progress springs.
+  ;; Tighter rest tolerances for normalized [0, 1] hero progress.
   (def HERO-POS-EPS () -> f64 0.001)
-  ;; Tighter velocity tolerance for normalized [0, 1] hero progress springs.
   (def HERO-VEL-EPS () -> f64 0.001)
 
-  (struct SpringConfig
-    (stiffness f64)
-    (damping f64)
-    (mass f64)
-    (pos-eps f64)
-    (vel-eps f64))
+  (struct SpringConfig (stiffness f64) (damping f64) (mass f64) (pos-eps f64) (vel-eps f64))
+  (struct SpringState (pos f64) (vel f64) (target f64) (settled bool))
 
-  (struct SpringState
-    (pos f64)
-    (vel f64)
-    (target f64)
-    (settled bool))
+  (struct DecayConfig (decel-per-ms f64) (vel-eps f64) (min-bound f64) (max-bound f64)
+                      (rubber-dim f64) (rubber-coeff f64) (has-bounds bool) (bounce-back bool))
+  (struct DecayState (pos f64) (vel f64) (target f64) (in-bounce bool) (settled bool) (display-pos f64))
 
-  (struct DecayConfig
-    (decel-per-ms f64)
-    (vel-eps f64)
-    (min-bound f64)
-    (max-bound f64)
-    (rubber-dim f64)
-    (rubber-coeff f64)
-    (has-bounds bool)
-    (bounce-back bool))
+  (struct HeroRect (x f64) (y f64) (w f64) (h f64) (radius f64) (opacity f64))
+  (struct DetentSnap (index i64) (target f64) (spring SpringState))
 
-  (struct DecayState
-    (pos f64)
-    (vel f64)
-    (target f64)
-    (in-bounce bool)
-    (settled bool)
-    (display-pos f64))
+  ;; IEEE-754 finiteness predicate; false on NaN and either infinity.
+  (def- f-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
-  (struct HeroRect
-    (x f64)
-    (y f64)
-    (w f64)
-    (h f64)
-    (radius f64)
-    (opacity f64))
+  ;; Ordered comparisons; both stay false on NaN.
+  (def- f<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  (def- f>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
 
-  (struct DetentSnap
-    (index i64)
-    (target f64)
-    (spring SpringState))
-
-  ;; IEEE-754 finiteness predicate; returns nil on NaN and both infinities.
-  (def- f-finite? ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
-
-  ;; IEEE-754 less-or-equal comparison that stays false on NaN.
-  (def- f<= ((a f64) (b f64)) -> bool
-    (or (f64< a b) (f64= a b)))
-
-  ;; IEEE-754 greater-or-equal comparison that stays false on NaN.
-  (def- f>= ((a f64) (b f64)) -> bool
-    (or (f64> a b) (f64= a b)))
-
-  ;; Absolute value for finite f64 inputs.
-  (def- f-abs ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Absolute value for finite inputs (preserves negative zero).
+  (def- f-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
   ;; Clamp a finite f64 to [lo, hi].
   (def- f-clamp ((x f64) (lo f64) (hi f64)) -> f64
-    (cond
-      ((f64< x lo) lo)
-      ((f64> x hi) hi)
-      (t x)))
+    (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
 
   ;; Snappy spring preset (zeta ~= 0.90) for crisp interactive UI transitions.
   (def spring-snappy () -> SpringConfig
@@ -131,13 +85,10 @@
   (def spring-stiff () -> SpringConfig
     (make-springconfig 600.0 48.0 1.0 (DEFAULT-POS-EPS) (DEFAULT-VEL-EPS)))
 
-  ;; Look up a spring preset by symbol ('snappy, 'bouncy, 'gentle, or 'stiff).
+  ;; Look up a spring preset by symbol; fall back to snappy.
   (def spring-preset ((name sym)) -> SpringConfig
-    (cond
-      ((eq name 'bouncy) (spring-bouncy))
-      ((eq name 'gentle) (spring-gentle))
-      ((eq name 'stiff) (spring-stiff))
-      (t (spring-snappy))))
+    (cond ((eq name 'bouncy) (spring-bouncy)) ((eq name 'gentle) (spring-gentle))
+          ((eq name 'stiff) (spring-stiff)) (t (spring-snappy))))
 
   ;; Construct an active spring state from sanitized finite initial conditions.
   (def spring-start ((pos f64) (vel f64) (target f64)) -> SpringState
@@ -207,16 +158,11 @@
                (v-new (f64+ (f64* (f64* c1 r1) e1) (f64* (f64* c2 r2) e2))))
           (finish-spring x-new v-new target pos-eps vel-eps)))))
 
-  ;; Advance an analytical damped harmonic oscillator by dt-us microseconds (mass==1.0 avoids two f64 divisions).
+  ;; Advance the oscillator by dt-us microseconds; unit mass avoids two divisions.
   (def spring-step ((st SpringState) (cfg SpringConfig) (dt-us i64)) -> SpringState
-    (let* ((target (springstate-target st))
-           (pos (springstate-pos st))
-           (vel (springstate-vel st))
-           (k (springconfig-stiffness cfg))
-           (c (springconfig-damping cfg))
-           (m (springconfig-mass cfg))
-           (pe (springconfig-pos-eps cfg))
-           (ve (springconfig-vel-eps cfg))
+    (let* ((target (springstate-target st)) (pos (springstate-pos st)) (vel (springstate-vel st))
+           (k (springconfig-stiffness cfg)) (c (springconfig-damping cfg)) (m (springconfig-mass cfg))
+           (pe (springconfig-pos-eps cfg)) (ve (springconfig-vel-eps cfg))
            (m-one (f64= m 1.0))
            (m-ok (or m-one (and (f-finite? m) (f64> m 0.0))))
            (km (cond (m-one k) (m-ok (f64/ k m)) (t 0.0)))
@@ -229,14 +175,10 @@
          (make-springstate (if (f-finite? target) target 0.0) 0.0
                            (if (f-finite? target) target 0.0) t))
         ((springstate-settled st) st)
-        ((fx<= dt-us 0)
-         (finish-spring (f64- pos target) vel target pe ve))
+        ((fx<= dt-us 0) (finish-spring (f64- pos target) vel target pe ve))
         (t
-         (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6))
-                (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
-                (w0 (f64sqrt km))
-                (zeta (if (f64> w0 0.0) (f64/ gamma w0) 1.0))
-                (x0 (f64- pos target)))
+         (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6)) (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
+                (w0 (f64sqrt km)) (zeta (if (f64> w0 0.0) (f64/ gamma w0) 1.0)) (x0 (f64- pos target)))
            (cond
              ((or (not (f-finite? w0)) (f<= w0 0.0))
               (make-springstate target 0.0 target t))
@@ -274,44 +216,32 @@
   (def- decay-display ((pos f64) (cfg DecayConfig)) -> f64
     (if (not (and (decayconfig-has-bounds cfg) (decayconfig-bounce-back cfg)))
       pos
-      (let ((lo (decayconfig-min-bound cfg))
-            (hi (decayconfig-max-bound cfg))
-            (dim (decayconfig-rubber-dim cfg))
-            (coeff (decayconfig-rubber-coeff cfg)))
+      (let ((lo (decayconfig-min-bound cfg)) (hi (decayconfig-max-bound cfg))
+            (dim (decayconfig-rubber-dim cfg)) (coeff (decayconfig-rubber-coeff cfg)))
         (cond
           ((f64< pos lo) (f64+ lo (rubber-band (f64- pos lo) dim coeff)))
           ((f64> pos hi) (f64+ hi (rubber-band (f64- pos hi) dim coeff)))
           (t pos)))))
 
-  ;; Step an active bounce-back spring toward the crossed boundary target with fixed 220/28 constants.
-  ;; Callers have already validated the decay config and finiteness, so this fast path
-  ;; reproduces spring-step on 220/28/1 exactly while skipping redundant validation and allocations.
+  ;; Bounce to the crossed bound exactly as spring-step would with 220/28/1.
+  ;; Callers already validated the inputs; skip repeated validation and config allocation.
   (def- step-decay-bounce ((pos f64) (vel f64) (bound f64) (cfg DecayConfig) (dt-us i64)) -> DecayState
     (let* ((ve (decayconfig-vel-eps cfg))
            (sp (if (fx<= dt-us 0)
                  (finish-spring (f64- pos bound) vel bound (DEFAULT-POS-EPS) ve)
-                 (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6))
-                        (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
-                        ;; sqrt(220.0) and 14.0/sqrt(220.0) precomputed to the exact doubles.
-                        (w0 14.832396974191326)
-                        (gamma 14.0)
-                        (zeta 0.9438798074485389)
-                        (x0 (f64- pos bound)))
+                 (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6)) (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
+                        ;; sqrt(220.0) and 14.0/sqrt(220.0), rounded to the same doubles as spring-step.
+                        (w0 14.832396974191326) (gamma 14.0) (zeta 0.9438798074485389) (x0 (f64- pos bound)))
                    (step-underdamped x0 vel bound w0 gamma zeta (DEFAULT-POS-EPS) ve dt-s))))
-           (np (springstate-pos sp))
-           (nv (springstate-vel sp))
-           (done (springstate-settled sp))
-           (disp (if done bound (decay-display np cfg))))
+           (np (springstate-pos sp)) (nv (springstate-vel sp))
+           (done (springstate-settled sp)) (disp (if done bound (decay-display np cfg))))
       (make-decaystate np nv bound t done disp)))
 
   ;; Validate decay configuration parameters matching ext/touch/core/am_anim_abi.als.
   (def- decay-cfg-valid? ((cfg DecayConfig)) -> bool
-    (let ((d (decayconfig-decel-per-ms cfg))
-          (ve (decayconfig-vel-eps cfg))
-          (lo (decayconfig-min-bound cfg))
-          (hi (decayconfig-max-bound cfg))
-          (rdim (decayconfig-rubber-dim cfg))
-          (rcoeff (decayconfig-rubber-coeff cfg)))
+    (let ((d (decayconfig-decel-per-ms cfg)) (ve (decayconfig-vel-eps cfg))
+          (lo (decayconfig-min-bound cfg)) (hi (decayconfig-max-bound cfg))
+          (rdim (decayconfig-rubber-dim cfg)) (rcoeff (decayconfig-rubber-coeff cfg)))
       (and (f-finite? d) (f64> d 0.0) (f64< d 1.0)
            (f-finite? ve) (f>= ve 0.0)
            (or (not (decayconfig-has-bounds cfg))
@@ -319,22 +249,21 @@
                     (or (not (decayconfig-bounce-back cfg))
                         (and (f-finite? rdim) (f64> rdim 0.0) (f-finite? rcoeff) (f64> rcoeff 0.0))))))))
 
-  ;; Bounce target for decay-step's single bounce call site: stored target when already
-  ;; bouncing, else the crossed bound (selected only on the bounce arm).
+  ;; Keep the stored target during a bounce; otherwise select the crossed bound.
   (def- decay-bounce-target ((st DecayState) (pos f64) (lo f64) (hi f64)) -> f64
-    (cond
-      ((decaystate-in-bounce st) (decaystate-target st))
-      ((f64< pos lo) lo)
-      (t hi)))
+    (cond ((decaystate-in-bounce st) (decaystate-target st)) ((f64< pos lo) lo) (t hi)))
+
+  ;; Continuous decay rate per second; the common iOS rates bypass log on the hot path.
+  (defmacro decay-rate (d)
+    `(cond ((f64= ,d 0.998) 2.0020026706730794)
+           ((f64= ,d 0.990) 10.050335853501451)
+           (t (f64* -1000.0 (m/log ,d)))))
 
   ;; Advance exponential friction fling decay with optional bounds, rubber-band, and bounce-back.
   (def decay-step ((st DecayState) (cfg DecayConfig) (dt-us i64)) -> DecayState
-    (let* ((pos (decaystate-pos st))
-           (vel (decaystate-vel st))
-           (d (decayconfig-decel-per-ms cfg))
-           (bounded (decayconfig-has-bounds cfg))
-           (lo (decayconfig-min-bound cfg))
-           (hi (decayconfig-max-bound cfg)))
+    (let* ((pos (decaystate-pos st)) (vel (decaystate-vel st))
+           (d (decayconfig-decel-per-ms cfg)) (bounded (decayconfig-has-bounds cfg))
+           (lo (decayconfig-min-bound cfg)) (hi (decayconfig-max-bound cfg)))
       (cond
         ((decaystate-settled st) st)
         ((or (not (f-finite? pos)) (not (f-finite? vel)) (not (decay-cfg-valid? cfg))
@@ -350,9 +279,7 @@
         (t
          (let* ((raw-dt (if (fx<= dt-us 0) 0.0 (f64* (f64 dt-us) 1.0e-6)))
                 (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
-                (k (cond ((f64= d 0.998) 2.0020026706730794)
-                         ((f64= d 0.990) 10.050335853501451)
-                         (t (f64* -1000.0 (m/log d)))))
+                (k (decay-rate d))
                 (u (f64* k dt-s))
                 (decay (if (and (f64> dt-s 0.0) (f64> k 0.0)) (m/exp (f64- 0.0 u)) 1.0))
                 (v1 (f64* vel decay))
@@ -376,9 +303,7 @@
     (if (or (not (f-finite? pos)) (not (f-finite? vel))
             (not (f-finite? decel-per-ms)) (f<= decel-per-ms 0.0) (f>= decel-per-ms 1.0))
       (if (f-finite? pos) pos 0.0)
-      (let* ((k (cond ((f64= decel-per-ms 0.998) 2.0020026706730794)
-                      ((f64= decel-per-ms 0.990) 10.050335853501451)
-                      (t (f64* -1000.0 (m/log decel-per-ms)))))
+      (let* ((k (decay-rate decel-per-ms))
              (proj (if (and (f-finite? k) (f64> k 0.0)) (f64+ pos (f64/ vel k)) pos)))
         (if (f-finite? proj) proj pos))))
 
@@ -465,23 +390,15 @@
            (f64- 1.0 (f64* u (f64* u u)))))
         (t c))))
 
-  ;; Pre-validated monotonic piecewise keyframe table storing packed unboxed f64-vec for O(log N) zero-unbox evaluation.
-  ;; Raw constructor make-keyframetable is intentionally unexported so validity is enforced at creation.
-  (struct KeyframeTable
-    (inputs f64-vec)
-    (outputs f64-vec)
-    (n i64)
-    (valid bool))
+  ;; Packed keyframes for O(log N) unboxed evaluation; only validation can construct them.
+  (struct KeyframeTable (inputs f64-vec) (outputs f64-vec) (n i64) (valid bool))
 
-  ;; Check that both vectors are finite and that the inputs are non-decreasing.
-  ;; Start prev at the least finite f64, then carry the last input to avoid reloading it.
+  ;; Check finiteness and monotonic inputs, carrying prev to avoid reloading it.
   (def- keyframes-valid? ((inputs (vec f64)) (outputs (vec f64)) (i i64) (n i64) (prev f64)) -> bool
     (if (fx>= i n)
       t
-      (let ((xi (vec-ref inputs i))
-            (yi (vec-ref outputs i)))
-        (if (or (not (f-finite? xi)) (not (f-finite? yi))
-                (f64< xi prev))
+      (let ((xi (vec-ref inputs i)) (yi (vec-ref outputs i)))
+        (if (or (not (f-finite? xi)) (not (f-finite? yi)) (f64< xi prev))
           nil
           (keyframes-valid? inputs outputs (fx+ i 1) n xi)))))
 
@@ -500,30 +417,26 @@
         (make-keyframetable (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) n nil))))
 
   ;; True iff kt holds a non-empty, finite, monotonically non-decreasing keyframe table.
-  (def keyframe-table-valid? ((kt KeyframeTable)) -> bool
-    (keyframetable-valid kt))
+  (def keyframe-table-valid? ((kt KeyframeTable)) -> bool (keyframetable-valid kt))
 
   ;; Return the number of keyframes in kt (0 when invalid).
-  (def keyframe-table-len ((kt KeyframeTable)) -> i64
-    (if (keyframetable-valid kt) (keyframetable-n kt) 0))
+  (def keyframe-table-len ((kt KeyframeTable)) -> i64 (if (keyframetable-valid kt) (keyframetable-n kt) 0))
 
-  ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1] (boxed vec).
+  ;; Specialize the segment search for each storage type, keeping the accessor and tail call direct.
+  (defmacro segment-search (ref ordered? recur x inputs lo hi)
+    `(if (fx<= (fx- ,hi ,lo) 1) ,lo
+       (let ((mid# (fx+ ,lo (fxshr (fx- ,hi ,lo) 1))))
+         (if (,ordered? (,ref ,inputs mid#) ,x)
+           (,recur ,x ,inputs mid# ,hi)
+           (,recur ,x ,inputs ,lo mid#)))))
+
+  ;; Return lo with inputs[lo] <= x < inputs[lo + 1] on boxed vectors.
   (def- find-segment ((x f64) (inputs (vec f64)) (lo i64) (hi i64)) -> i64
-    (if (fx<= (fx- hi lo) 1)
-      lo
-      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
-        (if (f<= (vec-ref inputs mid) x)
-          (find-segment x inputs mid hi)
-          (find-segment x inputs lo mid)))))
+    (segment-search vec-ref f<= find-segment x inputs lo hi))
 
-  ;; Binary search returning index lo such that inputs[lo] <= x < inputs[lo + 1] (unboxed f64-vec).
+  ;; Same search over packed keyframes, with no f64 boxing.
   (def- find-segment-f64v ((x f64) (inputs f64-vec) (lo i64) (hi i64)) -> i64
-    (if (fx<= (fx- hi lo) 1)
-      lo
-      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
-        (if (f<= (f64-vec-ref inputs mid) x)
-          (find-segment-f64v x inputs mid hi)
-          (find-segment-f64v x inputs lo mid)))))
+    (segment-search f64-vec-ref f<= find-segment-f64v x inputs lo hi))
 
   ;; Overflow-safe linear extrapolation along segment (x0, y0) -> (x1, y1) anchored at (xa, ya).
   (def- extrap-edge ((x f64) (x0 f64) (x1 f64) (y0 f64) (y1 f64) (xa f64) (ya f64)) -> f64
@@ -552,48 +465,32 @@
                      (t 0.0))))
       (safe-lerp y0 y1 (apply-ease t-norm ease))))
 
-  ;; Evaluate piecewise interpolation in O(log N) over packed f64-vec keyframe arrays.
-  (def- interp-piecewise-f64v ((x f64) (inputs f64-vec) (outputs f64-vec) (n i64)
-                               (mode sym) (ease sym)) -> f64
-    (cond
-      ((fx= n 1) (f64-vec-ref outputs 0))
-      ((f<= x (f64-vec-ref inputs 0))
-       (if (eq mode 'extend)
-         (extrap-edge x (f64-vec-ref inputs 0) (f64-vec-ref inputs 1)
-                      (f64-vec-ref outputs 0) (f64-vec-ref outputs 1)
-                      (f64-vec-ref inputs 0) (f64-vec-ref outputs 0))
-         (f64-vec-ref outputs 0)))
-      ((f>= x (f64-vec-ref inputs (fx- n 1)))
-       (let ((last (fx- n 1)))
-         (if (eq mode 'extend)
-           (extrap-edge x (f64-vec-ref inputs (fx- last 1)) (f64-vec-ref inputs last)
-                        (f64-vec-ref outputs (fx- last 1)) (f64-vec-ref outputs last)
-                        (f64-vec-ref inputs last) (f64-vec-ref outputs last))
-           (f64-vec-ref outputs last))))
-      (t
-       (let ((lo (find-segment-f64v x inputs 0 (fx- n 1))))
-         (interp-seg x (f64-vec-ref inputs lo) (f64-vec-ref inputs (fx+ lo 1))
-                     (f64-vec-ref outputs lo) (f64-vec-ref outputs (fx+ lo 1)) ease)))))
+  ;; Share the interpolation kernel without runtime dispatch between packed and boxed readers.
+  (defmacro piecewise-kernel (ref le? ge? search edge segment x inputs outputs n mode ease)
+    `(cond
+       ((fx= ,n 1) (,ref ,outputs 0))
+       ((,le? ,x (,ref ,inputs 0))
+        (if (eq ,mode 'extend)
+          (,edge ,x (,ref ,inputs 0) (,ref ,inputs 1) (,ref ,outputs 0) (,ref ,outputs 1)
+                 (,ref ,inputs 0) (,ref ,outputs 0))
+          (,ref ,outputs 0)))
+       ((,ge? ,x (,ref ,inputs (fx- ,n 1)))
+        (let ((last# (fx- ,n 1)))
+          (if (eq ,mode 'extend)
+            (,edge ,x (,ref ,inputs (fx- last# 1)) (,ref ,inputs last#)
+                   (,ref ,outputs (fx- last# 1)) (,ref ,outputs last#) (,ref ,inputs last#) (,ref ,outputs last#))
+            (,ref ,outputs last#))))
+       (t (let ((lo# (,search ,x ,inputs 0 (fx- ,n 1))))
+            (,segment ,x (,ref ,inputs lo#) (,ref ,inputs (fx+ lo# 1))
+                      (,ref ,outputs lo#) (,ref ,outputs (fx+ lo# 1)) ,ease)))))
 
-  ;; Evaluate piecewise interpolation in O(log N) over already-validated monotonic boxed keyframe vectors.
-  (def- interp-piecewise-core ((x f64) (inputs (vec f64)) (outputs (vec f64)) (n i64)
-                               (mode sym) (ease sym)) -> f64
-    (cond
-      ((fx= n 1) (vec-ref outputs 0))
-      ((f<= x (vec-ref inputs 0))
-       (if (eq mode 'extend)
-         (extrap-edge x (vec-ref inputs 0) (vec-ref inputs 1) (vec-ref outputs 0) (vec-ref outputs 1) (vec-ref inputs 0) (vec-ref outputs 0))
-         (vec-ref outputs 0)))
-      ((f>= x (vec-ref inputs (fx- n 1)))
-       (let ((last (fx- n 1)))
-         (if (eq mode 'extend)
-           (extrap-edge x (vec-ref inputs (fx- last 1)) (vec-ref inputs last)
-                        (vec-ref outputs (fx- last 1)) (vec-ref outputs last) (vec-ref inputs last) (vec-ref outputs last))
-           (vec-ref outputs last))))
-      (t
-       (let ((lo (find-segment x inputs 0 (fx- n 1))))
-         (interp-seg x (vec-ref inputs lo) (vec-ref inputs (fx+ lo 1))
-                     (vec-ref outputs lo) (vec-ref outputs (fx+ lo 1)) ease)))))
+  ;; O(log N) interpolation over packed, pre-validated keyframes.
+  (def- interp-piecewise-f64v ((x f64) (inputs f64-vec) (outputs f64-vec) (n i64) (mode sym) (ease sym)) -> f64
+    (piecewise-kernel f64-vec-ref f<= f>= find-segment-f64v extrap-edge interp-seg x inputs outputs n mode ease))
+
+  ;; Same interpolation over already-validated boxed vectors.
+  (def- interp-piecewise-core ((x f64) (inputs (vec f64)) (outputs (vec f64)) (n i64) (mode sym) (ease sym)) -> f64
+    (piecewise-kernel vec-ref f<= f>= find-segment extrap-edge interp-seg x inputs outputs n mode ease))
 
   ;; Scroll-linked piecewise interpolation in O(log N) over a pre-validated KeyframeTable.
   (def interp-piecewise-table ((x f64) (kt KeyframeTable) (mode sym) (ease sym)) -> f64
@@ -623,10 +520,6 @@
           ((f<= scaled (f64- 0.0 lim)) -2147483520)
           (t (f64->int (if (f>= scaled 0.0) (f64+ scaled 0.5) (f64- scaled 0.5))))))))
 
-  ;; Convert a value to Q4 fixed-point (x16, saturated to int32 range).
-  (def to-q4 ((val f64)) -> i64
-    (to-fixed val 16.0))
-
-  ;; Convert a value to Q8 fixed-point (x256, saturated to int32 range).
-  (def to-q8 ((val f64)) -> i64
-    (to-fixed val 256.0)))
+  ;; Saturated Q4 (x16) and Q8 (x256) conversions.
+  (def to-q4 ((val f64)) -> i64 (to-fixed val 16.0))
+  (def to-q8 ((val f64)) -> i64 (to-fixed val 256.0)))
