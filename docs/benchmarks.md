@@ -1388,9 +1388,9 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - `RecSys N=4096 D=1024 E=16 K=2`: **115.7 us** end-to-end (**47.3 us** GPU-only, **4.49x** vs `519.7 us`).
     - `Mixtral N=4096 D=4096 E=8 K=2`: **248.2 us** end-to-end (**101.2 us** GPU-only, **2.31x** vs `572.6 us`).
     - `QwenMoE N=4096 D=2048 E=64 K=4`: **237.0 us** end-to-end (**96.4 us** GPU-only, **2.49x** vs `590.9 us`).
-  - Single-GPU A100-80GB pure-Alien `--caps none` Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, full FP32 `part_o`, `cgraph=1` vs same-session PyTorch `2.8.0` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json), `100/100` 4-arch `ptxas` 0-spill, `memcheck`/`synccheck`/`racecheck` `0/0/0`):
-    - **1.01x-1.88x** faster than PyTorch CUDA Graph (**1.04x-3.70x** vs Eager), up to **1,515.8 GB/s** HBM bandwidth across all **8/8** matched dense Llama-3 8B/70B shapes (`0` PyTorch wins).
-    - **1.05x-1.44x** faster than dense PyTorch CUDA Graph (**1.08x-2.83x** vs Eager) across all **3/3** paged-KV (`page_size=16`) shapes.
+  - Single-GPU A100-80GB pure-Alien `--caps none` Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, full FP32 `part_o`, fast-path KV `L2::evict_first` + `L2::256B` streaming + all-TC `L2::evict_last` `part_o`/`part_lse` + `ld.global.ca` reducer, `cgraph=1` vs same-session PyTorch `2.11.0+cu128` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json), `100/100` 4-arch `ptxas` 0-spill on CUDA 12.8 & 13.0, 4-tool `compute-sanitizer` `0/0/0/0`):
+    - **1.126x-1.818x** faster than PyTorch CUDA Graph (**1.156x-4.681x** vs Eager), up to **1,560.9 GB/s** HBM bandwidth across all **8/8** matched dense Llama-3 8B/70B shapes (`0` PyTorch wins, `0` ties).
+    - **1.097x-1.421x** faster than dense PyTorch CUDA Graph (**1.129x-2.750x** vs Eager) across all **3/3** randomized paged-KV (`page_size=16`) shapes (`10/11 >=1.10x`, `11/11 >=1.097x` CG).
   - Single-GPU A100-80GB ViT-B/16 inference & AdamW training (`BF16`/`FP32`, Alien-ML `cgraph=1`; PyTorch training uses `max-autotune-no-cudagraphs`, [`results_a100_vit.json`](../bench/ml/results/a100/results_a100_vit.json), `12/12` FP64 parity):
     - **Overall speedup:** `1.04x-1.88x` faster across all 32 comparisons.
     - **Overall wins:** `32` of `32` comparisons (`>3%` win threshold).
