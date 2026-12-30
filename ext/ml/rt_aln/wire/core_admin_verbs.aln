@@ -196,22 +196,35 @@
          (ffi-handle-free (adminsession-cell a))
          (rt/ok-val "")))))
 
-  ;; State that INFO and the caller's reply framing need. After close the handle is gone, so report -1 instead of
-  ;; touching freed memory; callers formatting an ERR_CLOSED reply then still get a reply.
+  ;; State that INFO and the caller's reply framing need. After close the cell is gone, so every accessor that
+  ;; would read it reports the closed session's empty state (-1 for the failed op, zero counts, no ring and no
+  ;; local switches) instead of trapping on a freed handle; callers formatting an ERR_CLOSED reply then still
+  ;; get a reply. Determinism and the byte counts live in the caller's shared runtime state, so they stay exact
+  ;; while that RtState is still alive: rt-state-destroy! frees the shared runtime state, and no accessor here
+  ;; may run after it.
+  (def- live-session? ((a AdminSession)) -> bool !ffi
+    (fx= (ffi-handle-valid-p (adminsession-cell a)) 1))
   (def admin-last-failed-op ((a AdminSession)) -> i64 !ffi
-    (if (not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) -1 (admin-failed-op (admin-of a))))
+    (if (not (live-session? a)) -1 (admin-failed-op (admin-of a))))
   (def admin-live-bytes ((a AdminSession)) -> int !ffi (rt/rt-live-bytes (adminsession-st a)))
   (def admin-peak-bytes ((a AdminSession)) -> int !ffi (rt/rt-peak-bytes (adminsession-st a)))
-  (def admin-epoch-depth ((a AdminSession)) -> i64 !ffi (admin-depth (admin-of a)))
+  (def admin-epoch-depth ((a AdminSession)) -> i64 !ffi
+    (if (live-session? a) (admin-depth (admin-of a)) 0))
   ;; Entries in the EPOCH_KEEP map; pruned to live handles at every EPOCH_POP and whenever it has doubled.
-  (def admin-kept-count ((a AdminSession)) -> i64 !ffi (len (admin-kept (admin-of a))))
-  (def admin-deterministic? ((a AdminSession)) -> bool !ffi (admin-deterministic (admin-of a)))
-  (def admin-tf32? ((a AdminSession)) -> bool !ffi (admin-tf32 (admin-of a)))
+  (def admin-kept-count ((a AdminSession)) -> i64 !ffi
+    (if (live-session? a) (len (admin-kept (admin-of a))) 0))
+  (def admin-deterministic? ((a AdminSession)) -> bool !ffi
+    (if (live-session? a) (admin-deterministic (admin-of a)) (rt/rt-deterministic? (adminsession-st a))))
+  (def admin-tf32? ((a AdminSession)) -> bool !ffi
+    (and (live-session? a) (admin-tf32 (admin-of a))))
   ;; 0 follows the environment, 1 is on and -1 is off.
-  (def admin-cgraph-mode ((a AdminSession)) -> i64 !ffi (admin-cgraph (admin-of a)))
-  (def admin-shm-active? ((a AdminSession)) -> bool !ffi (admin-shm-on (admin-of a)))
+  (def admin-cgraph-mode ((a AdminSession)) -> i64 !ffi
+    (if (live-session? a) (admin-cgraph (admin-of a)) 0))
+  (def admin-shm-active? ((a AdminSession)) -> bool !ffi
+    (and (live-session? a) (admin-shm-on (admin-of a))))
   (def admin-shm-ptr ((a AdminSession)) -> int !ffi
-    (let ((r (admin-shm-ring (admin-of a)))) (if (null r) 0 (shm/shm-ring-base r))))
+    (if (not (live-session? a)) 0
+      (let ((r (admin-shm-ring (admin-of a)))) (if (null r) 0 (shm/shm-ring-base r)))))
 
   ;; ---- Tokens ----
 
