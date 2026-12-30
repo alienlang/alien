@@ -244,9 +244,63 @@
   ;; True iff [s..e) is exactly the literal, in any case.
   (def- span-is? ((buf &u8-vec) (s i64) (e i64) (text str)) -> bool
     (and (fx= (fx- e s) (len text)) (match-loop buf s e text 0)))
+
+  ;; Byte masks over the seven bytes of a word, one lane each. Every mask
+  ;; sets bit 7+8k exactly when lane k matches, with no borrow from a
+  ;; neighbour, so a scan may jump straight to the first matching byte and
+  ;; let its ordinary scalar code judge that byte. Seven bytes keep the word
+  ;; and every constant inside a fixnum. The constants repeat one byte per
+  ;; lane: 35887507618889599 is 127 in each lane, 36170086419038336 is 128,
+  ;; and a splat argument is a byte value times 282578800148737.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1)
+           36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the difference.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing into the next lane, and 8-bit lanes never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336)
+                  36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves, which mark lanes at or past n
+  ;; among bytes under 128 and the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64
+    (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Lanes with a framing byte: NUL, LF or CR. Those bytes are all under
+  ;; 32, so one low-byte mask clears an ordinary word and the exact masks
+  ;; run only for a word that holds a control, a tab included.
+  (def- line7 ((w i64)) -> i64
+    (if (fx= (z7 (fxand w 63297651233317088)) 0) 0
+      (fxor (z7 w) (fxor (eq7 w 2825788001487370) (eq7 w 3673524401933581)))))
+  ;; Lanes that aren't printable ASCII. The top bits cover 8-bit bytes,
+  ;; while ge7 against 127 adds DEL itself.
+  (def- text7 ((w i64)) -> i64
+    (fxor (lt7 w 9042521604759584)
+          (fxor (ge7 w 35887507618889599) (fxand w 36170086419038336))))
+  ;; Reply-text lanes: text7's controls with HTAB allowed back in.
+  (def- reply7 ((w i64)) -> i64
+    (fxor (fxand (lt7 w 9042521604759584) (fxxor (eq7 w 2543209201338633) -1))
+          (fxor (ge7 w 35887507618889599) (fxand w 36170086419038336))))
+  ;; DATA lanes that aren't HTAB, printable ASCII or an 8-bit byte.
+  (def- data7 ((w i64)) -> i64
+    (fxor (fxand (lt7 w 9042521604759584) (fxxor (eq7 w 2543209201338633) -1))
+          (eq7 w 35887507618889599)))
+  ;; Parameter-value lanes: printable, with no space and no `=`.
+  (def- val7 ((w i64)) -> i64
+    (fxor (lt7 w 9325100404908321)
+          (fxor (ge7 w 35887507618889599)
+                (fxor (fxand w 36170086419038336) (eq7 w 17237306809072957)))))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
   ;; First occurrence of byte b in [i..e), or e when there is none.
   (def- find-byte ((buf &u8-vec) (i i64) (e i64) (b i64)) -> i64
-    (cond ((fx>= i e) e) ((fx= (get-u8 buf i) b) i) (t (find-byte buf (fx+ i 1) e b))))
+    (cond ((fx>= i e) e)
+          ((fx<= (fx+ i 7) e)
+           (let ((m (eq7 (u8-vec-u56-at buf i) (fx* 282578800148737 b))))
+             (if (fx= m 0) (find-byte buf (fx+ i 7) e b) (at7 i m))))
+          ((fx= (get-u8 buf i) b) i)
+          (t (find-byte buf (fx+ i 1) e b))))
 
   ;; ==========================================================================
   ;; 2. Strict CRLF framing
@@ -254,44 +308,69 @@
 
   ;; Scan one line to its CRLF; values rc, offset, content end and next. The
   ;; limit is the cap or the range end, whichever comes first, so a hostile
-  ;; stream costs the cap and never the rest of the buffer.
-  (def- line-loop ((buf &u8-vec) (i i64) (e i64) (lim i64)) -> (values i64 i64 i64 i64)
+  ;; stream costs the cap and never the rest of the buffer. A clean word
+  ;; moves seven bytes, while wide 0 puts the scalar arm on the framing byte
+  ;; a mask found. The first two bytes stay scalar, because empty and
+  ;; one-byte lines would otherwise pay for a mask they can't use.
+  (def- line-loop ((buf &u8-vec) (i i64) (e i64) (lim i64) (wide i64)) -> (values i64 i64 i64 i64)
     (cond ((fx>= i lim) (if (fx< lim e) (values -2 lim -1 -1) (values -3 e -1 -1)))
-          ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10)) (values -3 i -1 -1))
-          ((fx= (get-u8 buf i) 13)
-           (cond ((or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10))) (values -3 i -1 -1))
-                 ((fx> (fx+ i 2) lim) (values -2 lim -1 -1))
-                 (t (values 0 -1 i (fx+ i 2)))))
-          (t (line-loop buf (fx+ i 1) e lim))))
+          ((and (fx= wide 1) (fx<= (fx+ i 7) lim))
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (line7 w)))
+             (if (fx= m 0) (line-loop buf (fx+ i 7) e lim 1) (line-loop buf (at7 i m) e lim 0))))
+          (t (let ((c (get-u8 buf i)))
+               (cond ((or (fx= c 0) (fx= c 10)) (values -3 i -1 -1))
+                     ((fx= c 13)
+                      (cond ((or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10))) (values -3 i -1 -1))
+                            ((fx> (fx+ i 2) lim) (values -2 lim -1 -1))
+                            (t (values 0 -1 i (fx+ i 2)))))
+                     (t (line-loop buf (fx+ i 1) e lim (if (fx< wide -1) (fx+ wide 1) 1))))))))
   ;; One capped line at p, with the cap clamped so p plus cap can't overflow.
   (def- line-scan ((buf &u8-vec) (p i64) (e i64) (cap i64)) -> (values i64 i64 i64 i64)
-    (line-loop buf p e (if (fx> cap (fx- e p)) e (fx+ p cap))))
+    (line-loop buf p e (if (fx> cap (fx- e p)) e (fx+ p cap)) -2))
   ;; Frame a whole single command: every CR needs its LF, no LF or NUL may
   ;; stand alone, and the first CRLF is remembered so trailing smuggling
   ;; bytes report as framing rather than as harmless trailing junk.
-  (def- frame-loop ((buf &u8-vec) (i i64) (e i64) (first i64)) -> (values i64 i64 i64)
+  (def- frame-loop ((buf &u8-vec) (i i64) (e i64) (first i64) (wide i64)) -> (values i64 i64 i64)
     (cond ((fx>= i e) (values 0 -1 first))
-          ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10)) (values -3 i first))
-          ((fx= (get-u8 buf i) 13)
-           (if (or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10)))
-             (values -3 i first)
-             (frame-loop buf (fx+ i 2) e (if (fx< first 0) (fx+ i 2) first))))
-          (t (frame-loop buf (fx+ i 1) e first))))
+          ((and (fx= wide 1) (fx<= (fx+ i 7) e))
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (line7 w)))
+             (if (fx= m 0) (frame-loop buf (fx+ i 7) e first 1) (frame-loop buf (at7 i m) e first 0))))
+          (t (let ((c (get-u8 buf i)))
+               (cond ((or (fx= c 0) (fx= c 10)) (values -3 i first))
+                     ((fx= c 13)
+                      (if (or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10)))
+                        (values -3 i first)
+                        (frame-loop buf (fx+ i 2) e (if (fx< first 0) (fx+ i 2) first) 1)))
+                     (t (frame-loop buf (fx+ i 1) e first 1)))))))
   ;; First byte in [i..e) that isn't printable ASCII, or -1.
   (def- bad-text ((buf &u8-vec) (i i64) (e i64)) -> i64
     (cond ((fx>= i e) -1)
+          ((fx<= (fx+ i 7) e)
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (text7 w)))
+             (if (fx= m 0) (bad-text buf (fx+ i 7) e) (at7 i m))))
           ((or (fx< (get-u8 buf i) 32) (fx> (get-u8 buf i) 126)) i)
           (t (bad-text buf (fx+ i 1) e))))
   ;; First byte in [i..e) that isn't reply text, or -1. Section 4.2 admits
   ;; HTAB beside printable ASCII here, unlike command text.
   (def- bad-reply-text ((buf &u8-vec) (i i64) (e i64)) -> i64
     (cond ((fx>= i e) -1)
+          ((fx<= (fx+ i 7) e)
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (reply7 w)))
+             (if (fx= m 0) (bad-reply-text buf (fx+ i 7) e) (at7 i m))))
           ((or (and (fx< (get-u8 buf i) 32) (not (fx= (get-u8 buf i) 9)))
                (fx> (get-u8 buf i) 126)) i)
           (t (bad-reply-text buf (fx+ i 1) e))))
   ;; First framing byte in emitter content, or -1 when CR, LF and NUL are absent.
   (def- bad-frame ((buf &u8-vec) (i i64) (e i64)) -> i64
     (cond ((fx>= i e) -1)
+          ((fx<= (fx+ i 7) e)
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (line7 w)))
+             (if (fx= m 0) (bad-frame buf (fx+ i 7) e) (at7 i m))))
           ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10) (fx= (get-u8 buf i) 13)) i)
           (t (bad-frame buf (fx+ i 1) e))))
 
@@ -302,13 +381,14 @@
   ;; Domain labels in one pass: n is the current label length and hyph says
   ;; whether the last byte was a hyphen, so neither edge of a label can be one.
   (def- domain-loop ((buf &u8-vec) (i i64) (e i64) (n i64) (hyph i64)) -> bool
-    (cond ((fx>= i e) (and (fx> n 0) (fx= hyph 0)))
-          ((fx= (get-u8 buf i) 46)
-           (if (or (fx= n 0) (fx= hyph 1)) nil (domain-loop buf (fx+ i 1) e 0 0)))
-          ((fx>= n 63) nil)
-          ((alnum? (get-u8 buf i)) (domain-loop buf (fx+ i 1) e (fx+ n 1) 0))
-          ((and (fx= (get-u8 buf i) 45) (fx> n 0)) (domain-loop buf (fx+ i 1) e (fx+ n 1) 1))
-          (t nil)))
+    (if (fx>= i e) (and (fx> n 0) (fx= hyph 0))
+      (let ((c (get-u8 buf i)))
+        (cond ((fx= c 46)
+               (if (or (fx= n 0) (fx= hyph 1)) nil (domain-loop buf (fx+ i 1) e 0 0)))
+              ((fx>= n 63) nil)
+              ((alnum? c) (domain-loop buf (fx+ i 1) e (fx+ n 1) 0))
+              ((and (fx= c 45) (fx> n 0)) (domain-loop buf (fx+ i 1) e (fx+ n 1) 1))
+              (t nil)))))
   ;; A domain of 1..255 bytes whose labels all follow the rule above.
   (def- domain? ((buf &u8-vec) (s i64) (e i64)) -> bool
     (and (fx> e s) (fx<= (fx- e s) 255) (domain-loop buf s e 0 0)))
@@ -370,24 +450,24 @@
         (fx= b 96) (and (fx>= b 123) (fx<= b 126))))
   ;; The @ of a dot-string starting at s, or -1; dots may not open, close or pair.
   (def- atom-loop ((buf &u8-vec) (s i64) (i i64) (e i64) (dot i64)) -> i64
-    (cond ((fx>= i e) -1)
-          ((fx= (get-u8 buf i) 64) (if (or (fx= i s) (fx= dot 1)) -1 i))
-          ((fx= (get-u8 buf i) 46)
-           (if (or (fx= i s) (fx= dot 1)) -1 (atom-loop buf s (fx+ i 1) e 1)))
-          ((atext? (get-u8 buf i)) (atom-loop buf s (fx+ i 1) e 0))
-          (t -1)))
+    (if (fx>= i e) -1
+      (let ((c (get-u8 buf i)))
+        (cond ((fx= c 64) (if (or (fx= i s) (fx= dot 1)) -1 i))
+              ((fx= c 46)
+               (if (or (fx= i s) (fx= dot 1)) -1 (atom-loop buf s (fx+ i 1) e 1)))
+              ((atext? c) (atom-loop buf s (fx+ i 1) e 0))
+              (t -1)))))
   ;; The end of a quoted-string, or -1. Quoted pairs carry printable ASCII
   ;; only, which is why a quote inside the local part can't end it early.
   (def- quoted-loop ((buf &u8-vec) (i i64) (e i64) (esc i64)) -> i64
-    (cond ((fx>= i e) -1)
-          ((fx= esc 1)
-           (if (and (fx>= (get-u8 buf i) 32) (fx<= (get-u8 buf i) 126))
-             (quoted-loop buf (fx+ i 1) e 0) -1))
-          ((fx= (get-u8 buf i) 92) (quoted-loop buf (fx+ i 1) e 1))
-          ((fx= (get-u8 buf i) 34) (fx+ i 1))
-          ((and (fx>= (get-u8 buf i) 32) (fx<= (get-u8 buf i) 126))
-           (quoted-loop buf (fx+ i 1) e 0))
-          (t -1)))
+    (if (fx>= i e) -1
+      (let ((c (get-u8 buf i)))
+        (cond ((fx= esc 1)
+               (if (and (fx>= c 32) (fx<= c 126)) (quoted-loop buf (fx+ i 1) e 0) -1))
+              ((fx= c 92) (quoted-loop buf (fx+ i 1) e 1))
+              ((fx= c 34) (fx+ i 1))
+              ((and (fx>= c 32) (fx<= c 126)) (quoted-loop buf (fx+ i 1) e 0))
+              (t -1)))))
   ;; A path's host and closing bracket, once its @ is known; values rc,
   ;; offset, path end and flags.
   (def- path-host ((buf &u8-vec) (s i64) (at i64) (e i64)) -> (values i64 i64 i64 i64)
@@ -415,13 +495,17 @@
   ;; A parameter keyword: a letter or digit, then letters, digits and hyphens.
   (def- keyword-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
     (or (fx>= i e)
-        (and (or (alnum? (get-u8 buf i)) (fx= (get-u8 buf i) 45))
-             (keyword-loop buf (fx+ i 1) e))))
+        (let ((c (get-u8 buf i)))
+          (and (or (alnum? c) (fx= c 45)) (keyword-loop buf (fx+ i 1) e)))))
   ;; A parameter value, which is printable and holds neither a space nor `=`.
   (def- value-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
-    (or (fx>= i e)
-        (and (fx>= (get-u8 buf i) 33) (fx<= (get-u8 buf i) 126)
-             (not (fx= (get-u8 buf i) 61)) (value-loop buf (fx+ i 1) e))))
+    (cond ((fx>= i e) t)
+          ((fx<= (fx+ i 7) e)
+           (let ((w (u8-vec-u56-at buf i)))
+             (and (fx= (val7 w) 0)
+                  (value-loop buf (fx+ i 7) e))))
+          (t (and (fx>= (get-u8 buf i) 33) (fx<= (get-u8 buf i) 126)
+                  (not (fx= (get-u8 buf i) 61)) (value-loop buf (fx+ i 1) e)))))
   ;; True iff a nonempty span is all digits, which is what SIZE must carry.
   (def- digits-loop ((buf &u8-vec) (i i64) (e i64) (seen i64)) -> bool
     (cond ((fx>= i e) (fx= seen 1))
@@ -596,7 +680,7 @@
   (def- cmd-range-core ((buf &u8-vec) (s i64) (e i64) (max-len i64) (m !i64-vec)) -> !i64-vec
     (cond ((or (not (bounds? (u8-vec-len buf) s e)) (not (size? max-len))) (meta-fail m -1 -1))
           ((fx> (fx- e s) (cap-of max-len 512)) (meta-fail m -2 (fx+ s (cap-of max-len 512))))
-          (t (bind ((rc i64) (off i64) (first i64)) (frame-loop buf s e -1)
+          (t (bind ((rc i64) (off i64) (first i64)) (frame-loop buf s e -1 1)
                (cond ((fx< rc 0) (meta-fail m rc off))
                      ((fx< first 0) (meta-fail m -3 e))
                      ((not (fx= first e)) (meta-fail m -14 first))
@@ -721,6 +805,10 @@
   ;; First content byte that isn't HTAB, printable ASCII or an 8-bit byte.
   (def- bad-data ((buf &u8-vec) (i i64) (e i64)) -> i64
     (cond ((fx>= i e) -1)
+          ((fx<= (fx+ i 7) e)
+           (let* ((w (u8-vec-u56-at buf i))
+                  (m (data7 w)))
+             (if (fx= m 0) (bad-data buf (fx+ i 7) e) (at7 i m))))
           ((let ((b (get-u8 buf i)))
              (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) i)
           (t (bad-data buf (fx+ i 1) e))))
@@ -847,28 +935,37 @@
         (bind ((size i64) (term i64)) (unstuff-pre src start end max-len max-lines)
           (if (or (fx< size 0) (fx<= size (fx- dlen wp))) size -16)))
       -1))
-  ;; Copy raw lines with an extra dot wherever a line opens with one.
-  (def- stuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64) (fresh i64))
+  ;; Copy prevalidated raw lines a line at a time, adding a dot wherever a
+  ;; line opens with one. Each line ends in CRLF, so its CR always exists.
+  (def- stuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64))
     -> !u8-vec
-    (cond ((fx>= i e) (put-u8 (put-u8 (put-u8 out wp 46) (fx+ wp 1) 13) (fx+ wp 2) 10))
-          ((and (fx= fresh 1) (fx= (get-u8 src i) 46))
-           (stuff-write (put-u8 out wp 46) (fx+ wp 1) src i e 0))
-          (t (stuff-write (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e
-                          (if (fx= (get-u8 src i) 10) 1 0)))))
-  ;; Copy stuffed lines, dropping the dot that transparency added.
-  (def- unstuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64) (fresh i64))
+    (if (fx>= i e) (put-u8 (put-u8 (put-u8 out wp 46) (fx+ wp 1) 13) (fx+ wp 2) 10)
+      (let* ((nx (fx+ (find-byte src i e 13) 2)) (dot (if (fx= (get-u8 src i) 46) 1 0)))
+        (stuff-write (u8-vec-copy (if (fx= dot 1) (put-u8 out wp 46) out)
+                                  (fx+ wp dot) src i (fx- nx i))
+                     (fx+ wp (fx+ dot (fx- nx i))) src nx e))))
+  ;; Copy prevalidated stuffed lines a line at a time, dropping the dot
+  ;; that transparency added.
+  (def- unstuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64))
     -> !u8-vec
-    (cond ((fx>= i e) out)
-          ((and (fx= fresh 1) (fx= (get-u8 src i) 46))
-           (unstuff-write out wp src (fx+ i 1) e 0))
-          (t (unstuff-write (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e
-                            (if (fx= (get-u8 src i) 10) 1 0)))))
+    (if (fx>= i e) out
+      (let* ((nx (fx+ (find-byte src i e 13) 2))
+             (a (fx+ i (if (fx= (get-u8 src i) 46) 1 0))))
+        (unstuff-write (u8-vec-copy out wp src a (fx- nx a)) (fx+ wp (fx- nx a)) src nx e))))
   ;; Stuff raw CRLF lines and add the terminator; a refusal writes nothing.
+  ;; A checked size of the source plus the terminator proves no line needed
+  ;; a dot, and then the whole block travels as one copy.
   (def smtp-data-stuff-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)
                              (max-len int) (max-lines int)) -> !u8-vec
     (if (and (fixnump wp) (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
-      (if (fx< (smtp-data-stuff-check src start end max-len max-lines (u8-vec-len out) wp) 0)
-        out (stuff-write out wp src start end 1))
+      (let ((n (smtp-data-stuff-check src start end max-len max-lines (u8-vec-len out) wp)))
+        (cond ((fx< n 0) out)
+              ((fx= n (fx+ (fx- end start) 3))
+               (put-u8 (put-u8 (put-u8 (u8-vec-copy out wp src start (fx- end start))
+                                       (fx+ wp (fx- end start)) 46)
+                               (fx+ (fx+ wp (fx- end start)) 1) 13)
+                       (fx+ (fx+ wp (fx- end start)) 2) 10))
+              (t (stuff-write out wp src start end))))
       out))
   ;; Unstuff a whole block; a refusal writes nothing at all.
   (def smtp-data-unstuff-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)
@@ -880,8 +977,9 @@
                       (max-len i64) (max-lines i64)) -> !u8-vec
     (if (not (span? (u8-vec-len out) wp 0)) out
       (bind ((size i64) (term i64)) (unstuff-pre src s e max-len max-lines)
-        (if (or (fx< size 0) (fx> size (fx- (u8-vec-len out) wp))) out
-          (unstuff-write out wp src s term 1)))))
+        (cond ((or (fx< size 0) (fx> size (fx- (u8-vec-len out) wp))) out)
+              ((fx= size (fx- term s)) (u8-vec-copy out wp src s size))
+              (t (unstuff-write out wp src s term))))))
 
   ;; ==========================================================================
   ;; 7. Command and reply emitters
@@ -912,10 +1010,9 @@
           (span? dlen wp 0))
       (cmd-emit-pre src start end max-len (fx- dlen wp))
       -1))
-  ;; Copy prevalidated bytes from src to out.
+  ;; Copy prevalidated bytes from src to out in one bulk copy.
   (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64)) -> !u8-vec
-    (if (fx>= i e) out
-      (copy-loop (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e)))
+    (if (fx>= i e) out (u8-vec-copy out wp src i (fx- e i))))
   ;; Emit command content plus CRLF; content that carries its own CR, LF or
   ;; NUL is refused with the destination exactly as it was.
   (def smtp-emit-cmd-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)

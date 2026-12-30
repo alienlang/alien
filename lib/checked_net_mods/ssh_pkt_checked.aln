@@ -127,17 +127,57 @@
   (def- load ((b &u8-vec) (i i64)) -> i64
     (if (and (fx<= 0 i) (fx< i (u8-vec-len b))) (u8-vec-ref b i) 0))
 
-  ;; Big-endian u32 at p. Four bytes must already be proven; the result stays
-  ;; below 2^32, so it is always a fixnum and never needs a sign extension.
+  ;; Big-endian u32 at p, from one word load. Four bytes must already be
+  ;; proven, and every caller proves them from its own span first. The result
+  ;; stays below 2^32, so it is always a fixnum.
   (def- be32 ((b &u8-vec) (p i64)) -> i64
-    (fx+ (fx* (load b p) 16777216)
-      (fx+ (fx* (load b (fx+ p 1)) 65536)
-        (fx+ (fx* (load b (fx+ p 2)) 256) (load b (fx+ p 3))))))
+    (let ((w (u8-vec-u32-at b p)))
+      (fxor (fxshl (fxand w 255) 24)
+        (fxor (fxshl (fxand w 65280) 8)
+          (fxor (fxand (fxshr w 8) 65280) (fxshr w 24))))))
+
+  ;; Byte masks over the seven bytes of a word, one lane each. Every mask
+  ;; sets bit 7+8k exactly when lane k matches, with no borrow from a
+  ;; neighbour, so a scan may jump straight to the first matching byte and
+  ;; let its ordinary scalar code judge that byte. Seven bytes keep the word
+  ;; and every constant inside a fixnum. The constants repeat one byte per
+  ;; lane: 35887507618889599 is 127 in each lane, 36170086419038336 is 128,
+  ;; and a splat argument is a byte value times 282578800148737.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1)
+           36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the difference.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing into the next lane, and 8-bit lanes never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336)
+                  36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves, which mark lanes at or past n
+  ;; among bytes under 128 and the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64
+    (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Lanes outside printable ASCII without the space, plus a splat the
+  ;; scanner also stops at, such as a comma or a minus sign.
+  (def- graph7 ((w i64) (c i64)) -> i64
+    (fxor (lt7 w 9325100404908321)
+          (fxor (ge7 w 35887507618889599)
+                (fxor (fxand w 36170086419038336) (eq7 w c)))))
+  ;; Lanes that aren't printable ASCII, spaces included.
+  (def- text7 ((w i64)) -> i64
+    (fxor (lt7 w 9042521604759584)
+          (fxor (ge7 w 35887507618889599) (fxand w 36170086419038336))))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
 
   ;; True iff b[p..p+len) spells s exactly, with len taken from s itself.
+  ;; Callers prove the whole literal fits the buffer before they call.
   (def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
-    (or (fx>= i (len s))
-      (and (fx= (load b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1)))))
+    (cond ((fx>= i (len s)) t)
+      ((fx<= (fx+ i 7) (len s))
+       (and (fx= (u8-vec-u56-at b (fx+ p i)) (bytes-u56-at s i)) (text? b p s (fx+ i 7))))
+      (t (and (fx= (load b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1))))))
 
   ;; Printable US-ASCII with no space, which is the name-list character set.
   (def- graph? ((c i64)) -> bool (and (fx>= c 33) (fx<= c 126)))
@@ -183,12 +223,21 @@
   ;; First index in [p,e) that isn't a software-version byte; the walk stops
   ;; at a space, at the CRLF, and at every byte the banner may not carry.
   (def- soft-end ((b &u8-vec) (p i64) (e i64)) -> i64
-    (if (and (fx< p e) (soft? (load b p))) (soft-end b (fx+ p 1) e) p))
+    (cond ((fx<= (fx+ p 7) e)
+           (let* ((w (u8-vec-u56-at b p))
+                  (m (graph7 w 12716046006693165)))
+             (if (fx= m 0) (soft-end b (fx+ p 7) e) (at7 p m))))
+          ((and (fx< p e) (soft? (load b p))) (soft-end b (fx+ p 1) e))
+          (t p)))
 
   ;; True iff every byte of [p,e) is printable or a space.
   (def- comment? ((b &u8-vec) (p i64) (e i64)) -> bool
-    (or (fx>= p e)
-      (and (fx>= (load b p) 32) (fx<= (load b p) 126) (comment? b (fx+ p 1) e))))
+    (cond ((fx>= p e) t)
+          ((fx<= (fx+ p 7) e)
+           (let ((w (u8-vec-u56-at b p)))
+             (and (fx= (text7 w) 0)
+                  (comment? b (fx+ p 7) e))))
+          (t (and (fx>= (load b p) 32) (fx<= (load b p) 126) (comment? b (fx+ p 1) e)))))
 
   ;; Syntax past the prefix: a nonempty software version, then either the CRLF
   ;; or one space and a nonempty comment. A minus sign stops the software walk
@@ -335,24 +384,38 @@
 
   ;; One name from p, bounded by the list's own end z. The result is the name's
   ;; end -- a comma or z -- or -8. Both the validator and the iterator call
-  ;; this walk, which is what keeps the two in exact agreement.
-  (def- name-end ((b &u8-vec) (p i64) (z i64) (n i64)) -> i64
+  ;; this walk, which is what keeps the two in exact agreement. A clean word
+  ;; moves seven bytes once two bytes of the name are known, so one-byte
+  ;; names don't pay for a mask, and wide 0 judges the byte a mask found.
+  (def- name-end ((b &u8-vec) (p i64) (z i64) (n i64) (wide i64)) -> i64
     (cond ((fx>= p z) (if (fx= n 0) -8 p))
-      ((fx= (load b p) 44) (if (fx= n 0) -8 p))
-      ((not (graph? (load b p))) -8)
-      ((fx>= n 64) -8)
-      (t (name-end b (fx+ p 1) z (fx+ n 1)))))
+      ((and (fx= wide 1) (fx>= n 2) (fx<= (fx+ p 7) z) (fx<= n 57))
+       (let* ((w (u8-vec-u56-at b p))
+              (m (graph7 w 12433467206544428)))
+         (if (fx= m 0) (name-end b (fx+ p 7) z (fx+ n 7) 1)
+           (let ((k (fxshr (i64-ctz m) 3))) (name-end b (fx+ p k) z (fx+ n k) 0)))))
+      (t (let ((c (load b p)))
+           (cond ((fx= c 44) (if (fx= n 0) -8 p))
+                 ((not (graph? c)) -8)
+                 ((fx>= n 64) -8)
+                 (t (name-end b (fx+ p 1) z (fx+ n 1) 1)))))))
 
   ;; A whole nonempty name body in one byte walk, with n holding the length of
   ;; the name in progress. The caller keeps an empty body away from this loop,
   ;; so n == 0 at the end can only mean a trailing comma. One direct tail loop
   ;; for the body is also what keeps 5,000 names flat on a small Wasm stack.
-  (def- names-core ((b &u8-vec) (p i64) (z i64) (n i64)) -> i64
+  (def- names-core ((b &u8-vec) (p i64) (z i64) (n i64) (wide i64)) -> i64
     (cond ((fx>= p z) (if (fx= n 0) -8 0))
-      ((fx= (load b p) 44) (if (fx= n 0) -8 (names-core b (fx+ p 1) z 0)))
-      ((not (graph? (load b p))) -8)
-      ((fx>= n 64) -8)
-      (t (names-core b (fx+ p 1) z (fx+ n 1)))))
+      ((and (fx= wide 1) (fx>= n 2) (fx<= (fx+ p 7) z) (fx<= n 57))
+       (let* ((w (u8-vec-u56-at b p))
+              (m (graph7 w 12433467206544428)))
+         (if (fx= m 0) (names-core b (fx+ p 7) z (fx+ n 7) 1)
+           (let ((k (fxshr (i64-ctz m) 3))) (names-core b (fx+ p k) z (fx+ n k) 0)))))
+      (t (let ((c (load b p)))
+           (cond ((fx= c 44) (if (fx= n 0) -8 (names-core b (fx+ p 1) z 0 1)))
+                 ((not (graph? c)) -8)
+                 ((fx>= n 64) -8)
+                 (t (names-core b (fx+ p 1) z (fx+ n 1) 1)))))))
 
   ;; Offset just past the name-list at p, or a negative code. A required list
   ;; -- an algorithm list rather than a language list -- may not be empty.
@@ -360,7 +423,7 @@
     (let ((nx (string-end b p e)))
       (cond ((fx< nx 0) nx)
         ((and need? (fx= (be32 b p) 0)) -8)
-        ((and (fx< (fx+ p 4) nx) (fx< (names-core b (fx+ p 4) nx 0) 0)) -8)
+        ((and (fx< (fx+ p 4) nx) (fx< (names-core b (fx+ p 4) nx 0 1) 0)) -8)
         (t nx))))
 
   ;; 0 iff [s,e) is exactly one name-list, empty one included.
@@ -377,7 +440,7 @@
   (def- next-name ((b &u8-vec) (s i64) (p i64) (z i64) (e i64) (m !i64-vec)) -> !i64-vec
     (cond ((and (fx= p z) (or (fx= p (fx+ s 4)) (not (fx= (load b (fx- p 1)) 44))))
            (if (fx< z e) (item-write m -4 -1 -1 -1) (item-write m 1 -1 -1 z)))
-      (t (let ((q (name-end b p z 0)))
+      (t (let ((q (name-end b p z 0 1)))
            (if (fx< q 0) (item-write m q -1 -1 -1)
              (item-write m 0 p q (if (fx= q z) z (fx+ q 1))))))))
 
@@ -519,10 +582,9 @@
     (put (put (put (put d p (fxand (fxshr n 24) 255)) (fx+ p 1) (fxand (fxshr n 16) 255))
            (fx+ p 2) (fxand (fxshr n 8) 255)) (fx+ p 3) (fxand n 255)))
 
-  ;; Copy [p,e) of src to wp in one tail walk.
+  ;; Copy the proven span [p,e) of src to wp in one bulk copy.
   (def- copy ((src &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
-    (if (fx>= p e) d
-      (copy src (fx+ p 1) e (put d wp (load src p)) (fx+ wp 1))))
+    (if (fx>= p e) d (u8-vec-copy d wp src p (fx- e p))))
 
   ;; Store a literal prefix, for the two banner spellings.
   (def- put-text ((d !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
