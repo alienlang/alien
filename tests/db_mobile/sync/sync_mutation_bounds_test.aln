@@ -17,6 +17,11 @@
 ;;; 8. Codec and sync bounds: illegal column id zero, exact 10,000-row AnsPushOk and
 ;;;    AnsRows round-trips, depth-16 AnsKeys too-many, req-seq ceiling, exact
 ;;;    pt + max-skew-ms HLC receive boundary, and idempotent sync-confirm-group.
+;;; 9. Empty and collapsing fingerprint trees, second-item key answers, extra child
+;;;    answers, local merge digests and trailing nulls, 4,096 queries of one kind,
+;;;    and a zero heap ceiling.
+;;; 10. Wire summaries and truncations that name their exact error, inactive cursors,
+;;;    group one on replay, replay time zero, and the rows in a second ADSM chunk.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed
 ;;; check stops the run with its name.
 
@@ -25,6 +30,8 @@
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.engine :as en)
+(import db_mobile.codec :as cd)
+(import db_mobile.validate :as val)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.registers :as rg)
 (import db_mobile.sync_tree :as ft)
@@ -33,7 +40,7 @@
 (import db_mobile.sync_persist :as sp)
 (import sync_fixtures :as f)
 (import sync_test_replicas :only (TBLS peer wide-peer put1 put2 put-wide table-of gran
-                                  ask status items))
+                                  ask status items hdr row1))
 (import sync_test_requester :only (start reply-status reply failed asks sum empties
                                    roots leaf child mgr-start))
 
@@ -541,10 +548,192 @@
                  (match (sy/sync-confirm-group fresh)
                    ((res/Err e) (sy/sync-err-code e)) ((res/Ok _) 0))))))
 
+;; Insert keys at mixed keys (hi, lo) for lo in [first, last], each with its own digest.
+(def- put-mixed ((tr ft/FpTree) (hi i64) (lo i64) (last i64)) -> ft/FpTree
+  (if (fx> lo last)
+    tr
+    (put-mixed (ft/fpt-put tr (rg/unmix-pk (rg/make-mixedkey hi lo))
+                           (rg/make-rowdigest (fx+ lo 1) (fx+ lo 101)))
+               hi (fx+ lo 1) last)))
+
+;; Group 9a: the empty tree is well formed and an empty leaf is not. Deleting the only
+;; key of digit zero also leaves the 64 keys of digit one, so the inner node has to
+;; collapse into that nonzero slot rather than into an empty one.
+(def- g-tree-empty-and-collapse () -> bool
+  (let* ((empty (ft/fpt-empty))
+         (bare (funcall vec-set (funcall vec-set empty 1
+                                  (ft/FpLeaf (ft/prefix-root) 0 (rg/rowdigest-zero) (vec)))
+                        2 1))
+         (one (ft/fpt-put empty (rg/unmix-pk (rg/make-mixedkey 0 0)) (rg/make-rowdigest 5 6)))
+         (wide (put-mixed one 134217728 0 63))
+         (left (ft/fpt-delete wide (rg/unmix-pk (rg/make-mixedkey 0 0))))
+         (keys (f/must "keys after collapse" (ft/fpt-keys left (ft/prefix-root)))))
+    (and (f/chk "the empty tree passes its invariants" (ft/fpt-check-invariants empty))
+         (f/chk "an empty leaf breaks the invariants" (not (ft/fpt-check-invariants bare)))
+         (f/want "the split tree holds 65 keys" 65 (ft/fpsummary-count (ft/fpt-root-summary wide)))
+         (f/chk "the split tree is well formed" (ft/fpt-check-invariants wide))
+         (f/want "the collapsed tree holds digit one" 64
+                 (ft/fpsummary-count (ft/fpt-root-summary left)))
+         (f/want "the collapsed tree is one leaf" 1 (ft/fptree-node-count left))
+         (f/chk "the collapsed tree is well formed" (ft/fpt-check-invariants left))
+         (f/chk "64 keys are not too many after the collapse" (not (car keys)))
+         (f/want "every digit-one key survives the collapse" 64 (len (cdr keys)))
+         (f/want "the first surviving key is in digit one"
+                 (rg/unmix-pk (rg/make-mixedkey 134217728 0)) (ft/leafentry-pk (car (cdr keys)))))))
+
+;; Group 9b: keys behind roots still get their own answer, while an extra child answer
+;; fails the pass even when the answer before it was exact. A local merge also uses the
+;; source digest, starts its frame count at zero, and trims a trailing null.
+(def- g-answers-and-local-merge () -> bool
+  (let* ((root (ft/prefix-root)) (r (put1 (peer 57901) 1 "x" 1.0 5000))
+         (both (ask r (list (sy/ReqRoots) (sy/ReqKeys 1 root)) 5000 10))
+         (own-pk (rg/unmix-pk (rg/make-mixedkey 0 1)))
+         (a (put1 (peer 57902) own-pk "x" 1.0 5000))
+         (children (reply a (start a 10) (roots (sum 65 9 9))))
+         (answer (list (sy/AnsChildren 1 root (cons (sum 64 3 3) (empties 15)))))
+         (src (put2 (peer 57903) 2 7 "kept" 5000)) (dst (peer 57904))
+         (merge (f/must "local merge" (sy/sync-replica-merge-rows dst 2 (list (gran src 2 7)) 5000)))
+         (merged (sy/syncmergeresult-replica merge))
+         (v (rg/make-regver (fxshl 1000 16) 7777))
+         (two-cols (f/replica 57905 555 (list (f/table 4 (val/SyncRow) (list 'str 'str) 32)) nil))
+         (nulls (sy/syncmergeresult-replica
+                  (f/must "trailing null merge"
+                          (sy/sync-replica-merge-rows two-cols 4
+                            (list (f/gran-row 8 v (vec (dbt/DbText "kept") (dbt/DbNull)))) 5000)))))
+    (and (f/want "roots and keys succeed together" 0 (status both))
+         (f/chk "the second item gets the key, not a retry"
+                (match (items both)
+                  ((cons (sy/AnsRoots _) (cons (sy/AnsKeys 1 pr nil es) nil))
+                   (and (equal pr root) (fx= (len es) 1) (fx= (ft/leafentry-pk (car es)) 1)))
+                  (_ nil)))
+         (f/want "one exact child answer succeeds" 0 (failed (reply a children answer)))
+         (f/want "an extra child answer is a protocol error" 8
+                 (failed (reply a children (append answer answer))))
+         (f/chk "a local merge keeps the source root summary"
+                (ft/fpsummary-eq (f/must "source root" (sy/sync-replica-root-summary src 2))
+                                 (f/must "merged root" (sy/sync-replica-root-summary merged 2))))
+         (f/want "the merge frame starts from no bytes"
+                 (sy/sync-row-frame-bytes (sy/synctable-mt (table-of src 2)) (gran src 2 7)
+                                          (sy/sync-row-est-bytes (gran src 2 7)))
+                 (funcall vec-ref merge 4))
+         (f/chk "a merged trailing null is trimmed"
+                (equal (gran nulls 4 8) (f/gran-row 8 v (vec (dbt/DbText "kept"))))))))
+
+;; n copies of one request item.
+(def- many-items ((n i64) (it sy/SyncReqItem)) -> (list sy/SyncReqItem)
+  (f/tabulate 1 n (lambda ((_i i64)) -> sy/SyncReqItem it)))
+
+;; Group 9c: each query kind spends one fingerprint unit, so 4,096 of a kind fit and
+;; one more does not. Zero is a real heap ceiling for a changing push, unlike a
+;; negative ceiling, which turns that check off.
+(def- g-query-units-and-zero-heap () -> bool
+  (let* ((r (peer 57911)) (root (ft/prefix-root))
+         (keys (ask r (many-items 4096 (sy/ReqKeys 1 root)) 5000 10))
+         (children (ask r (many-items 4096 (sy/ReqChildren 1 root)) 5000 10))
+         (rows (ask r (many-items 4096 (sy/ReqRows 1 root nil (rg/make-mixedkey 0 0))) 5000 10))
+         (src (put2 (peer 57912) 2 7 "kept" 5000))
+         (req (sy/make-syncreq (hdr r) (list (sy/ReqPush 2 (list (gran src 2 7))))))
+         (free (sy/sync-respond-budget r req 5000 10 -1))
+         (zero (sy/sync-respond-budget r req 5000 10 0)))
+    (and (f/want "4,096 key queries succeed" 0 (status keys))
+         (f/want "every key query gets an answer" 4096 (len (items keys)))
+         (f/chk "4,097 key queries are a protocol error"
+                (refused-p r (ask r (many-items 4097 (sy/ReqKeys 1 root)) 5000 10) 6))
+         (f/want "4,096 child queries succeed" 0 (status children))
+         (f/want "every child query gets an item" 4096 (len (items children)))
+         (f/chk "4,097 child queries are a protocol error"
+                (refused-p r (ask r (many-items 4097 (sy/ReqChildren 1 root)) 5000 10) 6))
+         (f/want "4,096 row queries succeed" 0 (status rows))
+         (f/want "every row query gets an answer" 4096 (len (items rows)))
+         (f/chk "4,097 row queries are a protocol error"
+                (refused-p r (ask r (many-items 4097 (sy/ReqRows 1 root nil (rg/make-mixedkey 0 0))) 5000 10) 6))
+         (f/want "a negative heap ceiling takes the push" 0 (status free))
+         (f/chk "the free push changed the replica" (sy/respondresult-changed free))
+         (f/chk "a zero heap ceiling refuses the changing push" (refused-p r zero 9)))))
+
+;; Exact ADMC error code of a result, a body with a fresh checksum, and a u16 field
+;; replaced in a whole frame before its checksum is made again.
+(def- (wire-code a) ((r (res/Result a syc/AdmcErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (syc/admc-err-code e))))
+(def- sealed ((body str)) -> str (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+(def- patch-u16 ((raw str) (off i64) (v i64)) -> str
+  (let* ((body (sub raw 0 (fx- (len raw) 4)))
+         (word (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) v))))
+    (sealed (cat (sub body 0 off) word (sub body (fx+ off 2) (len body))))))
+
+;; Group 10a: a valid first summary cannot cover a bad table or a bad later summary.
+;; The truncations also keep code 3, and an oversized row count keeps code 7, because
+;; a refusal alone wouldn't say which check fired.
+(def- g-wire-summaries-and-cuts () -> bool
+  (let* ((h (sy/make-syncmsghdr 1 1 (f/copies 65 32) 1 1)) (root (ft/prefix-root))
+         (empty (ft/fpsummary-empty)) (bad-sum (ft/make-fpsummary 0 (rg/make-rowdigest 1 0)))
+         (resp (lambda ((its (list sy/SyncRespItem))) -> i64
+                 (wire-code (syc/admc-encode-resp (sy/make-syncresp h (sy/RespOk) its)))))
+         (inactive (sy/make-syncreq h (list (sy/ReqRows 1 root nil (rg/make-mixedkey 0 0)))))
+         (active (f/must "active cursor encodes"
+                         (syc/admc-encode-req
+                           (sy/make-syncreq h (list (sy/ReqRows 1 root t (rg/make-mixedkey 0 0)))))))
+         (roots1 (f/must "roots encode" (syc/admc-encode-req (sy/make-syncreq h (list (sy/ReqRoots))))))
+         (ans-rows (f/must "empty rows encode"
+                           (syc/admc-encode-resp
+                             (sy/make-syncresp h (sy/RespOk) (list (sy/AnsRows 1 root nil nil)))))))
+    (and (f/want "valid child summaries encode" 0 (resp (list (sy/AnsChildren 1 root (list empty empty)))))
+         (f/want "a bad later child summary is a bad value" 6
+                 (resp (list (sy/AnsChildren 1 root (list empty bad-sum)))))
+         (f/want "a bad table with valid summaries is a bad value" 6
+                 (resp (list (sy/AnsChildren -1 root (list empty)))))
+         (f/chk "an inactive cursor round-trips as zero"
+                (equal (syc/admc-decode-req (f/must "inactive cursor encodes" (syc/admc-encode-req inactive)))
+                       (res/Ok inactive)))
+         (f/want "a whole active cursor decodes" 0 (wire-code (syc/admc-decode-req active)))
+         (f/want "a missing active cursor is truncated" 3
+                 (wire-code (syc/admc-decode-req (sealed (sub active 0 (fx- (len active) 12))))))
+         (f/want "a counted request item that isn't there is truncated" 3
+                 (wire-code (syc/admc-decode-req (sealed (sub roots1 0 66)))))
+         (f/want "empty answer rows decode" 0 (wire-code (syc/admc-decode-resp ans-rows)))
+         (f/want "10,001 answer rows exceed the limit" 7
+                 (wire-code (syc/admc-decode-resp (patch-u16 ans-rows 81 10001)))))))
+
+;; Group 10b: replay binds group one and writes at time zero, so the first local clock
+;; is (0, 1), not (1, 0). The decoded merge frame keeps all of its ADMW bytes, and two
+;; full chunks stay two chunks when the second one starts with an empty count.
+(def- g-replay-and-second-chunk () -> bool
+  (let* ((c (f/must "database" (en/eng-create (TBLS) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM)
+                                               8388608 0 57921 "SALT0001")))
+         (eng (en/createresult-engine c))
+         (man (f/must "manifest" (sg/admn-decode (en/createresult-manifest-bytes c))))
+         (rep (f/must "replica" (sy/sync-replica-new 57921 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+         (drain (lambda ((frs (list (pair i64 (pair i64 str))))) -> sy/SyncReplica
+                  (let ((out (f/must "drain" (sp/sync-drain-open eng man (map) (map) rep frs))))
+                    (if (null out) (error "FAIL: drain lost the replica") out))))
+         (bound (drain (list (cons (lg/ADML-OP-GROUP)
+                                   (cons 1 (f/must "group one frame" (sp/adgp-encode 1)))))))
+         (write (f/must "write frame" (cd/admw-encode (list (cd/OpPut 1 (row1 1 "one" 1.0))))))
+         (wrote (drain (list (cons (lg/ADML-OP-WRITE) (cons 1 write)))))
+         (frame (f/must "merge frame decodes"
+                        (sp/adsm-decode (f/must "merge frame encodes"
+                                                (sp/adsm-encode 5000 "abc" nil (sy/syncreplica-schema-fp rep))))))
+         (dead (f/gran-dead 1 (rg/make-regver (fxshl 1000 16) 7777)))
+         (many (f/tabulate 1 8000 (lambda ((_i i64)) -> (pair i64 sy/SyncRow) (cons 2 dead))))
+         (chunked (f/must "chunked frame encodes" (sp/adsm-encode 5000 "" many (sy/syncreplica-schema-fp rep))))
+         (back (f/must "chunked frame decodes" (sp/adsm-decode chunked))))
+    (and (f/chk "replay binds group one"
+                (match (sy/syncreplica-bind bound)
+                  ((sy/BindPending 1) t) ((sy/BindConfirmed 1) t) (_ nil)))
+         (f/want "the replayed write is stamped at time zero" 0 (rg/hlc-ms (sy/syncreplica-hlc wrote)))
+         (f/want "the replayed write takes the first counter" 1 (rg/hlc-counter (sy/syncreplica-hlc wrote)))
+         (f/chk "the decoded frame keeps its row-diff bytes" (equal (funcall vec-ref frame 2) "abc"))
+         (f/want "8,000 rows use the chunked envelope" 2 (bytes-u32-at chunked 4))
+         (f/want "8,000 rows make two full chunks" 2 (bytes-u32-at chunked 20))
+         (f/want "both chunks decode every row" 8000 (len (sp/syncmergeframe-rows back))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-responder-shape) (g-cumulative-push-bytes) (g-response-row-floor)
            (g-error-items-and-pass-id) (g-non-root-keys) (g-persisted-frames)
            (g-answer-row-cap) (g-wire-bytes-and-tombstone) (g-tree-inner-invariants)
-           (g-persist-adgp-and-size) (g-codec-and-sync-bounds))
+           (g-persist-adgp-and-size) (g-codec-and-sync-bounds)
+           (g-tree-empty-and-collapse) (g-answers-and-local-merge)
+           (g-query-units-and-zero-heap) (g-wire-summaries-and-cuts)
+           (g-replay-and-second-chunk))
     0 1))
