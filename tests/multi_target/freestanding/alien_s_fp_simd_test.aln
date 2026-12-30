@@ -219,6 +219,8 @@
   (cond
     ((equal kind "x64-v1") (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" fns "))\n"))
     ((equal kind "x64-v2") (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n" fns "))\n"))
+    ((equal kind "x64-hosted") (cat "(xa-air-mir-dump \"air\" nil nil (" fns "))\n"))
+    ((equal kind "a64-hosted") (cat "(xa-air-a64-mir-dump-v2 \"air\" nil nil\n(\n" fns "))\n"))
     (t (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n(\n" fns "))\n"))))
 
 ;; Build one MIR function entry `(name-tok 0 stk mode (body)[ jtbl][ ev])`.
@@ -817,7 +819,7 @@
                     (list "x86-64-none" t "attrs isr" "IRV neg: forged symbol-name ISR FP MIR fails even with --allow-fp-simd"
                           "forged_sym_isr.mir" (mir-dump "x64-v1" (mir-fn "xfn_bad_fp" "0" "isr" "(0 \"xfn_bad_fp\") (118 0 0) (4 0 7) (21)" "nil" "")))
                     (list "x86-64-none" t "disallowed" "IRV neg: forged symbol-name .rodata op 180 MIR fails even with --allow-fp-simd"
-                          "forged_sym_ro.mir" (mir-dump "x64-v1" (mir-fn "xfn_bad_ro" "0" "t" "(0 \"xfn_bad_ro\") (180 0 \"xbx_dfk_0\") (4 0 7) (21)" "nil" "")))
+                          "forged_sym_ro.mir" (mir-dump "x64-hosted" (mir-fn "xfn_bad_ro" "0" "t" "(0 \"xfn_bad_ro\") (180 0 \"xbx_dfk_0\") (4 0 7) (21)" "nil" "")))
                     (list "x86-64-none" t "invalid AIR MIR function mode tag" "IRV neg: forged string mode \"isr\" x86-64 MIR fails closed"
                           "forged_mode_x64.mir" (mir-dump "x64-v1" (mir-fn "\"xfn:bad_mode\"" "0" "\"isr\"" "(0 \"xfn:bad_mode\") (118 0 0) (4 0 7) (21)" "nil" "")))
                     (list "aarch64-none" t "invalid AArch64 MIR function mode tag" "IRV neg: forged string mode \"isr\" aarch64 MIR fails closed"
@@ -828,10 +830,10 @@
 (def- run-neg-mir-and-air-checks ((alien str) (irv str) (d str) (x64-mir str) (a64-mir str)) -> bool (!io !fs !exec)
   (let ((a64-min (mir-ev t "" "" "" "")))
     (with-files! d
-      ((bad-ro "bad_ro.mir" (mir-dump "x64-v1" (mir-fn "\"bad_ro\"" "nil" "nil" "(0 \"bad_ro\") (180 0 \"d0\") (4 0 0) (21)" "" "")))
-       (bad-avx "bad_avx.mir" (mir-dump "x64-v1" (mir-fn "\"bad_avx\"" "nil" "nil" "(0 \"bad_avx\") (123 0 0 1) (4 0 0) (21)" "" "")))
+      ((bad-ro "bad_ro.mir" (mir-dump "x64-hosted" (mir-fn "\"xfn_bad_ro\"" "0" "t" "(0 \"xfn_bad_ro\") (180 0 \"d0\") (4 0 0) (21)" "nil" "")))
+       (bad-avx "bad_avx.mir" (mir-dump "x64-hosted" (mir-fn "\"xfn_bad_avx\"" "0" "t" "(0 \"xfn_bad_avx\") (123 0 0 1) (4 0 0) (21)" "nil" "")))
        (bad-a64 "bad_a64_x28.mir" (mir-dump "a64-v2" (mir-fn "\"bad_x28\"" "nil" "nil" "(lbl \"bad_x28\") (fmov-dx 0 28) (ret)" "" "")))
-       (bad-sha "bad_a64_sha.mir" (mir-dump "a64-v2" (mir-fn "\"bad_sha\"" "0" "t" "(lbl \"bad_sha\") (v-sha256h 0 1 2) (movz 0 0 0) (ret)" "nil" a64-min)))
+       (bad-sha "bad_a64_sha.mir" (mir-dump "a64-hosted" (mir-fn "\"xfn_bad_sha\"" "0" "t" "(lbl \"xfn_bad_sha\") (v-sha256h 0 1 2) (movz 0 0 0) (ret)" "nil" a64-min)))
        (bad-isr-x64 "bad_isr_x64.mir" (mir-dump "x64-v1" (mir-fn "\"xfn:bad_isr\"" "0" "isr" "(0 \"xfn:bad_isr\") (118 0 0) (4 0 0) (21)" "nil" "")))
        (bad-isr-a64 "bad_isr_a64.mir" (mir-dump "a64-v2" (mir-fn "\"bad_isr\"" "0" "isr" "(lbl \"bad_isr\") (fadd-d 0 0 1) (movz 0 0 0) (ret)" "nil" a64-min)))
        (bsw-src "bswap_only.aln" "(def bsw ((x i64)) -> i64 (return (bswap64 x)))\n")
@@ -855,10 +857,10 @@
         "IRV neg: hosted aarch64-apple-darwin --allow-fp-simd rejects non-baseline v-sha256h" bad-sha)
       (irv-cases! irv ("--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd")
         ("disallowed" "IRV neg: hosted x86-64-linux --allow-fp-simd rejects .rodata op 180" bad-ro)
-        ("disallowed" "IRV neg: hosted x86-64-linux --allow-fp-simd rejects non-baseline AVX op 123" bad-avx))
+        ("numeric SIMD opcode 123" "IRV neg: hosted x86-64-linux --allow-fp-simd rejects non-baseline AVX op 123" bad-avx))
       (irv-cases! irv ("--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd")
         ("disallowed" "IRV neg: x86-64-none --allow-fp-simd rejects .rodata movdqu-xrip (op 180)" bad-ro)
-        ("disallowed" "IRV neg: x86-64-none --allow-fp-simd rejects non-baseline AVX2 vaddps-yyy (op 123)" bad-avx)
+        ("numeric SIMD opcode 123" "IRV neg: x86-64-none --allow-fp-simd rejects non-baseline AVX2 vaddps-yyy (op 123)" bad-avx)
         ("attrs isr" "IRV neg: forged x86-64 ISR MIR with injected FP fails even with --allow-fp-simd" bad-isr-x64))
       (irv-cases! irv ("--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd")
         ("x28" "IRV neg: aarch64-none --allow-fp-simd still rejects x28 in fmov-dx" bad-a64)
@@ -913,7 +915,7 @@
                             "a64_fp_pool.mir" (mir-dump "a64-v2" (mir-fn "\"pool_probe\"" "0" "t" "(lbl \"pool_probe\") (adr-lbl 0 \"xba_dfk_0\") (ldr-d 0 0 0) (movz 0 0 0) (ret)" "nil" a64-min)))
                       (list "x86-64-none" "FP constant-pool"
                             "M5a neg: x86-64 lea-rip of FP constant-pool xbx_dfk_0 fails even with --allow-fp-simd"
-                            "x64_fp_pool.mir" (mir-dump "x64-v1" (mir-fn "\"xfn_pool_probe\"" "0" "t" "(0 \"xfn_pool_probe\") (15 0 \"xbx_dfk_0\") (4 0 0) (21)" "nil" "")))))
+                            "x64_fp_pool.mir" (mir-dump "x64-hosted" (mir-fn "\"xfn_pool_probe\"" "0" "t" "(0 \"xfn_pool_probe\") (15 0 \"xbx_dfk_0\") (4 0 0) (21)" "nil" "")))))
         (irv-src d irv (nth 0 c) t (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c)))
       (fp-ok "M5b setup: emit packed x86-64 ELF with baseline SSE2 op 118"
         (list comp "--call" "xa-emit-elf-packed" "--aln-file-arg" elf-code "--aln-file-arg" elf-data "--args" "(0)" "--out-elf" elf-bin))
@@ -942,9 +944,9 @@
 ;; cross-function duplicate jump-table rejection (ISR+ISR & non-ISR+ISR both orderings, strict & unbound), and @8 pins.
 (def- run-r5-to-r9-seal-checks ((irv str) (d str)) -> bool (!io !fs !exec)
   (let* ((a64-min (mir-ev t "" "" "" ""))
-         (a64-fp (mir-fn "\"fp_leaf\"" "0" "t" "(lbl \"fp_leaf\") (fadd-d 0 0 1) (movz 0 0 0) (ret)" "nil" a64-min))
+         (a64-fp (mir-fn "\"xfn_fp_leaf\"" "0" "t" "(lbl \"xfn_fp_leaf\") (fadd-d 0 0 1) (movz 0 0 0) (ret)" "nil" a64-min))
          (x64-fp (mir-fn "\"xfn_fp_leaf\"" "0" "t" "(0 \"xfn_fp_leaf\") (118 0 0) (4 0 0) (21)" "nil" ""))
-         (a64-pin-hd "(lbl \"isr_bad\") (movz 1 0 0) (adr-lbl 10 \"xjtbl_0\") (ldr-rx 11 10 1 1) (br 11) (lbl \"xjta_0\") ")
+         (a64-pin-hd "(lbl \"xfn_isr_bad\") (movz 1 0 0) (adr-lbl 10 \"xjtbl_0\") (ldr-rx 11 10 1 1) (br 11) (lbl \"xjta_0\") ")
          (dup-msg "jump table xjtbl_0 already defined"))
     (with-files! d
       ;; R5: dummy local jtbl + forged non-jtbl indirect branch, vb16 constant-pool bans, and canonical ISR jtbl positive controls.
@@ -953,14 +955,15 @@
            (cat (mir-fn "\"xfn_isr_bad\"" "0" "isr" "(0 \"xfn_isr_bad\") (0 \"xjta_0\") (15 11 \"xfn:fp_leaf\") (60 11) (4 0 0) (21)" "((\"xjtbl_0\" \"xjta_0\"))" "")
                 (mir-fn "\"xfn:fp_leaf\"" "0" "t" "(0 \"xfn:fp_leaf\") (118 0 0) (4 0 0) (21)" "nil" ""))))
        (a64-isr-dummy "a64_isr_dummy_jtbl.mir"
-         (mir-dump "a64-v2"
-           (cat (mir-fn "\"isr_bad\"" "0" "isr" "(lbl \"isr_bad\") (lbl \"xjta_0\") (adr-lbl-add 9 \"xclo_fp_leaf\" 4) (ldur-x 10 9 4) (br 10)" "((\"xjtbl_0\" \"xjta_0\"))" a64-min)
+         (mir-dump "a64-hosted"
+           (cat (mir-fn "\"xfn_isr_bad\"" "0" "isr" "(lbl \"xfn_isr_bad\") (lbl \"xjta_0\") (adr-lbl-add 9 \"xclo_fp_leaf\" 4) (ldur-x 10 9 4) (br 10)" "((\"xjtbl_0\" \"xjta_0\"))" a64-min)
                 a64-fp)))
-       (x64-vb16 "x64_vb16_pool.mir" (mir-dump "x64-v1" (mir-fn "\"xfn_vb16_probe\"" "0" "t" "(0 \"xfn_vb16_probe\") (15 11 \"xbx_vb16_0\") (4 0 0) (21)" "nil" "")))
+       (x64-vb16 "x64_vb16_pool.mir" (mir-dump "x64-hosted" (mir-fn "\"xfn_vb16_probe\"" "0" "t" "(0 \"xfn_vb16_probe\") (15 11 \"xbx_vb16_0\") (4 0 0) (21)" "nil" "")))
        (a64-vb16 "a64_vb16_pool.mir" (mir-dump "a64-v2" (mir-fn "\"vb16_probe\"" "0" "t" "(lbl \"vb16_probe\") (adr-lbl 0 \"xba_vb16_0\") (movz 0 0 0) (ret)" "nil" a64-min)))
        (x64-isr-jt-ok "x64_isr_jtbl_ok.mir" (mir-dump "x64-v1" (jtbl-fn nil "xfn_isr_jt" "isr" "xjta_0" "7")))
-       (a64-isr-jt-ok "a64_isr_jtbl_ok.mir" (mir-dump "a64-v2" (jtbl-fn t "isr_jt" "isr" "xjta_0" "7")))
+       (a64-isr-jt-ok "a64_isr_jtbl_ok.mir" (mir-dump "a64-hosted" (jtbl-fn t "xfn_isr_jt" "isr" "xjta_0" "7")))
        ;; R6/R7/R9 @8 binding pins: canonical jtbl @4 followed inside arm by non-jtbl indirect jump/branch @8.
+       (a64-isr-jt-raw "a64_isr_jtbl_raw.mir" (mir-dump "a64-v2" (jtbl-fn t "isr_jt" "isr" "xjta_0" "7")))
        (x64-bind-pin "x64_isr_bind_pin.mir"
          (mir-dump "x64-v1"
            (cat (mir-fn "\"xfn_isr_bad\"" "0" "isr"
@@ -968,12 +971,12 @@
                   "((\"xjtbl_0\" \"xjta_0\"))" "")
                 x64-fp)))
        (a64-bind-pin "a64_isr_bind_pin.mir"
-         (mir-dump "a64-v2"
-           (cat (mir-fn "\"isr_bad\"" "0" "isr" (cat a64-pin-hd "(adr-lbl 12 \"fp_leaf\") (ldr-rx 13 12 1 1) (br 13)")
+         (mir-dump "a64-hosted"
+           (cat (mir-fn "\"xfn_isr_bad\"" "0" "isr" (cat a64-pin-hd "(adr-lbl 12 \"xfn_fp_leaf\") (ldr-rx 13 12 1 1) (br 13)")
                   "((\"xjtbl_0\" \"xjta_0\"))" a64-min) a64-fp)))
        (a64-bind-pin2 "a64_isr_bind_pin2.mir"
-         (mir-dump "a64-v2"
-           (cat (mir-fn "\"isr_bad\"" "0" "isr" (cat a64-pin-hd "(adr-lbl 12 \"xjtbl_1\") (ldr-rx 13 12 1 1) (br 13)")
+         (mir-dump "a64-hosted"
+           (cat (mir-fn "\"xfn_isr_bad\"" "0" "isr" (cat a64-pin-hd "(adr-lbl 12 \"xjtbl_1\") (ldr-rx 13 12 1 1) (br 13)")
                   "((\"xjtbl_0\" \"xjta_0\") (\"xjtbl_1\" \"fp_leaf\"))" a64-min) a64-fp))))
       (irv-check irv "x86-64-none" nil "FP constant-pool" "R5 M1 neg: x64 lea-rip of xbx_vb16_0 fails closed without --allow-fp-simd" x64-vb16)
       (irv-cases! irv ("--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd")
@@ -984,7 +987,8 @@
       (irv-cases! irv ("--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd")
         ("forbidden indirect branch (br)" "R5 H1 neg: A64 ISR with dummy local jtbl + closure tail call (br 10) fails closed" a64-isr-dummy)
         ("FP constant-pool" "R5 M1 neg: A64 adr-lbl of xba_vb16_0 fails closed with --allow-fp-simd" a64-vb16)
-        (nil "R5 H1 pos: A64 ISR canonical local jump-table dispatch passes" a64-isr-jt-ok))
+        (nil "R5 H1 pos: hosted A64 ISR canonical local jump-table dispatch passes" a64-isr-jt-ok)
+        ("isr_jt@4: raw Alien-S forbids instruction (br 11)" "R5 H1 neg: raw A64 ISR canonical jump-table dispatch fails closed" a64-isr-jt-raw))
       ;; Sol R5 H1 + Opus R6/R7/R8 duplicate jump-table symbol checks (ISR+ISR & non-ISR+ISR both orderings, strict & unbound).
       (for-each! (c (list
                       (list nil "x64_isr_dup_jtbl.mir" "xfn_isr_a" "isr" "xfn_isr_b" "isr"
@@ -993,17 +997,17 @@
                             "R7 L3 neg: x64 non-ISR + ISR declaring duplicate jump-table symbol xjtbl_0 fail closed" nil)
                       (list nil "x64_mix_isr_norm_jtbl.mir" "xfn_isr_a" "isr" "xfn_norm_b" "t"
                             "R7 L3 neg: x64 ISR + non-ISR declaring duplicate jump-table symbol xjtbl_0 fail closed" nil)
-                      (list t "a64_isr_dup_jtbl.mir" "isr_a" "isr" "isr_b" "isr"
+                      (list t "a64_isr_dup_jtbl.mir" "xfn_isr_a" "isr" "xfn_isr_b" "isr"
                             "R6 H1 neg: A64 two ISR functions declaring duplicate jump-table symbol xjtbl_0 fail closed (strict)"
                             "R7 L1 neg: A64 duplicate jump-table symbol xjtbl_0 fails closed on unbound path (no --strict-unpriv)")
-                      (list t "a64_mix_dup_jtbl.mir" "norm_a" "t" "isr_b" "isr"
+                      (list t "a64_mix_dup_jtbl.mir" "xfn_norm_a" "t" "xfn_isr_b" "isr"
                             "R6 H1 neg: A64 non-ISR + ISR declaring duplicate jump-table symbol xjtbl_0 fail closed"
                             "R8 Opus-L2 neg: A64 non-ISR + ISR duplicate jump-table symbol fails closed on unbound path")
-                      (list t "a64_mix_isr_norm_jtbl.mir" "isr_a" "isr" "norm_b" "t"
+                      (list t "a64_mix_isr_norm_jtbl.mir" "xfn_isr_a" "isr" "xfn_norm_b" "t"
                             "R7 L3 neg: A64 ISR + non-ISR declaring duplicate jump-table symbol xjtbl_0 fail closed"
                             "R8 Opus-L2 neg: A64 ISR + non-ISR duplicate jump-table symbol fails closed on unbound path")))
         (let* ((a64? (nth 0 c)) (p (cat d "/" (nth 1 c)))
-               (txt (mir-dump (if a64? "a64-v2" "x64-v1")
+               (txt (mir-dump (if a64? "a64-hosted" "x64-v1")
                       (cat (jtbl-fn a64? (nth 2 c) (nth 3 c) "xjta_a" "1") (jtbl-fn a64? (nth 4 c) (nth 5 c) "xjta_b" "2")))))
           (write-file p txt)
           (irv-check irv (if a64? "aarch64-none" "x86-64-none") t dup-msg (nth 6 c) p)
@@ -1011,8 +1015,8 @@
       (irv-check irv "x86-64-none" t "xfn_isr_bad@8: forbidden indirect jump (op 60)"
         "R6/R7 L2 pin: x64 ISR canonical jtbl @4 + non-jtbl tail jump @8 fails closed at @8" x64-bind-pin)
       (irv-cases! irv ("--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd")
-        ("isr_bad@8: forbidden indirect branch (br)" "R9 Opus-L3 pin1: A64 ISR canonical jtbl @4 + 5-elem ldr-rx non-jtbl br @8 fails closed at @8" a64-bind-pin)
-        ("isr_bad@8: forbidden indirect branch (br)" "R9 Opus-L3 pin2: A64 ISR canonical jtbl @4 + non-local jtbl xjtbl_1 br @8 fails closed at @8" a64-bind-pin2))
+        ("xfn_isr_bad@8: forbidden indirect branch (br)" "R9 pin1: A64 ISR canonical jtbl @4 + 5-elem ldr-rx non-jtbl br @8 fails closed at @8" a64-bind-pin)
+        ("xfn_isr_bad@8: forbidden indirect branch (br)" "R9 pin2: A64 ISR canonical jtbl @4 + non-local jtbl xjtbl_1 br @8 fails closed at @8" a64-bind-pin2))
       t)))
 
 ;; Run strict fail-closed negative tests for compiler and independent `alien-ir-verify`.
@@ -1812,7 +1816,10 @@
       "P1 IRV neg: bit-16 SSE2 callee writing r8 still clobbers r8" "p1_neg_sse_r8.mir"
       (funcall mk-ipra-neg "s_cal" "s_callr" "(168 0 0) (4 8 0)"))
     (irv-src d irv "aarch64-none" t "frame/stack/TC pointer"
-      "P1 IRV neg: a64-alien-s leaf reading x28 still fails closed" "p1_neg_a64_x28.mir"
+      "P1 IRV neg: hosted A64 leaf reading x28 still fails closed" "p1_neg_a64_x28.mir"
+      (mir-dump "a64-hosted" (mir-fn "\"xfn_bad_x28\"" "0" "t" "(lbl \"xfn_bad_x28\") (mov-rr 0 28) (ret)" "nil" (mir-ev t "bad_x28" "" "" ""))))
+    (irv-src d irv "aarch64-none" t "raw Alien-S forbids instruction (mov-rr 0 28)"
+      "P1 IRV neg: raw A64 leaf reading x28 still fails closed" "p1_neg_a64_x28_raw.mir"
       (mir-dump "a64-v2" (mir-fn "\"bad_x28\"" "0" "t" "(lbl \"bad_x28\") (mov-rr 0 28) (ret)" "nil" (mir-ev t "bad_x28" "" "" ""))))
     (run-p1-a64-subs-negatives irv d)
     (run-p1-a64-rot-guard-check)
