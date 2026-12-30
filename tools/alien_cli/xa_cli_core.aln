@@ -2897,6 +2897,20 @@
     (bytes-concat acc)
     (xac-warn-rep ch (fx- (if (fx> n 256) 256 n) 1) (cons ch acc))))
 
+;; Window a source line around byte span `[c1, c1 + w2)` so rich diagnostics stay bounded and keep the caret aligned.
+(def- xac-warn-window-line ((lt str) (c1 i64) (w2 i64)) -> (pair str i64)
+  (let ((n (len lt)))
+    (cond
+      ((fx<= n 240) (cons lt c1))
+      ((fx<= (fx+ c1 w2) 237) (cons (cat (sub lt 0 237) "...") c1))
+      ((fx>= c1 (fx- n 237))
+       (let ((ws (fx- n 237)))
+         (cons (cat "..." (sub lt ws n)) (fx+ 3 (fx- c1 ws)))))
+      (t
+       (let* ((ws (fx- c1 64))
+              (we (fx+ ws 234)))
+         (cons (cat "..." (sub lt ws we) "...") (fx+ 3 (fx- c1 ws))))))))
+
 ;; Format located warnings with the line-start vector `starts` (nil in plain mode, which prints no source line).
 (def- xac-warn-format-loop ((file str) (src str) (starts any) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
   (if (null ws)
@@ -2919,12 +2933,15 @@
                          (wlen (if (fx> w0 0) w0 1))
                          (avail (if (fx> (len lt) c1) (fx- (len lt) c1) 1))
                          (w1 (if (fx> wlen avail) avail wlen))
-                         (w2 (if (fx> w1 64) 64 w1)))
+                         (w2 (if (fx> w1 64) 64 w1))
+                         (win (xac-warn-window-line lt c1 w2))
+                         (shown (car win))
+                         (pad (cdr win)))
                     (cat "warning[" kind "]: " msg "\n"
                          "  --> " file ":" lstr ":" cstr "\n"
-                         "  " lstr " | " lt "\n"
+                         "  " lstr " | " shown "\n"
                          "  " (xac-warn-rep " " (len lstr) nil) " | "
-                         (xac-warn-rep " " c1 nil) (xac-warn-rep "^" w2 nil) "\n")))))
+                         (xac-warn-rep " " pad nil) (xac-warn-rep "^" w2 nil) "\n")))))
       (xac-warn-format-loop file src starts (cdr ws) plain (cons txt acc)))))
 
 ;; Format located warnings for stderr in rich caret format or plain single-line format, indexing line starts once

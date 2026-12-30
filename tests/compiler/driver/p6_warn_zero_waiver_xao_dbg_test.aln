@@ -506,6 +506,45 @@
                    (cat (cadr v1) (nth 2 v1) " | " (cadr v2) (nth 2 v2) " | " (cadr v3) (nth 2 v3)))))))
     (fx+ f0 f1)))
 
+;; Build a single-line source body with `n` unused `(let ((v<i> 1)) 0)` forms.
+(def- build-long-line-lets ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (build-long-line-lets (fx+ i 1) n (cons (cat "(let ((v" (str i) " 1)) 0) ") acc))))
+
+;; Verify rich warning formatting windows long lines (no 64 MiB crash, exact caret alignment past col 256).
+(def- test-warnings-long-line ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-big (cat tmp "/w_long_2k.aln"))
+         (f-col (cat tmp "/w_col_314.aln"))
+         (big-src (cat "(def f () " (build-long-line-lets 0 2000 nil) "0)\n(def main () (f))\n"))
+         (col-src (cat "(def f ()" (s/repeat " " 297) "(let ((unused-xyz 1)) 0))\n(def main () (f))\n")))
+    (bytes-write-file big-src f-big 384)
+    (bytes-write-file col-src f-col 384)
+    (let* ((r-big (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-big) ""))
+           (big-err (nth 2 r-big))
+           (f0 (report (and (fx= (car r-big) 0)
+                            (has-sub big-err "warning[unused]: unused variable 'v1999' in let")
+                            (fx< (len big-err) 2000000))
+                 "warn: 2000 unused vars on one long line stay bounded without string limit crash"
+                 (cat "rc=" (str (car r-big)) " err_len=" (str (len big-err)))))
+           (r-col (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-col) ""))
+           (col-err (nth 2 r-col))
+           (li (string-find col-err "  1 | " 0))
+           (ln-end (if (fx>= li 0) (string-find col-err "\n" li) -1))
+           (ci (if (fx>= ln-end 0) (string-find col-err "    | " ln-end) -1))
+           (cl-end (if (fx>= ci 0) (string-find col-err "\n" ci) -1))
+           (code-s (if (and (fx>= li 0) (fx> ln-end (fx+ li 6))) (sub col-err (fx+ li 6) ln-end) ""))
+           (caret-s (if (and (fx>= ci 0) (fx> cl-end (fx+ ci 6))) (sub col-err (fx+ ci 6) cl-end) ""))
+           (tok-col (string-find code-s "unused-xyz" 0))
+           (car-col (string-find caret-s "^^^^^^^^^^" 0))
+           (f1 (report (and (fx= (car r-col) 0)
+                            (fx<= (len code-s) 240)
+                            (fx>= tok-col 0)
+                            (fx= tok-col car-col))
+                 "warn: rich caret aligns directly under token past column 256 in windowed line"
+                 (cat "tok=" (str tok-col) " caret=" (str car-col) " len=" (str (len code-s)) " err=" col-err))))
+      (fx+ f0 f1))))
+
 ;; Run all Phase 6 Track 4 verification suites and return total failure count.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "p6t4_test"
@@ -516,12 +555,13 @@
              (f2c (test-warnings-edge-cases tmp))
              (f2d (test-warnings-audit tmp))
              (f2e (test-warnings-locs-audit tmp))
+             (f2f (test-warnings-long-line tmp))
              (f3 (test-xao-dbg-cache tmp))
              (f3c (test-alien-link-dbg-cli tmp))
              (f3d (test-alien-link-dbg-flags tmp))
              (f3e (test-xao-acr-dbg tmp))
              (f4 (test-xao-dbg-gdb tmp))
-             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f3 (fx+ f3c (fx+ f3d (fx+ f3e f4))))))))))))
+             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f (fx+ f3 (fx+ f3c (fx+ f3d (fx+ f3e f4)))))))))))))
         (if (fx= fails 0)
           (progn (print "ALL P6 TRACK 4 CHECKS PASSED!") 0)
           (progn (print (cat "P6 TRACK 4 FAILED: " (str fails) " check(s)")) 1))))))
