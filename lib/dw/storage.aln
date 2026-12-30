@@ -218,7 +218,9 @@
     (let ((n (pvec-len names))) (if (fx= n 0) r (rights-like r dir (pvec-ref names (fx- n 1))))))
   ;; The same for a file that a commit replaces, which the first commit doesn't find yet.
   (def- rights-like-old ((r i64) (dir str) (name str)) -> i64 (!fs-ro !try)
-    (if (null (sys-lstat (pjoin dir name))) r (rights-like r dir name)))
+    (match (res/from-try (xa-try (lambda () -> bool (null (sys-lstat (pjoin dir name))))))
+      ((res/Ok gone) (if gone r (rights-like r dir name)))
+      ((res/Err _) 384)))
   ;; The rights of the files of a commit on the table tdir with the head m: those that its TABLE_META, its CURRENT and the newest files of
   ;; its head all have.
   (def- commit-rights ((tdir str) (m f/DwManifest)) -> i64 (!fs-ro !try)
