@@ -83,7 +83,7 @@
            (list "open on ios:" "hot-interval zero-alloc and sealed fd:")
            (list "rt_kernel_unit refuses" "text-ops: unsupported host target") (list "math/text adversarial:")
            (list "open leaves adversarial:") (list "scalar/meta adversarial:")
-           (list "ops-text adversarial:") (list "format arena adversarial:")
+           (list "ops-text adversarial:") (list "format arena adversarial:") (list "math/ffi adversarial:")
            (list "xxh64 golden vectors:") (list "xxh64 leaf asan-ubsan:" "xxh64 leaf sanitizer:")
            (list "xxh64 leaf aarch64:") (list "adv sampler ties:") (list "adv sampler filter cutoffs:")
            (list "adv sampler args:") (list "adv xxh64 guards:") (list "adv run vis-ws:") (list "adv run reset:")
