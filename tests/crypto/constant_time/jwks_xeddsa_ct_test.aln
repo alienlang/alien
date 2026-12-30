@@ -35,13 +35,19 @@
 ;;;    in the behavioral program. The residue check covers secret-retire! only: retired handles keep no
 ;;;    residue; slhdsa-secret-free! unmaps the key pages with nothing to inspect, so the probe proves
 ;;;    that a freed key cannot sign.
-;;; 4. Parser: the exact-order, whole-line, fully-decoded --ct-check report parser is self-tested (accept
-;;;    in order, with padded whitespace, and with violation detail lines before the summary; reject
-;;;    reordered, missing and duplicate check lines, a PASS line with a failed or unknown level, a FAIL
-;;;    line with passing levels, a check line with a missing field, a summary with extra or missing text,
-;;;    a repeated summary, check or detail lines after the summary, a FAIL block with no violation/class
-;;;    detail, and a complete report for the other target). Parser self-tests are counted separately
-;;;    from jobs in the final line.
+;;; 4. Parser: the exact-order, whole-line, fully-decoded --ct-check report parser is self-tested with
+;;;    named cases. Every negative differs from an accepted fixture by exactly one defect, and where
+;;;    the defect is in a line's well-formedness the expected token list names that mutated line, so a
+;;;    token mismatch cannot mask the guard under test. The cases cover report shape (order, missing
+;;;    and duplicate lines, inconsistent or unknown levels, a missing field, summary text and place,
+;;;    detail each FAIL block owes at the next check line and at the summary, detail outside a FAIL
+;;;    block, and the other target), evidence place (each of the four per-block, per-level requirements
+;;;    missing in turn, a -O2 [A] pair moved into the -O1 block or past the summary, a third FAIL
+;;;    block, and one block holding everything), evidence text (wrong function or class, a suffixed or
+;;;    misnumbered outlined remainder, a missing tag, function, parenthesized function field or
+;;;    instruction number), whole-line cuts, proper prefixes in either order, and the real harvested
+;;;    checker output for both leaks on both targets. Parser self-tests are counted separately from
+;;;    jobs in the final line.
 ;;;
 ;;; Scope: only the two --ct-check specs above are checked here.  Export by export, with where each
 ;;; check lives:
@@ -546,250 +552,432 @@
 ;; repaired must be accepted.
 (def- neg-ok ((good bool) (bad bool)) -> bool (and good (not bad)))
 
-;; Run every parser self-test; returns the count of cases.
-(def- parser-self-tests () -> i64
-  (let* ((l1 "CT-CHECK PASS [O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (l2 "CT-CHECK PASS [O1] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
-         (l3 "CT-CHECK PASS [O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (l4 "CT-CHECK PASS [O2] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
-         (su "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
-         (f1 "CT-CHECK FAIL [O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (f2 "CT-CHECK FAIL [O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (sf "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
-         (v "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)")
-         (cl "    class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>")
-         (clm "    class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret")
-         (good (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (rev (cat l2 "\n" l1 "\n" l3 "\n" l4 "\n" su "\n"))
-         (miss (cat l1 "\n" l3 "\n" l4 "\n" su "\n"))
-         (dup (cat l1 "\n" l1 "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (pad (cat "  " l1 "  \n" "\t" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (badsum (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" sf "\n"))
-         (passf (cat (swap-once l1 "levelA=pass levelB=pass" "levelA=fail levelB=pass") "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (passbad (cat (swap-once l1 "levelA=pass levelB=pass" "levelA=pass levelB=broken") "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (failpass (cat (swap-once f1 "levelA=fail levelB=fail" "levelA=pass levelB=pass") "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (badfield (cat (swap-once l1 " secret=#0:str,#2:str" "") "\n" l2 "\n" l3 "\n" l4 "\n" su "\n"))
-         (sumtrail (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" su " extra\n"))
-         (dupsum (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" su "\n" su "\n"))
-         (checkafter (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" su "\n" l1 "\n"))
-         (classafter (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n" su "\n" cl "\n"))
-         (nosum (cat l1 "\n" l2 "\n" l3 "\n" l4 "\n"))
-         (faildetail (cat f1 "\n" v "\n" cl "\n" f2 "\n" v "\n" cl "\n" sf "\n"))
-         (a1 "CT-CHECK PASS [a64-O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (a2 "CT-CHECK PASS [a64-O1] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
-         (a3 "CT-CHECK PASS [a64-O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (a4 "CT-CHECK PASS [a64-O2] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
-         (a1x "CT-CHECK FAIL [a64-O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (a2x "CT-CHECK FAIL [a64-O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
-         (sa "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed (isa=aarch64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
-         (sfa "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=aarch64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
-         (gold-a64 (cat a1 "\n" a2 "\n" a3 "\n" a4 "\n" sa "\n"))
-         (mixed (cat l1 "\n" l2 "\n" a3 "\n" l4 "\n" su "\n"))
-         (fail-no-viol (cat f1 "\n" f2 "\n" sf "\n"))
-         ;; rep0x/rep0a/rep1x/rep1a are the real harvested checker output from the planted leaks,
-         ;; one per target.
-         (rep0x (cat f1 "\n"
-                      "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)\n" cl "\n"
-                      "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_574): inst 43 (5 \"ne\" 11182): jcc ne on secret RFLAGS (secret branch)\n" cl "\n"
-                      f2 "\n"
-                      "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat4: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat3: block entry: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat3: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block licm_pre0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block licm_pre0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block thn_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/ed-scalar-muladd-ct: block or_3: secret base address in l.load\n" clm "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 16 (2 1 6 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 32 (9 \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 2 (2 2 7 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 20 (247 10 7 10 14): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 30 (38 1 7 45): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 42 (2 0 3 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 71 (247 8 3 8 14): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 90 (2 0 3 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 93 (38 0 3 45): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (2 0 2 6): secret base address register in memory operand\n" clm "\n"
-                      sf "\n"))
-         (rep0a (cat a1x "\n"
-                      "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)\n" cl "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 18 (ldur-x 1 1 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 29 (bl \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-u21-at (xfn_315): inst 8 (ldur-x 3 0 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-u21-at (xfn_315): inst 15 (ldr-rw 0 16 2 0): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 55 (ldur-x 1 21 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 58 (ldur-b 1 21 45): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (ldur-x 1 2 6): secret base address register in memory operand\n" clm "\n"
-                      a2x "\n"
-                      "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat4: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat3: block entry: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_xeddsa/cat3: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block licm_pre0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block licm_pre0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block thn_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.load\n" clm "\n"
-                      "  violation: [A] crypto_scalar25519/ed-scalar-muladd-ct: block or_3: secret base address in l.load\n" clm "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 17 (ldur-x 1 1 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 28 (bl \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 4 (ldur-x 3 0 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 20 (ldr-rw 8 15 8 0): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 33 (ldur-b 0 0 45): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 31 (ldur-x 0 11 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 56 (ldr-rw 3 16 3 0): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 86 (ldur-x 2 11 6): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 89 (ldur-b 2 11 45): secret base address register in memory operand\n" clm "\n"
-                      "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (ldur-x 1 2 6): secret base address register in memory operand\n" clm "\n"
-                      sfa "\n"))
-         (rep1x (cat f1 "\n"
-                      "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)\n" cl "\n"
-                      "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)\n" cl "\n"
-                      f2 "\n"
-                      "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)\n" cl "\n"
-                      "  violation: [B] __ipa_ret_8 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)\n" cl "\n"
-                      sf "\n"))
-         (rep1a (cat a1x "\n"
-                      "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)\n" cl "\n"
-                      "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 20 (tbnz 0 7 8768): tbnz on secret register x0 (secret branch)\n" cl "\n"
-                      a2x "\n"
-                      "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)\n" cl "\n"
-                      "  violation: [B] __ipa_ret_8 (xfn_lam_14): inst 19 (tbnz 1 7 11051): tbnz on secret register x1 (secret branch)\n" cl "\n"
-                      sfa "\n"))
-         (v2 "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)")
-         (vB "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (v2A "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)")
-         (v2B "  violation: [B] __ipa_ret_8 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (v80A "  violation: [A] __ipa_ret_80: block lb_2: secret branch condition (br c9)")
-         (v80B "  violation: [B] __ipa_ret_80 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (vxA "  violation: [A] crypto_xeddsa/calculate-key-pair-x: block lb_2: secret branch condition (br c9)")
-         (vxB "  violation: [B] crypto_xeddsa/calculate-key-pair-x (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (clm "    class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret")
-         (clh "    class: constant-time violation; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask)")
-         (leak1-good (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n"))
-         (leak1-wrongfn (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v "\n" cl "\n" vB "\n" cl "\n" sf "\n"))
-         (apart (cat f1 "\n" v "\n" clm "\n" vB "\n" clm "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n"))
-         (vb1A "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)")
-         (vb1B "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_574): inst 43 (5 \"ne\" 11182): jcc ne on secret RFLAGS (secret branch)")
-         (leak0-branchO2 (cat f1 "\n" vb1A "\n" cl "\n" vb1B "\n" cl "\n" f2 "\n" v "\n" cl "\n" vB "\n" cl "\n" sf "\n"))
-         (ipaeA "  violation: [A] __ipa_ret_: block lb_2: secret branch condition (br c9)")
-         (ipaeB "  violation: [B] __ipa_ret_ (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (ipaxA "  violation: [A] __ipa_ret_8x: block lb_2: secret branch condition (br c9)")
-         (ipaxB "  violation: [B] __ipa_ret_8x (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (xipaA "  violation: [A] x__ipa_ret_8: block lb_2: secret branch condition (br c9)")
-         (xipaB "  violation: [B] x__ipa_ret_8 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (ipaempty (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" ipaeA "\n" cl "\n" ipaeB "\n" cl "\n" sf "\n"))
-         (ipabx (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" ipaxA "\n" cl "\n" ipaxB "\n" cl "\n" sf "\n"))
-         (xipa (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" xipaA "\n" cl "\n" xipaB "\n" cl "\n" sf "\n"))
-         (vC "  violation: [C] crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (vnt "  violation: crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (vBempty "  violation: [B]  (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
-         (vBnoparen "  violation: [B] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)")
-         (vBx "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst x20 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (vBi "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
-         (badtag (cat f1 "\n" v "\n" cl "\n" vC "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n"))
-         (notag (cat f1 "\n" v "\n" cl "\n" vnt "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n"))
-         (emptyfn (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" vBempty "\n" cl "\n" sf "\n"))
-         (noparen (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" vBnoparen "\n" cl "\n" sf "\n"))
-         (ipa80 (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v80A "\n" cl "\n" v80B "\n" cl "\n" sf "\n"))
-         (hintonly (cat f1 "\n" v "\n" clh "\n" vB "\n" clh "\n" f2 "\n" v2A "\n" clh "\n" v2B "\n" clh "\n" sf "\n"))
-         (suffix (cat f1 "\n" vxA "\n" cl "\n" vxB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n"))
-         (noB (cat f1 "\n" v "\n" cl "\n" vB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" sf "\n"))
-         (e1a (row-l1-o1a)) (e1aB (row-l1-o1b)) (e2a (row-l1-o2a)) (e2aB (row-l1-o2b))
-         (e1b (row-l0-o1a)) (e1bB (row-l0-o1b-x86)) (e2b (row-l0-o2a)) (e2bB (row-l0-o2b-x86))
-         (bigA "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load")
-         (bigB "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 16 (2 1 6 6): secret base address register in memory operand")
-         (bigAx "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.loadx")
-         (want (list l1 l2 l3 l4))
-         (wantf (list f1 f2))
-         (wanta (list a1 a2 a3 a4))
+;; Parser self-test convention: each negative case starts from a fixture the same case first shows
+;; accepted, then changes exactly one thing in it, by swap-once on one line or by moving, dropping
+;; or repeating one line or one violation/class pair. Where the changed line is itself malformed,
+;; the expected token list names that mutated line. A token mismatch then cannot refuse the report
+;; on the parser's behalf, so only the guard that rejects the defect can turn the case green.
+
+;; One named parser self-test and whether it held.
+(struct Pcase (name str) (ok bool))
+
+;; A case that holds exactly when ok does.
+(def- st-ok ((name str) (ok bool)) -> Pcase (make-pcase name ok))
+
+;; A negative case: good must be accepted and bad, its one-defect variant, refused.
+(def- st-neg ((name str) (good bool) (bad bool)) -> Pcase (make-pcase name (neg-ok good bad)))
+
+;; Lines as a report, each ended by a newline.
+(def- rep-of ((lines (list str))) -> str (cat (join-with "\n" lines) "\n"))
+
+;; A two-block x86-64 leak report around the detail lines of its -O1 and -O2 FAIL blocks.
+(def- fail-report ((b1 (list str)) (b2 (list str))) -> str
+  (rep-of (append (list (fx-f1))
+            (append b1 (append (list (fx-f2)) (append b2 (list (fx-sf))))))))
+
+;; True when r shows leak 1's evidence in the right block and level.
+(def- leak1-evid ((r str)) -> bool (evid-ok r (row-l1-o1a) (row-l1-o1b) (row-l1-o2a) (row-l1-o2b)))
+
+;; True when r shows leak 0's x86-64 evidence in the right block and level.
+(def- leak0-evid-x86 ((r str)) -> bool
+  (evid-ok r (row-l0-o1a) (row-l0-o1b-x86) (row-l0-o2a) (row-l0-o2b-x86)))
+
+;; Golden report lines and evidence lines for the parser self-tests. The check and summary lines are
+;; literals, never built by check-line or sum-line, so the golden cases can pin those builders.
+(def- fx-l1 () -> str "CT-CHECK PASS [O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-l2 () -> str "CT-CHECK PASS [O1] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
+(def- fx-l3 () -> str "CT-CHECK PASS [O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-l4 () -> str "CT-CHECK PASS [O2] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
+(def- fx-su () -> str "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+(def- fx-f1 () -> str "CT-CHECK FAIL [O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-f2 () -> str "CT-CHECK FAIL [O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=x86-64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-sf () -> str "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+(def- fx-a1 () -> str "CT-CHECK PASS [a64-O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-a2 () -> str "CT-CHECK PASS [a64-O1] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
+(def- fx-a3 () -> str "CT-CHECK PASS [a64-O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-a4 () -> str "CT-CHECK PASS [a64-O2] crypto_xeddsa/xeddsa-edwards-public-key:0s levelA=pass levelB=pass isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-edwards-public-key secret=#0:str")
+(def- fx-a1x () -> str "CT-CHECK FAIL [a64-O1] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=aarch64 opt=-O1 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-a2x () -> str "CT-CHECK FAIL [a64-O2] crypto_xeddsa/xeddsa-sign:0s,2s levelA=fail levelB=fail isa=aarch64 opt=-O2 fn=crypto_xeddsa/xeddsa-sign secret=#0:str,#2:str")
+(def- fx-sa () -> str "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed (isa=aarch64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+(def- fx-sfa () -> str "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed (isa=aarch64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+(def- fx-v () -> str "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)")
+(def- fx-vB () -> str "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)")
+(def- fx-v2A () -> str "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)")
+(def- fx-v2B () -> str "  violation: [B] __ipa_ret_8 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)")
+(def- fx-cl () -> str "    class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>")
+(def- fx-clm () -> str "    class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret")
+(def- fx-clh () -> str "    class: constant-time violation; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask)")
+(def- fx-vb1A () -> str "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)")
+(def- fx-vb1B () -> str "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_574): inst 43 (5 \"ne\" 11182): jcc ne on secret RFLAGS (secret branch)")
+(def- fx-bigA () -> str "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load")
+(def- fx-bigB () -> str "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 16 (2 1 6 6): secret base address register in memory operand")
+(def- fx-bigAx () -> str "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.loadx")
+
+;; Leak 1's accepted -O1 detail: calculate-key-pair at [A] and [B], each with its class line.
+(def- fx-leak1-o1 () -> (list str) (list (fx-v) (fx-cl) (fx-vB) (fx-cl)))
+
+;; Leak 1's accepted -O2 detail: the outlined remainder at [A] and [B].
+(def- fx-leak1-o2 () -> (list str) (list (fx-v2A) (fx-cl) (fx-v2B) (fx-cl)))
+
+;; The smallest accepted leak 1 report: one evidence pair per block and level.
+(def- fx-leak1-good () -> str (fail-report (fx-leak1-o1) (fx-leak1-o2)))
+
+;; Leak 0's accepted -O1 detail on x86-64, and its -O2 memory-index detail.
+(def- fx-leak0-o1 () -> (list str) (list (fx-vb1A) (fx-cl) (fx-vb1B) (fx-cl)))
+(def- fx-leak0-o2 () -> (list str) (list (fx-bigA) (fx-clm) (fx-bigB) (fx-clm)))
+
+;; The smallest accepted leak 0 x86-64 report, so its negatives need not differ from the whole
+;; harvested report in anything but the one defect under test.
+(def- fx-leak0-good () -> str (fail-report (fx-leak0-o1) (fx-leak0-o2)))
+
+;; Real harvested checker output from the planted leak 0 on x86-64.
+(def- fx-rep0x () -> str
+  (let* ((f1 (fx-f1)) (f2 (fx-f2)) (sf (fx-sf)) (cl (fx-cl)) (clm (fx-clm)))
+    (cat f1 "\n"
+         "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)\n" cl "\n"
+         "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_574): inst 43 (5 \"ne\" 11182): jcc ne on secret RFLAGS (secret branch)\n" cl "\n"
+         f2 "\n"
+         "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat4: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat3: block entry: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat3: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block licm_pre0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block licm_pre0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block thn_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/ed-scalar-muladd-ct: block or_3: secret base address in l.load\n" clm "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 16 (2 1 6 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 32 (9 \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 2 (2 2 7 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 20 (247 10 7 10 14): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_25): inst 30 (38 1 7 45): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 42 (2 0 3 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 71 (247 8 3 8 14): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 90 (2 0 3 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 93 (38 0 3 45): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (2 0 2 6): secret base address register in memory operand\n" clm "\n"
+         sf "\n")))
+
+;; Real harvested checker output from the planted leak 0 on AArch64.
+(def- fx-rep0a () -> str
+  (let* ((a1x (fx-a1x)) (a2x (fx-a2x)) (sfa (fx-sfa)) (cl (fx-cl)) (clm (fx-clm)))
+    (cat a1x "\n"
+         "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c1_i1)\n" cl "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 18 (ldur-x 1 1 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 29 (bl \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-u21-at (xfn_315): inst 8 (ldur-x 3 0 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-u21-at (xfn_315): inst 15 (ldr-rw 0 16 2 0): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 55 (ldur-x 1 21 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 58 (ldur-b 1 21 45): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (ldur-x 1 2 6): secret base address register in memory operand\n" clm "\n"
+         a2x "\n"
+         "  violation: [A] crypto_xeddsa/cat4: block entry: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat4: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat3: block entry: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_xeddsa/cat3: block entry: secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block licm_pre0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop__pwf: block lb_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block licm_pre0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_12_lf0: secret base address in l.loadx\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block thn_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/load-limbs32-loop: block lb_4_lf0: secret base address in l.load\n" clm "\n"
+         "  violation: [A] crypto_scalar25519/ed-scalar-muladd-ct: block or_3: secret base address in l.load\n" clm "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 17 (ldur-x 1 1 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_xeddsa/cat4 (xfn_561): inst 28 (bl \"rt_fbip_strbuf_push_str\"): secret string pointer passed to rt_fbip_strbuf_push_str\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 4 (ldur-x 3 0 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 20 (ldr-rw 8 15 8 0): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop__pwf (xfn_lam_24): inst 33 (ldur-b 0 0 45): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 31 (ldur-x 0 11 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 56 (ldr-rw 3 16 3 0): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 86 (ldur-x 2 11 6): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/load-limbs32-loop (xfn_317): inst 89 (ldur-b 2 11 45): secret base address register in memory operand\n" clm "\n"
+         "  violation: [B] crypto_scalar25519/ed-scalar-muladd-ct (xfn_329): inst 29 (ldur-x 1 2 6): secret base address register in memory operand\n" clm "\n"
+         sfa "\n")))
+
+;; Real harvested checker output from the planted leak 1 on x86-64.
+(def- fx-rep1x () -> str
+  (let* ((f1 (fx-f1)) (f2 (fx-f2)) (sf (fx-sf)) (cl (fx-cl)))
+    (cat f1 "\n"
+         "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)\n" cl "\n"
+         "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 26 (5 \"e\" 11183): jcc e on secret RFLAGS (secret branch)\n" cl "\n"
+         f2 "\n"
+         "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)\n" cl "\n"
+         "  violation: [B] __ipa_ret_8 (xfn_lam_15): inst 20 (5 \"ne\" 14002): jcc ne on secret RFLAGS (secret branch)\n" cl "\n"
+         sf "\n")))
+
+;; Real harvested checker output from the planted leak 1 on AArch64.
+(def- fx-rep1a () -> str
+  (let* ((a1x (fx-a1x)) (a2x (fx-a2x)) (sfa (fx-sfa)) (cl (fx-cl)))
+    (cat a1x "\n"
+         "  violation: [A] crypto_xeddsa/calculate-key-pair: block lb_2: secret branch condition (br c9)\n" cl "\n"
+         "  violation: [B] crypto_xeddsa/calculate-key-pair (xfn_575): inst 20 (tbnz 0 7 8768): tbnz on secret register x0 (secret branch)\n" cl "\n"
+         a2x "\n"
+         "  violation: [A] __ipa_ret_8: block lb_2: secret branch condition (br c9)\n" cl "\n"
+         "  violation: [B] __ipa_ret_8 (xfn_lam_14): inst 19 (tbnz 1 7 11051): tbnz on secret register x1 (secret branch)\n" cl "\n"
+         sfa "\n")))
+
+;; Report shape: line order and count, the well-formedness of one check line, the summary's text
+;; and place, the golden builders, and the other target.
+(def- report-cases () -> (list Pcase)
+  (let* ((l1 (fx-l1)) (l2 (fx-l2)) (l3 (fx-l3)) (l4 (fx-l4)) (su (fx-su))
+         (f1 (fx-f1)) (f2 (fx-f2)) (sf (fx-sf)) (v (fx-v)) (cl (fx-cl))
+         (a1 (fx-a1)) (a2 (fx-a2)) (a3 (fx-a3)) (a4 (fx-a4)) (sa (fx-sa))
+         (want (list l1 l2 l3 l4)) (wantf (list f1 f2)) (wanta (list a1 a2 a3 a4))
+         (good (rep-of (list l1 l2 l3 l4 su)))
          (good-ok (parser-case good want su))
-         (good-fail-ok (parser-case faildetail wantf sf))
-         (ev-good (evid-ok leak1-good e1a e1aB e2a e2aB))
-         (ev0-ok (evid-ok rep0x e1b e1bB e2b e2bB))
-         (cls-br (class-line-of "secret branch"))
-         (c1 good-ok)
-         (c2 (neg-ok good-ok (parser-case rev want su)))
-         (c3 (neg-ok good-ok (parser-case miss want su)))
-         (c4 (neg-ok good-ok (parser-case dup want su)))
-         (c5 (parser-case pad want su))
-         (c6 (neg-ok good-ok (parser-case badsum want su)))
-         (c7 (neg-ok good-ok (parser-case passf want su)))
-         (c8 (neg-ok good-ok (parser-case passbad want su)))
-         (c9 (neg-ok good-ok (parser-case failpass want su)))
-         (c10 (neg-ok good-ok (parser-case badfield want su)))
-         (c11 (neg-ok good-ok (parser-case sumtrail want su)))
-         (c12 (neg-ok good-ok (parser-case dupsum want su)))
-         (c13 (neg-ok good-ok (parser-case checkafter want su)))
-         (c14 (neg-ok good-ok (parser-case classafter want su)))
-         (c15 (neg-ok good-ok (parser-case nosum want su)))
-         (c16 good-fail-ok)
-         (c17 (match-exact (want-pass "O1" "O2" "x86-64") want))
-         (c18 (match-exact (want-fail "O1" "O2" "x86-64") wantf))
-         (c19 (parser-case gold-a64 wanta sa))
-         (c20 (and (neg-ok (parser-case gold-a64 wanta sa) (parser-case good wanta sa)) (neg-ok good-ok (parser-case gold-a64 want su))))
-         (c21 (neg-ok good-ok (parser-case mixed want su)))
-         (c22 (neg-ok good-fail-ok (parser-case fail-no-viol wantf sf)))
-         (c23 ev-good)
-         (c24 (neg-ok ev-good (evid-ok leak1-wrongfn e1a e1aB e2a e2aB)))
-         (c25 (neg-ok ev-good (evid-ok apart e1a e1aB e2a e2aB)))
-         (c26 (neg-ok ev0-ok (evid-ok leak0-branchO2 e1b e1bB e2b e2bB)))
-         (c27 ev-good)
-         (c31 (neg-ok ev-good (evid-ok ipaempty e1a e1aB e2a e2aB)))
-         (c32 (neg-ok ev-good (evid-ok ipabx e1a e1aB e2a e2aB)))
-         (c33 (neg-ok ev-good (evid-ok xipa e1a e1aB e2a e2aB)))
-         (c34 (neg-ok ev-good (evid-ok badtag e1a e1aB e2a e2aB)))
-         (c35 (neg-ok ev-good (evid-ok notag e1a e1aB e2a e2aB)))
-         (c36 (neg-ok ev-good (evid-ok emptyfn e1a e1aB e2a e2aB)))
-         (c37 (neg-ok ev-good (evid-ok noparen e1a e1aB e2a e2aB)))
-         (c38 (viol-cuts-ok v "class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>" e1a))
-         (c39 (viol-cuts-ok vB "class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>" e1aB))
-         (c40 (viol-cuts-ok bigA "class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret" e2b))
-         (c41 (viol-cuts-ok bigB "class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret" e2bB))
-         (c42 (viol-cuts-ok bigAx "class: secret memory index; hint: scan the whole table and mask-select the entry instead of indexing memory with a secret" e2b))
-         (c43 (class-cuts-ok v e1a))
-         (c44 (evid-ok rep0x e1b (row-l0-o1b-x86) e2b (row-l0-o2b-x86)))
-         (c45 (evid-ok rep0a e1b (row-l0-o1b-a64) e2b (row-l0-o2b-a64)))
-         (c46 (evid-ok rep1x e1a e1aB e2a e2aB))
-         (c47 (evid-ok rep1a e1a e1aB e2a e2aB))
-         (c48 (neg-ok ev-good (evid-ok (cat f1 "\n" v "\n" cl "\n" vBx "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n") e1a e1aB e2a e2aB)))
-         (c49 (neg-ok ev-good (evid-ok (cat f1 "\n" v "\n" cl "\n" vBi "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n") e1a e1aB e2a e2aB)))
-         (c50 (neg-ok ev-good (evid-ok (cat f1 "\n" vB "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n") e1a e1aB e2a e2aB)))
-         (c51 (neg-ok ev-good (evid-ok (cat f1 "\n" v "\n" cl "\n" f2 "\n" v2A "\n" cl "\n" v2B "\n" cl "\n" sf "\n") e1a e1aB e2a e2aB)))
-         (c52 (neg-ok (viol-proves (make-viol (s/trim v) cls-br) e1a) (viol-proves (make-viol (cat (s/trim v) " x") cls-br) e1a)))
-         (c53 (rows-pref-ok (list (row-l0-o1a) (row-l0-o1b-x86) (row-l0-o1b-a64) (row-l0-o2a) (row-l0-o2b-x86) (row-l0-o2b-a64) (row-l1-o1a) (row-l1-o1b) (row-l1-o2a) (row-l1-o2b))))
-         (c54 (neg-ok (viol-proves (make-viol (s/trim v) cls-br) e1a) (viol-proves (make-viol "violation: [A] crypto_xeddsa/calculate-key-pair: block lb_#: secret branch condition (br c#)" cls-br) e1a)))
-         (c28 (neg-ok ev-good (evid-ok hintonly e1a e1aB e2a e2aB)))
-         (c29 (neg-ok ev-good (evid-ok suffix e1a e1aB e2a e2aB)))
-         (c30 (neg-ok ev-good (evid-ok noB e1a e1aB e2a e2aB)))
-         (all (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30 c31 c32 c33 c34 c35 c36 c37 c38 c39 c40 c41 c42 c43 c44 c45 c46 c47 c48 c49 c50 c51 c52 c53 c54))
-         (n-a (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (if c1 1 0) (if c2 1 0)) (if c3 1 0)) (if c4 1 0)) (if c5 1 0)) (if c6 1 0)) (if c7 1 0)) (if c8 1 0)) (if c9 1 0)) (if c10 1 0)) (if c11 1 0)) (if c12 1 0)) (if c13 1 0)) (if c14 1 0)) (if c15 1 0)) (if c16 1 0)) (if c17 1 0)) (if c18 1 0)))
-         (n-b (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (if c19 1 0) (if c20 1 0)) (if c21 1 0)) (if c22 1 0)) (if c23 1 0)) (if c24 1 0)) (if c25 1 0)) (if c26 1 0)) (if c27 1 0)) (if c28 1 0)) (if c29 1 0)) (if c30 1 0)) (if c31 1 0)) (if c32 1 0)) (if c33 1 0)) (if c34 1 0)) (if c35 1 0)) (if c36 1 0)))
-         (n-c (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (fx+ (if c37 1 0) (if c38 1 0)) (if c39 1 0)) (if c40 1 0)) (if c41 1 0)) (if c42 1 0)) (if c43 1 0)) (if c44 1 0)) (if c45 1 0)) (if c46 1 0)) (if c47 1 0)) (if c48 1 0)) (if c49 1 0)) (if c50 1 0)) (if c51 1 0)) (if c52 1 0)) (if c53 1 0)) (if c54 1 0)))
-         (n (fx+ (fx+ n-a n-b) n-c)))
-    (if all
-      n
-      (error (cat "FAIL: parser self-test c1=" (str (if c1 1 0)) " c2=" (str (if c2 1 0))
-                  " c3=" (str (if c3 1 0)) " c4=" (str (if c4 1 0)) " c5=" (str (if c5 1 0))
-                  " c6=" (str (if c6 1 0)) " c7=" (str (if c7 1 0)) " c8=" (str (if c8 1 0))
-                  " c9=" (str (if c9 1 0)) " c10=" (str (if c10 1 0)) " c11=" (str (if c11 1 0))
-                  " c12=" (str (if c12 1 0)) " c13=" (str (if c13 1 0)) " c14=" (str (if c14 1 0))
-                  " c15=" (str (if c15 1 0)) " c16=" (str (if c16 1 0)) " c17=" (str (if c17 1 0))
-                  " c18=" (str (if c18 1 0)) " c19=" (str (if c19 1 0)) " c20=" (str (if c20 1 0))
-                  " c21=" (str (if c21 1 0)) " c22=" (str (if c22 1 0)) " c23=" (str (if c23 1 0)) " c24=" (str (if c24 1 0))
-                  " c25=" (str (if c25 1 0)) " c26=" (str (if c26 1 0)) " c27=" (str (if c27 1 0)) " c28=" (str (if c28 1 0))
-                  " c29=" (str (if c29 1 0)) " c30=" (str (if c30 1 0)) " c31=" (str (if c31 1 0)) " c32=" (str (if c32 1 0))
-                  " c33=" (str (if c33 1 0)) " c34=" (str (if c34 1 0)) " c35=" (str (if c35 1 0)) " c36=" (str (if c36 1 0))
-                  " c37=" (str (if c37 1 0)) " c38=" (str (if c38 1 0)) " c39=" (str (if c39 1 0)) " c40=" (str (if c40 1 0))
-                  " c41=" (str (if c41 1 0)) " c42=" (str (if c42 1 0)) " c43=" (str (if c43 1 0)) " c44=" (str (if c44 1 0))
-                  " c45=" (str (if c45 1 0)) " c46=" (str (if c46 1 0)) " c47=" (str (if c47 1 0)) " c48=" (str (if c48 1 0))
-                  " c49=" (str (if c49 1 0)) " c50=" (str (if c50 1 0)) " c51=" (str (if c51 1 0)) " c52=" (str (if c52 1 0)) " c53=" (str (if c53 1 0)) " c54=" (str (if c54 1 0)))))))
+         (fail-ok (parser-case (fail-report (list v cl) (list v cl)) wantf sf))
+         (gold-a64 (rep-of (list a1 a2 a3 a4 sa)))
+         (a64-ok (parser-case gold-a64 wanta sa))
+         ;; One mutated check line per guard. The unknown level sits on a FAIL line that keeps a
+         ;; failing level, and the passing FAIL line carries its detail, so neither case has a
+         ;; second reason to be refused. A FAIL line needs both levels passing before it is
+         ;; inconsistent at all, which is why that one swap touches the level pair.
+         (passf (swap-once l1 "levelA=pass" "levelA=fail"))
+         (passfb (swap-once l1 "levelB=pass" "levelB=fail"))
+         (unknown (swap-once f1 "levelB=fail" "levelB=broken"))
+         (unknowna (swap-once f1 "levelA=fail" "levelA=broken"))
+         (failpass (swap-once f1 "levelA=fail levelB=fail" "levelA=pass levelB=pass"))
+         (badfield (swap-once l1 " secret=#0:str,#2:str" ""))
+         (badverdict (swap-once f1 "CT-CHECK FAIL" "CT-CHECK MAYBE"))
+         (badtagopen (swap-once l1 "[O1]" "(O1]"))
+         (badtagclose (swap-once l1 "[O1]" "[O1)"))
+         (emptyisa (swap-once l1 "isa=x86-64" "isa="))
+         (badhead (swap-once l1 "CT-CHECK PASS" "CT-CHECKS PASS"))
+         (emptytag (swap-once l1 "[O1]" "[]"))
+         (emptyspec (swap-once l1 "crypto_xeddsa/xeddsa-sign:0s,2s" ""))
+         (badlevelname (swap-once l1 "levelA=pass" "levelX=pass"))
+         (badlevelbname (swap-once l1 "levelB=pass" "levelX=pass"))
+         (badisaname (swap-once l1 "isa=x86-64" "isx=x86-64"))
+         (badoptname (swap-once l1 "opt=-O1" "opx=-O1"))
+         (badfnname (swap-once l1 "fn=crypto_xeddsa" "fx=crypto_xeddsa"))
+         (badsecretname (swap-once l1 "secret=#0" "secrex=#0"))
+         (noequals (swap-once l1 "isa=x86-64" "isax86-64"))
+         (emptyopt (swap-once l1 "opt=-O1" "opt="))
+         (emptyfn (swap-once l1 "fn=crypto_xeddsa/xeddsa-sign" "fn="))
+         (emptysecret (swap-once l1 "secret=#0:str,#2:str" "secret=")))
+    (list
+      (st-ok "accepted" good-ok)
+      (st-neg "reordered-check-lines" good-ok (parser-case (rep-of (list l2 l1 l3 l4 su)) want su))
+      (st-neg "missing-check-line" good-ok (parser-case (rep-of (list l1 l3 l4 su)) want su))
+      (st-neg "duplicate-check-line" good-ok (parser-case (rep-of (list l1 l1 l2 l3 l4 su)) want su))
+      ;; Only a line at the end reaches the length rule; the cases above die on an earlier
+      ;; differing line instead.
+      (st-neg "missing-last-check-line" good-ok (parser-case (rep-of (list l1 l2 l3 su)) want su))
+      (st-neg "extra-last-check-line" good-ok (parser-case (rep-of (list l1 l2 l3 l4 l4 su)) want su))
+      (st-ok "padded-whitespace" (parser-case (rep-of (list (cat "  " l1 "  ") (cat "\t" l2) l3 l4 su)) want su))
+      (st-neg "summary-count-off" good-ok (parser-case (rep-of (list l1 l2 l3 l4 (swap-once su "4 of 4" "3 of 4"))) want su))
+      (st-neg "pass-with-failed-level-a" good-ok (parser-case (rep-of (list passf l2 l3 l4 su)) (list passf l2 l3 l4) su))
+      (st-neg "pass-with-failed-level-b" good-ok (parser-case (rep-of (list passfb l2 l3 l4 su)) (list passfb l2 l3 l4) su))
+      (st-neg "fail-with-unknown-level-b" fail-ok (parser-case (rep-of (list unknown v cl f2 v cl sf)) (list unknown f2) sf))
+      (st-neg "fail-with-unknown-level-a" fail-ok (parser-case (rep-of (list unknowna v cl f2 v cl sf)) (list unknowna f2) sf))
+      (st-neg "fail-with-passing-levels" fail-ok (parser-case (rep-of (list failpass v cl f2 v cl sf)) (list failpass f2) sf))
+      (st-neg "check-line-missing-field" good-ok (parser-case (rep-of (list badfield l2 l3 l4 su)) (list badfield l2 l3 l4) su))
+      ;; Directly on the line: in a report an unknown verdict would also lose the FAIL detail
+      ;; that follows it, which is a second reason to refuse it.
+      (st-neg "check-line-unknown-verdict" (check-line-p f1) (check-line-p badverdict))
+      (st-neg "check-line-tag-opening-bracket" good-ok (parser-case (rep-of (list badtagopen l2 l3 l4 su)) (list badtagopen l2 l3 l4) su))
+      (st-neg "check-line-tag-closing-bracket" good-ok (parser-case (rep-of (list badtagclose l2 l3 l4 su)) (list badtagclose l2 l3 l4) su))
+      (st-neg "check-line-empty-isa" good-ok (parser-case (rep-of (list emptyisa l2 l3 l4 su)) (list emptyisa l2 l3 l4) su))
+      (st-neg "check-line-extra-field" good-ok (parser-case (rep-of (list (cat l1 " extra=1") l2 l3 l4 su)) (list (cat l1 " extra=1") l2 l3 l4) su))
+      (st-neg "check-line-wrong-head" good-ok (parser-case (rep-of (list badhead l2 l3 l4 su)) (list badhead l2 l3 l4) su))
+      (st-neg "check-line-empty-tag" good-ok (parser-case (rep-of (list emptytag l2 l3 l4 su)) (list emptytag l2 l3 l4) su))
+      (st-neg "check-line-empty-spec" good-ok (parser-case (rep-of (list emptyspec l2 l3 l4 su)) (list emptyspec l2 l3 l4) su))
+      (st-neg "check-line-bad-level-name" good-ok (parser-case (rep-of (list badlevelname l2 l3 l4 su)) (list badlevelname l2 l3 l4) su))
+      (st-neg "check-line-empty-opt" good-ok (parser-case (rep-of (list emptyopt l2 l3 l4 su)) (list emptyopt l2 l3 l4) su))
+      (st-neg "check-line-empty-fn" good-ok (parser-case (rep-of (list emptyfn l2 l3 l4 su)) (list emptyfn l2 l3 l4) su))
+      (st-neg "check-line-empty-secret" good-ok (parser-case (rep-of (list emptysecret l2 l3 l4 su)) (list emptysecret l2 l3 l4) su))
+      (st-neg "check-line-bad-level-b-name" good-ok (parser-case (rep-of (list badlevelbname l2 l3 l4 su)) (list badlevelbname l2 l3 l4) su))
+      (st-neg "check-line-bad-isa-name" good-ok (parser-case (rep-of (list badisaname l2 l3 l4 su)) (list badisaname l2 l3 l4) su))
+      (st-neg "check-line-bad-opt-name" good-ok (parser-case (rep-of (list badoptname l2 l3 l4 su)) (list badoptname l2 l3 l4) su))
+      (st-neg "check-line-bad-fn-name" good-ok (parser-case (rep-of (list badfnname l2 l3 l4 su)) (list badfnname l2 l3 l4) su))
+      (st-neg "check-line-bad-secret-name" good-ok (parser-case (rep-of (list badsecretname l2 l3 l4 su)) (list badsecretname l2 l3 l4) su))
+      ;; The key alone is not the field: field-val owes its "=".
+      (st-neg "check-line-field-without-equals" good-ok (parser-case (rep-of (list noequals l2 l3 l4 su)) (list noequals l2 l3 l4) su))
+      (st-neg "summary-trailing-text" good-ok (parser-case (rep-of (list l1 l2 l3 l4 (cat su " extra"))) want su))
+      (st-neg "summary-truncated" good-ok (parser-case (rep-of (list l1 l2 l3 l4 (swap-once su " MIR)" ""))) want su))
+      (st-neg "duplicate-summary" good-ok (parser-case (rep-of (list l1 l2 l3 l4 su su)) want su))
+      ;; The token list includes the late check line, so the place of the summary is the only
+      ;; thing that can refuse it.
+      (st-neg "check-line-after-summary" good-ok (parser-case (rep-of (list l1 l2 l3 l4 su l1)) (list l1 l2 l3 l4 l1) su))
+      (st-neg "no-summary" good-ok (parser-case (rep-of (list l1 l2 l3 l4)) want su))
+      (st-neg "noise-line" good-ok (parser-case (rep-of (list l1 "checker starting" l2 l3 l4 su)) want su))
+      (st-ok "want-pass-golden" (match-exact (want-pass "O1" "O2" "x86-64") want))
+      (st-ok "want-fail-golden" (match-exact (want-fail "O1" "O2" "x86-64") wantf))
+      (st-ok "aarch64-golden-builders" (and (match-exact (want-pass "a64-O1" "a64-O2" "aarch64") wanta)
+                                            (match-exact (want-fail "a64-O1" "a64-O2" "aarch64") (list (fx-a1x) (fx-a2x)))))
+      (st-ok "sum-line-golden" (and (equal (sum-line "PASS" 4 4 0 "x86-64") su) (equal (sum-line "FAIL" 0 2 2 "x86-64") sf)
+                                    (equal (sum-line "PASS" 4 4 0 "aarch64") sa) (equal (sum-line "FAIL" 0 2 2 "aarch64") (fx-sfa))))
+      (st-ok "aarch64-accepted" a64-ok)
+      (st-ok "cross-target" (and (neg-ok a64-ok (parser-case good wanta sa)) (neg-ok good-ok (parser-case gold-a64 want su))))
+      (st-neg "one-line-other-target" good-ok (parser-case (rep-of (list l1 l2 a3 l4 su)) want su)))))
+
+;; The detail a FAIL block owes. Each block loses its violation or its class in turn, because the
+;; parser checks the first block when the next check line arrives and the last at the summary, and
+;; either check on its own would refuse a report that lost the detail of both.
+(def- detail-cases () -> (list Pcase)
+  (let* ((l1 (fx-l1)) (l2 (fx-l2)) (l3 (fx-l3)) (l4 (fx-l4)) (su (fx-su))
+         (v (fx-v)) (cl (fx-cl)) (want (list l1 l2 l3 l4)) (wantf (list (fx-f1) (fx-f2)))
+         (good-ok (parser-case (rep-of (list l1 l2 l3 l4 su)) want su))
+         (f1 (fx-f1)) (f2 (fx-f2)) (sf (fx-sf))
+         (onlya (swap-once f1 "levelB=fail" "levelB=pass"))
+         (onlyb (swap-once f1 "levelA=fail" "levelA=pass"))
+         (fail-ok (parser-case (fail-report (list v cl) (list v cl)) wantf (fx-sf))))
+    (list
+      (st-ok "fail-detail-accepted" fail-ok)
+      (st-neg "first-block-no-violation" fail-ok (parser-case (fail-report (list cl) (list v cl)) wantf (fx-sf)))
+      (st-neg "first-block-no-class" fail-ok (parser-case (fail-report (list v) (list v cl)) wantf (fx-sf)))
+      (st-neg "last-block-no-violation" fail-ok (parser-case (fail-report (list v cl) (list cl)) wantf (fx-sf)))
+      (st-neg "last-block-no-class" fail-ok (parser-case (fail-report (list v cl) (list v)) wantf (fx-sf)))
+      (st-neg "detail-after-pass-line" good-ok (parser-case (rep-of (list l1 v cl l2 l3 l4 su)) want su))
+      ;; From an accepted FAIL report, so the class line would belong in the last block if it
+      ;; came before the summary; after a PASS report it would be invalid anywhere.
+      (st-neg "detail-after-summary" fail-ok (parser-case (cat (fail-report (list v cl) (list v cl)) cl "\n") wantf sf))
+      (st-neg "indented-note-in-fail-block" fail-ok
+        (parser-case (fail-report (list v "  note: checker starting" cl) (list v cl)) wantf sf))
+      (st-ok "single-level-fail-a" (parser-case (rep-of (list onlya v cl f2 v cl sf)) (list onlya f2) sf))
+      (st-ok "single-level-fail-b" (parser-case (rep-of (list onlyb v cl f2 v cl sf)) (list onlyb f2) sf))
+      (st-ok "tab-indented-detail"
+        (parser-case (fail-report (list (swap-once v "  violation:" "\tviolation:") (swap-once cl "    class:" "\tclass:")) (list v cl)) wantf sf))
+      (st-neg "unindented-violation" fail-ok
+        (parser-case (fail-report (list (swap-once v "  violation:" "violation:") cl) (list v cl)) wantf (fx-sf))))))
+
+;; Where the evidence sits. Every requirement goes missing in turn, and the moved cases keep all
+;; four pairs in the report while putting one where it proves nothing, so evidence pooled over the
+;; whole report would accept what the per-block check refuses.
+(def- evidence-place-cases () -> (list Pcase)
+  (let* ((v (fx-v)) (vB (fx-vB)) (v2A (fx-v2A)) (v2B (fx-v2B)) (cl (fx-cl)) (clm (fx-clm))
+         (o1 (fx-leak1-o1)) (o2 (fx-leak1-o2)) (ok (leak1-evid (fx-leak1-good))))
+    (list
+      (st-ok "leak1-accepted" ok)
+      (st-ok "leak0-accepted" (leak0-evid-x86 (fx-leak0-good)))
+      (st-neg "missing-o1-a" ok (leak1-evid (fail-report (list vB cl) o2)))
+      (st-neg "missing-o1-b" ok (leak1-evid (fail-report (list v cl) o2)))
+      (st-neg "missing-o2-a" ok (leak1-evid (fail-report o1 (list v2B cl))))
+      (st-neg "missing-o2-b" ok (leak1-evid (fail-report o1 (list v2A cl))))
+      (st-neg "o2-a-moved-into-o1" ok (leak1-evid (fail-report (list v cl vB cl v2A cl) (list v2B cl))))
+      (st-neg "o2-a-moved-past-summary" ok (leak1-evid (cat (fail-report o1 (list v2B cl)) (rep-of (list v2A cl)))))
+      (st-neg "o1-a-moved-into-o2" ok (leak1-evid (fail-report (list vB cl) (list v2A cl v2B cl v cl))))
+      (st-neg "o1-b-moved-into-o2" ok (leak1-evid (fail-report (list v cl) (list v2A cl v2B cl vB cl))))
+      (st-neg "o2-b-moved-into-o1" ok (leak1-evid (fail-report (list v cl vB cl v2B cl) (list v2A cl))))
+      (st-neg "third-fail-block" ok
+        (leak1-evid (rep-of (list (fx-f1) v cl vB cl (fx-f2) v2A cl v2B cl (fx-f2) v2A cl v2B cl (fx-sf)))))
+      (st-neg "one-block-holds-everything" ok
+        (leak1-evid (rep-of (list (fx-f1) v cl vB cl v2A cl v2B cl (fx-sf)))))
+      (st-neg "violation-without-class" ok (leak1-evid (fail-report (list v vB cl) o2)))
+      (st-neg "class-before-violation" ok (leak1-evid (fail-report (list cl v vB cl) o2)))
+      ;; The first class line after a violation is the one that counts, in both directions.
+      (st-neg "wrong-class-then-right-class" ok (leak1-evid (fail-report (list v clm cl vB cl) o2)))
+      (st-ok "right-class-then-wrong-class" (leak1-evid (fail-report (list v cl clm vB cl) o2))))))
+
+;; What the evidence says. One line changes per case, so a defect at [A] and the same defect at [B]
+;; get a case each instead of sharing a fixture that either level could refuse.
+(def- evidence-text-cases () -> (list Pcase)
+  (let* ((v (fx-v)) (vB (fx-vB)) (v2A (fx-v2A)) (v2B (fx-v2B))
+         (cl (fx-cl)) (clm (fx-clm)) (clh (fx-clh))
+         (o1 (fx-leak1-o1)) (o2 (fx-leak1-o2)) (ok (leak1-evid (fx-leak1-good)))
+         (ok0 (leak0-evid-x86 (fx-leak0-good)))
+         (vxA (swap-once v "calculate-key-pair:" "calculate-key-pair-x:"))
+         (vxB (swap-once vB "calculate-key-pair (" "calculate-key-pair-x ("))
+         (ipaeA (swap-once v2A "__ipa_ret_8" "__ipa_ret_"))
+         (ipaeB (swap-once v2B "__ipa_ret_8" "__ipa_ret_"))
+         (ipaxA (swap-once v2A "__ipa_ret_8" "__ipa_ret_8x"))
+         (ipaxB (swap-once v2B "__ipa_ret_8" "__ipa_ret_8x"))
+         (xipaA (swap-once v2A "__ipa_ret_8" "x__ipa_ret_8"))
+         (xipaB (swap-once v2B "__ipa_ret_8" "x__ipa_ret_8")))
+    (list
+      ;; The compiler's numbering may grow a digit; only the digits themselves are normalized.
+      (st-ok "ipa-multi-digit" (leak1-evid (fail-report o1 (list (swap-once v2A "__ipa_ret_8" "__ipa_ret_80") cl
+                                                                 (swap-once v2B "__ipa_ret_8" "__ipa_ret_80") cl))))
+      (st-neg "wrong-function-o2-a" ok (leak1-evid (fail-report o1 (list v cl v2B cl))))
+      (st-neg "wrong-class-o1-a" ok (leak1-evid (fail-report (list v clm vB cl) o2)))
+      (st-neg "hint-only-class-o1-b" ok (leak1-evid (fail-report (list v cl vB clh) o2)))
+      (st-neg "leak0-branch-pair-at-o2-a" ok0 (leak0-evid-x86 (fail-report (fx-leak0-o1) (list v cl (fx-bigB) clm))))
+      (st-neg "function-suffix-o1-a" ok (leak1-evid (fail-report (list vxA cl vB cl) o2)))
+      (st-neg "function-suffix-o1-b" ok (leak1-evid (fail-report (list v cl vxB cl) o2)))
+      (st-neg "ipa-no-digits-a" ok (leak1-evid (fail-report o1 (list ipaeA cl v2B cl))))
+      (st-neg "ipa-no-digits-b" ok (leak1-evid (fail-report o1 (list v2A cl ipaeB cl))))
+      (st-neg "ipa-suffixed-number-a" ok (leak1-evid (fail-report o1 (list ipaxA cl v2B cl))))
+      (st-neg "ipa-suffixed-number-b" ok (leak1-evid (fail-report o1 (list v2A cl ipaxB cl))))
+      (st-neg "ipa-prefixed-name-a" ok (leak1-evid (fail-report o1 (list xipaA cl v2B cl))))
+      (st-neg "ipa-prefixed-name-b" ok (leak1-evid (fail-report o1 (list v2A cl xipaB cl))))
+      (st-neg "unknown-level-tag" ok (leak1-evid (fail-report (list v cl (swap-once vB "[B]" "[C]") cl) o2)))
+      (st-neg "no-level-tag" ok (leak1-evid (fail-report (list v cl (swap-once vB "[B] " "") cl) o2)))
+      (st-neg "empty-function-o2-b" ok (leak1-evid (fail-report o1 (list v2A cl (swap-once v2B "__ipa_ret_8" "") cl))))
+      ;; Only the parenthesized function field goes; the function, level, instruction and reason
+      ;; are the accepted line's own, so restoring that field is what makes the fixture accepted.
+      (st-neg "no-parenthesized-function-o2-b" ok
+        (leak1-evid (fail-report o1 (list v2A cl (swap-once v2B " (xfn_lam_15)" "") cl))))
+      (st-neg "instruction-not-a-number" ok (leak1-evid (fail-report (list v cl (swap-once vB "inst 26" "inst x26") cl) o2)))
+      (st-neg "instruction-number-missing" ok (leak1-evid (fail-report (list v cl (swap-once vB "inst 26 " "inst ") cl) o2))))))
+
+;; Whole lines and proper prefixes, then the harvested checker output under both the report parser
+;; and the evidence check.
+(def- text-and-harvested-cases () -> (list Pcase)
+  (let* ((v (fx-v)) (cl (fx-cl)) (clm (fx-clm)) (cls-br (class-line-of "secret branch"))
+         (wantf (list (fx-f1) (fx-f2))) (wanta (list (fx-a1x) (fx-a2x))))
+    (list
+      (st-ok "cuts-o1-a" (viol-cuts-ok v cl (row-l1-o1a)))
+      (st-ok "cuts-o1-b" (viol-cuts-ok (fx-vB) cl (row-l1-o1b)))
+      (st-ok "cuts-memory-a" (viol-cuts-ok (fx-bigA) clm (row-l0-o2a)))
+      (st-ok "cuts-memory-b" (viol-cuts-ok (fx-bigB) clm (row-l0-o2b-x86)))
+      (st-ok "cuts-memory-loadx" (viol-cuts-ok (fx-bigAx) clm (row-l0-o2a)))
+      (st-ok "cuts-class-line" (class-cuts-ok v (row-l1-o1a)))
+      (st-neg "violation-trailing-text" (viol-proves (make-viol (s/trim v) cls-br) (row-l1-o1a))
+        (viol-proves (make-viol (cat (s/trim v) " x") cls-br) (row-l1-o1a)))
+      (st-neg "violation-literal-hashes" (viol-proves (make-viol (s/trim v) cls-br) (row-l1-o1a))
+        (viol-proves (make-viol "violation: [A] crypto_xeddsa/calculate-key-pair: block lb_#: secret branch condition (br c#)" cls-br) (row-l1-o1a)))
+      (st-ok "rows-have-no-proper-prefix"
+        (rows-pref-ok (list (row-l0-o1a) (row-l0-o1b-x86) (row-l0-o1b-a64) (row-l0-o2a) (row-l0-o2b-x86)
+                            (row-l0-o2b-a64) (row-l1-o1a) (row-l1-o1b) (row-l1-o2a) (row-l1-o2b))))
+      ;; Either order of a proper prefix, one character away from an accepted list each time. The
+      ;; later cases put the pair past the head and past the first row, so the recursion each check
+      ;; walks is covered as well as its first step.
+      (st-ok "prefix-short-first" (and (pair-prefix-p (list "abc") "ab")
+                                       (neg-ok (line-prefix-ok (list "ab" "acc")) (line-prefix-ok (list "ab" "abc")))))
+      (st-ok "prefix-long-first" (and (pair-prefix-p (list "ab") "abc")
+                                      (neg-ok (line-prefix-ok (list "acc" "ab")) (line-prefix-ok (list "abc" "ab")))))
+      (st-neg "prefix-past-the-head" (line-prefix-ok (list "x" "ab" "acc")) (line-prefix-ok (list "x" "ab" "abc")))
+      ;; A pair with a line between its halves is the only shape that needs pair-prefix-p to
+      ;; walk past its first element, in either order.
+      (st-neg "prefix-not-adjacent" (line-prefix-ok (list "ab" "x" "acc")) (line-prefix-ok (list "ab" "x" "abc")))
+      (st-neg "prefix-not-adjacent-long-first" (line-prefix-ok (list "acc" "x" "ab")) (line-prefix-ok (list "abc" "x" "ab")))
+      ;; A closing paren ends the depth it opened, and one too many does not push the depth
+      ;; below zero; digits outside parens and away from a marked word stay literal.
+      (st-ok "norm-closing-paren" (and (equal (norm-line "(a1 (b2) c3) 4") "(a# (b#) c#) 4")
+                                       (equal (norm-line ") (a1) 2") ") (a#) 2")))
+      (st-neg "prefix-in-a-later-row"
+        (rows-pref-ok (list (make-expect "secret branch" (list "x")) (make-expect "secret branch" (list "ab" "acc"))))
+        (rows-pref-ok (list (make-expect "secret branch" (list "x")) (make-expect "secret branch" (list "ab" "abc")))))
+      (st-ok "equal-lines-are-not-a-proper-prefix"
+        (and (line-prefix-ok (list "ab" "ab")) (not (pair-prefix-p (list "ab") "ab"))))
+      (st-ok "harvested-leak0-x86" (and (parser-case (fx-rep0x) wantf (fx-sf)) (leak0-evid-x86 (fx-rep0x))))
+      (st-ok "harvested-leak0-aarch64" (and (parser-case (fx-rep0a) wanta (fx-sfa))
+                                            (evid-ok (fx-rep0a) (row-l0-o1a) (row-l0-o1b-a64) (row-l0-o2a) (row-l0-o2b-a64))))
+      (st-ok "harvested-leak1-x86" (and (parser-case (fx-rep1x) wantf (fx-sf)) (leak1-evid (fx-rep1x))))
+      (st-ok "harvested-leak1-aarch64" (and (parser-case (fx-rep1a) wanta (fx-sfa)) (leak1-evid (fx-rep1a)))))))
+
+;; Names of the cases that did not hold, in order.
+(def- failed-case-names ((cs (list Pcase))) -> (list str)
+  (cond
+    ((null cs) nil)
+    ((pcase-ok (car cs)) (failed-case-names (cdr cs)))
+    (t (cons (pcase-name (car cs)) (failed-case-names (cdr cs))))))
+
+;; Run every parser self-test; returns the count of cases, or raises naming the ones that failed.
+(def- parser-self-tests () -> i64
+  (let* ((cs (append (report-cases)
+               (append (detail-cases)
+                 (append (evidence-place-cases)
+                   (append (evidence-text-cases) (text-and-harvested-cases))))))
+         (bad (failed-case-names cs)))
+    (if (null bad)
+      (len cs)
+      (error (cat "FAIL: parser self-test: " (join-with ", " bad))))))
+
 (struct Job (label str) (argv (list str)) (want-str str) (kind i64) (want-toks (list str)) (want-sum str) (reason (list Expect)))
 
 ;; Checker argv for shipped or leak dirs: ivf must be build/alien-ir-verify, comp the alien-compiler.
