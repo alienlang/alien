@@ -1755,6 +1755,11 @@
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod) (if (xa-cmod-o2-p mod) (xa-peephole-o2 insts) (xa-peephole insts)))
 
+;; Run the `-O2` peephole for `mod`, where only `--compiler-host` may stop after one pass on unmarked IR. Every
+;; other build, and `-g` marked IR too, keeps `xa-peephole-o2` whole, so user code and templates can't lose a fold.
+(def xa-peephole-o2-mod (insts mod)
+  (if (and (xa-cmod-compiler-host-p mod) (not (xa-dws-ir-marked-p insts))) (xa-peep-o2-pass insts) (xa-peephole-o2 insts)))
+
 ;; Fast-clear the module's code buffer (`car`) without rebuilding the outer `cmod` tuple during parallel chunk compilation.
 (def xa-par-reset-code (mod) (cons nil (cdr mod)))
 

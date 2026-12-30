@@ -2432,17 +2432,6 @@
                 ((eq k 'kill) (list (cons x acc) tot (cdr xs)))
                 (t (xa-be-x64-host-bump-run (cdr xs) d fr tot tm (cons x acc)))))))))
 
-;; Map each label whose every reference is a cold allocation return `(14 12 0 n)(7 L)` to `n`; other labels map to -1,
-;; including the base label of `(47 L base)`.
-(def- xa-be-x64-host-bump-lbls (xs (n i64) (m !map)) -> !map
-  (if (null xs) m
-    (let* ((ins (car xs)) (op (car ins))
-           (l (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180 420) (nth 2 ins)) (else nil)))
-           ((m1 !map) (if (and (fx= op 47) (pairp (cddr ins))) (put m (nth 2 ins) -1) m))
-           (v (if (or (fx= op 7) (fx= op 8)) n -1)) (old (if (null l) nil (get m1 l))))
-      (xa-be-x64-host-bump-lbls (cdr xs) (if (and (fx= op 14) (fx= (nth 1 ins) 12) (fx= (nth 2 ins) 0)) (nth 3 ins) -1)
-        (if (null l) m1 (put m1 l (if (or (null old) (fx= old v)) v -1)))))))
-
 ;; Coalesce every bump run in `xs`; `lm` maps cold return labels to their bump, `tm` labels to their tails, and `pm`
 ;; collects the new totals.
 (def- xa-be-x64-host-bump-loop (xs lm tm (pm !map) acc)
@@ -2515,7 +2504,21 @@
                (cons (xa-be-x64-host-alu32 4 r -8) (cons (list 38 r (nth 2 ins) (nth 3 ins)) acc))))))
         (t (xa-be-x64-host-squeeze-loop (cdr xs) pm (xa-be-x64-host-call-state st ins) (cons ins acc)))))))
 
+;; One scan returning `(bm tm)` for `xa-be-x64-host-squeeze`: `bm` maps each label whose every reference is a cold
+;; allocation return `(14 12 0 n)(7 L)` to `n`, and other labels (including the base label of `(47 L base)`) to -1;
+;; `tm` maps each label to the tail of `xs` that follows it.
+(def- xa-be-x64-host-lbls-fused (xs (n i64) (bm !map) (tm !map))
+  (if (null xs) (list bm tm)
+    (let* ((ins (car xs)) (op (car ins))
+           (l (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180 420) (nth 2 ins)) (else nil)))
+           ((bm1 !map) (if (and (fx= op 47) (pairp (cddr ins))) (put bm (nth 2 ins) -1) bm))
+           (v (if (or (fx= op 7) (fx= op 8)) n -1)) (old (if (null l) nil (get bm1 l))))
+      (xa-be-x64-host-lbls-fused (cdr xs) (if (and (fx= op 14) (fx= (nth 1 ins) 12) (fx= (nth 2 ins) 0)) (nth 3 ins) -1)
+        (if (null l) bm1 (put bm1 l (if (or (null old) (fx= old v)) v -1)))
+        (if (fx= op 0) (put tm (nth 1 ins) (cdr xs)) tm)))))
+
 ;; Compiler-host text squeeze over final MIR `ir`: coalesced allocation bumps, then short encodings.
 (def xa-be-x64-host-squeeze (ir)
-  (let ((r (xa-be-x64-host-bump-loop ir (xa-be-x64-host-bump-lbls ir -1 (map)) (xa-be-x64-pp-lbl-tails ir (map)) (map) nil)))
+  (let* ((lm (xa-be-x64-host-lbls-fused ir -1 (map) (map)))
+         (r (xa-be-x64-host-bump-loop ir (nth 0 lm) (nth 1 lm) (map) nil)))
     (xa-be-x64-host-squeeze-loop (car r) (cdr r) nil nil)))

@@ -92,7 +92,7 @@
                (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
                (new-cmod (if (null on-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 on-ev)))
                (o0-ep (and (not fast-ra-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
-               (opt (if o0-ep (xa-peephole-o2 ir-list) (xa-peephole-for-mod ir-list new-cmod)))
+               (opt (if o0-ep (xa-peephole-o2-mod ir-list new-cmod) (xa-peephole-for-mod ir-list new-cmod)))
                (mode (xa-air-fn-user-stream-mode afn)))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p
             (if (null sst) nil (xa-stream-add-fn-ir-user-mode opt 4194304 sst mode))
@@ -122,7 +122,7 @@
                (new-mod0 (nth 1 payload))
                (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
                (new-mod (if (null on-ev) new-mod0 (xa-on-cmod-add-ev new-mod0 on-ev)))
-               (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
+               (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2-mod ir-list new-mod)))
                (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn)))
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
@@ -237,7 +237,7 @@
              (fn-mod (nth 1 payload))
              (new-mod (xa-cmod-upd fn-mod :data (xa-append-fast (xa-cmod-xcmdata fn-mod) old-data)))
              (ir (car payload))
-             (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir new-mod) (xa-peephole-o2 ir))))
+             (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir new-mod) (xa-peephole-o2-mod ir new-mod))))
         (list opt (xa-par-reset-code new-mod) afn)))))
 
 ;; Emit one runtime chunk in the original round-robin order, linking the preassembled template of each routine that
@@ -1119,7 +1119,7 @@
         (error (cdr res))
         (let* ((payload (cdr res)) (ir-list (nth 0 payload)) (new-cmod (nth 1 payload))
                (o0-ep (and (not fast-ra-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
-               (opt (if o0-ep (xa-peephole-o2 ir-list) (xa-peephole-for-mod ir-list new-cmod))))
+               (opt (if o0-ep (xa-peephole-o2-mod ir-list new-cmod) (xa-peephole-for-mod ir-list new-cmod))))
           (xa-air-compile-top-irs (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil) fast-ra-p
             (cons opt acc)))))))
 

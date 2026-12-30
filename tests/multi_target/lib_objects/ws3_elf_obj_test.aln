@@ -194,13 +194,31 @@
       (lambda () (lib (cat "a" (bytes-byte 195) (bytes-byte 169) "b")))))
   t)
 
-;; Regression tests for DWARF align-prefixed peephole, Mach-O param loc relocs, RA trap-in-catch spill safety, and Win64 FP args.
+;; Regression tests for DWARF align-prefixed peephole, compiler-host peephole routing, Mach-O param loc relocs, RA
+;; trap-in-catch spill safety, and Win64 FP args.
 (def ws3-test-dwarf-and-ra-soundness ()
   ;; 1. xa-dws-peep preserves leading (191)/(51), entry label, and xdbg marker when first body op is folded
   (let ((p1 (xa-peephole-o2 '((191) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (1 0 0) (4 0 42) (21))))
         (p2 (xa-peephole '((51) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (1 0 0) (4 0 42) (21)))))
     (ws3-assert "dws-peep-o2-align32" (equal p1 '((191) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (4 0 42) (21))))
     (ws3-assert "dws-peep-o1-align16" (equal p2 '((51) (0 "xfn_leaf") (0 "xdbg_xfn_leaf_m") (4 0 42) (21)))))
+  ;; 1b. xa-peephole-o2-mod routing: only --compiler-host on unmarked IR stops after one pass. The self-move in
+  ;; .La hides its jump from the first pass's threading table, so one pass keeps (5 "e" ".La") while the second
+  ;; pass threads it to ".Lb"; -g marked IR keeps xa-peephole-o2 whole even for the host, because the raw pass
+  ;; treats xdbg labels as barriers and would keep the redundant (1 1 0) the marked path folds away.
+  (let* ((host (xa-cmod-with-compiler-host (xa-cmod-new) t))
+         (plain (xa-cmod-new))
+         (ir '((0 "f") (5 "e" ".La") (4 0 1) (21) (0 ".Lb") (4 0 2) (21) (0 ".La") (1 0 0) (7 ".Lb")))
+         (marked '((0 "f") (0 "xdbg_f_0") (1 0 1) (0 "xdbg_f_1") (1 1 0) (21))))
+    (ws3-assert "peep-o2-mod-host-flags" (and (xa-cmod-compiler-host-p host) (not (xa-cmod-compiler-host-p plain))))
+    (ws3-assert "peep-o2-mod-host-unmarked-one-pass"
+      (equal (xa-peephole-o2-mod ir host)
+             '((0 "f") (5 "e" ".La") (4 0 1) (21) (0 ".Lb") (4 0 2) (21) (0 ".La") (7 ".Lb"))))
+    (ws3-assert "peep-o2-mod-nonhost-two-pass"
+      (equal (xa-peephole-o2-mod ir plain)
+             '((0 "f") (5 "e" ".Lb") (4 0 1) (21) (0 ".Lb") (4 0 2) (21) (0 ".La") (7 ".Lb"))))
+    (ws3-assert "peep-o2-mod-host-marked-full"
+      (equal (xa-peephole-o2-mod marked host) '((0 "f") (0 "xdbg_f_0") (1 0 1) (21)))))
   ;; 2. xa-dwl-param-loc-rels honors explicit a64 argument (both x86-64 and AArch64)
   (let ((rx (xa-dwl-param-loc-rels (list (list 0 8 7)) 0 100663297 nil nil nil))
         (ra (xa-dwl-param-loc-rels (list (list 0 8 0)) 0 100663297 t nil nil)))
