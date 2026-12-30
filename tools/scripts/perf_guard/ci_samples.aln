@@ -121,12 +121,15 @@
     (let ((st (put (put st0 "ci-skips" nil) "ci-failed" (make-map))) (cpus (get cfg "mc-cpus")))
       (cond ((null (get cfg "ci-samples")) st)
             ((or (not (stringp (get cfg "taskset-bin"))) (fx< (len cpus) 4))
-             (put st "ci-skips" (all-skipped (pgc/compile-ids (get cfg "ci-samples")) nil)))
+             (put st "ci-skips" (all-skipped (get cfg "ci-samples") (cdr (find-lean (get cfg "root"))) nil)))
             (t (let* ((_d (sh/exec-cmd (list "mkdir" "-p" (cat (get cfg "work") "/ci")) "")) (cfg1 (put cfg "ci-cpus" (commas cpus 4 "")))
                       (st1 (run-reps cfg1 st 1 (find-lean (get cfg "root")))) (all (fx= (len (get cfg "ci-samples")) (len (pgc/ci-samples)))))
                  (if (or (not all) (not (get cfg "perf")) (pairp (get st1 "ci-skips")) (fx> (map-len (get st1 "ci-failed")) 0))
                    (if (and all (get cfg "perf") (pairp (get st1 "ci-skips"))) (put st1 "notes" (cons "ci.geomean.insns: no value, because a sample was skipped" (get st1 "notes"))) st1)
                    (put st1 "samples" (add-means (get st1 "samples") (pgc/compile-ids (get cfg "ci-samples")) 0 (get cfg "reps")))))))))
-  ;; Skips for every stem in ns on a host that can not pin four cores.
-  (def- all-skipped ((ns (list str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null ns) acc (all-skipped (cdr ns) (cons (cons (car ns) "needs taskset and at least 4 physical cores") acc)))))
+  ;; Skips for every sample of rs on a host that can not pin four cores. `lean` is the problem with Lean, or "". A sample that
+  ;; uses Lean names it first, because more cores would not help that sample.
+  (def- all-skipped ((rs (list any)) (lean str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rs) acc
+      (all-skipped (cdr rs) lean
+        (cons (cons (at (car rs) 0) (if (and (needs-lean-p (at (car rs) 1)) (not (equal lean ""))) lean "needs taskset and at least 4 physical cores")) acc)))))
