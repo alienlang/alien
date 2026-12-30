@@ -35,7 +35,7 @@
       (list
         (cons "compile Oboe comparator kernel" (list clang "-std=c11" "-O2" inc "-c" ksrc "-o" (obj "oboe_kernel.o")))
         (cons "compile Oboe comparator"
-              (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" tmp)
+              (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" tmp) (cat "-I" tmp "/android")
                     "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" (obj "oboe_cxx.o")))
         (cons "oboe_test compile adsp_gate.c"
               (append (c11-cmd clang root tmp) (list "-c" (src "native/adsp_gate.c") "-o" (obj "oboe_gate.o")))))))
@@ -117,7 +117,7 @@
            (inc (sh/path-join root "ext/audio_rt"))
            (r-ob (if (equal oboe-inc "") (skip "(ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set")
                    (if-some (cxx (find-tool "clang++"))
-                     (if-some (_out (run-out (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE" (cat "-I" inc) (cat "-I" tmp)
+                     (if-some (_out (run-out (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE" (cat "-I" inc) (cat "-I" tmp) (cat "-I" tmp "/android")
                                                    "-isystem" oboe-inc (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "ADSP_HAS_OBOE syntax"))
                        (pass "ADSP_HAS_OBOE syntax")
                        1)

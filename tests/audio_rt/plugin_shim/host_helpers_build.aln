@@ -2,7 +2,7 @@
 
 (module plugin_shim.host_helpers_build
   (export compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
-          compile-aa-duplex-leaf aa-core-leaf-flags ca-core-leaf-flags c-callee-args)
+          compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args)
   (import sh :as sh)
   (import str :as s)
   (import plugin_shim.host_helpers_probe :only (host-alien-target))
@@ -106,6 +106,14 @@
           (if (fx= (at audit 0) 0) obj
             (progn (print-err (cat "[FAIL] duplex object audit (" target "): " (at audit 1) (at audit 2))) nil)))
         (progn (print-err (cat "[FAIL] duplex object build (" target "): " (at build 1) (at build 2))) nil))))
+
+  ;; Write the public AAudio header, which has no checked-in copy, to `dir`/android/adsp_aaudio.h, or report why it
+  ;; couldn't be written. The C and C++ sources beside its generator include it as "adsp_aaudio.h", so they also
+  ;; need -I`dir`/android.
+  (def emit-aaudio-header ((root str) (dir str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") (sh/path-join root "ext/audio_rt/android/emit_adsp_aaudio_h.aln")
+                                (sh/path-join dir "android/adsp_aaudio.h")) "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate adsp_aaudio.h:\n" (at r 1) (at r 2))) nil))))
 
   ;; Linker arguments that let the Typed Alien-S object `obj` call the C functions `names`. An `extern-leaf` call also
   ;; refers to a signature symbol, which only Alien-S definers emit, so each one becomes an alias of its C function.

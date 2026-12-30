@@ -1,0 +1,209 @@
+#!/usr/bin/env alien-run
+;;; Generate adsp_aaudio.h, the public C11 and C++ header of the Android AAudio shim, into a build directory.
+;;; Run from the repository root with build/alien-run ext/audio_rt/android/emit_adsp_aaudio_h.aln <out>/android/adsp_aaudio.h
+;;; and compile with -Iext/audio_rt -I<out> -I<out>/android. The first finds native/adsp_gate.h, the second
+;;; "android/adsp_aaudio.h", and the third the plain "adsp_aaudio.h" of adsp_aaudio_duplex.h and adsp_oboe_host.hpp.
+;;; The tables below are declarations only. aaudio_core_leaf_s_test compares every record size, field offset,
+;;; constant and core prototype with adsp_aaudio_core_leaf_s.als, and aaudio_host_leaf_s_test does the same for
+;;; the NDK values and the two Android functions, so a drifted table fails there.
+
+(import sh :as sh)
+
+;; A macro: its name after ADSP_AA_, its value, and the NDK name with that value, or "".
+(type Macro (tuple str i64 str))
+;; A documented prototype: its comment, everything before the parameters, and the parameters.
+(type Proto (tuple str str (list str)))
+
+;; One row of a prototype table.
+(def- proto ((doc str) (head str) (params (list str))) -> Proto (vec doc head params))
+
+;; Append spaces up to `width`, so the values of one group line up.
+(def- pad ((text str) (width i64)) -> str
+  (if (fx>= (len text) width) text (pad (cat text " ") width)))
+
+;; One group of macros. The suffix fixes their C type, and a negative value stays one operand in parentheses.
+(def- macros ((suffix str) (rows (list Macro))) -> str
+  (if (null rows) "\n"
+    (let* ((row (car rows)) (n (at row 1)) (digits (cat (str n) suffix)) (ndk (at row 2)))
+      (cat "#define ADSP_AA_" (pad (at row 0) 20) (if (fx< n 0) (cat "(" digits ")") digits)
+           (if (equal ndk "") "" (cat " /* AAUDIO_" ndk " */")) "\n" (macros suffix (cdr rows))))))
+
+;; Parameters from column `col`, wrapped below the first one before they pass column 100.
+(def- parameters ((params (list str)) (indent i64) (col i64)) -> str
+  (if (null (cdr params)) (car params)
+    (let ((next (fx+ col (fx+ (len (car params)) 2))))
+      (if (fx> (fx+ next (len (cadr params))) 98)
+        (cat (car params) ",\n" (pad "" indent) (parameters (cdr params) indent indent))
+        (cat (car params) ", " (parameters (cdr params) indent next))))))
+
+;; A function, a function-pointer field or a function-pointer typedef.
+(def- prototype ((head str) (params (list str))) -> str
+  (let ((indent (fx+ (len head) 1))) (cat head "(" (parameters params indent indent) ");\n")))
+
+;; Documented prototypes in order, each comment directly above what it describes.
+(def- prototypes ((rows (list Proto))) -> str
+  (if (null rows) ""
+    (let ((row (car rows)))
+      (cat "/* " (at row 0) " */\n" (prototype (at row 1) (at row 2)) "\n" (prototypes (cdr rows))))))
+
+;; Lines of a struct body.
+(def- fields ((rows (list str))) -> str
+  (if (null rows) "" (cat "  " (car rows) "\n" (fields (cdr rows)))))
+
+;; One record under the comment that says what it is for.
+(def- record ((doc str) (name str) (body str)) -> str
+  (cat "/* " doc " */\nstruct " name " {\n" body "};\n\n"))
+
+;; Results, errors, states and stream settings, with the values of NDK API 29 and later, and the channel limit.
+(def- constants () -> str
+  (cat "/* AAudio-compatible callback results, stream states, and error codes (matching NDK API 29+). */\n"
+    (macros "" (list #("CONTINUE" 0 "CALLBACK_RESULT_CONTINUE") #("STOP" 1 "CALLBACK_RESULT_STOP")))
+    (macros "" (list #("OK" 0 "") #("ERR_DISCONNECTED" -899 "ERROR_DISCONNECTED") #("ERR_INVALID_STATE" -895 "ERROR_INVALID_STATE")
+                     #("ERR_INVALID_HANDLE" -892 "ERROR_INVALID_HANDLE") #("ERR_TIMEOUT" -885 "ERROR_TIMEOUT")))
+    (macros "" (list #("STATE_OPEN" 2 "") #("STATE_STARTED" 4 "") #("STATE_STOPPING" 9 "") #("STATE_STOPPED" 10 "")
+                     #("STATE_CLOSING" 11 "") #("STATE_CLOSED" 12 "") #("STATE_DISCONNECTED" 13 "")))
+    (macros "" (list #("FORMAT_PCM_FLOAT" 2 "FORMAT_PCM_FLOAT") #("PERF_LOW_LATENCY" 12 "PERFORMANCE_MODE_LOW_LATENCY")
+                     #("SHARING_EXCLUSIVE" 0 "SHARING_MODE_EXCLUSIVE") #("SHARING_SHARED" 1 "SHARING_MODE_SHARED")))
+    (macros "u" (list #("MAX_CHANS" 32 "")))))
+
+;; The test hook of a callback context and the stages it reports.
+(def- test-hook () -> str
+  (cat "struct adsp_aa_ctx;\n"
+       (prototype "typedef void (*adsp_aa_test_hook_fn)" (list "struct adsp_aa_ctx *ctx" "void *user" "uint32_t stage"))
+       (macros "u" (list #("HOOK_AFTER_ADMIT" 1 "") #("HOOK_BEFORE_EXIT" 2 "") #("HOOK_AFTER_REJECT" 3 "")))))
+
+;; The negotiated parameters and the callback context, which adsp_aaudio_core_leaf_s.als lays out the same way.
+(def- stream-records () -> str
+  (cat
+    (record "Negotiated AAudio stream parameters logged on every open/reopen (section 8.2)." "adsp_aa_stream_info"
+      (fields (list "int32_t format;" "int32_t sample_rate;" "int32_t channel_count;" "int32_t performance_mode;"
+                    "int32_t sharing_mode;" "int32_t frames_per_burst;" "int32_t buffer_capacity;" "int32_t buffer_size;"
+                    "int32_t xrun_probe_result;")))
+    (record "Per-stream-run AAudio context holding gate, atomic teardown_req, immutable metadata, and kernel/slab." "adsp_aa_ctx"
+      (fields (list
+        "struct adsp_gate gate;"
+        "/* Atomic teardown-request word set by the single unified STOP helper (polled by control thread). */"
+        "uint32_t teardown_req;"
+        "/* Immutable stream-lifetime validation metadata (published via adsp_gate_publish_ready). */"
+        "uint32_t h_max;" "uint32_t speaker_chans;" "uint32_t input_chans;" "uint32_t output_chans;" "uint32_t has_validity_bus;"
+        "/* Kernel & slab state (touched ONLY while holding gate ownership bit B, or before adsp_gate_open). */"
+        "struct adsp_kernel_vtable vt;" "void *slab;" "uint32_t max_frames;" "uint32_t sample_rate;"
+        "/* Preallocated scratch buffers (sized to h_max; zero allocation on audio thread). */"
+        "float *zero_in_buf;" "float *validity_buf;"
+        "float *planar_in_buf;  /* audio_in * h_max for deinterleaving optional capture input. */"
+        "float *planar_out_buf; /* channels_out * h_max when planar bridge is needed. */"
+        "/* Observable diagnostic of the most recent admitted non-empty call's frame-0 gap marker. */"
+        "uint32_t last_frame0_gap;"
+        "/* Shared relaxed atomic shim counters. */"
+        "struct adsp_shim_stats *stats;"
+        "/* Optional test hook (NULL in production). */"
+        "adsp_aa_test_hook_fn test_hook;" "void *test_hook_user;")))))
+
+;; The platform operations. Those on an open stream all take the user word and the stream first.
+(def- platform-ops () -> str
+  (let ((op (lambda ((name str) (more (list str))) -> str
+              (prototype (cat "  int32_t (*" name ")") (append (list "void *user" "void *stream") more)))))
+    (record "Platform AAudio operations vtable (split open_stream / start_stream per section 8.2 & 4.2 order)." "adsp_aa_platform_ops"
+      (cat (fields (list "void *user;"))
+           (prototype "  int (*open_stream)"
+             (list "void *user" "struct adsp_aa_ctx *ctx" "uint32_t req_rate" "uint32_t speaker_chans" "uint32_t h_max"
+                   "struct adsp_aa_stream_info *out_info" "void **out_stream"))
+           (op "start_stream" nil) (op "get_state" nil) (op "request_stop" nil)
+           (op "wait_for_state_change" (list "int32_t input_state" "int32_t *next_state" "int64_t timeout_ns"))
+           (op "close_stream" nil) (op "get_xrun_count" nil)))))
+
+;; The callbacks through which an embedder picks a kernel and replays its setup on every start.
+(def- control-callbacks () -> str
+  (prototypes (list
+    (proto "Kernel selector callback allowing reopen to pick a different per-rate kernel with a different max_frames!"
+      "typedef int (*adsp_aa_select_kernel_fn)" (list "void *user" "uint32_t eff_rate" "struct adsp_kernel_vtable *out_vt"))
+    (proto "Setup replay hook called AFTER init+prefault and BEFORE adsp_gate_open (section 4.2 step 7)."
+      "typedef int (*adsp_aa_setup_replay_fn)" (list "void *user" "const struct adsp_kernel_vtable *vt" "void *slab" "uint32_t sample_rate")))))
+
+;; The stream manager, which only the control thread touches.
+(def- manager () -> str
+  (record "Control-thread AAudio stream lifecycle manager enforcing sections 8.2 and 8.6." "adsp_aa_manager"
+    (fields (list "struct adsp_aa_platform_ops ops;" "struct adsp_producer_gate prod_gate;" "struct adsp_shim_stats stats;"
+                  "struct adsp_aa_stream_info last_info;" "struct adsp_aa_ctx *active_ctx;" "void *active_stream;"
+                  "struct adsp_aa_ctx *retired_ctx; /* At most one old context exists while closing. */"
+                  "void *slab;" "uint32_t slab_bytes;" "uint32_t slab_align;" "int slab_mlocked;" "uint32_t h_max;"
+                  "uint32_t speaker_chans;" "uint32_t has_validity_bus;" "uint64_t quiesce_timeout_ns;" "uint64_t stop_wait_timeout_ns;"
+                  "int failed; /* Sticky non-quiescent/failed flag disabling restarts and slab reclamation. */"))))
+
+;; The callback-side functions of the AAudio core.
+(def- callback-functions () -> str
+  (prototypes (list
+    (proto "Create an AAudio context (gate CLOSED, ready=0, teardown_req=0)." "struct adsp_aa_ctx *adsp_aa_ctx_create"
+      (list "const struct adsp_kernel_vtable *vt" "void *slab" "uint32_t sample_rate" "uint32_t h_max" "uint32_t speaker_chans"
+            "uint32_t has_validity_bus" "struct adsp_shim_stats *stats"))
+    (proto "Destroy a quiescent, closed AAudio context." "void adsp_aa_ctx_destroy" (list "struct adsp_aa_ctx *ctx"))
+    (proto "Check whether a callback or error callback requested teardown on this context."
+      "int adsp_aa_ctx_teardown_requested" (list "const struct adsp_aa_ctx *ctx"))
+    (proto "Signal disconnect/teardown from AAudio error callback thread (sets atomic teardown_req; never closes handle!)."
+      "void adsp_aa_error_callback" (list "struct adsp_aa_ctx *ctx" "int32_t error_code"))
+    (proto "Validator for C++ hosts, whose inline code cannot name the hidden leaves. It never dereferences audio_data:
+ * 1 if the count is negative or oversized, 2 if a positive count has a null or 4-byte-unaligned buffer, else 0.
+ * Capacity stays the caller's job, and null is fine at zero frames."
+      "int32_t adsp_aa_validate_cb" (list "int32_t num_frames" "uint32_t h_max" "const void *audio_data"))
+    (proto "Zero-fill for the same hosts. It ignores a null dst, negative start, or non-positive count; else
+ * dst[start..start+count) must be writable, in-bounds uint32_t storage."
+      "void adsp_aa_zero_u32" (list "uint32_t *dst" "int64_t start" "int64_t count"))
+    (proto "Real-time AAudio data callback with optional interleaved input capture buffer (NULL -> zero-filled,
+ * marked invalid on capture-validity bus per section 8.5)."
+      "int32_t adsp_aa_data_callback_ex" (list "struct adsp_aa_ctx *ctx" "const float *in_inter_opt" "void *audio_data" "int32_t num_frames"))
+    (proto "Standard output-only real-time AAudio data callback forwarding to adsp_aa_data_callback_ex(..., NULL, ...)."
+      "int32_t adsp_aa_data_callback" (list "struct adsp_aa_ctx *ctx" "void *audio_data" "int32_t num_frames")))))
+
+;; The control-thread functions of the AAudio core. A start and a poll that restarts take the same words after
+;; the manager, except for the name of the kernel table.
+(def- manager-functions () -> str
+  (let ((start (lambda ((vt str)) -> (list str)
+                 (list "struct adsp_aa_manager *mgr" (cat "const struct adsp_kernel_vtable *" vt) "uint32_t req_rate"
+                       "adsp_aa_select_kernel_fn selector" "void *selector_user" "adsp_aa_setup_replay_fn replay" "void *replay_user"))))
+    (prototypes (list
+      (proto "Initialize AAudio stream manager." "void adsp_aa_manager_init"
+        (list "struct adsp_aa_manager *mgr" "const struct adsp_aa_platform_ops *ops" "uint32_t h_max" "uint32_t speaker_chans"
+              "uint32_t has_validity_bus" "uint64_t quiesce_timeout_ns" "uint64_t stop_wait_timeout_ns"))
+      (proto "Start or restart AAudio stream following section 8.2 negotiation and section 8.6 teardown/restart order.
+ * If `selector` is non-NULL, the manager re-selects the kernel matching the negotiated effective rate
+ * (supporting a different max_frames on reopen!) before init/prefault/gate-open."
+           "int adsp_aa_manager_start_or_restart" (start "initial_vt"))
+      (proto "Poll active context's teardown_req; ignores requests on already-closed retired contexts (section 8.2).
+ * Returns 1 if a restart was triggered and succeeded, 0 if no teardown was requested, <0 on error."
+           "int adsp_aa_manager_poll_teardown" (start "fallback_vt"))
+      (proto "Quiescently stop, wait, and close the active AAudio stream." "int adsp_aa_manager_stop" (list "struct adsp_aa_manager *mgr"))
+      (proto "Destroy AAudio manager (frees slab only when quiescent and not in sticky failed state)."
+        "void adsp_aa_manager_destroy" (list "struct adsp_aa_manager *mgr"))))))
+
+;; The two functions of adsp_aaudio_host_leaf_s.als, which only Android has.
+(def- android-functions () -> str
+  (cat "#ifdef __ANDROID__\n/* Built-in Android NDK API 29+ AAudio platform ops builder. */\n"
+       (prototype "int adsp_aa_android_ops_init" (list "struct adsp_aa_platform_ops *out_ops" "void **out_host_state"))
+       (prototype "void adsp_aa_android_ops_destroy" (list "void *host_state"))
+       "#endif\n\n"))
+
+;; The whole header: the guards around the tables above, in the order in which C needs them.
+(def- header () -> str
+  (cat
+    "/* Generated by ext/audio_rt/android/emit_adsp_aaudio_h.aln. Do not edit; the build writes this file. */\n"
+    "/* Android AAudio (API 29+) real-time audio shim and lifecycle state machine\n"
+    " * (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 8.2 and 8.6).\n"
+    " *\n"
+    " * Separates the data callback & control-thread stop/wait/close/restart engine (adsp_aaudio_core_leaf_s.als,\n"
+    " * testable under ASan/UBSan/TSan and the LD_PRELOAD RT interposer) from the Android NDK <aaudio/AAudio.h>\n"
+    " * host adapter (adsp_aaudio_host_leaf_s.als). The callback allocates nothing; a host running under the\n"
+    " * interposer enters that scope first, because a leaf can't make the call conditional.\n"
+    " */\n"
+    "#ifndef ALIEN_AUDIO_RT_ADSP_AAUDIO_H\n#define ALIEN_AUDIO_RT_ADSP_AAUDIO_H\n\n"
+    "#include <stddef.h>\n#include <stdint.h>\n\n#include \"native/adsp_gate.h\"\n\n"
+    "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+    (constants) (test-hook) (stream-records) (platform-ops) (control-callbacks) (manager)
+    (callback-functions) (manager-functions) (android-functions)
+    "#ifdef __cplusplus\n}\n#endif\n\n#endif /* ALIEN_AUDIO_RT_ADSP_AAUDIO_H */\n"))
+
+;; Write the header to the one path the caller names, making its directory when it's new.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (fx= (len args) 1)) (print-err "Usage: emit_adsp_aaudio_h.aln <output-header>") 2)
+          ((not (sh/mkdir-p (sh/dirname (car args)))) (print-err (cat "emit_adsp_aaudio_h: cannot make " (sh/dirname (car args)))) 1)
+          (t (write-file (car args) (header)) 0))))

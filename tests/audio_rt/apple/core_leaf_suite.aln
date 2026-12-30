@@ -177,9 +177,10 @@
            (if (core-shell c)
              (and (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" shell "-o" obj)))
                   (check-pins cc shell obj flags target (core-pins c)))
-             ;; A core with no C shell still needs the public header's debug info for every pin. The
-             ;; probe defines only a reference table, so it links beside the leaf without changing it.
-             (let ((header (sh/path-join root (cat "ext/audio_rt/" (core-folder c) "/adsp_" (core-stem c) ".h"))))
+             ;; A core with no C shell still needs the public header's debug info for every pin. The suite
+             ;; generated that header into its directory. The probe defines only a reference table, so it
+             ;; links beside the leaf without changing it.
+             (let ((header (core-path c (cat (core-folder c) "/adsp_" (core-stem c) ".h"))))
                (and (compile-header-probe cc header obj flags
                       (append (core-calls c) (list "adsp_shim_stats_record_frames" "adsp_gate_publish_ready" "adsp_gate_open")))
                     (check-pins cc header obj flags target (core-pins c)))))

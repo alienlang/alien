@@ -26,6 +26,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   scope around the callback itself. With a trivial kernel, a 64-frame callback takes about 371 ns instead of 325 ns on
   x86-64. The suite verifies all five targets, compares every layout and
   prototype with the C headers, and drives the public functions with 21 new planted faults.
+- **The AAudio shim ships no checked-in public header:** [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln)
+  now writes `adsp_aaudio.h` from its constant, record and prototype tables. C11 and C++ see the same declarations,
+  macros and layouts as before. An embedder generates it to `<out>/android/adsp_aaudio.h`, adds `-I<out> -I<out>/android`
+  beside `-Iext/audio_rt`, and ships it with the native library; [the audio guide](audio-dsp.md) has the command. The
+  suites generate it into their own directories and still pin every record size, field offset and constant.
 - **Three audio C headers are gone:** The AlienOS media gate's header now comes from `--emit-header` with
   `--emit-struct-defs`, which also works in C++17. C embedders that included `adsp_os_media_gate.h` see six header-level
   API breaks (object ABI unchanged): no `ADSP_OS_MEDIA_*` constants, plain `uint64_t` instead of `_Atomic` fields,

@@ -21,6 +21,7 @@
                (r1 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                       "-c" (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" o1) ""))
                (r2 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
+                                      (cat "-I" tmp "/android")
                                       "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" o2) "")))
           (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
             (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_fifo + adsp_aaudio_duplex compiled clean") 0)
@@ -41,7 +42,7 @@
     (let* ((inc (sh/path-join root "ext/audio_rt"))
            (aa-o (sh/path-join tmp "adsp_aaudio_duplex_pic.o"))
            (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                     "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
+                                     (cat "-I" tmp "/android") "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
            (r-plt (if (not (fx= (at r-pic 0) 0))
                     (progn (print-err (cat "[FAIL] compile adsp_aaudio_duplex -fPIC:\n" (at r-pic 2))) 1)
                     (if-some (od (find-tool "objdump"))
@@ -61,11 +62,13 @@
                       (progn (print "[SKIP] duplex_shim_test (memcpy@PLT check): objdump not found") 0)))))
       r-plt))
 
-  ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17).
-  (def check-cxx17-headers ((root str)) -> i64 (!io !exec)
+  ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17). It sees the
+  ;; generated AAudio header, but not the generated leaf headers in `tmp`.
+  (def check-cxx17-headers ((root str) (tmp str)) -> i64 (!io !exec)
     (if-some (cxx (find-tool "clang++"))
       (let ((cr (sh/exec-cmd
-                  (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")))
+                  (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (cat "-I" tmp "/android"))
                           (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
         (if (fx= (at cr 0) 0)
           (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)

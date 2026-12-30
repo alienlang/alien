@@ -333,8 +333,11 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target aarch64-
   --allow-extern-leaf "$duplex_externs" --file ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als \
   --out-obj <out>/adsp_aaudio_duplex_leaf_s.o --emit-header <out>/adsp_aaudio_duplex_leaf_s.h
 
+# The public AAudio header is generated too, for C and C++ alike.
+build/alien-run ext/audio_rt/android/emit_adsp_aaudio_h.aln <out>/android/adsp_aaudio.h
+
 # Then compile the shim against those headers, for example the Android duplex core:
-aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
+aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> -I<out>/android \
   -c ext/audio_rt/android/adsp_aaudio_duplex.c -o <out>/adsp_aaudio_duplex.o
 # Compile the macOS arm64 AUv3 wrapper with its generated header.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
@@ -378,8 +381,8 @@ builds never write the same header.
 
 The Android SDK adapter is one Typed Alien-S object without a C file. It calls the NDK's C functions, so it needs
 `--allow-extern-c`. Link it with the AAudio core and `libaaudio`. The object exports `adsp_aa_android_ops_init` and
-`adsp_aa_android_ops_destroy` with default visibility, as `adsp_aaudio.h` declares them. This adapter supports only
-64-bit Android (AArch64 and x86-64, API 29+); its LP64 operations table is not a 32-bit Android ABI.
+`adsp_aa_android_ops_destroy` with default visibility, as the generated `adsp_aaudio.h` declares them. This adapter
+supports only 64-bit Android (AArch64 and x86-64, API 29+); its LP64 operations table is not a 32-bit Android ABI.
 
 ```bash
 build/alien --alien-s --hidden --allow-extern-c -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
@@ -537,7 +540,11 @@ timings are development measurements of a test tool.
   compiler doesn't inline here. The shell and leaf have 6,925 bytes of code with GCC, up from 6,797, and
   with Clang the leaf and C shell together grow by 112 bytes in every version: Clang 17 from 6,670 to 6,782,
   Clang 21 from 6,686 to 6,798, and Clang 23 from 6,638 to 6,750.
-- **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
+- **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio_duplex.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
+  The public `adsp_aaudio.h` isn't checked in. [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln)
+  writes it from tables of constants, records and prototypes. Write it to `<out>/android/adsp_aaudio.h` and compile with
+  `-Iext/audio_rt -I<out> -I<out>/android`: the duplex header and the Oboe host include it as `"adsp_aaudio.h"`, and it
+  includes `native/adsp_gate.h`. If you ship the native library, ship this header with it.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
   link the object into the same executable or shared library as the adapter. The AAudio core now lives

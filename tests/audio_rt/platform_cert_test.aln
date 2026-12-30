@@ -27,7 +27,7 @@
 (import apple.macho_audit :as ma)
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
-(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-qemu find-tool repo-root))
+(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
@@ -314,11 +314,12 @@
           (t (clang-field (cdr ls) field)))))
 
 ;; Compare the driver's offsets with Clang's layout of the CoreAudio and AAudio headers for one arm64
-;; target. The headers need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved.
-(def- shim-layout-fault ((root str) (clang str) (target str)) -> str !exec
+;; target. The headers need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved. The AAudio
+;; header is the generated one in `dir`.
+(def- shim-layout-fault ((root str) (dir str) (clang str) (target str)) -> str !exec
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-std=c11" "-ffreestanding" "-nostdlibinc" "-Wall" "-Wextra" "-Werror"
                               (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "apple/adsp_coreaudio.h"
-                              "-include" "android/adsp_aaudio.h" "-Xclang" "-fdump-record-layouts-complete"
+                              "-include" (sh/path-join dir "android/adsp_aaudio.h") "-Xclang" "-fdump-record-layouts-complete"
                               "-fsyntax-only" "-x" "c" "/dev/null") "")))
     (if (not (fx= (at r 0) 0)) (at r 2)
       (let* ((ls (s/split-lines (at r 1)))
@@ -331,19 +332,21 @@
               (t (cat "swapped manager rows gave: " swapped)))))))
 
 ;; Check the C header layouts for every platform the driver ships on.
-(def- check-shim-layouts ((root str)) -> i64 (!io !exec)
+(def- check-shim-layouts ((root str) (dir str)) -> i64 (!io !exec)
   (if-some (clang (find-tool "clang"))
-    (let ((bad (first-target-fault root clang (list "arm64-apple-macos14" "arm64-apple-ios17" "aarch64-linux-android29"))))
+    (let ((bad (if (emit-aaudio-header root dir)
+                 (first-target-fault root dir clang (list "arm64-apple-macos14" "arm64-apple-ios17" "aarch64-linux-android29"))
+                 "no adsp_aaudio.h")))
       (if (equal bad "")
         (progn (print "[OK] platform_cert_test (driver offsets match Clang -fdump-record-layouts of the shim headers)") 0)
         (progn (print-err (cat "[FAIL] C shim header layout, " bad)) 1)))
     (progn (print "[SKIP] platform_cert_test (C shim header layouts): clang not found") 0)))
 
 ;; First layout fault over `targets`, prefixed with its target, or "".
-(def- first-target-fault ((root str) (clang str) (targets (list str))) -> str !exec
+(def- first-target-fault ((root str) (dir str) (clang str) (targets (list str))) -> str !exec
   (if (null targets) ""
-    (let ((bad (shim-layout-fault root clang (car targets))))
-      (if (equal bad "") (first-target-fault root clang (cdr targets)) (cat (car targets) ": " bad)))))
+    (let ((bad (shim-layout-fault root dir clang (car targets))))
+      (if (equal bad "") (first-target-fault root dir clang (cdr targets)) (cat (car targets) ": " bad)))))
 
 ;; Names the machine boundary defines, in Mach-O's sorted order.
 (def- boundary-exports () -> (list str)
@@ -612,7 +615,7 @@
 (def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((w3 (kw2/w3-synth64 t))
          (ks (list (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) w3 (kw2/w6-comp-lim t)))
-         (errs (total (list (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root))))
+         (errs (total (list (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root dir))))
          (w3-sz (match (ea/emit-a64-parts w3)
                   ((res/Ok pts) (find-sym-size (ea/a64parts-syms pts) "adsp_w3_synth64_process"))
                   ((res/Err _) 0))))

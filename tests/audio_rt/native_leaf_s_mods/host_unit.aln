@@ -165,7 +165,7 @@
                                  (sh/path-join inc "clap/adsp_clap_adapter.c")) (unit-leaf-objs wd (unit-leaf-files))))
            (rc-units (run-linked-units cc inc wd target inputs (at driver 3) (at probes 0) (at probes 1)))
            (rc-alias (run-win32-alias-smoke inc wd))
-           (rc-cxx (run-cxx-header-check inc))
+           (rc-cxx (run-cxx-header-check root wd))
            (rc-coff (run-coff-switch-check root cc inc wd)))
       (if (or (fx< rc-alias 0) (fx< rc-cxx 0) (fx< rc-coff 0)) -1
         (+ rc-abi rc-units rc-alias rc-cxx rc-coff)))))

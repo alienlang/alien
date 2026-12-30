@@ -59,14 +59,17 @@
     (pool-check chl-mk chl-check link-specs)
     (chl-object-reads dir specs nil)))
 
+;; The AAudio core has no C file, so its public header stands in for one. The suite generates it into `dir`.
+(def- chl-aaudio-header ((dir str)) -> str (chl-sh/path-join dir "android/adsp_aaudio.h"))
+
 ;; Compile specs for the four audio objects. The rack's C file has code only for Windows, but calls no Windows API.
 (def- chl-object-compile-specs ((cc str) (root str) (dir str)
                                (specs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
   (if (null specs)
     (reverse acc)
     (let* ((stem (cdr (car specs)))
-           (source (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/"
-                                               (if (equal stem "adsp_aaudio_core") "adsp_aaudio.h" (cat stem ".c")))))
+           (source (if (equal stem "adsp_aaudio_core") (chl-aaudio-header dir)
+                     (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/" stem ".c"))))
            (obj (chl-sh/path-join dir (cat stem ".o"))))
       (chl-object-compile-specs cc root dir (cdr specs)
                                 (cons (chl-pool-spec stem source
@@ -75,7 +78,7 @@
                                                                      ((equal stem "adsp_aaudio_core")
                                                                       (list "-x" "c" "-fno-eliminate-unused-debug-types"))
                                                                      (t nil))
-                                                               (list "-std=c11" "-fPIC" (cat "-I" dir)))))
+                                                               (list "-std=c11" "-fPIC" (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt"))))))
                                       acc)))))
 
 ;; Link specs for the four audio objects.
@@ -465,12 +468,13 @@
     (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.als"
           "ext/audio_rt/native/adsp_shim_leaf_s.aln" "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als"
           "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als" "ext/audio_rt/native/adsp_swap_rack_leaf_s.als"))
+  (or (chl-host/emit-aaudio-header root dir) (error "adsp_aaudio.h was not generated"))
   (let* ((objects (chl-test-objects cc root dir
                                   (list (cons "android" "adsp_aaudio_core") (cons "apple" "adsp_coreaudio_core")
                                         (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))
          (aa (nth 0 objects)) (ca (nth 1 objects)) (gate (nth 2 objects)) (rack (nth 3 objects))
-         (aa-source (chl-sh/path-join root "ext/audio_rt/android/adsp_aaudio.h"))
-         (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir))))
+         (aa-source (chl-aaudio-header dir))
+         (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt")))))
          (producer (if (has defines "__clang__") "clang" "gcc")))
     (chl-assert-equal "AAudio compiler" (layout/compiler aa) producer)
     (chl-assert-equal "CoreAudio compiler" (layout/compiler ca) producer)

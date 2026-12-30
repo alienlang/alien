@@ -5,6 +5,7 @@
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
+(import audio_rt_host_helpers :only (emit-aaudio-header))
 (import bridges.leaf_abi_build :as probe)
 (import bridges.leaf_suite_helpers :only (map-l plant! kill-count cmd-must alien-s-cmd))
 (import bridges.aaudio_host_cases :only (cases answers))
@@ -87,10 +88,10 @@
            (s/sort-strings (append (tag "DEFAULT" (list "adsp_aa_android_ops_init" "adsp_aa_android_ops_destroy"))
                                    (append (tag "HIDDEN" (policy-leaves)) (tag "UND" (c-callees))))))))
 
-;; Compile the contract file against the public header, the leaf header in dir and an AAudio header.
+;; Compile the contract file against the generated public header, the leaf header in dir and an AAudio header.
 (def- contract-cmd ((c Suite) (cc str) (dir str) (sdk (list str))) -> (list str)
   (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir)
-          (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt/android") (in-tmp c "src/contract.c")))))
+          (append sdk (list "-I" (in-tmp c "android") "-I" (sh/path-join (suite-root c) "ext/audio_rt") (in-tmp c "src/contract.c")))))
 
 ;; Flags that make a host compiler see the fake SDK as Android's.
 (def- fake-sdk ((c Suite)) -> (list str) (list "-D__ANDROID__" "-I" (in-tmp c "sdk")))
@@ -157,6 +158,7 @@
     ;; In a directory of its own, since an include looks beside the including file first.
     (sh/mkdir-p (in-tmp c "src"))
     (write-file (in-tmp c "src/contract.c") (contract-source))
+    (or (emit-aaudio-header (suite-root c) (suite-tmp c)) (error "adsp_aaudio.h was not generated"))
     (checked (contract-cmd c (suite-cc c) (suite-tmp c) (fake-sdk c)))
     (print "[OK] AAudio host contract: constants, prototypes, both callback signatures, 17 fields and 2 sizes")
     (check-header-drift c)
