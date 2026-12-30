@@ -40,6 +40,40 @@
            (fx= (h/err-code (sr/search-matches idx "alpha " 10001 nil)) 1)
            (fx= (h/err-code (sr/search-matches idx (cat "alpha " bad-utf8) 10000 nil)) 2))))
 
+  ;; Build n unique field specs with col-idx 0..n-1 and weight 1.0 (tail-recursive).
+  (def- seq-fields ((i i64) (n i64) (out (!vec sr/FieldSpec))) -> (vec sr/FieldSpec)
+    (if (fx>= i n) out (seq-fields (fx+ i 1) n (vec-set out i (sr/make-fieldspec i 1.0)))))
+
+  ;; Verify SearchDef and FieldSpec validation boundaries with paired valid controls.
+  (def- def-bounds-p () -> bool
+    (let* ((rk-none (sr/make-staticrankspec nil 0 t))
+           (bad-col (sr/make-searchdef 1 1 (vec (sr/make-fieldspec -1 1.0)) rk-none))
+           (ok-col (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) rk-none))
+           (bad-nan (weighted-title (f64/ 0.0 0.0)))
+           (bad-inf (weighted-title (f64/ 1.0 0.0)))
+           (bad-neg (weighted-title -0.05))
+           (ok-zero (weighted-title 0.0))
+           (bad-17 (sr/make-searchdef 1 1 (seq-fields 0 17 (vec-make 17 (sr/make-fieldspec 0 1.0))) rk-none))
+           (ok-16 (sr/make-searchdef 1 1 (seq-fields 0 16 (vec-make 16 (sr/make-fieldspec 0 1.0))) rk-none))
+           (bad-rk (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec t -1 t)))
+           (ok-rk (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec t 0 t))))
+      (and (h/all-cases-p (list bad-col bad-nan bad-inf bad-neg bad-17 bad-rk)
+                          (lambda ((d sr/SearchDef)) -> bool
+                            (and (not (sr/search-def-valid-p d))
+                                 (fx= (h/err-code (sr/search-index-new d)) 3))))
+           (h/all-cases-p (list ok-col ok-zero ok-16 ok-rk)
+                          (lambda ((d sr/SearchDef)) -> bool
+                            (and (sr/search-def-valid-p d) (res/ok-p (sr/search-index-new d))))))))
+
+  ;; Verify non-integer/non-null static rank values are rejected with SearchBadArg alongside valid controls.
+  (def- rank-type-guard-p ((idx sr/SearchIndex)) -> bool
+    (let ((bad-row (h/mk-doc 1 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbText "bad")))
+          (null-row (h/mk-doc 1 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbNull)))
+          (int-row (h/mk-doc 2 (dbt/DbText "beta") (dbt/DbNull) (dbt/DbInt 7))))
+      (and (fx= (h/err-code (sr/search-put idx 1 bad-row t)) 1)
+           (res/ok-p (sr/search-put idx 1 null-row t))
+           (res/ok-p (sr/search-put idx 2 int-row t)))))
+
   ;; Validate options and compare scored Unicode prefixes with the brute-force oracle.
   (def g-validation-bm25-unicode () -> bool
     (let* ((sd (h/mk-sdef t t))
@@ -60,10 +94,12 @@
            (cjk123 (cat cjk12 (bytes-byte 229) (bytes-byte 173) (bytes-byte 151)))
            ;; 2,001 tokens -> norm-encode(2001) == 159 (non-trivial quantized norm != raw length).
            (long-txt (cat "alien " (h/repeat-text "w " 2000))))
-      (and (not (sr/search-def-valid-p bad-dup))
+      (and (def-bounds-p)
+        (not (sr/search-def-valid-p bad-dup))
         (not (sr/search-def-valid-p bad-wt))
         (fx= (h/err-code (sr/search-index-new bad-dup)) 3)
-        (h/with-ok ((i0 (sr/search-index-new sd))) (validation-errors-p i0 bad-utf8))
+        (h/with-ok ((i0 (sr/search-index-new sd)))
+          (and (validation-errors-p i0 bad-utf8) (rank-type-guard-p i0)))
         (match-validation-p sd bad-utf8)
         (let ((st (h/seed-index sd
                                 (list (h/fixture-row 1 "Alien Engine" (cat strasse " " gr-alf) 100)
@@ -136,10 +172,51 @@
           ((res/Ok idx2) (seed-common-scale (fx+ i 1) n idx2))
           ((res/Err _) idx1)))))
 
+  ;; Double-deleting a PK in either segment form must leave live-n and field-len-sums unchanged.
+  (def- double-delete-idempotent-p ((idx sr/SearchIndex)) -> bool
+    (let* ((d1 (sr/search-delete idx 10))
+           (d2 (sr/search-delete d1 10)))
+      (and (fx= (sr/search-index-live-n idx) 2)
+           (fx= (vec-ref (sr/search-index-field-len-sums idx) 0) 2)
+           (fx= (sr/search-index-live-n d1) 1)
+           (fx= (vec-ref (sr/search-index-field-len-sums d1) 0) 1)
+           (fx= (sr/search-index-live-n d2) 1)
+           (fx= (vec-ref (sr/search-index-field-len-sums d2) 0) 1))))
+
+  ;; Empty flush/merge are no-ops, all-deleted merge bumps index-gen, and double-delete stays idempotent.
+  (def- lifecycle-guards-p ((sd sr/SearchDef)) -> bool
+    (let ((rows (list (h/fixture-row 10 "alpha" nil 10) (h/fixture-row 20 "beta" nil 20))))
+      (h/with-ok ((i0 (sr/search-index-new sd))
+                  (bulk (sr/search-bulk-load sd rows))
+                  (one (sr/search-put i0 1 (cdr (h/fixture-row 1 "alpha" nil 1)) t)))
+        (let* ((fl-empty (sr/search-flush-delta i0))
+               (mg-empty (sr/search-merge-all i0))
+               (fl-one (sr/search-flush-delta one))
+               (mg-one (sr/search-merge-all fl-one))
+               (mat (sr/search-flush-delta (h/stepres-idx (h/put-rows (h/make-stepres t i0 (map)) rows))))
+               (all-del-pre (sr/search-delete fl-one 1))
+               (all-del-mg (sr/search-merge-segs all-del-pre (sr/search-index-segs all-del-pre) nil nil)))
+          (and (fx= (sr/search-index-gen fl-empty) (sr/search-index-gen i0))
+               (fx= (sr/search-index-seg-count fl-empty) 0)
+               (fx= (sr/search-index-gen mg-empty) (sr/search-index-gen i0))
+               (fx= (sr/search-index-seg-count mg-empty) 0)
+               (fx= (sr/search-index-gen fl-one) (fx+ (sr/search-index-gen one) 1))
+               (fx= (sr/search-index-seg-count fl-one) 1)
+               (fx= (sr/search-index-gen mg-one) (fx+ (sr/search-index-gen fl-one) 1))
+               (fx= (sr/search-index-seg-count mg-one) 1)
+               (fx= (sr/search-index-seg-count all-del-pre) 1)
+               (fx= (sr/search-index-live-n all-del-pre) 0)
+               (fx= (sr/search-index-seg-count all-del-mg) 0)
+               (fx= (sr/search-index-live-n all-del-mg) 0)
+               (fx= (sr/search-index-gen all-del-mg) (fx+ (sr/search-index-gen all-del-pre) 1))
+               (double-delete-idempotent-p bulk)
+               (double-delete-idempotent-p mat))))))
+
   ;; Group 3 covers delta updates, flushes, all-deleted merges and large common-term queries.
   (def g-lifecycle-segments-merge () -> bool
     (let ((sd (h/mk-sdef t t)))
-      (and (h/with-ok ((i0 (sr/search-index-new sd)))
+      (and (lifecycle-guards-p sd)
+           (h/with-ok ((i0 (sr/search-index-new sd)))
              (let* ((s0 (h/make-stepres t i0 (map)))
                     ;; Delta-only insert, update, and delete BEFORE first flush -> checks delta avglen update!
                     (d2 (h/put-rows s0 (list (h/fixture-row 1 "rust one two three four" "fast" 10)
