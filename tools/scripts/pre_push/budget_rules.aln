@@ -37,7 +37,7 @@
              (has-pc (and (has pc-map fld) (pgt/policy-change-matches-p (get pc-map fld) d))) (has-ma (has ma-pfields fld)) (e1 (cond ((not has-pc)
                         (cons (cat ctx ": bench/perf_guard/tradeoff.json " dir " on " fld " (" ov "->" nv
                                    ") requires exact Perf-Policy-Change: " dir " " fld " " ov "->" nv " <reason>") errs)) ((not has-3llm)
-                        (cons (cat ctx ": bench/perf_guard/tradeoff.json change on " fld " requires unanimous 3-LLM Reviewed-By:") errs))
+                        (cons (cat ctx ": bench/perf_guard/tradeoff.json change on " fld " requires unanimous 3-LLM private review") errs))
                        ((and (equal dir "loosen") (not has-ma)) (cons (cat ctx ": bench/perf_guard/tradeoff.json loosen on " fld
                                    " requires Maintainer-Approval: <@handle> scope=policy:" fld " subject=... ref=...") errs))
                        (t errs)))) (check-policy-diffs-loop ctx (cdr diffs) pc-map ma-pfields has-3llm e1))))
@@ -200,7 +200,7 @@
           has-3llm
           (make-map))
         (vec u1 br1))))
-  ;; Checks `tolerance_bp` keys (delegating ceilings/defaults/size-inheritance to `pgv`): rejects non-int, negative, or unwaivable ceiling breach; increases within ceiling require exact canonical integer `Perf-Policy-Change: loosen budgets.tolerance_bp.<c> <bv>-><cv>`, `Maintainer-Approval: scope=policy:budgets.tolerance_bp.<c>`, and unanimous 3-LLM `Reviewed-By:`.
+  ;; Checks `tolerance_bp` keys (delegating ceilings/defaults/size-inheritance to `pgv`): rejects non-int, negative, or unwaivable ceiling breach; increases within ceiling require exact canonical integer `Perf-Policy-Change: loosen budgets.tolerance_bp.<c> <bv>-><cv>`, `Maintainer-Approval: scope=policy:budgets.tolerance_bp.<c>`, and unanimous 3-LLM private review (never a public review trailer).
   (def- check-tol-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str)
     (if (null cs) errs
       (let* ((c (car cs)) (bv (pgv/tol-of (map "tolerance_bp" pm) c))
@@ -299,7 +299,7 @@
   ;; Looks up parent/LCA host profile metrics for `h`, following 1-to-1 `inv-ren` (`new -> old`) when `h` was renamed in this commit!
   (def- lookup-prof-metrics-ren ((pmap (map str any)) (h str) (inv-ren (map str str))) -> (map str i64) (cond ((has pmap h) (get pmap h))
           ((and (has inv-ren h) (has pmap (get inv-ren h))) (get pmap (get inv-ren h))) (t (make-map))))
-  ;; True when `mr` matched a `compiler-size-policy:` raise on a `compiler-self-size-metric-p` key without unanimous 3-LLM `Reviewed-By:`.
+  ;; True when `mr` matched a `compiler-size-policy:` raise on a `compiler-self-size-metric-p` key without unanimous 3-LLM private review.
   (def- csp-missing-3llm-p ((k str) (mr (vec any)) (has-3llm bool)) -> bool
     (and (at mr 0) (pgt/compiler-self-size-metric-p k) (s/contains (at mr 2) "compiler-size-policy:") (not has-3llm)))
   ;; True when `mr` matched a `compiler-size-policy:` marker on a metric `k` outside `compiler-self-size-metric-p`.
@@ -308,9 +308,9 @@
   ;; Adds what the marker `compiler-size-policy:` of a raise (`mr`) still needs on commit `sha`, or that it stands on the wrong metric.
   (def- csp-errs ((sha str) (k str) (mr (vec any)) (has-3llm bool) (errs (list str))) -> (list str)
     (let ((e1 (if (csp-missing-3llm-p k mr has-3llm)
-                (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") errs) errs)))
+                (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM private review") errs) errs)))
       (if (csp-nonmember-p k mr) (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1) e1)))
-  ;; Checks one flat integer ceiling map (`sizes`, `abs_limit_bytes`, or a single host profile) for protected Rule 2a/2b/3 raises (comparing live keys strictly against immediate parents `(p1, p2)` so whole-range and incremental pushes match 100%, while using `tight-abs` for absent `abs_limit_bytes` reintroductions!), exact per-commit non-protected `Perf-Budget-Raise:` + shared `pgt/priced-raise-needs-tf-p` governance (enforcing unanimous 3-LLM `Reviewed-By:` whenever `compiler-size-policy:` is used on a `compiler-self-size-metric-p` key!) on ALL actual raises (including merge restorations!), one-sided merge inheritance, and divergent 2-parent merge reconciliations, returning `(vec used-pbr div-idx bud-raised errs)`.
+  ;; Checks one flat integer ceiling map (`sizes`, `abs_limit_bytes`, or a single host profile) for protected Rule 2a/2b/3 raises (comparing live keys strictly against immediate parents `(p1, p2)` so whole-range and incremental pushes match 100%, while using `tight-abs` for absent `abs_limit_bytes` reintroductions!), exact per-commit non-protected `Perf-Budget-Raise:` + shared `pgt/priced-raise-needs-tf-p` governance (enforcing unanimous 3-LLM private review whenever `compiler-size-policy:` is used on a `compiler-self-size-metric-p` key!) on ALL actual raises (including merge restorations!), one-sided merge inheritance, and divergent 2-parent merge reconciliations, returning `(vec used-pbr div-idx bud-raised errs)`.
   (def- check-budget-map-one ((sha str) (pol any) (pol-ok bool) (sec str) (fld-pfx str) (host str) (is-abs bool) (is-m bool)
                               (cm (map str i64)) (p1 (map str i64)) (p2 (map str i64)) (lca (map str i64))
                               (tight-abs (map str i64)) (pc-map (map str any)) (ma-waived (map str bool))
@@ -332,8 +332,8 @@
                                 (e1 (if (or ok-pol ok-w) cur
                                       (cons (cat "commit " sha ": protected " (if is-abs "abs_limit_bytes" rule)
                                                  " raise on " k " (" (str lo) "->" (str nv) ") requires " (if is-r2b3
-                                                   (cat "exact Perf-Budget-Raise: + Maintainer-Approval: scope=" k ":" rule " + 3-LLM Reviewed-By: (or Perf-Policy-Change: loosen " fld ")")
-                                                   (cat "Perf-Policy-Change: loosen " fld " " (str lo) "->" (str nv) " <reason>, 3-LLM Reviewed-By:, and Maintainer-Approval: scope=policy:" fld)))
+                                                   (cat "exact Perf-Budget-Raise: + Maintainer-Approval: scope=" k ":" rule " + 3-LLM private review (or Perf-Policy-Change: loosen " fld ")")
+                                                   (cat "Perf-Policy-Change: loosen " fld " " (str lo) "->" (str nv) " <reason>, 3-LLM private review, and Maintainer-Approval: scope=policy:" fld)))
                                             cur)))
                                 (e2 (if (csp-nonmember-p k mr)
                                       (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1)
@@ -446,7 +446,7 @@
   (def collect-active-parent-pols ((ps (list str)) (pol-by-sha (map str any)) (acc (list any))) -> (list any) (!io !fs-ro !exec !try) (if (null ps) (reverse acc)
       (let* ((st (parent-pol-state (car ps) pol-by-sha)) (pa (at st 0)) (pp (at st 2)))
         (collect-active-parent-pols (cdr ps) pol-by-sha (if (and pa (pgt/policy-valid-p pp)) (cons pp acc) acc)))))
-  ;; Self-test proving `check-budget-map-one` enforces unanimous 3-LLM `Reviewed-By:` on `compiler-size-policy:` raises
+  ;; Self-test proving `check-budget-map-one` enforces unanimous 3-LLM private review on `compiler-size-policy:` raises
   ;; (`size.tools.loc`, `size.compiler.{data,bss,dirty_pages}`, `size.src.loc`: 1-reviewer REJECTED, 3-LLM ACCEPTED) while rejecting `size.tools_non_aln.loc` and excluding user-program `size.app_crypto_x64.dirty_pages`.
   (def csp-self-test-ok-p ((pol any)) -> bool
     (let* ((run1 (lambda ((k str) (ov i64) (nv i64) (h3 bool)) -> (list str)
@@ -487,11 +487,11 @@
                         (pairp (ct (list "size") (map "size" 200) (map "size" 500) (make-map) (make-map) t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma nil)) (null (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.0")) t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.00000000000001")) t-ma t))
                         (pairp (ct (list "size") (map "size" 200) (map "size" 1001) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "1001")) t-ma t)) (pairp (ct (list "size_loc") (map) (map "size_loc" 1501) (map "budgets.tolerance_bp.size_loc" (vec "loosen" "1000" "1501")) sl-ma t)) (pairp (ct (list "size_non_aln") (map) (map "size_non_aln" 201) (map "budgets.tolerance_bp.size_non_aln" (vec "loosen" "200" "201")) (map "budgets.tolerance_bp.size_non_aln" t) t))
                         (pairp (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma nil nil)) (null (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma t nil)))))
-      (and tol-ok (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-tl-3)
-           (pairp e-cd-1) (s/contains (car e-cd-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cd-3)
-           (pairp e-cb-1) (s/contains (car e-cb-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cb-3)
-           (pairp e-dp-1) (s/contains (car e-dp-1) "requires unanimous 3-LLM Reviewed-By:") (null e-dp-3)
-           (pairp e-sl-1) (s/contains (car e-sl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-sl-3)
+      (and tol-ok (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM private review") (null e-tl-3)
+           (pairp e-cd-1) (s/contains (car e-cd-1) "requires unanimous 3-LLM private review") (null e-cd-3)
+           (pairp e-cb-1) (s/contains (car e-cb-1) "requires unanimous 3-LLM private review") (null e-cb-3)
+           (pairp e-dp-1) (s/contains (car e-dp-1) "requires unanimous 3-LLM private review") (null e-dp-3)
+           (pairp e-sl-1) (s/contains (car e-sl-1) "requires unanimous 3-LLM private review") (null e-sl-3)
            (pairp e-na-3) (s/contains (car e-na-3) "forbidden on non-compiler-self-size metric size.tools_non_aln.loc")
            (pairp (cdr e-na-3)) (s/contains (car (cdr e-na-3)) "protected rule2a raise on size.tools_non_aln.loc")
            (pairp e-udp-1) (s/contains (car e-udp-1) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")

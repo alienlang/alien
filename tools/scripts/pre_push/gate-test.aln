@@ -331,16 +331,16 @@
            (cat setup "old=$(sed -n 's/.*\"size.compiler.data\": \\([0-9][0-9]*\\),.*/\\1/p' bench/perf_guard/budgets.json | head -n 1); "
                 "new=$((old + 1)); sed -i \"s/\\\"size.compiler.data\\\": $old,/\\\"size.compiler.data\\\": $new,/\" bench/perf_guard/budgets.json; " fallback
                 "Perf-Budget-Raise: size.compiler.data $old->$new compiler-size-policy: fixture\"")
-           (to-pr "policy" nil) 1 "compiler-size-policy: budget raise on size.compiler.data requires unanimous 3-LLM")
+           (to-pr "policy" nil) 1 "compiler-size-policy: budget raise on size.compiler.data requires unanimous 3-LLM private review")
       (vec "fallback cannot authorize Perf-Exempt"
            (cat setup "mkdir -p src; echo '(def g () -> i64 1)' > src/g.aln; " fallback
                 "Perf-Exempt: compiler_size correctness: fixture\nPerf-Exempt-Confirmed: compiler_size panel-a, panel-d\"")
-           (to-pr "policy" nil) 1 "Perf-Exempt: requires unanimous 3-LLM")
+           (to-pr "policy" nil) 1 "Perf-Exempt: requires unanimous 3-LLM private review")
       (vec "fallback cannot authorize Perf-Policy-Change"
            (cat setup "old=$(sed -n 's/.*\"epsilon_gain_bp\": \\([0-9][0-9]*\\),.*/\\1/p' $p | head -n 1); "
                 "new=$((old + 1)); sed -i \"s/\\\"epsilon_gain_bp\\\": $old,/\\\"epsilon_gain_bp\\\": $new,/\" $p; " fallback
                 "Perf-Policy-Change: promote epsilon_gain_bp $old->$new fixture\"")
-           (to-pr "policy" nil) 1 "change on epsilon_gain_bp requires unanimous 3-LLM"))))
+           (to-pr "policy" nil) 1 "change on epsilon_gain_bp requires unanimous 3-LLM private review"))))
 
 ;; Frozen workloads of Perf-Guard: a file and its SHA-256 in budgets.json change together. The tag `w` pins a/w.txt with the content A.
 ;; `put X` writes the content X, `pin X` sets the pin to that of X, `up X Y` prints the trailer for a step from X to Y. `red` has a file B and the pin of A.

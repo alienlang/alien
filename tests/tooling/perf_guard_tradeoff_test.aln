@@ -342,8 +342,8 @@
               (check-panel-triples pol p1 t1 ok-triples)
               (check-dup-pairs pol p1 t1 dups)
               (not (at r-cl-uk 0)) (not (at r-cl-sp 0))
-              (s/contains (at r-cl-sp 3) "reviewer not present in Reviewed-By")
-              (not (at r-old 0)) (s/contains (at r-old 3) "reviewer not present in Reviewed-By")
+              (s/contains (at r-cl-sp 3) "reviewer not present in the private review")
+              (not (at r-old 0)) (s/contains (at r-old 3) "reviewer not present in the private review")
               (null (one "panel-a")) (null e-cf-tr) (pairp (one "@panel-a"))
               (pairp (one "[panel-a")) (pairp (one "not-a-reviewer")) (pairp (one "PANEL-D"))
               (null (one "PANEL-C")) (pairp e-ban)
@@ -385,7 +385,7 @@
                   (list (cat mx " " cf-1st)) (list "panel-a (0C/0H/0M)")
                   (make-map)))
          (seats "3 distinct designated panel")
-         (absent "reviewer not present in Reviewed-By"))
+         (absent "reviewer not present in the private review"))
     (chk (and (at r-reg 0) (null e-reg)
               (pairp e-2st) (s/contains (car e-2st) seats)
               (not (at r-2st 0)) (s/contains (at r-2st 3) "requires unanimous 3-LLM")
@@ -395,7 +395,7 @@
          fails)))
 
 ;; Pin commit-path registry and bucket scope, the caller 3-LLM and review flags, and
-;; rejection of a CLI exemption with no Reviewed-By lines or only unknown reviewers.
+;; rejection of a CLI exemption with no private review lines or only unknown reviewers.
 (def- test-exempt-registry-and-review-flags ((pol any) (fails i64)) -> i64 !io
   (let* ((p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -425,8 +425,8 @@
               (pairp e-unr) (s/contains (car e-unr) "unregistered metric in Perf-Exempt")
               (null e-bkt)
               (pairp e-rdf) (s/contains (car e-rdf) "requires unanimous 3-LLM")
-              (pairp e-nrv) (s/contains (car e-nrv) "requires valid Reviewed-By")
-              (not (at r-nrb 0)) (s/contains (at r-nrb 3) "requires valid Reviewed-By"))
+              (pairp e-nrv) (s/contains (car e-nrv) "requires valid private review")
+              (not (at r-nrb 0)) (s/contains (at r-nrb 3) "requires valid private review"))
          "commit registry, bucket scope, 3-LLM flag, or missing review check failed"
          fails)))
 
@@ -512,7 +512,7 @@
          fails)))
 
 ;; Verify cost-bucket error arms, multi-item aggregation, exact 6% pay-down, and
-;; multi-exempt / CLI-1rev / 2nd-reviewer Reviewed-By membership guards.
+;; multi-exempt / CLI-1rev / 2nd-reviewer private-review membership guards.
 (def- test-cost-bucket-and-multi-exempt-guards ((pol any) (fails i64)) -> i64 !io
   (let* ((p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")

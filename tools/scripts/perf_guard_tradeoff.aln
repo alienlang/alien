@@ -941,7 +941,7 @@
                             (check-tf-tier-obligations tier subj has-3llm rationales has-flip bands need-b saw-w prof)))))))))))
   ;; True when any `Tradeoff-Rationale:` line references `subj`.
   (def- rationale-matches-p ((rs (list str)) (subj str)) -> bool (cond ((null rs) nil) ((s/contains (car rs) subj) t) (t (rationale-matches-p (cdr rs) subj))))
-  ;; Enforces additive Tier B (`Reviewed-By:` 3-LLM + `Tradeoff-Rationale:` referencing `subject=`) and Tier C (`Maintainer-Approval:`) obligations.
+  ;; Enforces additive Tier B (private 3-LLM review + `Tradeoff-Rationale:` referencing `subject=`) and Tier C (`Maintainer-Approval:`) obligations.
   (def- check-tf-tier-obligations ((tier str) (subj str) (has-3llm bool) (rationales (list str))
                                    (has-flip bool) (bands (list str)) (need-b bool) (saw-w bool) (prof str)) -> (list str)
     (let* ((e0 (if (and (equal tier "C") (not saw-w)) (list "Tradeoff: tier=C requires a matching scoped Maintainer-Approval: trailer") nil))
@@ -1590,12 +1590,12 @@
                                 (cons (cat "unregistered metric in Perf-Exempt: " tgt) errs)) ((and (not is-bkt) (equal rule "rule6"))
                                 (cons (cat "unknown metric in Perf-Exempt: " tgt) errs)) ((and (not is-bkt) (or (equal rule "rule1") (equal rule "rule2a")))
                                 (cons (cat "non-exemptible Layer 2 Red Line (" rule ") in Perf-Exempt: " tgt) errs)) ((and req-3 (not has-3llm))
-                                (cons (cat "Perf-Exempt: requires unanimous 3-LLM Reviewed-By: " ln) errs)) ((not has-review)
-                                (cons (cat "Perf-Exempt: requires valid Reviewed-By: trailer: " ln) errs)) ((fx= cf-cnt 0)
+                                (cons (cat "Perf-Exempt: requires unanimous 3-LLM private review: " ln) errs)) ((not has-review)
+                                (cons (cat "Perf-Exempt: requires valid private review: " ln) errs)) ((fx= cf-cnt 0)
                                 (cons (cat "Perf-Exempt: requires matching Perf-Exempt-Confirmed: " tgt " <reviewers>") errs))
                                ((not (all-revs-in-rb-p cf-revs rb-set has-rb-lines))
                                 (cons (cat "Perf-Exempt-Confirmed: reviewer not present in"
-                                           " Reviewed-By: for " tgt) errs))
+                                           " the private review for " tgt) errs))
                                ((and req-3 (or (fx< cf-cnt 3) (fx< cf-pfams 3)))
                                 (cons (cat "Perf-Exempt: 3-LLM scope requires 3 distinct"
                                            " designated panel reviewer families in"
