@@ -732,7 +732,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - B300 full suite: the cells below 1.0x, counted in the summary box.
   - Live serving: p99 inter-token latency at 32 clients against SGLang.
   - Ring attention: memory use against PyTorch.
-  - Training: single-run unchunked standard-loss notes on A100 `W1_1B_none` (`0.991x`) and H100 BF16 `W1_1B_none` (`0.9994x`); paired chunked-loss throughput and allocated/reserved/standard-loss VRAM are all `15/15` wins across A100 BF16, H100 BF16, and H100 FP8.
+  - Training: single-run unchunked standard-loss note on H100 BF16 `W1_1B_none` (`0.9994x`; A100 `W1_1B_none` now wins unchunked standard CE at `1.015x`); paired chunked-loss throughput and allocated/reserved/standard-loss VRAM are all `15/15` wins across A100 BF16, H100 BF16, and H100 FP8.
   - A lead on average does not mean Alien leads in every cell.
 - **Proof count:** the public GPU/ML, serving, FSM, training, VLM, diffusion and MoE theorems in the [verification inventory](verification-and-security.md#complete-lean-4-verification-inventory).
 

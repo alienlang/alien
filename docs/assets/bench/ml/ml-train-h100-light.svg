@@ -74,6 +74,6 @@
   <rect x="84" y="359" width="165" height="12" rx="3" fill="#b45309"/>
   <text x="374" y="369" text-anchor="end" class="v" fill="#57606a">8,428 tok/s</text>
   <rect x="16" y="382" width="358" height="48" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="195" y="401" text-anchor="middle" class="cf" fill="#0f766e">77/77 Lean 4 proofs | 102/102 0-spill</text>
+  <text x="195" y="401" text-anchor="middle" class="cf" fill="#0f766e">77/77 Lean 4 proofs | 120/120 0-spill</text>
   <text x="195" y="420" text-anchor="middle" class="cf" fill="#0f766e">bench/ml/train/results_h100.json</text>
 </svg>

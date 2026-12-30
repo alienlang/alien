@@ -63,7 +63,7 @@
   (make-cfg
     (map "mode" 0 "L" 2 "H" 256 "I" 512 "nh" 4 "nkv" 2 "Dh" 64 "V" 1024 "qk" 0 "tie" 0 "B" 2 "T" 64 "K" 1
          "chunk" 64 "P" 0 "G" 0 "r" 0 "ckpt" 0 "graph" 0 "det" 1 "fp8" 0 "rope" 0)
-    (map "alpha" 32.0 "theta" 500000.0 "factor" 8.0 "z" 0.0 "clip" 0.2 "beta" 0.04 "wd" 0.1 "maxgn" 1.0)))
+    (map "alpha" 32.0 "theta" 500000.0 "factor" 8.0 "z" 0.0 "clip" 0.2 "beta" 0.04 "wd" 0.1 "eps" 1.0e-8 "maxgn" 1.0)))
 (def- cfg-with ((c Cfg) (words StrList)) -> Cfg
   (if (null words)
     c
@@ -103,7 +103,7 @@
                           (ci c "P") (ci c "G") (ci c "r") (ci c "ckpt") (ci c "graph") (ci c "det") (ci c "fp8")
                           (ci c "rope") 8192))
     (pack-floats! p 27 (list (cf c "alpha") 1.0e-5 (cf c "theta") (cf c "factor") 1.0 4.0 (cf c "z") (cf c "clip")
-                             (cf c "beta") (cf c "wd") 0.9 0.95 1.0e-8 (cf c "maxgn")))
+                             (cf c "beta") (cf c "wd") 0.9 0.95 (cf c "eps") (cf c "maxgn")))
     p))
 ;; The configuration for the reference worker: the integers in int-keys order, then the float32 bits of each
 ;; float the worker reads, because the fields of AtConfig are float32 and the reference must use the values that the engine got.
@@ -987,6 +987,49 @@
         ((s/starts-with (car args) "--lib=") (args-of (cdr args) (sub (car args) 6 (len (car args))) out))
         ((s/starts-with (car args) "--out=") (args-of (cdr args) lib (sub (car args) 6 (len (car args)))))
         (t (vec "" "" t))))
+;; sm_80 regression suite: C1 (inv1 non-aliasing in A_work), H1 (probe-after-commit grad dump), H3 (subnormal eps).
+(def- sm80-regressions! ((x Ctx)) -> Check (!io !ffi)
+  ;; 1. Exact C1 shape: M=512 H=1536 I=512 nh=64 nkv=8 Dh=64 V=32000 C=512 ckpt=1 vs ckpt=0 parity.
+  (let* ((base "L=1 H=1536 I=512 nh=64 nkv=8 Dh=64 V=32000 B=1 T=512 chunk=512 qk=0 tie=0 det=0")
+         (c0 (mk-cfg (cat base " ckpt=0")))
+         (c1 (mk-cfg (cat base " ckpt=1")))
+         (e0 (engine! x c0))
+         (e1 (engine! x c1))
+         (_ (init! x e0 777))
+         (_ (init! x e1 777))
+         (ids (i32s 512 (lambda ((i i64)) -> i64 (fxmod (fx* i 131) 32000))))
+         (tgts (i32s 512 (lambda ((i i64)) -> i64 (fxmod (fx+ (i32-at ids i) 1) 32000))))
+         (m0 (step! x e0 "pretrain" ids tgts "" "" 1.0e-4))
+         (m1 (step! x e1 "pretrain" ids tgts "" "" 1.0e-4))
+         (ld (magnitude (f64- (met-loss m0) (met-loss m1))))
+         (gd (f64/ (magnitude (f64- (met-gnorm m0) (met-gnorm m1))) (if (f64> (met-gnorm m0) 1.0e-9) (met-gnorm m0) 1.0))))
+    (check! (and (fx= (met-nonfinite m0) 0) (fx= (met-nonfinite m1) 0) (f64< ld 1.0e-4) (f64< gd 1.0e-4))
+            (cat "C1 inv1 ckpt=1 vs ckpt=0 mismatch: loss_diff=" (sci ld) " gnorm_rel=" (sci gd)))
+    (destroy! x e0)
+    (destroy! x e1)
+    ;; 2. H1 (probe-after-commit grad dump non-zero) & H3 (subnormal adam_eps=1e-40 with zero moments).
+    (let* ((cs (mk-cfg "L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=2 T=64 det=0 eps=1.0e-40"))
+           (es (engine! x cs))
+           (_ (init! x es 123))
+           (sids (i32s 128 (lambda ((i i64)) -> i64 (fxmod i 256))))
+           (stgts (i32s 128 (lambda ((i i64)) -> i64 (fxmod (fx+ (i32-at sids i) 1) 256))))
+           (ns (n-base cs))
+           (mc (step! x es "pretrain" sids stgts "" "" 1.0e-4))
+           (_ (check! (and (fx= (met-nonfinite mc) 0) (fx= (met-skipped mc) 0) (= (met-step mc) 1) (finite-p (met-loss mc)))
+                      "H3 subnormal adam_eps=1e-40 step failed"))
+           (mp (step! x es "probe" sids stgts "" "" 0.0))
+           (gp (dump-grads x es ns))
+           (gmax (max-abs-diff gp (f32-repeat ns 0.0))))
+      (check! (and (finite-p (met-loss mp)) (f64> gmax 1.0e-6))
+              (cat "H1 probe-after-commit grad dump returned zero/bad max=" (sci gmax)))
+      (destroy! x es)
+      (print (cat "[PASS] sm80_regressions (C1 inv1 gnorm_rel=" (sci gd)
+                  ", H1 probe-after-commit max_g=" (sci gmax) ", H3 subnormal eps=1e-40 committed)"))
+      (cons "sm80_regressions"
+            (jobj 4 (list (cons "c1_inv1_gnorm_rel" (rounded gd 8))
+                          (cons "h1_probe_after_commit_nonzero" "true")
+                          (cons "h3_subnormal_eps_ok" "true")))))))
+
 (def- gate! ((lib str) (out str) (dir str)) -> i64 (!io !fs !ffi)
   (let* ((x (make-ctx (load-api lib) dir))
          (inputs (references-first! x))
@@ -999,7 +1042,8 @@
          (g (grpo! x))
          (h (fp8! x))
          (i (kl! x inputs))
-         (checks (append a (append (list b) (append c (list d e f g h i))))))
+         (j (sm80-regressions! x))
+         (checks (append a (append (list b) (append c (list d e f g h i j))))))
     (if (not (equal out ""))
       (write-file out (jobj 0 (list (cons "status" (jstr "PASS")) (cons "checks" (jobj 2 checks))))))
     (print "[GATE A SUMMARY] ALL CHECKS PASSED")

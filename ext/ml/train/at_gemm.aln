@@ -114,6 +114,18 @@
       (if (fx<= ret 0) nil
         (progn (cu/c-memcpy algo-dst (+ eng (st/ENG_LT_HEUR_SCR)) 64) t))))
 
+  ;; Queries top non-deterministic heuristic (heur[0] with 32 MiB workspace) into algo-dst for sm_80.
+  (def- query-top-algo ((eng int) (op int) (la int) (lb int) (lc int) (ld int)
+                        (aa i64) (ab i64) (ac i64) (algo-dst int)) -> bool !ffi
+    (let ((ret (query-heur-list eng op la lb lc ld aa ab ac nil)))
+      (if (fx<= ret 0) nil
+        (let* ((h0 (+ eng (st/ENG_LT_HEUR_SCR)))
+               (st-ok (fx= (ffi-read-i32 h0 72) 0))
+               (ws-ok (fx<= (ffi-read-i64 h0 64) (ffi-read-i64 eng (st/ENG_LT_WSB)))))
+          (if (and st-ok ws-ok)
+            (progn (cu/c-memcpy algo-dst h0 64) t)
+            nil)))))
+
   ;; Runs n matmul launches in a loop on stream. Returns 0 on OK.
   (def- run-lt-n ((h int) (op int) (scr int) (dA int) (la int) (dB int) (lb int) (dC int) (lc int) (ld int)
                   (algo int) (ws int) (wsb i64) (stream int) (n i64)) -> i64 !ffi
@@ -233,10 +245,15 @@
                 (lc (ffi-read-u64 scr 24)) (ld (ffi-read-u64 scr 32)))
            (if (not (fx= e6 0))
              (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
-             (let* ((ok-det (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 80))))
-                    (tuned (if (and ok-det (fx= det-mode 2))
-                             (autotune-lt-algo eng op dA la dB lb dC lc ld aa ab ac alpha beta stream (+ sl 80))
-                             nil)))
+             (let* ((is-sm80 (fx< (ffi-read-i32 eng (st/ENG_SM_ARCH)) 90))
+                    (ok-det (if (fx= det 0) t (query-det-algo eng op la lb lc ld aa ab ac (+ sl 80))))
+                    (tuned (cond
+                             ((not ok-det) nil)
+                             ((and (not is-sm80) (fx= det-mode 2))
+                              (autotune-lt-algo eng op dA la dB lb dC lc ld aa ab ac alpha beta stream (+ sl 80)))
+                             ((and is-sm80 (fx= det 0))
+                              (query-top-algo eng op la lb lc ld aa ab ac (+ sl 80)))
+                             (t nil))))
                (if (not ok-det)
                  (progn (cu/c-lt-lay-del la) (cu/c-lt-lay-del lb) (cu/c-lt-lay-del lc) (cu/c-lt-lay-del ld) (cu/c-lt-desc-del op) 0)
                  (progn

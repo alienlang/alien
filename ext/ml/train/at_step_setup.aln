@@ -8,7 +8,7 @@
     at-build-tensor-tables at-verify-arena-spans at-init-rope-tables at-build-embed-runs
     at-fp8-zero-f32 at-fp8-reduce-amax at-fp8-reduce-amax-nozero at-fp8-quant-1d at-fp8-transpose-quant
     at-refresh-fp8-weights at-refresh-fp8-single-layer at-init-fp8-scales-one
-    at-fa-launch-fwd at-fa-launch-bwd at-populate-metrics-from-slot)
+    at-fa-launch-fwd at-fa-launch-bwd at-fa-launch-bwd-ext at-populate-metrics-from-slot)
 
   (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -431,6 +431,9 @@
         (use-fa3
          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4)) "k_fa3_fwd_d128_sm90"
                         gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 98304 stream))
+        ((and (fx= Dh 64) (fx< (ffi-read-i32 eng (st/ENG_SM_ARCH)) 90))
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d64_4w"
+                        gx (fx/ (fx+ seq-t 127) 128) 1 128 1 1 49152 stream))
         ((fx= Dh 64)
          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d64_fast"
                         gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 32768 stream))
@@ -438,16 +441,20 @@
          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d128"
                         gx (fx/ (fx+ seq-t 63) 64) 1 128 1 1 81920 stream)))))
 
-  (def at-fa-launch-bwd ((eng int) (qkv int) (ao int) (dao int) (fa-m int) (fa-l int) (fa-d int)
-                         (dq int) (dk int) (dv int) (B i64) (seq-t i64) (nh i64) (nkv i64) (Dh i64)
-                         (det i64) (stream int)) -> i64 !ffi
+  ;; Returns 1 if fused RoPE bwd -> BF16 dqkv ran (caller skips separate k_rope_bwd_pack), 0 if standard FP32 dq/dk/dv ran, <0 on error.
+  (def at-fa-launch-bwd-ext ((eng int) (qkv int) (ao int) (dao int) (fa-m int) (fa-l int) (fa-d int)
+                             (dq int) (dk int) (dv int) (dqkv int) (cos-t int) (sin-t int)
+                             (B i64) (seq-t i64) (nh i64) (nkv i64) (Dh i64)
+                             (det i64) (stream int)) -> i64 !ffi
     (let* ((scale (/ 1.0 (cu/c-sqrt (f64 Dh))))
            (use-fa3 (not (fx= (fxand (ffi-read-i32 eng (st/ENG_USE_FA3)) 2) 0)))
            (hpc (if (fx= Dh 64) 16 8))
            (pgrid (fx/ (fx+ (fx* (fx* B nh) seq-t) (fx- hpc 1)) hpc))
            (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
            (m4 (ffi-read-i64 eng (st/ENG_MOD4)))
-           (use-fa2-d64-split (and (not use-fa3) (fx= Dh 64))))
+           (use-fa2-d64-3cta (and (not use-fa3) (fx= Dh 64) (fx< (ffi-read-i32 eng (st/ENG_SM_ARCH)) 90)))
+           (use-fa2-d64-split (and (not use-fa3) (fx= Dh 64)))
+           (fused-rope (and use-fa2-d64-3cta (not (= dqkv 0)) (not (= cos-t 0)) (not (= sin-t 0)))))
       (st/at-karg-u64 eng 0 ao)
       (st/at-karg-u64 eng 1 dao)
       (st/at-karg-u64 eng 2 fa-d)
@@ -457,12 +464,26 @@
       (st/at-karg-u32 eng 6 nh)
       (st/at-karg-u32 eng 7 Dh)
       (let ((r0 (st/at-klaunch eng m2 "k_fa2_bwd_preprocess" pgrid 1 1 128 1 1 0 stream)))
-        (if (not (fx= r0 0)) r0
-          (let ((gkv-x (fx* B nkv)) (gkv-y (fx/ (fx+ seq-t 127) 128)))
-            (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 dao)
-            (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l) (st/at-karg-u64 eng 4 fa-d)
-            (st/at-karg-u64 eng 5 dq) (st/at-karg-u64 eng 6 dk) (st/at-karg-u64 eng 7 dv)
-            (st/at-karg-u32 eng 8 seq-t) (st/at-karg-u32 eng 9 nh) (st/at-karg-u32 eng 10 nkv) (st/at-karg-f32 eng 11 scale)
+        (if (not (fx= r0 0))
+          r0
+          (let ((gkv-x (fx* B nkv))
+                (gkv-y (fx/ (fx+ seq-t 127) 128)))
+            (st/at-karg-u64 eng 0 qkv)
+            (st/at-karg-u64 eng 1 dao)
+            (st/at-karg-u64 eng 2 fa-m)
+            (st/at-karg-u64 eng 3 fa-l)
+            (st/at-karg-u64 eng 4 fa-d)
+            (st/at-karg-u64 eng 5 dq)
+            (st/at-karg-u64 eng 6 (if fused-rope dqkv dk))
+            (st/at-karg-u64 eng 7 dv)
+            (st/at-karg-u32 eng 8 seq-t)
+            (st/at-karg-u32 eng 9 nh)
+            (st/at-karg-u32 eng 10 nkv)
+            (st/at-karg-f32 eng 11 scale)
+            (if use-fa2-d64-3cta
+              (progn (st/at-karg-u64 eng 12 (if fused-rope cos-t 0))
+                     (st/at-karg-u64 eng 13 (if fused-rope sin-t 0)))
+              0)
             (if (and (fx= det 0) (not use-fa2-d64-split))
               (cond
                 ((and use-fa3 (fx= Dh 64))
@@ -476,19 +497,43 @@
                            (st/at-klaunch eng m4 "k_fa3_bwd_dkv_d64_sm90" gkv-x gkv-y 1 256 1 1 67072 stream))
                           (use-fa3
                            (st/at-klaunch eng m4 "k_fa3_bwd_dkv_d128_sm90" gkv-x gkv-y 1 256 1 1 132608 stream))
+                          (use-fa2-d64-3cta
+                           (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d64_3cta" gkv-x (fx/ (fx+ seq-t 63) 64) 1 128 1 1 50176 stream))
                           ((fx= Dh 64)
                            (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d64_fast" gkv-x gkv-y 1 256 1 1 67072 stream))
                           (t
                            (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d128" gkv-x gkv-y 1 256 1 1 133632 stream)))))
-                (if (not (fx= r1 0)) r1
+                (if (not (fx= r1 0))
+                  r1
                   (progn
-                    (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 dao)
-                    (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l) (st/at-karg-u64 eng 4 fa-d)
-                    (st/at-karg-u64 eng 5 dq)
-                    (st/at-karg-u32 eng 6 seq-t) (st/at-karg-u32 eng 7 nh) (st/at-karg-u32 eng 8 nkv) (st/at-karg-f32 eng 9 scale)
-                    (if (fx= Dh 64)
-                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64_fast" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 49920 stream)
-                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d128" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 66304 stream)))))))))))
+                    (st/at-karg-u64 eng 0 qkv)
+                    (st/at-karg-u64 eng 1 dao)
+                    (st/at-karg-u64 eng 2 fa-m)
+                    (st/at-karg-u64 eng 3 fa-l)
+                    (st/at-karg-u64 eng 4 fa-d)
+                    (st/at-karg-u64 eng 5 (if fused-rope dqkv dq))
+                    (st/at-karg-u32 eng 6 seq-t)
+                    (st/at-karg-u32 eng 7 nh)
+                    (st/at-karg-u32 eng 8 nkv)
+                    (st/at-karg-f32 eng 9 scale)
+                    (let ((r2 (cond
+                                (fused-rope
+                                 (progn
+                                   (st/at-karg-u64 eng 10 cos-t) (st/at-karg-u64 eng 11 sin-t)
+                                   (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64_rope" (fx* B nh) (fx/ (fx+ seq-t 127) 128) 1 128 1 1 66560 stream)))
+                                ((fx= Dh 64)
+                                 (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64_fast" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 49920 stream))
+                                (t
+                                 (st/at-klaunch eng m2 "k_fa2_bwd_dq_d128" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 66304 stream)))))
+                      (cond
+                        ((not (fx= r2 0)) r2)
+                        (fused-rope 1)
+                        (t 0))))))))))))
+
+  (def at-fa-launch-bwd ((eng int) (qkv int) (ao int) (dao int) (fa-m int) (fa-l int) (fa-d int)
+                         (dq int) (dk int) (dv int) (B i64) (seq-t i64) (nh i64) (nkv i64) (Dh i64)
+                         (det i64) (stream int)) -> i64 !ffi
+    (at-fa-launch-bwd-ext eng qkv ao dao fa-m fa-l fa-d dq dk dv 0 0 0 B seq-t nh nkv Dh det stream))
 
   ;; Copies AtDeviceOutputSlot (80 B) into AtStepMetrics (104 B) leaving wall/gpu/submit timing slots intact.
   (def at-populate-metrics-from-slot ((slot int) (dst int)) -> i64 !ffi

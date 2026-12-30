@@ -71,9 +71,9 @@ Full architecture and proofs: **[`docs/designs/ml/alien-train-gpu-design.md`](de
   - `W1_1B_none` **49,218 tok/s** (**1.019x**, `29.2x` faster cold start, `-15.90 GiB` vs reserved / `-8.30 GiB` vs allocated) and `W1_1B_full` **47,613 tok/s** (**1.050x**, `28.4x` faster cold start, `-8.94 GiB` vs reserved)
   - `W2_3B_full` **15,333 tok/s** (**1.106x**, `36.0x` faster cold start, `-6.15 GiB` vs reserved / `-3.95 GiB` vs allocated)
   - `W3_8B_lora` **11,172 tok/s** (**1.108x**, `-15.31 GiB` vs reserved) and `W4_8B_grpo` **9,393 tok/s** (**1.114x**, `-17.29 GiB` vs reserved)
-- **NVIDIA A100 (`sm_80`, 80.0 GiB, `5/5 #1` vs `PyTorch 2.16 + torch.compile`, [`results.json`](../bench/ml/train/results.json)):**
-  - `W1_1B_none` **23,277 tok/s** (**1.006x**, `-13.91 GiB` NVML VRAM / `-8.10 GiB` vs allocated, `23.1x` faster cold start) and `W1_1B_full` **19,797 tok/s** (**1.024x**, `-7.45 GiB` NVML VRAM, `25.7x` cold start)
-  - `W2_3B_full` **7,130 tok/s** (**1.061x**, `-6.29 GiB` NVML VRAM / `-3.94 GiB` vs allocated, `29.3x` cold start), `W3_8B_lora` **4,511 tok/s** (**1.084x**, `-15.79 GiB` NVML VRAM), and `W4_8B_grpo` **3,657 tok/s** (**1.089x**, `-17.77 GiB` NVML VRAM)
+- **NVIDIA A100 (`sm_80`, 80.0 GiB, `5/5 #1` vs `PyTorch 2.11 + torch.compile`, 5-block ABBA/BAAB, [`results.json`](../bench/ml/train/results.json)):**
+  - `W1_1B_none` **23,621 tok/s** (**1.030x** chunked / **1.015x** standard CE, `-13.98 GiB` NVML VRAM / `-8.11 GiB` vs allocated, `12.9x` faster empty-cache cold start) and `W1_1B_full` **20,065 tok/s** (**1.042x** chunked / **1.029x** standard CE, `-6.23 GiB` NVML VRAM, `14.0x` cold start)
+  - `W2_3B_full` **7,068 tok/s** (**1.062x** chunked / **1.057x** standard CE, `-6.02 GiB` NVML VRAM / `-3.96 GiB` vs allocated, `18.7x` cold start), `W3_8B_lora` **4,497 tok/s** (**1.099x**, `-15.79 GiB` NVML VRAM), and `W4_8B_grpo` **3,609 tok/s** (**1.095x**, `-17.77 GiB` NVML VRAM)
 
 Alien-ML's C11 CPU runtime ([`ext/ml/rt_ops.h`](../ext/ml/rt_ops.h), [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)) and compiler passes (`lib/ml/{cpu_emit,bpe,flash_attn,fuse,runtime}.aln`) pair AVX-512F and AVX2/F16C microkernels with inline batched RPC, fast strided copies, vectorized fusion codegen, and byte-preserving `CONCAT2` KV-cache updates.
 

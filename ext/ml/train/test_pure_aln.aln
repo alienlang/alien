@@ -5,6 +5,8 @@
 (import train_lora_grpo :as lg)
 (import train_data :as td)
 (import train_ckpt :as tc)
+(import train_ptx_sm80_opt :as sm80o)
+(import str :as s)
 
 (def- chk-eq ((name str) (got i64) (exp i64)) -> i64 !io
   (if (fx= got exp)
@@ -22,6 +24,30 @@
 (def- f64-close? ((a f64) (b f64) (tol f64)) -> i64
   (let ((d (f64- a b)))
     (if (and (f64= d d) (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)) 1 0)))
+
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (s/index-of (sub hay pos (len hay)) needle)))
+    (if (fx< idx 0) acc (count-sub hay needle (fx+ pos (fx+ idx (len needle))) (fx+ acc 1)))))
+
+(def- count-names ((ptx str) (xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc
+    (count-names ptx (cdr xs) (fx+ acc (if (fx>= (s/index-of ptx (car xs)) 0) 1 0)))))
+
+(def- run-sm80-opt-checks () -> i64 !io
+  (let* ((ptx (sm80o/train-sm80-opt-ptx-str))
+         (names (list "k_fa2_bwd_dkv_d64_3cta" "k_fa2_bwd_dq_d64_rope" "k_fa2_fwd_d64_4w"
+                      "k_flat_grad_norm_part_sm80" "k_flat_adamw_commit_sm80"
+                      "k_chunked_xent_zloss_fwd_bwd_sm80" "k_swiglu_bwd_sm80"
+                      "k_rope_inplace_sm80" "k_rope_bwd_pack_sm80"))
+         (found (count-names ptx names 0))
+         (n-bu (count-sub ptx "bra.uni" 0 0))
+         ;; Exact C1 planner regression case: M=512, H=1536, I=512, nh=64, nkv=8, Dh=64, V=32000, C=512, ckpt=1.
+         (pc1 (tp/plan-training-arena (tp/make-modeldims 1 1536 512 64 8 64 32000 0 0) 0 1 512 512 0 1 0))
+         (a0 (chk-eq "sm80_ptx_kernels" found 9))
+         (a1 (chk-eq "sm80_ptx_no_bra_uni" n-bu 0))
+         (a2 (chk-eq "sm80_ptx_nonempty" (if (fx> (len ptx) 10000) 1 0) 1))
+         (a3 (chk-eq "sm80_c1_plan_valid" (tp/trainplan-valid pc1) 1)))
+    (sum-list (list a0 a1 a2 a3) 0)))
 
 (def- run-adv-planner-ckpt () -> i64 (!io !try)
   (let* ((fx-min (fx- 0 (fxshl 1 60)))
@@ -294,7 +320,7 @@
          (f113 (chk-eq "fp8_w3s_end_eq"
                  (fx+ (tp/trainplan-off-fp8-work p3s-fp8) (tp/trainplan-sz-fp8-work p3s-fp8))
                  (tp/trainplan-total-bytes p3s-fp8)))
-         (adv-errs (run-adversarial-checks))
+         (adv-errs (fx+ (run-adversarial-checks) (run-sm80-opt-checks)))
          (errs (fx+ adv-errs
                     (sum-list (list f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19
                                     f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32 f33 f34 f35 f36 f37
@@ -304,5 +330,5 @@
                                     f92 f93 f94 f95 f96 f97 f98 f99 f100 f101 f102 f103 f104 f105 f106 f107
                                     f108 f109 f110 f111 f112 f113) 0))))
     (if (fx= errs 0)
-      (print "[ALL PASS] 190/190 Pure-Alien control-plane checks verified.\n")
+      (print "[ALL PASS] 194/194 Pure-Alien control-plane checks verified.\n")
       (progn (print (cat "[FAILED] " (str errs) " failures\n")) (error "test_pure_aln failed")))))

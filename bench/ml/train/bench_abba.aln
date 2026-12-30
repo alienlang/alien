@@ -18,6 +18,7 @@
 (import bench_abba_core :as core)
 (import result :as res)
 (import result_io :as rio)
+(import str :as s)
 (import sh :as sh)
 
 (type StrList (list str))
@@ -538,10 +539,12 @@
   (error (cat label " failed with status " (str (at r 0)) (if (fx= (at r 0) 124) (cat " (limit " (str secs) " s)") "")
               ": " (core/excerpt (if (equal (at r 2) "") (at r 1) (at r 2))))))
 
-;; Run Alien once, and once more when only the warmup check failed. dir holds the private CUDA cache of this arm.
+;; Run Alien once, and once more when only the warmup check failed. Every run uses a fresh empty CUDA cache
+;; subdirectory so cold_start_s measures true empty-cache cold start matching PyTorch's clean-cache arm.
 (def- run-alien ((job Job) (w core/Workload) (dir str) (dir-fd i64) (retries i64)) -> core/Run (!io !fs !exec !try !actors)
   (let* ((p (job-plan job)) (label (cat "Alien run of " (core/workload-name w)))
-         (r (run-bounded-in dir dir-fd 600 (list (cons "CUDA_CACHE_PATH" (cat dir "/alien")))
+         (cache-dir (cat dir "/alien-" (sh/rand-hex 8)))
+         (r (run-bounded-in dir dir-fd 600 (list (cons "CUDA_CACHE_PATH" cache-dir))
               (core/alien-argv p (job-alien job) w))))
     (cond ((fx= (at r 0) 0) (checked (core/parse-alien p w (job-bf16 job) (job-fp8 job) retries (at r 1)) label))
           ((and (fx= retries 0) (core/warmup-retry-p (at r 1) (at r 2))) (run-alien job w dir dir-fd 1))
@@ -729,7 +732,10 @@
     (script (core/plan-script p))
     (results-file out nil)
     (let ((job (job-for p)))
-      (results-file out (core/results-json p (job-gpu job) (run-all job (core/plan-workloads p) nil nil)))
+      (let* ((raw (core/results-json p (job-gpu job) (run-all job (core/plan-workloads p) nil nil)))
+             (u (job-uuid job))
+             (clean (if (and (not (null u)) (fx> (len u) 0)) (s/replace-all raw u "unknown") raw)))
+        (results-file out clean))
       (if (not (try-write-fd1 (cat "Wrote " out "\n")))
         (complain "warning: results written, but cannot write confirmation to standard output" 0)
         0))))

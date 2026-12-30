@@ -11,6 +11,7 @@
   (import at_step :as sp)
   (import at_ops :as op)
   (import train_ptx_fa2_sm80_opt :as fa2o)
+  (import train_ptx_sm80_opt :as sm80o)
   (import train_ptx_all :as tptx)
 
   ;; ============================================================================
@@ -144,7 +145,7 @@
           ;; restore the entire slab cleanly to zero before graph capture.
           (let* ((orig-det (ffi-read-i32 eng (st/ENG_LT_DET)))
                  (slab-b (st/at-plan-u64 eng 1128))
-                 (do-tune (and (fx= orig-det 0) (fx>= slab-b 67108864)))
+                 (do-tune (and (fx>= (ffi-read-i32 eng (st/ENG_SM_ARCH)) 90) (fx= orig-det 0) (fx>= slab-b 67108864)))
                  (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
                  (rt0 (if do-tune
                         (let* ((wn (fxshr (if (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))
@@ -299,7 +300,7 @@
                       (cu/AT_ERR_CUDA)
                       (let* ((sc (cdr s1))
                              (m1 (pin-mod-lazy 1 (lambda () (tptx/train-core-ptx-str)) sc))
-                             (m2 (if (fx> m1 0) (pin-mod-lazy 2 (lambda () (cat (tptx/train-fa2-ptx-str) (fa2o/train-fa2-sm80-opt-ptx-str))) sc) -1))
+                             (m2 (if (fx> m1 0) (pin-mod-lazy 2 (lambda () (cat (cat (tptx/train-fa2-ptx-str) (fa2o/train-fa2-sm80-opt-ptx-str)) (sm80o/train-sm80-opt-ptx-str))) sc) -1))
                              (use-fp8 (not (fx= (st/at-cfg-i32 eng 96) 0)))
                              (m3 (if (and (fx> m2 0) use-fp8) (pin-mod-lazy 3 (lambda () (tptx/train-fp8-ptx-str)) sc) 0)))
                         (ffi-write-i64 eng (st/ENG_MOD1) m1) (ffi-write-i64 eng (st/ENG_MOD2) m2)
