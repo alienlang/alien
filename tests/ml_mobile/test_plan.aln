@@ -594,13 +594,9 @@
         (if (fx= bad 0) (print "[PASS] PLAN: 4 KV and program boundary mutants killed") nil)
         bad))))
 
-;; The compiler mutation legs use, when the host has one.
-(def- mutation-cc () -> (? str) !exec
-  (let ((gc (sh/sys-which "gcc"))) (if (null gc) (sh/sys-which "clang") gc)))
-
 ;; The mutation compiler inside a leg; the parent only submits mutation legs when one exists.
-(def- need-mutation-cc () -> str !exec
-  (let ((cc (mutation-cc))) (if (null cc) (error "plan mutation leg without gcc or clang") cc)))
+(def- need-cc ((dir str)) -> str (!fs !fs-ro !exec !try)
+  (or (tc/host-cc dir) (error "plan mutation leg without a C compiler")))
 
 ;; How many mutants the self-check covers, for the parent's summary line.
 (def- mutation-total () -> i64
@@ -636,7 +632,7 @@
 
 ;; One pool worker, re-entered by the parent as --worker ID DIR TIER FIX EXPECTED [ARGS...]. The worker reads
 ;; the parent's fixtures and expected verdicts (shards write their own) and builds only in its directory.
-(def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
+(def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((id (car args)) (dir (cadr args)) (full (equal (at args 2) "--full"))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
          (fix (at args 3)) (expected (at args 4)) (hosted (inputs-of "format-hosted")))
@@ -659,11 +655,11 @@
                      ((equal id "aarch64") (fx/run-aarch64 "plan" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir))
                      ((equal id "wasm") (fx/run-wasm "plan" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
                      ((s/starts-with id "mut-a")
-                      (run-mut-shard (need-mutation-cc) fix expected dir 2
+                      (run-mut-shard (need-cc dir) fix expected dir 2
                                      (mut-slice (abi-mutations) (s/parse-int-strict (at args 5))
                                                 (s/parse-int-strict (at args 6)))))
                      ((s/starts-with id "mut-b")
-                      (run-mut-shard (need-mutation-cc) fix expected dir 1
+                      (run-mut-shard (need-cc dir) fix expected dir 1
                                      (mut-slice (plan-ops-mutations) (s/parse-int-strict (at args 5))
                                                 (s/parse-int-strict (at args 6)))))
                      (t (error (cat "unknown plan worker " id))))))
@@ -735,7 +731,7 @@
 (def- run-arms ((full bool) (jobs i64) (dir str) (fix str) (expected str) (end i64)) -> (pair i64 i64) (!io !exec !fs !fs-ro !try !actors)
   (let* ((script (input-of "self"))
          (shared (list (if full "--full" "--fast") fix expected))
-         (cc (mutation-cc))
+         (cc (tc/host-cc dir))
          (nshards (if (null cc) 0 4))
          (mut-specs (if (null cc) nil (append (mutation-specs "mut-a" shared 0 nshards (len (abi-mutations)))
                                               (mutation-specs "mut-b" shared 0 nshards (len (plan-ops-mutations))))))
@@ -765,7 +761,7 @@
                                     (if want-vg (list (cons "valgrind" (append shared (list (at bins 4))))) nil))
                             end))
          (mut-tally (if (null cc)
-                      (enc-pair (tc/skip "plan mutation self-check: no gcc or clang"))
+                      (enc-pair (tc/skip "plan mutation self-check: no C compiler"))
                       (progn (if (fx= (car stage1) 0)
                                  (print (cat "[PASS] plan mutation self-check: every one of "
                                              (cat (str (mutation-total)) " plan validator mutations changes a verdict")))

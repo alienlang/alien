@@ -133,7 +133,7 @@
              (f-bound (d/check-speech-boundaries))
              (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
              (gap (tc/audit-gap))
-             (cl-opt (or (tc/find-clang) (sh/sys-which "cc")))
+             (cl-opt (or (tc/find-clang) (tc/host-cc dir)))
              (gcc-raw (sh/sys-which "gcc"))
              (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
                  "clang"))) gcc-raw nil))
@@ -243,6 +243,6 @@
        (cond
          ((or (not (fx= (len args) 2)) (equal (cadr args) "") (s/starts-with (cadr args) "-"))
           (print-err "usage: test_speech.aln --emit FIXTURE_DIR") 2)
-         ((and (abi/layouts-ok-p "") (sh/mkdir-p (cadr args))) (run-cli (sh/abs-path (cadr args)) t nil 1))
+         ((and (abi/fixtures-ok-p) (sh/mkdir-p (cadr args))) (run-cli (sh/abs-path (cadr args)) t nil 1))
          (t 1)))
       (t (supervise args)))))

@@ -37,7 +37,7 @@
   (struct RandBuf (ptr int) (sz i64) (rng i64))
 
   ;; Standard C11 / libm / libampk direct FFI bindings. The "math" probe of mlm_c_probes.aln makes the production
-  ;; headers' inline functions linkable. Its hx_ entries pass a float as its binary32 word.
+  ;; headers' inline functions linkable. The hx_ entries of "words" pass a float as its binary32 word.
   (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
   (extern-c x-free "free" ((p c-ptr)) -> void)
   (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)

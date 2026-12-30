@@ -7,6 +7,7 @@
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import sh :as sh)
+(import str :as s)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -15,10 +16,29 @@
 ;; The single file of an input group.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
+;; Run this script's --host-cc mode with a CC value, which prints the compiler that a suite would use.
+(def- resolve-with ((value str) (dir str)) -> (vec any) (!io !exec)
+  (sh/exec-env (list (cons "CC" value)) (list (car (sys-argv)) "--host-cc" dir) ""))
+
+;; A CC with options, quotes and a space in its path has to reach the compiler word for word, also through make, and a
+;; malformed or missing one has to fail. A script that prints its arguments stands in for the compiler.
+(def- check-host-cc ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((fake (cat dir "/fake cc")) (_ (write-file fake "#!/bin/sh\nprintf '<%s>' \"$@\"\n")) (_1 (sh/exec-cmd (list "chmod" "700" fake) ""))
+         (r (resolve-with (cat "'" fake "' \"-DA=it's\" '-DB=x y' -pipe") dir)) (cc (s/trim (at r 1)))
+         (run (if (fx= (at r 0) 0) (sh/exec-cmd (list "/bin/sh" "-c" (cat cc " \"a b\" c")) "") r))
+         (bad (lambda ((value str) (why str)) -> bool
+                (let ((b (resolve-with value dir))) (and (not (fx= (at b 0) 0)) (s/contains (at b 2) why))))))
+    (if (and (fx= (at run 0) 0) (equal (at run 1) "<-DA=it's><-DB=x y><-pipe><a b><c>")
+             (bad "'cc" "invalid CC: unterminated single quote") (bad "" "invalid CC: empty compiler command")
+             (bad (cat dir "/absent -pipe") (cat "CC executable not found: " dir "/absent")))
+      (progn (print "[PASS] abi pins CC: options, quotes and spaces reach the compiler, and a bad CC fails") 0)
+      (progn (print-err (cat "[FAIL] abi pins CC: " (at r 1) (at r 2) (at run 1) (at run 2))) 1))))
+
 ;; Check each compiler and target the harnesses run on.
 (def- check-targets ((jobs i64) (root str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (abi/check-specs (car (sys-argv)) root (sh/dirname (input-of "mock-jni"))))
-         (r (h/tally-workers "abi pins" root specs (h/run-workers jobs specs) (cons 0 0))))
+         (cc-fails (check-host-cc root))
+         (r (h/tally-workers "abi pins" root specs (h/run-workers jobs specs) (cons cc-fails 0))))
     (cond
       ((fx> (car r) 0) (print-err "[FAIL] abi pins: a compiler check failed") 1)
       ((fx> (cdr r) 0) (print "[PASS-WITH-SKIPS] abi pins: every compiled target matches") 0)
@@ -27,11 +47,12 @@
 ;; Run in fresh scratch space even if a caller reuses SCRATCH_DIR.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (fx>= (len args) 3) (equal (car args) "--worker"))
-      (abi/run-check (cadr args) (nth 2 args) (cdr (cddr args)))
-      (let* ((opts (h/parse-suite-args args 4)) (jobs (at opts 0)) (dir (at opts 1)))
+    (cond
+      ((and (fx>= (len args) 3) (equal (car args) "--worker")) (abi/run-check (cadr args) (nth 2 args) (cdr (cddr args))))
+      ((and (fx= (len args) 2) (equal (car args) "--host-cc")) (print (or (tc/host-cc (cadr args)) "none")) 0)
+      (t (let* ((opts (h/parse-suite-args args 4)) (jobs (at opts 0)) (dir (at opts 1)))
         (cond
           ((or (null jobs) (null dir))
            (print-err "usage: test_abi_pins.aln [--fast|--full] [--jobs N] SCRATCH_DIR") 2)
           ((not (sh/mkdir-p dir)) (print-err (cat "[FAIL] abi pins: cannot create " dir)) 1)
-          (t (sh/with-temp-dir-in dir "abi-pins" (lambda (root) (check-targets jobs root)))))))))
+          (t (sh/with-temp-dir-in dir "abi-pins" (lambda (root) (check-targets jobs root))))))))))

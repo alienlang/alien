@@ -1,108 +1,62 @@
-;;; tests/ml_mobile/mlm_c_probes.aln -- The C that no Alien source can stand for, written into a suite's scratch directory. It
-;;; holds no test logic, only what a C compiler alone can make:
-;;;   typed  one call per kernel signature, whose function type UBSan checks
-;;;   math   the static inline functions of ampk_numerics.h as linkable functions, the binary16 dot product with a C signature,
-;;;          and an entry on binary32 words for each of those and of four math leaves with a float in its signature
-;;;   pool   the callbacks of the pool audit with the C function type that UBSan checks
-;;;   jni    the start routine, NewStringUTF and ExceptionCheck of a thread that runs no Alien code
-;;;   attn   the stack that the full attention callback of ampk_run.c uses, with what an instrumented AArch64 build without a
-;;;          libc has to link in place of the sanitizer runtimes
-;;; Everything else that the harnesses need is Alien or Typed Alien-S.
+;;; tests/ml_mobile/mlm_c_probes.aln -- All C of these tests that is not production source, written into a suite's scratch
+;;; directory. It holds no test logic, only what a C compiler alone can do:
+;;;   quant, dots, words, pool, jni, math
+;;;             call or link what a public C or JNI header declares, through the header's own C types
+;;;   facts, facts++, arch, pool-records, pool-slab, pool-tails
+;;;             judge a table of header facts as C11 and as C++17, and what some facts refer to
+;;;   the rest  input for the audits of compiler output and for the checks that a compiler accepts a target
+;;; Each stays within 25 lines of 100 columns with one statement on a line, which test_abi_pins.aln checks. Everything else that
+;;; the harnesses need is Alien or Typed Alien-S.
 
 (module mlm_c_probes
   (import sh :as sh)
   (import str :as s)
-  (export probe)
+  (export probe probes probe-names over-budget)
 
-  ;; The functions of the math probe that take or return a float: name without its ampk_ prefix, result and parameters. A different three (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als.
-  (def- float-functions () -> (list (list str))
-    '(("f16_to_f32" "float" "uint16_t")
-      ("fmax" "float" "float" "float")
-      ("dot_f16_f32" "float" "const uint8_t *" "const float *" "uint32_t")
-      ("math_e10_log_f32" "float" "float") ("math_e10_log10_f32" "float" "float")
-      ("math_e10_sqrt_f32" "float" "float") ("math_e10_exp_f32" "float" "float")))
-
-  ;; The parameters from number i on, declared or passed. A float parameter is declared as its binary32 word.
-  (def- params ((tys (list str)) (i i64) (declared bool)) -> (list str)
-    (if (null tys)
-      nil
-      (let ((a (cat "a" (str i))) (word (equal (car tys) "float")))
-        (cons (cond (declared (cat (if word "uint32_t" (car tys)) " " a)) (word (cat "ampk_bits_f32(" a ")")) (t a))
-              (params (cdr tys) (fx+ i 1) declared)))))
-
-  ;; The C function hx_NAME, which passes its parameters on to callee. A float crosses as its binary32 word: Alien would
-  ;; convert it to an f64, which quiets a signaling NaN. A void function has to call in a statement, not in a return.
-  (def- entry ((name str) (result str) (callee str) (tys (list str))) -> str
-    (let ((word (equal result "float")) (call (cat callee "(" (string-join (params tys 0 nil) ", ") ")")))
-      (cat (if word "uint32_t" result) " hx_" name "(" (string-join (params tys 0 t) ", ") ") { "
-           (cond ((equal result "void") call) (word (cat "return ampk_f32_bits(" call ")")) (t (cat "return (" result ")" call)))
-           "; }")))
-
-  ;; One entry per function of that table.
-  (def- word-lines ((rows (list (list str)))) -> (list str)
-    (if (null rows)
-      nil
-      (let ((r (car rows)))
-        (cons (entry (car r) (nth 1 r) (cat "ampk_" (car r)) (cddr r)) (word-lines (cdr rows))))))
-
-  ;; One entry per kernel signature, which calls the kernel f through its function type of ampk_kernels.h, and hx_typed_calls,
-  ;; which tells rt_tier_calls.aln whether this build checks that type. A count is uint32_t, so that one import fits both
-  ;; widths of size_t. A float crosses as its binary32 word. hx_dot has two signatures: op 0 is the f32 dot, any other op a
-  ;; quantized one. With AMPK_TEST_WRONG_QUANT_RETURN the quantizer entry calls a function whose result is signed, which UBSan
-  ;; has to refuse.
-  (def- typed-lines () -> (list str)
-    (list "#include \"ampk_kernels.h\""
-          "#ifndef __has_feature"
-          "#define __has_feature(x) 0"
-          "#endif"
-          "int hx_typed_calls(void) { return __has_feature(undefined_behavior_sanitizer); }"
-          "ptrdiff_t hx_wrong_quant(const float *x, size_t k, uint8_t *out) {"
-          "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out); }"
-          "int hx_quant(ampk_quant_a8_32_fn *f, void *x, uint32_t k, void *out) {"
-          "#ifdef AMPK_TEST_WRONG_QUANT_RETURN"
-          "    f = (ampk_quant_a8_32_fn *)hx_wrong_quant;"
-          "#endif"
-          "    return (int)f(x, k, out); }"
-          "uint32_t hx_dot(void *f, void *a, void *b, uint32_t n, uint32_t op) {"
-          "    return ampk_f32_bits(op ? ((ampk_dot_qa8_fn *)f)(a, b, n) : ((ampk_dot_f32_fn *)f)(a, b, n)); }"
-          "uint32_t hx_dot_l3(ampk_dot_qa8_l3_fn *f, void *q, void *h, void *a, uint32_t nb) {"
-          "    return ampk_f32_bits(f(q, h, a, nb)); }"
-          "void hx_dot_l1(ampk_dot_qa8_l1_fn *f, void *q, void *s, void *a, uint32_t nb, void *out) {"
-          "    f(q, s, a, nb, out); }"
-          "void hx_dot_mt(ampk_dot_qa8_l1_mt_fn *f, void *q, void *s, void *a, uint32_t m, uint32_t nb, void *out) {"
-          "    f(q, s, a, m, nb, out); }"))
-
-  ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
-  ;; rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
-  (def- pool-lines () -> (list str)
+  ;; One quantizer call through its type of ampk_kernels.h, and whether this build checks that type. A count is uint32_t, so
+  ;; that one import fits both widths of size_t. For the canary the callee becomes a C function whose result is signed, which
+  ;; UBSan has to refuse. It checks the type of C functions only.
+  (def- quant-lines ((wrong bool)) -> (list str)
     (append
-      (list "#include <stddef.h>" "#include \"ampk.h\"" "#include \"ampk_rt_internal.h\"")
-      (pool-entries (list "huge" "noop" "exact"))
-      (list "ampk_par_task_fn mlm_pool_audit_cb(uint32_t kind) {"
-            "    static const ampk_par_task_fn cb[3] = {hx_pool_huge, hx_pool_noop, hx_pool_exact};"
-            "    return kind < 3u ? cb[kind] : NULL; }")))
+      (list "#include \"ampk_kernels.h\""
+            "#ifndef __has_feature"
+            "#define __has_feature(x) 0"
+            "#endif"
+            "int hx_typed_calls(void) {"
+            "    return __has_feature(undefined_behavior_sanitizer);"
+            "}")
+      (if wrong
+        (list "ptrdiff_t hx_wrong_quant(const float *x, size_t k, uint8_t *out) {"
+              "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out);"
+              "}") nil)
+      (list "int hx_quant(ampk_quant_a8_32_fn *f, void *x, uint32_t k, void *out) {")
+      (if wrong (list "    f = (ampk_quant_a8_32_fn *)hx_wrong_quant;") nil)
+      (list "    return (int)f(x, k, out);"
+            "}")))
 
-  ;; The declaration and the entry of each pool callback.
-  (def- pool-entries ((names (list str))) -> (list str)
-    (if (null names)
-      nil
-      (let ((leaf (cat "mlm_pool_" (car names))) (tys (list "void *" "uint32_t" "uint32_t" "uint32_t")))
-        (cons (cat "int " leaf "(" (string-join tys ", ") ");")
-              (cons (entry (cat "pool_" (car names)) "int" leaf tys) (pool-entries (cdr names)))))))
+  ;; One dot call per signature. A float crosses as its binary32 word. hx_dot has two signatures: op 0 is the f32 dot, any
+  ;; other op a quantized one.
+  (def- dots-lines () -> (list str)
+    (list "#include \"ampk_kernels.h\""
+          "uint32_t hx_dot(void *f, void *a, void *b, uint32_t n, uint32_t op) {"
+          "    if (op)"
+          "        return ampk_f32_bits(((ampk_dot_qa8_fn *)f)(a, b, n));"
+          "    return ampk_f32_bits(((ampk_dot_f32_fn *)f)(a, b, n));"
+          "}"
+          "uint32_t hx_dot_l3(ampk_dot_qa8_l3_fn *f, void *q, void *h, void *a, uint32_t nb) {"
+          "    return ampk_f32_bits(f(q, h, a, nb));"
+          "}"
+          "void hx_dot_l1(ampk_dot_qa8_l1_fn *f, void *q, void *s, void *a, uint32_t nb, void *out) {"
+          "    f(q, s, a, nb, out);"
+          "}"
+          "void hx_dot_mt(ampk_dot_qa8_l1_mt_fn *f, void *q, void *s, void *a, uint32_t m, uint32_t nb,"
+          "               void *out) {"
+          "    f(q, s, a, m, nb, out);"
+          "}"))
 
-  ;; For a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it is given, a
-  ;; NewStringUTF that copies the text over that environment, and an ExceptionCheck that finds nothing pending.
-  (def- jni-lines () -> (list str)
-    (list "#include <jni.h>"
-          "#include <stddef.h>"
-          "#include <string.h>"
-          "jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls);"
-          "void *hx_jni_last_error(void *env) { return Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv *)env, NULL); }"
-          "jstring hx_jni_new_string(JNIEnv *env, const char *text) { return strcpy((char *)env, text); }"
-          "jboolean hx_jni_exception_check(JNIEnv *env) { return env == NULL; }"))
-
-  ;; ampk_numerics.h with its functions made external, then the leaves that no C header declares. The system headers come
-  ;; first and keep their static functions. ampk_numerics.h has no static object, so only the linkage changes.
+  ;; ampk_numerics.h with its functions made external, then the binary16 dot product, which the text leaf's ampk_tx_dot_f16
+  ;; computes and no C header declares. The system headers come first and keep their static functions. ampk_numerics.h has no
+  ;; static object, so only the linkage changes.
   (def- math-lines () -> (list str)
     (list "#include <float.h>"
           "#include <stddef.h>"
@@ -113,91 +67,367 @@
           "#include \"ampk_numerics.h\""
           "#undef static"
           "#undef inline"
-          "float ampk_math_e10_log_f32(float), ampk_math_e10_log10_f32(float), ampk_math_e10_sqrt_f32(float),"
-          "    ampk_math_e10_exp_f32(float), ampk_tx_dot_f16(const uint8_t *w, const void *xs, int64_t n, float *tmp);"
+          "float ampk_tx_dot_f16(const uint8_t *w, const void *xs, int64_t n, float *tmp);"
           "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n) {"
-          "    float tmp[12]; return ampk_tx_dot_f16(w, &x, (int64_t)n, tmp); }"))
+          "    float tmp[12];"
+          "    return ampk_tx_dot_f16(w, &x, (int64_t)n, tmp);"
+          "}"))
 
-  ;; A program without a sanitizer runtime defines AMPK_TEST_ASAN_SHADOW as its shadow offset. Instrumented code then needs a
-  ;; shadow for the stack and the image, the calls that set it, and something for a report to call. No check may fail here,
-  ;; so every report traps.
-  (def- shadow-lines () -> (list str)
-    (append
-      (list "#ifdef AMPK_TEST_ASAN_SHADOW"
-            "extern char __executable_start[], _end[];"
-            "void *mmap(void *, size_t, int, int, int, int64_t);"
-            "int munmap(void *, size_t);"
-            "int __asan_option_detect_stack_use_after_return;"
-            "PLAIN static void fill(volatile uint8_t *p, size_t n, uint8_t v) { for (size_t i = 0u; i < n; i++) p[i] = v; }"
-            "PLAIN void __asan_set_shadow_00(uint8_t *p, size_t n) { fill(p, n, 0u); }"
-            "PLAIN void __asan_set_shadow_f8(uint8_t *p, size_t n) { fill(p, n, 0xf8u); }")
-      (trap-lines (s/split-ws
-        (cat "asan_init asan_version_mismatch_check_v8 asan_register_elf_globals asan_unregister_elf_globals asan_stack_malloc_8"
-             " asan_stack_free_8 asan_report_load4 asan_report_load8 ubsan_handle_function_type_mismatch"
-             " ubsan_handle_out_of_bounds ubsan_handle_pointer_overflow ubsan_handle_type_mismatch_v1")))
-      (list "typedef struct { void *base; size_t size; } shadow;"
-            "PLAIN static shadow map_shadow(uintptr_t from, uintptr_t to) {"
-            "    uintptr_t a = ((from >> 3) + AMPK_TEST_ASAN_SHADOW) & ~(uintptr_t)4095u, b = (to >> 3) + AMPK_TEST_ASAN_SHADOW + 1u;"
-            "    shadow s = {(void *)a, b - a}; if (mmap(s.base, s.size, 3, 0x32, -1, 0) != s.base) __builtin_trap();"
-            "    return s; }"
-            "#else"
-            "/* A fake stack would take the scratch off the real one. */"
-            "const char *__asan_default_options(void);"
-            "const char *__asan_default_options(void) { return \"detect_stack_use_after_return=0\"; }"
-            "#endif")))
+  ;; An entry on binary32 words for the four math leaves, the two leaves that ampk_numerics.h declares and the binary16 dot
+  ;; product of the math probe: Alien would convert a float to an f64, which quiets a signaling NaN. A different three
+  ;; (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als. No C header declares the leaves or the
+  ;; dot product, so this probe does.
+  (def- words-lines () -> (list str)
+    (list "#include <stddef.h>"
+          "#include \"ampk_numerics.h\""
+          "float ampk_math_e10_log_f32(float), ampk_math_e10_log10_f32(float);"
+          "float ampk_math_e10_sqrt_f32(float), ampk_math_e10_exp_f32(float);"
+          "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n);"
+          "#define UNARY(NAME) \\"
+          "    uint32_t hx_##NAME(uint32_t x) { \\"
+          "        return ampk_f32_bits(ampk_##NAME(ampk_bits_f32(x))); \\"
+          "    }"
+          "UNARY(math_e10_log_f32)"
+          "UNARY(math_e10_log10_f32)"
+          "UNARY(math_e10_sqrt_f32)"
+          "UNARY(math_e10_exp_f32)"
+          "uint32_t hx_f16_to_f32(uint16_t h) {"
+          "    return ampk_f32_bits(ampk_f16_to_f32(h));"
+          "}"
+          "uint32_t hx_fmax(uint32_t a, uint32_t b) {"
+          "    return ampk_f32_bits(ampk_fmax(ampk_bits_f32(a), ampk_bits_f32(b)));"
+          "}"
+          "uint32_t hx_dot_f16_f32(const uint8_t *w, const float *x, uint32_t n) {"
+          "    return ampk_f32_bits(ampk_dot_f16_f32(w, x, n));"
+          "}"))
 
-  ;; One trapping definition for each report or registration function.
-  (def- trap-lines ((names (list str))) -> (list str)
-    (if (null names) nil
-      (cons (cat "PLAIN void __" (car names) "(void); PLAIN void __" (car names) "(void) { __builtin_trap(); }")
-            (trap-lines (cdr names)))))
+  ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
+  ;; rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
+  (def- pool-lines () -> (list str)
+    (list "#include <stddef.h>"
+          "#include \"ampk.h\""
+          "#include \"ampk_rt_internal.h\""
+          "int mlm_pool_huge(void *, uint32_t, uint32_t, uint32_t);"
+          "int mlm_pool_noop(void *, uint32_t, uint32_t, uint32_t);"
+          "int mlm_pool_exact(void *, uint32_t, uint32_t, uint32_t);"
+          "static int huge(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {"
+          "    return mlm_pool_huge(ctx, tid, begin, end);"
+          "}"
+          "static int noop(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {"
+          "    return mlm_pool_noop(ctx, tid, begin, end);"
+          "}"
+          "static int exact(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {"
+          "    return mlm_pool_exact(ctx, tid, begin, end);"
+          "}"
+          "ampk_par_task_fn mlm_pool_audit_cb(uint32_t kind) {"
+          "    static const ampk_par_task_fn entries[3] = {huge, noop, exact};"
+          "    return kind < 3u ? entries[kind] : NULL;"
+          "}"))
 
-  ;; hx_attn_depth runs the callback as a pool worker would and returns how far below its caller's stack pointer it wrote:
-  ;; fa_worker, the leaf and the deepest function the leaf calls. The stack below is filled first, and the lowest byte
-  ;; that changed marks the depth. The callback itself reports the caller's stack pointer less the bound. `shift` moves the
-  ;; stack by 16 bytes at a time, because ASan aligns its frame to 32. A failed call returns a negative number.
-  (def- attn-lines () -> (list str)
-    (append
-      (list "#include \"ampk_run.c\""
-            "#define PLAIN __attribute__((noinline, no_sanitize(\"address\", \"undefined\")))")
-      (shadow-lines)
-      (list "enum { WINDOW = 24576 };"
-            "static float rows_of[4][16 * 4 * 256]; static uintptr_t window, reported;"
-            "PLAIN static void paint(void) {"
-            "    volatile uint8_t b[WINDOW]; for (size_t i = 0u; i < WINDOW; i++) b[i] = 0xa5u; window = (uintptr_t)b; }"
-            "PLAIN static uintptr_t lowest(void) {"
-            "    const volatile uint8_t *p = (const volatile uint8_t *)window; while (*p == 0xa5u) p++; return (uintptr_t)p; }"
-            "PLAIN static void record(void *pool, uint32_t tid, uintptr_t sp) { (void)pool; (void)tid; reported = sp; }"
-            "int32_t hx_attn_depth(uint32_t rows, uint32_t head_dim, uint32_t keys, uint32_t shift);"
-            "PLAIN int32_t hx_attn_depth(uint32_t rows, uint32_t head_dim, uint32_t keys, uint32_t shift) {"
-            "    static ampk_model m; static fa_ctx c; ampk_span v[4]; int64_t row = 16 * (int64_t)head_dim; uintptr_t low; int rc;"
-            "    volatile uint8_t *pad = __builtin_alloca(16u * shift + 16u); pad[0] = 0u;"
-            "#ifdef AMPK_TEST_ASAN_SHADOW"
-            "    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);"
-            "    shadow stack = map_shadow(sp - 65536u, sp), image = map_shadow((uintptr_t)__executable_start, (uintptr_t)_end);"
-            "#endif"
-            "    m.pool = &m; m.record_sp = record; reported = 0u;"
-            "    c = (fa_ctx){.m = &m, .v = v, .scale = 1.0f, .g = {.stride = {row, row, row, row}, .rows = rows, .heads = 4, .kv_heads = 2,"
-            "        .head_dim = head_dim, .t_src = keys}};"
-            "    for (int i = 0; i < 4; i++) v[i] = (ampk_span){.at = rows_of[i], .room = sizeof(rows_of[i])};"
-            "    paint(); rc = fa_worker(&c, 1u, 0u, (rows + 3u) / 4u * 2u); low = lowest();"
-            "#ifdef AMPK_TEST_ASAN_SHADOW"
-            "    if (munmap(image.base, image.size) || munmap(stack.base, stack.size)) return -100;"
-            "#endif"
-            "    return rc || !reported ? -1 - rc : (int32_t)(reported + AMPK_FA_STACK_BOUND - low); }")))
+  ;; The JNI functions of a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it
+  ;; is given, a NewStringUTF that copies the text over that environment, and an ExceptionCheck that finds nothing pending.
+  (def- jni-lines () -> (list str)
+    (list "#include <jni.h>"
+          "#include <stddef.h>"
+          "#include <string.h>"
+          "jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls);"
+          "void *hx_jni_last_error(void *env) {"
+          "    return Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv *)env, NULL);"
+          "}"
+          "jstring hx_jni_new_string(JNIEnv *env, const char *text) {"
+          "    return strcpy((char *)env, text);"
+          "}"
+          "jboolean hx_jni_exception_check(JNIEnv *env) {"
+          "    return env == NULL;"
+          "}"))
+
+  ;; The strict C11 consumer of the headers under test. -include names the headers in order, ROWS the table that
+  ;; mlm_abi_facts.aln writes, one macro call per fact, and WANT is empty, or ! to make every row fail.
+  (def- facts-lines () -> (list str)
+    (list "#include <stdalign.h>"
+          "#include <stddef.h>"
+          "#include <stdint.h>"
+          "#define MEMBER(T, F) (((T *)0)->F)"
+          "#define POINTER(E) (__builtin_classify_type(E) == 5)"
+          "#define CHECK(E) _Static_assert(WANT(E), #E);"
+          "#define TYPE(E, T) CHECK(__builtin_types_compatible_p(__typeof__(E), T))"
+          "#define CONST(N, V) CHECK((N) == (V))"
+          "#define SIZE(T, N) CHECK(sizeof(T) == (N))"
+          "#define FIELD(T, F, OFF, N) CHECK(offsetof(T, F) == (OFF) && sizeof(MEMBER(T, F)) == (N))"
+          "#define WORDS(T, F, N) CHECK(sizeof(MEMBER(T, F)) == (N) && !POINTER(MEMBER(T, F)))"
+          "#define PLACE(S, F, T, C) \\"
+          "    CHECK(offsetof(S, F) == offsetof(T, C) && sizeof(MEMBER(S, F)) == sizeof(MEMBER(T, C)))"
+          "#define KIND(S, F, T, C) \\"
+          "    CHECK(sizeof(MEMBER(S, F)) == sizeof(MEMBER(T, C)) \\"
+          "          && POINTER(MEMBER(S, F)) == POINTER(MEMBER(T, C)))"
+          "#include ROWS"))
+
+  ;; The same for C++17. The runtime headers have no C++ linkage guards, so the consumer supplies them.
+  (def- facts-cxx-lines () -> (list str)
+    (list "#include <cstddef>"
+          "#include <cstdint>"
+          "#include <type_traits>"
+          "extern \"C\" {"
+          "#include <ampk.h>"
+          "#include <ampk_kernels.h>"
+          "#include <ampk_numerics.h>"
+          "#include <ampk_rt_internal.h>"
+          "}"
+          "#define CHECK(E) static_assert(WANT(E), #E);"
+          "#define TYPE(E, T) static_assert(WANT((std::is_same<decltype(E), T>::value)), #E);"
+          "#define CONST(N, V) CHECK((N) == (V))"
+          "#define SIZE(T, N) CHECK(sizeof(T) == (N))"
+          "#define FIELD(T, F, OFF, N) CHECK(offsetof(T, F) == (OFF) && sizeof(((T *)0)->F) == (N))"
+          "#include ROWS"))
+
+  ;; Whether the compiler targets AArch64, as a constant that a fact can use.
+  (def- arch-lines () -> (list str)
+    (list "#ifdef __aarch64__"
+          "#define MLM_ABI_AARCH64 1"
+          "#else"
+          "#define MLM_ABI_AARCH64 0"
+          "#endif"))
+
+  ;; The scheduling records of the pool slab as C lays them out: first the small ones, then the slab, then the two pools with
+  ;; the native pthread storage behind it. No C file declares them.
+  (def- pool-record-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "pool-records")
+       (list "typedef struct {"
+             "    uint32_t threads, created, flags, fast;"
+             "    uint64_t spin_ns;"
+             "    uint32_t max_stack, pinned;"
+             "} config;"
+             "typedef struct {"
+             "    uint32_t generation, reserved;"
+             "    uint64_t fn, ctx, plan;"
+             "    uint32_t total, chunk;"
+             "} cjob;"
+             "typedef struct {"
+             "    alignas(64) uint64_t generation;"
+             "    uint64_t result, anchor, reserved, fenv[2];"
+             "} cslot;"
+             "typedef struct {"
+             "    void *pool;"
+             "    int64_t tid;"
+             "} arg;"))
+      ((equal name "pool-slab")
+       (list "typedef union {"
+             "    cslot slots[64];"
+             "    struct {"
+             "        uint8_t mask[128];"
+             "        uint32_t cpus[256];"
+             "        uint64_t freqs[256];"
+             "        char path[80], text[32];"
+             "    } affinity;"
+             "} slots;"
+             "typedef struct {"
+             "    alignas(64) config cfg;"
+             "    alignas(64) cjob task;"
+             "    alignas(64) uint64_t claim;"
+             "    alignas(64) uint32_t waiters;"
+             "    alignas(64) uint32_t done;"
+             "    uint32_t waiting;"
+             "    slots work;"
+             "    arg args[63];"
+             "    alignas(64) uint8_t mask[128];"
+             "} state;"))
+      ((equal name "pool-tails")
+       (list "typedef struct {"
+             "    state slab;"
+             "    pthread_t threads[63];"
+             "} futex_pool;"
+             "typedef struct {"
+             "    state slab;"
+             "    pthread_t threads[63];"
+             "    pthread_mutex_t mutex;"
+             "    pthread_cond_t work, done;"
+             "} posix_pool;"))
+      (t nil)))
+
+  ;; The smallest unit that shows whether a C compiler accepts a target.
+  (def- target-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "object")
+       (list "int ampk_probe;"))
+      ((equal name "increment")
+       (list "int ampk_probe(int x) {"
+             "    return x + 1;"
+             "}"))
+      (t nil)))
+
+  ;; What the AArch64 GCC audit needs of the target's headers, without and with a C library.
+  (def- header-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "headers")
+       (list "#include <stdint.h>"
+             "_Static_assert(sizeof(uint32_t) == 4, \"uint32_t size\");"))
+      ((equal name "hosted-headers")
+       (list "#include <stdint.h>"
+             "#include <pthread.h>"
+             "#include <sys/mman.h>"
+             "_Static_assert(sizeof(uint32_t) == 4, \"uint32_t size\");"))
+      (t nil)))
+
+  ;; Input of the audits that look for fused, atomic, binary16 or relaxed instructions in compiler output. A planted fault has to come
+  ;; from the compiler under audit, because the audits read its assembly dialect and its objects.
+  (def- insn-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "fma")
+       (list "float ampk_fma_c(float a, float b, float c) {"
+             "    return a * b + c;"
+             "}"))
+      ((equal name "builtin-fma")
+       (list "#include <stdint.h>"
+             "float audit_fma(float a, float b, float c) {"
+             "    return __builtin_fmaf(a, b, c);"
+             "}"))
+      ((equal name "dotprod-lse")
+       (list "#include <arm_neon.h>"
+             "int32x4_t dotp(int32x4_t s, int8x16_t a, int8x16_t b) {"
+             "    return vdotq_s32(s, a, b);"
+             "}"
+             "long bump(long *p) {"
+             "    return __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST);"
+             "}"))
+      ((equal name "lse")
+       (list "long bump(long *p) {"
+             "    return __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST);"
+             "}"))
+      ((equal name "fp16")
+       (list "_Float16 add_h(_Float16 a, _Float16 b) {"
+             "    return a + b;"
+             "}"))
+      ((equal name "relaxed-madd")
+       (list "#include <wasm_simd128.h>"
+             "v128_t f(v128_t a, v128_t b, v128_t c) {"
+             "    return wasm_f32x4_relaxed_madd(a, b, c);"
+             "}"))
+      (t nil)))
+
+  ;; File-scope assembly that hides fmadd in Mach-O __const, after a first line of its own.
+  (def- file-scope-lines ((first str)) -> (list str)
+    (list (cat "__asm__(\"" first "\\n\"")
+          "        \".section __TEXT,__const\\n\""
+          "        \".p2align 2\\n\""
+          "        \"_zz_impl:\\n\""
+          "        \".inst 0x1f000000\\n\""
+          "        \"ret\\n\""
+          "        \".text\\n\");"
+          "float zz_impl(float a);"
+          "float f(float a) {"
+          "    return zz_impl(a);"
+          "}"))
+
+  ;; Raw encodings in C inline assembly, which the ISA audit must find in a custom section, on Android only, behind a
+  ;; relocation, behind fake ELF mapping symbols, in Mach-O __const, and behind each comment, label or statement that imitates
+  ;; one of Clang's own region markers. Only a C compiler writes those markers. asm-fpcr is the allowed use.
+  (def- asm-lines ((name str)) -> (list str)
+    (cond
+      ((equal name "hot-section")
+       (list "__attribute__((section(\".hot\"))) int f(int a) {"
+             "    __asm__ volatile(\".inst 0x1ac04000\");"
+             "    return a;"
+             "}"))
+      ((equal name "android-raw")
+       (list "float f(float a) {"
+             "#if defined(__ANDROID__)"
+             "    __asm__ volatile(\".fill 1, 4, 0x1f000000\");"
+             "#else"
+             "    __asm__ volatile(\".word 0x1f000000\");"
+             "#endif"
+             "    return a;"
+             "}"))
+      ((equal name "asm-reloc")
+       (list "float f(float a) {"
+             "    __asm__ volatile(\"1: nop\\n .reloc 1b, R_AARCH64_ABS32, 0x1f000000\");"
+             "    return a;"
+             "}"))
+      ((equal name "asm-mapping")
+       (list "float f(float a) {"
+             "    __asm__ volatile(\"\\\"$d.ampk\\\":\\n\""
+             "                     \".org \\\"$d.ampk\\\"+2, 0\\n\""
+             "                     \"\\\"ampk_s1\\\":\\n\""
+             "                     \".org \\\"$d.ampk\\\"+3, 0\\n\""
+             "                     \".org \\\"$d.ampk\\\"+4, 0x1f\\n\""
+             "                     \"\\\"ampk_s2\\\":\\n\""
+             "                     \"\\\"$x.ampk\\\":\\n\");"
+             "    return a;"
+             "}"))
+      ((equal name "asm-const") (file-scope-lines ""))
+      ((equal name "asm-end-comment") (file-scope-lines "// End of file scope inline assembly"))
+      ((equal name "asm-end-label") (file-scope-lines "\\\"End of file scope inline assembly\\\":"))
+      ((equal name "asm-end-statement")
+       (list "float zz_impl(float a);"
+             "float f(float a) {"
+             "    __asm__ volatile(\"// InlineAsm End\\n\""
+             "                     \".section __TEXT,__const\\n\""
+             "                     \".p2align 2\\n\""
+             "                     \"_zz_impl:\\n\""
+             "                     \".inst 0x1f000000\\n\""
+             "                     \"ret\\n\""
+             "                     \".text\\n\");"
+             "    return zz_impl(a);"
+             "}"))
+      ((equal name "asm-app-comment")
+       (list "float f(float a) {"
+             "    __asm__ volatile(\"//NO_APP\\n nop\\n//APP\\n\");"
+             "    return a;"
+             "}"))
+      ((equal name "asm-fpcr")
+       (list "unsigned long rd(void) {"
+             "    unsigned long v;"
+             "    __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v));"
+             "    return v;"
+             "}"
+             "void wr(unsigned long v) {"
+             "    __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(v));"
+             "}"))
+      (t nil)))
+
+  ;; Every probe.
+  (def probe-names () -> (list str)
+    (list "quant" "quant-wrong" "dots" "math" "words" "pool" "jni" "facts" "facts++" "arch" "pool-records" "pool-slab" "pool-tails" "object" "increment" "headers" "hosted-headers"
+          "fma" "builtin-fma" "dotprod-lse" "lse" "fp16" "relaxed-madd" "hot-section" "android-raw" "asm-reloc" "asm-mapping"
+          "asm-const" "asm-end-comment" "asm-end-label" "asm-end-statement" "asm-app-comment" "asm-fpcr"))
 
   ;; The lines of probe `name`.
   (def- probe-lines ((name str)) -> (list str)
     (cond
-      ((equal name "typed") (typed-lines))
-      ((equal name "math") (append (math-lines) (word-lines (float-functions))))
+      ((equal name "quant") (quant-lines nil))
+      ((equal name "quant-wrong") (quant-lines t))
+      ((equal name "dots") (dots-lines))
+      ((equal name "math") (math-lines))
+      ((equal name "words") (words-lines))
       ((equal name "pool") (pool-lines))
       ((equal name "jni") (jni-lines))
-      ((equal name "attn") (attn-lines))
-      (t (error (cat "unknown C probe " name)))))
+      ((equal name "facts") (facts-lines))
+      ((equal name "facts++") (facts-cxx-lines))
+      ((equal name "arch") (arch-lines))
+      (t (or (pool-record-lines name) (target-lines name) (header-lines name) (insn-lines name) (asm-lines name) (error (cat "unknown C probe " name))))))
+
+  ;; Semicolons in a line, from byte i on.
+  (def- statements ((line str) (i i64) (n i64)) -> i64
+    (let ((at (string-find line ";" i)))
+      (if (fx< at 0) n (statements line (fx+ at 1) (fx+ n 1)))))
+
+  ;; Whether some line is wider than 100 columns or holds two statements.
+  (def- packed-p ((lines (list str))) -> bool
+    (and (pairp lines) (or (fx> (len (car lines)) 100) (fx> (statements (car lines) 0 0) 1) (packed-p (cdr lines)))))
+
+  ;; The probes among `names` that are more than a minimal consumer.
+  (def over-budget ((names (list str))) -> (list str)
+    (if (null names) nil
+      (let ((lines (probe-lines (car names))) (rest (over-budget (cdr names))))
+        (if (or (fx> (len lines) 25) (packed-p lines)) (cons (car names) rest) rest))))
 
   ;; Write probe `name` into scratch directory `dir`; returns its path.
   (def probe ((name str) (dir str)) -> str !fs
-    (let ((out (sh/path-join dir (cat "mlm_probe_" name ".c"))))
+    (let* ((cxx (s/ends-with name "++")) (stem (if cxx (sub name 0 (fx- (len name) 2)) name))
+           (out (sh/path-join dir (cat "mlm_probe_" stem (if cxx ".cpp" ".c")))))
       (write-file out (cat (string-join (probe-lines name) "\n") "\n"))
-      out)))
+      out))
+
+  ;; Write several; returns their paths.
+  (def probes ((names (list str)) (dir str)) -> (list str) !fs
+    (if (null names) nil (cons (probe (car names) dir) (probes (cdr names) dir)))))

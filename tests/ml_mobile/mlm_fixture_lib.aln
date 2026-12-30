@@ -807,14 +807,11 @@
                       (if (equal suite "format") (run-wasm-sentinel dir wasm-driver wasm nd bn) 0)))))))))
 
   ;; Replay fixtures through the shipped archive libampk.a built by make ml-mobile-runtime.
-  (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-    (let* ((mk (sh/which "make"))
-           (cc-env (s/trim (or (sh/getenv "CC") "")))
-           (cc (sh/which (car (s/split-ws (if (fx> (len cc-env) 0) cc-env "cc")))))
-           (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
-      (if (or (null mk) (null cc) (null cl))
+  (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((mk (sh/which "make")) (cc (tc/host-cc dir)))
+      (if (or (null mk) (null cc))
         (tc/skip (cat suite " checkers through libampk.a: make or a C compiler not found"))
-        (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
+        (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "CC=" cc) (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
                (bin (cat dir (cat "/" (cat suite "-archive"))))
                (sp (split-c-aln hosted nil ""))
                (ao (ensure-aln-obj (cdr sp) (tc/host-alien-target) dir))
@@ -827,7 +824,7 @@
                (c (cond
                     ((not (fx= (at b 0) 0)) b)
                     ((not (null aerr)) aerr)
-                    (t (sh/exec-cmd (cons cl (append (tc/base-flags) (cons "-O2" (append (car sp) tail)))) "")))))
+                    (t (sh/exec-cmd (cons cc (append (tc/base-flags) (cons "-O2" (append (car sp) tail)))) "")))))
           (tc/compare-verdicts suite "through libampk.a" c (list bin fix) want)))))
 
   ;; Precompile companion C files (and any .aln entry) into .o objects in dir; returns (objs . first failing result or nil).

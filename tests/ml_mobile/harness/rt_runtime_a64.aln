@@ -414,6 +414,7 @@
              ((not (a/c-tier-self-check))
               (progn (print-err "[FAIL] a64 tier self-check") 1))
              ((not (decode-self-check)) (progn (print-err "[FAIL] a64 op record decode") 1))
+             ((not (a/c-tail-self-check)) (progn (print-err "[FAIL] a64 META tail validator") 1))
              ((not (nolibc-self-check))
               (progn (print-err "[FAIL] a64 rt_nolibc.aln self-check") 1))
              (t

@@ -17,6 +17,7 @@
 (import result :as r)
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
+(import common.mlm_abi_facts :as fact)
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import san_probe :as san)
@@ -32,6 +33,7 @@
         (cons "jni-text" (list "examples/ml_mobile/android/ampk_jni_s.als"))
         (cons "jni-ctx" (list "tests/media/sdk_c_state.als"))
         (cons "rt-jni" (list "tests/ml_mobile/runtime/rt_jni_test.aln"))
+        (cons "jni-threads" (list "tests/ml_mobile/runtime/hosts_w114/jni_threads.als"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
         (cons "bench-aln" (list "bench/ml_mobile/ampk_bench_driver.aln"))
@@ -315,8 +317,10 @@
 
 ;; Objects beside dir's rt_jni_test.o that every host bridge links: its two hidden leaves, never part of libampk.a, the
 ;; fault model's context slot, and the Apple timing host's leaf, which rt_jni_test also checks.
-(def- jni-leaf-objs ((dir str)) -> (list str)
-  (list (cat dir "/jni_native.o") (cat dir "/ampk_jni_s.o") (cat dir "/jni_ctx.o") (cat dir "/ampk_timing_host_s.o")))
+(def- jni-leaf-objs ((dir str)) -> (list str) (!io !exec)
+  (append (list (cat dir "/jni_native.o") (cat dir "/ampk_jni_s.o") (cat dir "/jni_ctx.o") (cat dir "/ampk_timing_host_s.o")
+                (cat dir "/jni_threads.o"))
+          (jni-thread-binds (jni-thread-imports) (host-darwin-p))))
 
 ;; Compile one Typed Alien-S file for a target.
 (def- build-leaf ((tgt str) (src str) (out str) (flags (list str))) -> (vec any) (!exec)
@@ -332,8 +336,15 @@
          (r4 (if (ok r3) (build-leaf tgt (input-of "jni-ctx") (nth 2 objs) (list "--allow-static-mut")) r3))
          (r5 (if (ok r4) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") (cat dir "/ampk_timing_host_s_mac.o") nil) r4))
          (r6 (if (ok r5) (build-leaf "aarch64-apple-ios" (input-of "apple-host-s") (cat dir "/ampk_timing_host_s_ios.o") nil) r5))
-         (r7 (if (ok r6) (build-leaf tgt (input-of "apple-host-s") (nth 3 objs) nil) r6)))
-    (if (ok r7) (build-leaf tgt (input-of "jni-native") (car objs) (list "--allow-static-mut")) r7)))
+         (r7 (if (ok r6) (build-leaf tgt (input-of "apple-host-s") (nth 3 objs) nil) r6))
+         (r8 (if (ok r7) (build-leaf tgt (input-of "jni-native") (car objs) (list "--allow-static-mut")) r7)))
+    (if (ok r8)
+      (build-leaf tgt (input-of "jni-threads") (nth 4 objs)
+        (list "--allow-static-mut" "--allow-extern-leaf"
+              (cat "pthread_mutex_lock:1,pthread_mutex_unlock:1,pthread_cond_wait:2,pthread_cond_broadcast:1,ampk_prefill:4,ampk_close:1,"
+                   "Java_com_alienlang_ampk_Ampk_nativeAppend:4,Java_com_alienlang_ampk_Ampk_nativeReset:4,"
+                   "Java_com_alienlang_ampk_Ampk_nativePrefill:5,Java_com_alienlang_ampk_Ampk_nativeLastError:2")))
+      r8)))
 
 ;; Build the leaves and the pure-Alien driver once; return (status . driver path).
 (def- build-rt-jni-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
@@ -350,102 +361,26 @@
           (cons 0 obj)
           (progn (print-err (cat "[FAIL] rt_jni_test.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
-;; Minimal foreign-thread boundary: real pthreads cannot call Alien callbacks or share GC state. Conditions impose
-;; the schedule, not sleeps. The worker enters a real prefill only after the contender has tried close and prefill.
-;; Each thread owns its JNIEnv and string scratch. All model opens and final closes still use the shipping bridge.
-(def- jni-thread-source () -> str
-  (string-join
-    (list "#include <jni.h>"
-          "#include <pthread.h>"
-          "#include <stdint.h>"
-          "#include <string.h>"
-          "#include \"ampk.h\""
-          "extern jlong Java_com_alienlang_ampk_Ampk_nativeOpenPath(JNIEnv*,jclass,jobject,jint,jint,jint,jlong,jint,jint);"
-          "extern jint Java_com_alienlang_ampk_Ampk_nativeClose(JNIEnv*,jclass,jlong);"
-          "extern jint Java_com_alienlang_ampk_Ampk_nativeAppend(JNIEnv*,jclass,jlong,jint);"
-          "extern jint Java_com_alienlang_ampk_Ampk_nativeReset(JNIEnv*,jclass,jlong,jint);"
-          "extern jint Java_com_alienlang_ampk_Ampk_nativePrefill(JNIEnv*,jclass,jlong,jobject,jint);"
-          "extern jstring Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv*,jclass);"
-          "typedef struct { void *p; jlong cap; } AJBuf;"
-          "typedef struct { const struct JNINativeInterface_ *v; char text[160]; } AJEnv;"
-          "static jstring aj_string(JNIEnv *e,const char *s) { AJEnv *v=(AJEnv*)e; size_t n=strlen(s); if(n>159)n=159; memcpy(v->text,s,n); v->text[n]=0; return (jstring)v->text; }"
-          "static jboolean aj_exception(JNIEnv *e) { (void)e; return 0; }"
-          "static void *aj_addr(JNIEnv *e,jobject b) { (void)e; return ((AJBuf*)b)->p; }"
-          "static jlong aj_cap(JNIEnv *e,jobject b) { (void)e; return ((AJBuf*)b)->cap; }"
-          "static const struct JNINativeInterface_ aj_table={.NewStringUTF=aj_string,.ExceptionCheck=aj_exception,.GetDirectBufferAddress=aj_addr,.GetDirectBufferCapacity=aj_cap};"
-          "static const char *aj_error(AJEnv *e) { return (const char*)Java_com_alienlang_ampk_Ampk_nativeLastError((JNIEnv*)e,0); }"
-          "static pthread_mutex_t aj_mu=PTHREAD_MUTEX_INITIALIZER;"
-          "static pthread_cond_t aj_cv=PTHREAD_COND_INITIALIZER;"
-          "static int aj_phase,aj_gate,aj_entered,aj_go,aj_closes;"
-          "static void aj_wait(int p) { pthread_mutex_lock(&aj_mu); while(aj_phase<p)pthread_cond_wait(&aj_cv,&aj_mu); pthread_mutex_unlock(&aj_mu); }"
-          "static void aj_signal(int p) { pthread_mutex_lock(&aj_mu); if(aj_phase<p)aj_phase=p; pthread_cond_broadcast(&aj_cv); pthread_mutex_unlock(&aj_mu); }"
-          "int aj_prefill(ampk_model *m,const int32_t *t,int32_t n,ampk_err *e) {"
-          "  pthread_mutex_lock(&aj_mu); if(aj_gate && !aj_entered) { aj_entered=1; pthread_cond_broadcast(&aj_cv); while(!aj_go)pthread_cond_wait(&aj_cv,&aj_mu); } pthread_mutex_unlock(&aj_mu);"
-          "  return ampk_prefill(m,t,n,e);"
-          "}"
-          "void aj_close(ampk_model *m) { pthread_mutex_lock(&aj_mu); ++aj_closes; pthread_mutex_unlock(&aj_mu); ampk_close(m); }"
-          "typedef struct { AJEnv e; jlong h; int bad,rc; } AJThread;"
-          "static void *aj_a(void *p) { AJThread *a=p;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeAppend((JNIEnv*)&a->e,0,0,0)!=1 || strcmp(aj_error(&a->e),\"invalid handle\"))a->bad=1;"
-          "  aj_signal(1); aj_wait(2);"
-          "  if(strcmp(aj_error(&a->e),\"invalid handle\"))a->bad=1;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeReset((JNIEnv*)&a->e,0,a->h,0)!=0 || strcmp(aj_error(&a->e),\"\"))a->bad=1;"
-          "  aj_signal(3); aj_wait(4); return 0;"
-          "}"
-          "static void *aj_b(void *p) { AJThread *b=p; aj_wait(1);"
-          "  if(strcmp(aj_error(&b->e),\"\"))b->bad=1;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&b->e,0,b->h,0,1)!=1 || strcmp(aj_error(&b->e),\"invalid prefill args\"))b->bad=1;"
-          "  aj_signal(2); aj_wait(3); if(strcmp(aj_error(&b->e),\"invalid prefill args\"))b->bad=1; aj_signal(4); return 0;"
-          "}"
-          "static void *aj_worker(void *p) { AJThread *w=p; int32_t tokens[3]={1,2,3}; AJBuf b={tokens,sizeof tokens};"
-          "  w->rc=Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&w->e,0,w->h,(jobject)&b,3);"
-          "  if(strcmp(aj_error(&w->e),\"\")) { w->bad=1; } return 0;"
-          "}"
-          "int aj_check(const char *path) {"
-          "  AJEnv e={&aj_table,{0}}; AJBuf p={(void*)path,(jlong)strlen(path)}; pthread_t a,b,w; int bad=0;"
-          "  AJThread ta={{&aj_table,{0}},0,0,0},tb=ta,tw=ta;"
-          "  aj_phase=aj_gate=aj_entered=aj_go=aj_closes=0;"
-          "  jlong h=Java_com_alienlang_ampk_Ampk_nativeOpenPath((JNIEnv*)&e,0,(jobject)&p,(jint)p.cap,1,0,268435456,1,1); if(h<=0)return 1;"
-          "  ta.h=tb.h=tw.h=h; Java_com_alienlang_ampk_Ampk_nativeAppend((JNIEnv*)&e,0,0,0);"
-          "  if(pthread_create(&a,0,aj_a,&ta)) { bad=2; goto close; }"
-          "  if(pthread_create(&b,0,aj_b,&tb)) { aj_signal(4); pthread_join(a,0); bad=2; goto close; }"
-          "  int ja=pthread_join(a,0),jb=pthread_join(b,0); if(ja || jb)bad|=2;"
-          "  if(ta.bad || tb.bad || strcmp(aj_error(&e),\"invalid handle\"))bad|=4;"
-          "  aj_gate=1; if(pthread_create(&w,0,aj_worker,&tw)) { bad|=2; goto close; }"
-          "  pthread_mutex_lock(&aj_mu); while(!aj_entered)pthread_cond_wait(&aj_cv,&aj_mu); pthread_mutex_unlock(&aj_mu);"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=8;"
-          "  int32_t token=1; AJBuf t={&token,4};"
-          "  if(Java_com_alienlang_ampk_Ampk_nativePrefill((JNIEnv*)&e,0,h,(jobject)&t,1)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=16;"
-          "  pthread_mutex_lock(&aj_mu); if(aj_closes!=0)bad|=32; aj_go=1; pthread_cond_broadcast(&aj_cv); pthread_mutex_unlock(&aj_mu);"
-          "  if(pthread_join(w,0)) { bad|=2; } aj_gate=0; if(tw.rc || tw.bad)bad|=64;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeReset((JNIEnv*)&e,0,h,0)!=0 || strcmp(aj_error(&e),\"\"))bad|=64;"
-          "close:"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=0)bad|=128;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=128;"
-          "  jlong next=Java_com_alienlang_ampk_Ampk_nativeOpenPath((JNIEnv*)&e,0,(jobject)&p,(jint)p.cap,1,0,268435456,1,1);"
-          "  if(next<=0 || next==h)bad|=256;"
-          "  if(Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,h)!=1 || strcmp(aj_error(&e),\"stale or busy handle\"))bad|=256;"
-          "  if(next>0 && Java_com_alienlang_ampk_Ampk_nativeClose((JNIEnv*)&e,0,next)!=0)bad|=256;"
-          "  if(aj_closes!=2) { bad|=512; } return bad;"
-          "}") "\n"))
+;; Link signatures of the C functions that jni_threads.als imports.
+(def- jni-thread-imports () -> (list str)
+  (list "ampk_close_4d2ec1294ab9e941" "ampk_prefill_915480d743bb8a44" "pthread_cond_broadcast_aaafb64b5adc91f4"
+        "pthread_cond_wait_f90c2c94a3f5205a" "pthread_mutex_lock_aaafb64b5adc91f4" "pthread_mutex_unlock_aaafb64b5adc91f4"
+        "Java_com_alienlang_ampk_Ampk_nativeAppend_915480d743bb8a44" "Java_com_alienlang_ampk_Ampk_nativeReset_915480d743bb8a44"
+        "Java_com_alienlang_ampk_Ampk_nativePrefill_76c7f40b9afbd506" "Java_com_alienlang_ampk_Ampk_nativeLastError_718953e6255f8ae1"))
 
-;; Compile the probe with the same sanitizer flags as the shipping C boundary, never with runtime redirects.
-(def- build-jni-thread-probe ((cc str) (flags (list str)) (dir str)) -> (vec any) (!fs !exec)
-  (let ((src (cat dir "/jni_threads.c")) (obj (cat dir "/jni_threads.o")))
-    (write-file src (jni-thread-source))
-    (sh/exec-cmd (cons cc (append flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
-                                            "-c" src "-o" obj))) "")))
+;; Accept each of them: C exports no signature, so the linker takes it from here.
+(def- jni-thread-binds ((sigs (list str)) (mac bool)) -> (list str)
+  (if (null sigs) nil
+    (cons (cat (if mac "-Wl,-alias,_aj_install,_xa_leafsig_" "-Wl,--defsym=xa_leafsig_") (car sigs) (if mac "" "=0"))
+          (jni-thread-binds (cdr sigs) mac))))
 
 ;; Compile the bridge and the ABI pins under the same flags. Linux archive members may have absolute relocations.
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
-  (let ((probe (build-jni-thread-probe cc flags (sh/dirname rt-obj))))
-    (if (not (fx= (at probe 0) 0)) probe
-      (sh/exec-cmd (cons cc (append flags (list "-Dampk_prefill=aj_prefill" "-Dampk_close=aj_close") (if (host-darwin-p) nil (list "-no-pie"))
+  (sh/exec-cmd (cons cc (append flags (list "-Dampk_prefill=aj_prefill" "-Dampk_close=aj_close") (if (host-darwin-p) nil (list "-no-pie"))
                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
-                                (list (cat (sh/dirname rt-obj) "/jni_threads.o"))
-                                (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))))
+                                (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
 
 ;; Flags that point every runtime, mutex and copy call of the bridge at the fault model in rt_jni_test.aln. A fortified libc
 ;; would replace memcpy by its own inline function.
@@ -471,15 +406,13 @@
 ;; the "jni" probe, which it starts a thread with.
 (def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
-         (probe (build-jni-thread-probe cc flags (sh/dirname rt-obj)))
-         (c1 (if (not (fx= (at probe 0) 0)) probe (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
+         (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
                                            (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                                 "-c" (input-of "jni-shim") "-o" bridge))) "")))
+                                                 "-c" (input-of "jni-shim") "-o" bridge))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
                                              (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                                   "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj
-                                                   (cat (sh/dirname rt-obj) "/jni_threads.o"))
+                                                   "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj)
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
                c1)))
@@ -747,21 +680,22 @@
 
 ;; Check the C declarations that the adapter's extern-c signatures depend on.
 (def- bench-signature ((name str) (signature str)) -> str
-  (cat "__builtin_types_compatible_p(__typeof__(&" name ")," signature ")"))
+  (fact/type-of (cat "&" name) signature))
+
+;; One fact per constant expression.
+(def- bench-exprs ((es (list str))) -> (list str)
+  (if (null es) nil (cons (fact/expr (car es)) (bench-exprs (cdr es)))))
 
 ;; ABI widths and signatures required by the timing adapter FFI.
 (def- bench-uapi-pins ((is-mac bool)) -> (list str)
   (append
-    (list
-          "sizeof(((struct rusage*)0)->ru_maxrss)==8"
-          "sizeof(((struct rusage*)0)->ru_minflt)==8"
-          "sizeof(((struct rusage*)0)->ru_majflt)==8"
-          "sizeof(((struct rusage*)0)->ru_inblock)==8"
-          "sizeof(((struct timespec*)0)->tv_sec)==8"
-          "sizeof(((struct timespec*)0)->tv_nsec)==8"
-          "sizeof(pthread_t)==8" "sizeof(clockid_t)==4" "sizeof(int)==4"
-          "sizeof(ssize_t)==8" "sizeof(off_t)==8" "sizeof(size_t)==8"
-          (bench-signature "getrusage" "int(*)(int,struct rusage*)")
+    (bench-exprs
+      (list "sizeof(MEMBER(struct rusage, ru_maxrss)) == 8" "sizeof(MEMBER(struct rusage, ru_minflt)) == 8"
+            "sizeof(MEMBER(struct rusage, ru_majflt)) == 8" "sizeof(MEMBER(struct rusage, ru_inblock)) == 8"
+            "sizeof(MEMBER(struct timespec, tv_sec)) == 8" "sizeof(MEMBER(struct timespec, tv_nsec)) == 8"
+            "sizeof(pthread_t) == 8" "sizeof(clockid_t) == 4" "sizeof(int) == 4" "sizeof(ssize_t) == 8"
+            "sizeof(off_t) == 8" "sizeof(size_t) == 8"))
+    (list (bench-signature "getrusage" "int(*)(int,struct rusage*)")
           (bench-signature "open" "int(*)(const char*,int,...)")
           (bench-signature "pread" "ssize_t(*)(int,void*,size_t,off_t)")
           (bench-signature "read" "ssize_t(*)(int,void*,size_t)")
@@ -773,9 +707,8 @@
           (bench-signature "pthread_create" "int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)")
           (bench-signature "pthread_join" "int(*)(pthread_t,void**)"))
     (if is-mac
-      (list
-            "sizeof(((mach_timebase_info_data_t*)0)->numer)==4"
-            "sizeof(((mach_timebase_info_data_t*)0)->denom)==4"
+      (list (fact/expr "sizeof(MEMBER(mach_timebase_info_data_t, numer)) == 4")
+            (fact/expr "sizeof(MEMBER(mach_timebase_info_data_t, denom)) == 4")
             (bench-signature "__error" "int*(*)(void)")
             (bench-signature "mach_absolute_time" "uint64_t(*)(void)")
             (bench-signature "mach_timebase_info" "kern_return_t(*)(mach_timebase_info_t)"))
@@ -783,28 +716,27 @@
             (bench-signature "__errno_location" "int*(*)(void)")
             (bench-signature "clock_gettime" "int(*)(clockid_t,struct timespec*)")))))
 
-;; One static assertion per pin, before acc.
-(def- bench-pin-lines ((pins (list str)) (acc (list str))) -> str
-  (if (null pins)
-    (bytes-concat (reverse acc))
-    (bench-pin-lines (cdr pins) (cons (cat "_Static_assert(" (car pins) ",\"bench pin\");\n") acc))))
-
 ;; Assert the timing adapter's C literals against this host's headers, so a platform that moves a
-;; layout fails here rather than reporting a paging count read from the wrong word.
-(def- check-bench-uapi-pins ((cl str) (bin str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+;; layout fails here rather than reporting a paging count read from the wrong word. The fixture prints the production values
+;; as facts, one a line, and every fact has to fail when it is negated.
+(def- check-bench-uapi-pins ((cl str) (bin str) (is-mac bool)) -> bool (!io !fs !exec)
   (let* ((pins (run-driver 60 "timing fixture pins" (list bin (if is-mac "--pins-darwin" "--pins-linux")) ""))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n#define _DARWIN_C_SOURCE 1\n#define _DEFAULT_SOURCE 1\n"
-                   "#include <errno.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n"
-                   "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/resource.h>\n#include <sys/stat.h>\n"
-                   "#include <time.h>\n#include <unistd.h>\n"
-                   (if is-mac "#include <mach/mach_time.h>\n" "#include <sys/mman.h>\n")
-                   (at pins 1) (bench-pin-lines (bench-uapi-pins is-mac) nil)))
-         (r (if (and (fx= (at pins 0) 0) (s/contains (at pins 1) "_Static_assert("))
-              (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" "-") src)
-              (vec 1 "" (cat "could not read production pins: " (at pins 2))))))
-    (if (fx= (at r 0) 0)
-      (progn (print "[PASS] mobile timing adapter header pins") t)
-      (progn (print-err (cat "[FAIL] mobile timing adapter header pins: " (at r 2))) nil))))
+         (rows (append (s/split-lines (s/trim (at pins 1))) (bench-uapi-pins is-mac)))
+         (judged (lambda ((negate bool))
+                   (fact/judge (list cl) "c"
+                               (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ferror-limit=0" "-D_POSIX_C_SOURCE=200809L"
+                                     "-D_DARWIN_C_SOURCE=1" "-D_DEFAULT_SOURCE=1")
+                               (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "string.h" "sys/resource.h" "sys/stat.h" "time.h"
+                                     "unistd.h" (if is-mac "mach/mach_time.h" "sys/mman.h"))
+                               rows negate (cat bin "_pins"))))
+         (r (if (and (fx= (at pins 0) 0) (s/starts-with (at pins 1) "CHECK(")) (judged nil)
+              (vec 1 "" (cat "could not read production pins: " (at pins 2)))))
+         (refused (if (fx= (at r 0) 0) (fact/refused (judged t)) 0)))
+    (cond
+      ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] mobile timing adapter header pins: " (at r 2))) nil)
+      ((not (fx= refused (len rows)))
+       (print-err (cat "[FAIL] mobile timing adapter header pins: " (str refused) " of " (str (len rows)) " fail negated")) nil)
+      (t (print "[PASS] mobile timing adapter header pins") t))))
 
 ;; Compile the driver for the platforms this host can't run, each against its own platform module. The
 ;; Apple and Android halves would otherwise only ever be checked by a Mac or a phone, and a typo in
@@ -827,10 +759,12 @@
         (list "plat_apple" "aarch64-apple-ios-sim") (list "plat_ios" "aarch64-apple-ios")))
 
 ;; Assert that an emitted library header declares sym with exactly the C type the link relies on.
-(def- check-bench-header ((cl str) (hdr str) (sym str) (ty str)) -> bool (!io !exec)
-  (let* ((src (cat "_Static_assert(__builtin_types_compatible_p(__typeof__(&" sym ")," ty "),\"entry point\");\n"))
-         (r (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" hdr "-x" "c" "-") src)))
-    (if (fx= (at r 0) 0)
+(def- check-bench-header ((cl str) (hdr str) (sym str) (ty str)) -> bool (!io !fs !exec)
+  (let* ((judged (lambda ((negate bool))
+                   (fact/judge (list cl) "c" (list "-std=c11" "-Wall" "-Wextra" "-Werror") (list hdr)
+                               (list (bench-signature sym ty)) negate (cat hdr "_pins"))))
+         (r (judged nil)))
+    (if (and (fx= (at r 0) 0) (fx= (fact/refused (judged t)) 1))
       t
       (progn (print-err (cat "[FAIL] mobile timing adapter header " sym ": " (at r 2))) nil))))
 
@@ -838,7 +772,7 @@
 ;; with the types the link relies on, and naming each entry point as main runs it end to end. Nothing
 ;; calls alien_lib_init first, because the first export initializes the library itself.
 (def- check-timing-lib-bridge ((dir str) (cl str) (liba str) (model-path str) (plat-link (list str)) (is-mac bool))
-  -> bool (!io !fs-ro !exec)
+  -> bool (!io !fs !exec)
   (let* ((ao-o (cat dir "/ao_lib.o"))
          (ao-h (cat dir "/ao_lib.h"))
          (drv-o (cat dir "/drv_lib.o"))
@@ -947,7 +881,7 @@
 
 ;; The native fixture emits pins from the production modules. Run the header probe
 ;; before any driver build, then exercise the sampler and live OS checks on Linux.
-(def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+(def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !fs !exec)
   (let* ((obj (cat dir "/bench_sampler_test.o"))
          (bin (cat dir "/bench_sampler_test"))
          (sample-o (cat dir "/sample_adv_leaf.o"))
@@ -1254,9 +1188,9 @@
              (progn (print-err (cat "[FAIL] mobile apple swift/host: " (cat (at cs 2) (cat (at rh 2) (cat (at rf 1) (at rd 1)))))) (cons 1 0))))))))
 
 ;; Build the shared archive and fixture, and verify that both outputs exist.
-(def- build-native-inputs ((dir str) (make str) (jobs str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- build-native-inputs ((dir str) (make str) (cc str) (jobs str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((archive (sh/path-join dir "archive"))
-         (r (sh/exec-cmd (list make "-j" jobs (cat "MLM_BUILD=" archive) "ml-mobile-runtime") ""))
+         (r (sh/exec-cmd (list make "-j" jobs (cat "CC=" cc) (cat "MLM_BUILD=" archive) "ml-mobile-runtime") ""))
          (liba (sh/path-join archive "libampk.a")))
     (if (and (fx= (at r 0) 0) (sh/file-p liba) (fx> (sh/file-size liba) 0))
       (let ((fixture (build-mobile-fixture dir)))
@@ -1269,7 +1203,7 @@
 (def- run-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((r (cond
              ((and (equal id "artifacts") (null args)) (check-mobile-artifacts dir))
-             ((and (equal id "build") (fx= (len args) 2)) (build-native-inputs dir (car args) (cadr args)))
+             ((and (equal id "build") (fx= (len args) 3)) (build-native-inputs dir (car args) (cadr args) (nth 2 args)))
              ((and (equal id "jni") (fx= (len args) 2)) (check-jni-suite dir (car args) (cadr args)))
              ((and (equal id "timing") (fx= (len args) 2)) (check-timing-adapter dir (car args) (cadr args)))
              ((and (equal id "apple") (fx= (len args) 3))
@@ -1298,15 +1232,15 @@
 ;; Overlap the independent artifact and archive builds, reserving one slot for artifacts.
 (def- run-cli ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((exe (car (sys-argv)))
-         (mk (sh/sys-which "make"))
+         (mk (sh/sys-which "make")) (cc (tc/host-cc root)) (ready (and mk cc))
          (art (h/worker-job exe root "artifacts" nil 1 1 "mobile artifacts"))
-         (specs (if mk (list art (h/worker-job exe root "build" (list mk (str (if (fx> jobs 1) (fx- jobs 1) 1))) 1 1 nil))
+         (specs (if ready (list art (h/worker-job exe root "build" (list (or mk "") (or cc "") (str (if (fx> jobs 1) (fx- jobs 1) 1))) 1 1 nil))
                   (list art)))
          (setup (h/run-workers jobs specs))
          (r-art (h/worker-counts "mobile" root art (car setup))))
-    (if (null mk)
+    (if (not ready)
       (progn
-        (print "[SKIP] mobile native builds: make not found")
+        (print "[SKIP] mobile native builds: make or a C compiler not found")
         (if (fx> (car r-art) 0) 1
           (progn (print (cat "[PASS-WITH-SKIPS] mobile: " (str (cdr (h/add-counts r-art (cons 0 1))))
                              " skipped check(s) above are NOT verified")) 0)))

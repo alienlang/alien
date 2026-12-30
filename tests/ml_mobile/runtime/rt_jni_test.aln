@@ -1644,14 +1644,120 @@
         (progn (print "JNI_CORNERS_OK path=4095/4096/NUL bytes=empty/null/oversize cap=INT_MAX align=int/float ABA=retired") 0)
         (fail (cat "JNI corners buffers=" (str buf) " close=" (str closed) " paths=" (str paths) " retirement=" (str aba) " model=" (str clean)))))))
 
-;; The C probe owns JVM callbacks and pthread synchronization: foreign threads must never enter Alien's GC runtime.
-(extern-c adversarial "aj_check" ((path c-str)) -> i32)
-;; A nonzero mask names TLS (4), busy close (8), contention (16), lifetime (32/64), or close/reuse (128/256/512).
+;; Foreign threads must never enter Alien's GC runtime, so their bodies, the JVM functions that they are given and the
+;; bridge's ampk_prefill and ampk_close are the leaves of jni_threads.als. This thread owns the schedule.
+(extern-c c-thread "pthread_create" ((id c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((id u64) (ret c-ptr)) -> i32)
+(extern-c c-mutex-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-mutex-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+(extern-c c-cond-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-cond-destroy "pthread_cond_destroy" ((cv c-ptr)) -> i32)
+(extern-c aj-install "aj_install" ((shared c-ptr)) -> i64)
+(extern-c aj-entry "aj_entry" ((i i64)) -> u64)
+(extern-c aj-signal "aj_signal" ((phase i64)) -> i64)
+(extern-c aj-gate "aj_gate" ((on i64)) -> i64)
+(extern-c aj-await-entered "aj_await_entered" () -> i64)
+(extern-c aj-release "aj_release" () -> i64)
+(extern-c aj-closes "aj_closes" () -> i64)
+
+;; Bytes of a Thread record of jni_threads.als and the offsets of its handle, bad, rc and buffer.
+(def- aj-bytes () -> i64 200)
+(def- aj-handle () -> i64 168)
+(def- aj-bad () -> i64 176)
+(def- aj-rc () -> i64 180)
+(def- aj-buf () -> i64 184)
+
+;; Give the record at p the table v and a direct buffer of n bytes at data.
+(def- aj-start ((p int) (v int) (data int) (n i64)) -> int !ffi
+  (ffi-memset p 0 (aj-bytes))
+  (ffi-write-ptr p 0 v)
+  (ffi-write-ptr p (aj-buf) data)
+  (ffi-write-i64 p (fx+ (aj-buf) 8) n)
+  p)
+
+;; Start leaf number i on the record at p, whose thread id is kept behind the record. True on success.
+(def- aj-run ((i i64) (p int)) -> bool !ffi (fx= (c-thread (ffi-ptr-add p (aj-bytes)) 0 (aj-entry i) p) 0))
+(def- aj-join ((p int)) -> bool !ffi (fx= (c-join (ffi-read-ptr p (aj-bytes)) 0) 0))
+
+;; The mask bit for a check that failed.
+(def- bit ((ok bool) (b i64)) -> i64 (if ok 0 b))
+(def- busy-p ((env int)) -> bool !ffi (equal (last-err-str env) "stale or busy handle"))
+
+;; Threads A and B fail and recover in turn. Each must see only its own last error, and this thread must keep its own.
+(def- check-thread-errors ((env int) (a int) (b int)) -> i64 !ffi
+  (jni-append env 0 0 0)
+  (cond
+    ((not (aj-run 4 a)) 2)
+    ((not (aj-run 5 b)) (aj-signal 4) (aj-join a) 2)
+    (t (let* ((ja (aj-join a)) (jb (aj-join b)))
+         (fxor (bit (and ja jb) 2)
+               (bit (and (fx= (ffi-read-i32 a (aj-bad)) 0) (fx= (ffi-read-i32 b (aj-bad)) 0) (equal (last-err-str env) "invalid handle")) 4))))))
+
+;; While the worker is inside prefill, a close and a second prefill are refused and nothing is closed. It then finishes, and
+;; the model is usable again.
+(def- check-busy-model ((env int) (w int) (h i64)) -> i64 !ffi
+  (aj-gate 1)
+  (if (not (aj-run 6 w)) 2
+    (progn
+      (aj-await-entered)
+      (let* ((closing (and (fx= (jni-close env 0 h) 1) (busy-p env)))
+             (second (and (fx= (jni-prefill env 0 h (ffi-ptr-add env (aj-buf)) 1) 1) (busy-p env)))
+             (open (fx= (aj-closes) 0)) (_ (aj-release)) (joined (aj-join w)) (_1 (aj-gate 0))
+             (done (and (fx= (ffi-read-i32 w (aj-rc)) 0) (fx= (ffi-read-i32 w (aj-bad)) 0)))
+             (again (and (fx= (jni-reset env 0 h 0) 0) (equal (last-err-str env) ""))))
+        (fxor (fxor (bit closing 8) (bit second 16)) (fxor (bit open 32) (fxor (bit joined 2) (bit (and done again) 64))))))))
+
+;; Open the model whose path is the direct buffer at `path`, with the environment env.
+(def- aj-open ((env int) (path int)) -> i64 !ffi (jni-open-path env 0 path (ffi-read-i64 path 8) 1 0 268435456 1 1))
+
+;; A handle closes once, stays stale after the slot is used again, and both models are closed exactly once.
+(def- check-reuse ((env int) (h i64) (path int)) -> i64 !ffi
+  (let* ((closed (and (fx= (jni-close env 0 h) 0) (fx= (jni-close env 0 h) 1) (busy-p env)))
+         (next (aj-open env path)) (fresh (and (fx> next 0) (not (fx= next h))))
+         (stale (and (fx= (jni-close env 0 h) 1) (busy-p env)))
+         (last (or (fx<= next 0) (fx= (jni-close env 0 next) 0))))
+    (fxor (bit closed 128) (fxor (bit (and fresh stale last) 256) (bit (fx= (aj-closes) 2) 512)))))
+
+;; The mask of failed checks for the model at path. m holds the shared record, the JVM table, a direct buffer for the path,
+;; four thread records and three tokens.
+(def- adversarial ((path str) (m int)) -> i64 !ffi
+  (let* ((v (ffi-ptr-add m 192)) (at-path (ffi-ptr-add m 2048)) (toks (ffi-ptr-add m 2080))
+         (recs (ffi-ptr-add m 2112))
+         (text (ffi-ptr-add m 3072)) (n (len path)))
+    (ffi-memset m 0 (fx+ 3073 n))
+    (c-mutex-init m 0)
+    (c-cond-init (ffi-ptr-add m 64) 0)
+    (aj-install m)
+    (ffi-write-ptr v (jni-new-string) (aj-entry 0))
+    (ffi-write-ptr v (jni-exception-check) (aj-entry 1))
+    (ffi-write-ptr v (jni-buf-addr) (aj-entry 2))
+    (ffi-write-ptr v (jni-buf-cap) (aj-entry 3))
+    (write-text text path 0)
+    (ffi-write-ptr at-path 0 text)
+    (ffi-write-i64 at-path 8 n)
+    (ffi-write-i32 toks 0 1) (ffi-write-i32 toks 4 2) (ffi-write-i32 toks 8 3)
+    (let* ((env (aj-start (ffi-ptr-add recs 0) v toks 4)) (a (aj-start (ffi-ptr-add recs 216) v 0 0)) (b (aj-start (ffi-ptr-add recs 432) v 0 0)) (w (aj-start (ffi-ptr-add recs 648) v toks 12))
+           (h (aj-open env at-path)))
+      (ffi-write-i64 a (aj-handle) h) (ffi-write-i64 b (aj-handle) h) (ffi-write-i64 w (aj-handle) h)
+      (let ((mask (if (fx<= h 0) 1
+                    (let* ((errors (check-thread-errors env a b)) (busy (if (fx= (fxand errors 2) 0) (check-busy-model env w h) 0)))
+                      (fxor (fxor errors busy) (check-reuse env h at-path))))))
+        (aj-install 0)
+        (c-cond-destroy (ffi-ptr-add m 64))
+        (c-mutex-destroy m)
+        mask))))
+(def- write-text ((p int) (x str) (i i64)) -> i64 !ffi
+  (if (fx= i (len x)) 0 (progn (ffi-write-u8 p i (byte x i)) (write-text p x (fx+ i 1)))))
+
+;; A nonzero mask names threads (2), TLS (4), busy close (8), contention (16), lifetime (32/64), or close/reuse (128/256/512).
 (def- run-adversarial ((path str)) -> i64 (!ffi !io)
-  (let ((rc (adversarial path)))
-    (if (fx= rc 0)
-      (progn (print "JNI_THREADS_OK TLS=two-way/clear prefill=busy-close/contention/reuse closes=exactly-once") 0)
-      (fail (cat "JNI pthread adversarial failure mask=" (str rc))))))
+  (let ((m (fc/xalloc (fx+ 3073 (len path)))))
+    (if (= m 0) (fail "JNI pthread adversarial: alloc failed")
+      (let ((rc (adversarial path m)))
+        (fc/xfree m)
+        (if (fx= rc 0)
+          (progn (print "JNI_THREADS_OK TLS=two-way/clear prefill=busy-close/contention/reuse closes=exactly-once") 0)
+          (fail (cat "JNI pthread adversarial failure mask=" (str rc))))))))
 
 ;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
 ;; empty one, and leave ours. The thread runs no Alien code: its start routine, its NewStringUTF, which copies the text
@@ -1659,8 +1765,6 @@
 (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
-(extern-c c-thread "pthread_create" ((id c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-join "pthread_join" ((id u64) (ret c-ptr)) -> i32)
 (def- check-thread ((c int)) -> bool !ffi
   (let* ((env (fc/xalloc (fx+ 512 (jni-table-size)))) (id (ffi-ptr-add env 256)) (table (ffi-ptr-add env 512)) (lib (c-dlopen 0 2))
          (entry (c-dlsym lib "hx_jni_last_error")) (copy (c-dlsym lib "hx_jni_new_string"))

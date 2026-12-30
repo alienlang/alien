@@ -16,9 +16,8 @@
 (extern-c c-wstep "ampk_whisper_grammar_step"
   ((wm c-ptr) (st u64) (tok u64) (idx u64) (hdr c-ptr) (nots c-ptr)) -> u64)
 
-;; The header probe compares each C expression to the production Alien value.
-(def- bench-pin ((expr str) (value i64)) -> str
-  (cat "_Static_assert(" expr "==" (str value) ",\"bench pin: " expr "\");\n"))
+;; A fact for the consumer in mlm_c_probes.aln: this C expression has the production Alien value.
+(def- bench-pin ((expr str) (value i64)) -> str (cat "CHECK(" expr " == " (str value) ")\n"))
 
 ;; Emit the pins for the selected driver platform.
 (def- emit-uapi-pins ((is-mac bool)) -> i64 !io

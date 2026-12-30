@@ -262,7 +262,7 @@
 
 ;; Whether this host lacks what the check of a [SKIP] line needs. The parent asks the host itself, and refuses the skip
 ;; of a check that could have run. An unknown skip is refused too.
-(def- host-lacks-p ((line str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+(def- host-lacks-p ((line str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tgt (tc/host-alien-target))
          (no-cross (lambda ((cl (? str))) -> bool (null (and cl (tc/find-lld) (sh/find-qemu-aarch64)))))
          (skips (lambda ((name str)) -> bool (s/starts-with line (cat "[SKIP] " name)))))
@@ -270,28 +270,28 @@
       ((equal tgt "") t)
       ((skips "math/text adversarial:") (equal tgt ""))
       ((skips "open leaves adversarial:") (equal tgt ""))
-      ((skips "scalar/meta adversarial:") (or (equal tgt "") (equal (runtime-cc) "")))
-      ((skips "ops-text adversarial:") (equal (runtime-cc) ""))
+      ((skips "scalar/meta adversarial:") (or (equal tgt "") (equal (runtime-cc dir) "")))
+      ((skips "ops-text adversarial:") (equal (runtime-cc dir) ""))
       ((skips "format arena adversarial:") (equal tgt ""))
-      ((skips "math/FFI adversarial:") (equal (runtime-cc) ""))
+      ((skips "math/FFI adversarial:") (equal (runtime-cc dir) ""))
       ((skips "XXH64 leaf sanitizer:") (not (equal (car (sp/probe-sanitizer-cc 'asan-ubsan nil)) 'ok)))
       ((or (skips "XXH64 leaf AArch64:") (skips "AArch64 0xb4 tagged heap:")) (no-cross (sh/which "clang")))
       ((skips "runtime AArch64 E2E parity:") (no-cross (sh/sys-which "clang")))
       ((skips "ffi guard kill:") (not (null (tc/audit-gap))))
-      ((s/starts-with line "[SKIP] adv ") (or (equal (runtime-cc) "") (equal tgt "")))
-      ((skips "sealed fd:") (memfd-missing-p (runtime-cc) tgt dir))
+      ((s/starts-with line "[SKIP] adv ") (or (equal (runtime-cc dir) "") (equal tgt "")))
+      ((skips "sealed fd:") (memfd-missing-p (runtime-cc dir) tgt dir))
       ((skips "Linux cgroup v2 constrained scope:") (null (cgroup-scope)))
       (t nil))))
 
 ;; The first [SKIP] line of a check that this host could have run, or nil.
-(def- false-skip ((lines (list str)) (dir str)) -> (? str) (!io !fs !fs-ro !exec)
+(def- false-skip ((lines (list str)) (dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
   (cond ((null lines) nil)
         ((and (s/starts-with (car lines) "[SKIP]") (not (host-lacks-p (car lines) dir)))
          (cat "this host can run a skipped check: " (car lines)))
         (t (false-skip (cdr lines) dir))))
 
 ;; Replay exact output bytes without the tally. Returns failures, or one skip mark per [SKIP] line.
-(def- report-job ((r (vec any)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- report-job ((r (vec any)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((id (at r 0)) (out (at r 2)) (err (at r 3)) (checks (leg-checks id dir))
          (problem (or (job-problem id (at r 1) out err checks (found-files (leg-outputs id dir)))
                       (false-skip (s/split-lines out) (sh/path-join dir id))))
@@ -359,7 +359,8 @@
                                       (leg-checks "guard" "") nil) "")
                      "0 results for check [PASS] ffi guard (--acr):"))))
 
-(def- runtime-cc () -> str !exec (or (sh/sys-which "clang") (sh/sys-which "cc") ""))
+;; The compiler of the clang variants, or the host compiler on a machine without Clang. A launcher for CC goes into dir.
+(def- runtime-cc ((dir str)) -> str (!fs !fs-ro !exec !try) (or (sh/sys-which "clang") (tc/host-cc dir) ""))
 
 ;; Link the scalar and Metal metadata leaves alone against their direct checks. The metadata object
 ;; always takes the emulated definitions, which Darwin's shipping object leaves to the real backend,
@@ -433,8 +434,8 @@
 ;; Build and run the adversarial boundary probe against the three shipping leaves. The probe backs its
 ;; exact-size buffers with PROT_NONE pages from rt_io.aln in trailing and leading passes, since a
 ;; sanitizer link would add no instrumentation to objects the Alien compiler already produced.
-(def- run-adv-probe ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cl (runtime-cc)) (tgt (tc/host-alien-target)))
+(def- run-adv-probe ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cl (runtime-cc dir)) (tgt (tc/host-alien-target)))
     (if (or (equal cl "") (equal tgt ""))
       (print-adv-skips (adv-check-names))
       (let* ((po (cat dir (cat "/rt-adv-probe-" tgt ".o")))
@@ -468,8 +469,8 @@
 
 ;; First-wave workers produce objects and fixtures. Second-wave workers consume those read-only, or need none and fill
 ;; the slots beside the long guard leg.
-(def- run-leg ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((out (sh/path-join dir id)) (cl (runtime-cc)) (tgt (tc/host-alien-target))
+(def- run-leg ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((out (sh/path-join dir id)) (cl (runtime-cc dir)) (tgt (tc/host-alien-target))
          (open-dir (cat dir "/open")) (pkg (cat dir "/synth_llama.ampk")))
     (cond
       ((equal id "open")
@@ -481,7 +482,7 @@
       ((equal id "a64") (build-a64-e2e (input-of "a64-aln") (input-of "mem") (input-of "io")
                                       (input-of "fenv") (input-of "open-native") (input-of "metal-native") out))
       ((equal id "guard-archive")
-       (let ((r (sh/exec-cmd (list "make" (cat "CC=" cl) (cat "MLM_BUILD=" out) "ml-mobile-runtime") "")))
+       (let ((r (sh/exec-cmd (list "make" (cat "CC=" (or (tc/host-cc dir) cl)) (cat "MLM_BUILD=" out) "ml-mobile-runtime") "")))
          (if (and (fx= (at r 0) 0) (sh/file-p (cat out "/libampk.a"))) 0
            (progn (print-err (cat "[FAIL] ffi guard archive: " (at r 1) (at r 2))) 1))))
       ((or (equal id "vision") (equal id "speech"))
@@ -529,7 +530,7 @@
 
 ;; Print the completion tally only after every check of the leg has passed or been skipped. The parent decides from the
 ;; results themselves which checks these were.
-(def- leg-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+(def- leg-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((id (car args)) (dir (cadr args)) (n (run-leg id dir (cddr args))))
     (if (fx= (tc/fails-of n) 0) (progn (print (cat "runtime done " id " " (str (len (leg-checks id dir))))) 0) 1)))
 
@@ -541,7 +542,7 @@
   (!io !fs !fs-ro !exec !actors !try)
   (index-jobs (sh/run-parallel jobs (job-specs ids dir args)) (make-map)))
 
-(def- replay ((results (map str (vec any))) (id str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- replay ((results (map str (vec any))) (id str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (report-job (get results id) dir))
 
 (def- job-bin ((dir str) (tag str)) -> str (cat dir "/" tag "/rt_al_" tag))
@@ -557,8 +558,28 @@
           " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
     (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1)))
 
-(def- replay-all ((results (map str (vec any))) (ids (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- replay-all ((results (map str (vec any))) (ids (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null ids) 0 (fx+ (replay results (car ids) dir) (replay-all results (cdr ids) dir))))
+
+;; One skip mark for each family of checks that links a native harness.
+(def- skip-native ((families (list str))) -> i64 !io
+  (if (null families) 0 (fx+ (tc/skip (cat (car families) ": no C compiler found")) (skip-native (cdr families)))))
+
+;; What a machine without a C compiler can still verify: the pure mirrors, the header constants and the XXH64 model.
+(def- run-without-cc ((dir str) (tail-p str) (wkey-p str) (nv i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pure (fx+ (fx+ (check-tail-mirror tail-p wkey-p) (check-sampler-hostile)) (check-runtime-constants)))
+         (xxh (xh/runtime dir (input-of "mem") (input-of "io") (input-of "xxh-probe")))
+         (native (skip-native (list "sampler oracle" "layout1 parity" "l2-pad" "w2-oracles" "runtime negatives" "state machine"
+                                    "admission" "pool-audit" "ffi guard" "ffi guard (--acr)" "ffi guard kill"
+                                    "ffi guard shared runtime" "rt_kernel_unit refuses" "pool host probe: sysfs"
+                                    "pool host probe: POSIX condvar" "open on iOS"
+                                    "math/text adversarial" "open leaves adversarial" "scalar/meta adversarial" "ops-text adversarial" "format arena adversarial" "math/FFI adversarial"
+                                    "adv sampler ties" "adv sampler filter cutoffs" "adv sampler args" "adv xxh64 guards"
+                                    "adv run vis-ws" "adv run reset" "adv guard pages"
+                                    "hot-interval zero-alloc" "stack-and-memory evidence" "runtime E2E bit-exact parity"
+                                    "runtime AArch64 E2E parity" "AArch64 0xb4 tagged heap" "Linux cgroup v2 constrained scope"
+                                    "sealed fd"))))
+    (report-runtime (fx+ pure (tc/fails-of xxh)) (fx+ (tc/skips-of xxh) (tc/skips-of native)) nv)))
 
 ;; Build all host variants and compare their outputs on the validated fixture set.
 (def- run-runtime-checks ((dir str) (nv i64) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -571,13 +592,13 @@
          (tgt (tc/host-alien-target)) (has-al (not (equal tgt "")))
          (has-hot (and has-al (null gap))) (has-seal (and is-linux has-al))
          (has-acr (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
-         (cl (runtime-cc)) (gcc-opt (sh/sys-which "gcc"))
+         (cl (runtime-cc dir)) (gcc-opt (sh/sys-which "gcc"))
          (base-links (if has-al (list "clang_o2" "clang_ubsan" "st_clang_o2" "st_clang_ubsan") nil))
          (links (append base-links (if (and has-al gcc-opt) (list "gcc_o2") nil)
                         (if has-hot (list "hot_clang_o2") nil)
                         (if (and full has-al) (list "clang_o0" "clang_o3" "clang_os") nil))))
     (if (equal cl "")
-      1
+      (run-without-cc dir btail-p bwkey-p nv)
       (let* ((prep-ids (append (if has-acr (list "guard-archive") nil)
                                (if has-al (list "open" "host-objects") nil)
                                (if has-acr (list "vision" "speech" "guard-acr") nil)))

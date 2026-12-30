@@ -25,15 +25,17 @@
     (if (and (fx> (len x) 0) (equal (sub x (fx- (len x) 1) (len x)) "\n")) (sub x 0 (fx- (len x) 1)) x))
 
   ;; The inputs of the hosted harness, the FP wrapper and I8MM objects excluded.
-  (def- harness-srcs ((inputs HarnessInputs) (dir str)) -> (list str) (!io !fs !exec)
-    (cons "ext/ml_mobile/ampk_cpu.c" (bridge-inputs inputs (tc/host-alien-target) dir)))
+  (def- harness-srcs ((inputs HarnessInputs) (dir str) (quant str)) -> (list str) (!io !fs !fs-ro !exec)
+    (cons "ext/ml_mobile/ampk_cpu.c" (bridge-inputs inputs (tc/host-alien-target) dir quant)))
 
-  ;; What every native harness links besides the executor: the typed calls for UBSan, the header-only operations of
-  ;; ampk_numerics.h, the target facts of rt_tier_calls.aln, and the three retired scalar conversions as Typed Alien-S.
-  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !fs-ro !exec)
-    (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
-          (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))
-          (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd")) (half-obj inputs tgt dir)))
+  ;; What every native harness links besides the executor: the typed calls for UBSan (quant is "quant", or "quant-wrong"
+  ;; for the canary), the header-only operations of ampk_numerics.h, the binary16 dot product and their entries on words, the
+  ;; target facts of rt_tier_calls.aln, the three retired scalar conversions as Typed Alien-S, and the private binary16 tiles.
+  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str) (quant str)) -> (list str) (!fs !fs-ro !exec)
+    (append (cp/probes (list quant "dots" "math" "words") dir)
+            (list (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
+                  (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))
+                  (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd")) (half-obj inputs tgt dir))))
 
   ;; The check of the private binary16 kernels: the parts that text/build_text.aln joins for the target with half-tiles, under
   ;; names that the shipping text leaf does not use.
@@ -78,7 +80,7 @@
 
   ;; Build the hosted harness from the usual sources.
   (def- build-harness ((inputs HarnessInputs) (cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs !fs-ro !exec)
-    (build-harness-srcs inputs cc extra dir bin (harness-srcs inputs dir)))
+    (build-harness-srcs inputs cc extra dir bin (harness-srcs inputs dir "quant")))
 
   ;; Run a built harness binary (argv prefix pre, then the vector file, then post) and report it under label.
   ;; vec-path is (vector file . success marker): the run passes only with exit 0, the marker (which names
@@ -154,8 +156,8 @@
   ;; AArch64 (SIGTRAP, exit 133).
   (def- check-ubsan-mutant ((inputs HarnessInputs) (cl str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (cat dir "/harness-ubsan-mutant"))
-           (c (build-harness inputs cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                             "-DAMPK_TEST_WRONG_QUANT_RETURN") dir bin)))
+           (c (build-harness-srcs inputs cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir bin
+                                  (harness-srcs inputs dir "quant-wrong"))))
       (if (not (fx= (at c 0) 0))
         (progn (print-err (cat "[FAIL] UBSan wrong-return canary compile: " (at c 2))) 1)
         (let ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "canary" bin (car vec-path) "scalar") ""))
@@ -290,7 +292,7 @@
                                         (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
                                                               "-ffreestanding" "-fno-stack-protector") ldfl)
                                                 (cons "ext/ml_mobile/ampk_cpu.c"
-                                                      (append (bridge-inputs inputs "aarch64-linux" (sh/dirname bin)) tail)))))
+                                                      (append (bridge-inputs inputs "aarch64-linux" (sh/dirname bin) "quant") tail)))))
                        "")))))
 
   ;; The AArch64 tiers every harness run covers.
@@ -369,18 +371,10 @@
                        (build-a64-with inputs (at ts 0) (at ts 1) (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") bin)
                        (list (at ts 2) "-cpu" "max" bin) vec-path (a64-tiers) nil))))
 
-  ;; Resolve the C compiler make would invoke from $CC (default "cc"), accepting both bare names on PATH and
-  ;; explicit paths containing "/".
-  (def- resolve-cc () -> (? str) (!fs-ro !exec)
-    (let* ((env (sh/getenv "CC"))
-           (ws (if (stringp env) (s/split-ws (s/trim env)) nil))
-           (cmd (if (pairp ws) (car ws) "cc")))
-      (if (s/contains cmd "/") (if (sh/exec-p cmd) cmd nil) (sh/which cmd))))
-
-  ;; Why libampk.a cannot be built and linked here, or "".
-  (def archive-skip () -> str (!fs-ro !exec)
-    (if (or (null (sh/which "make")) (null (resolve-cc)) (null (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
-      "make or a C compiler not found" ""))
+  ;; Why libampk.a cannot be built and linked here, or "". The compiler is the command in CC, else cc, gcc or clang, so
+  ;; a machine that has only one of them still builds it and a bad CC fails instead of skipping.
+  (def archive-skip () -> str (!fs-ro !exec !try)
+    (if (or (null (sh/which "make")) (not (tc/host-cc-p))) "make or a C compiler not found" ""))
 
   ;; Whether make and the shell of its recipes take path as one plain word. Make splits its targets at blanks, so a path with
   ;; one makes it build in two other places, one of them relative to the checkout.
@@ -394,35 +388,35 @@
           (and (or (and (fx>= b 45) (fx<= b 57)) (and (fx>= b 64) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 43) (fx= b 95))
                (plain-from path (fx+ i 1))))))
 
-  ;; Build the shipped libampk.a in lib-dir. Make must not get a path that it would misread, and must not rebuild the
-  ;; toolchain in build/, which the other workers are running.
-  (def- make-archive ((lib-dir str)) -> (vec any) (!fs-ro !exec)
+  ;; Build the shipped libampk.a in lib-dir with cc, the one executable that host-cc made of CC. Make must not get a path
+  ;; that it would misread, and must not rebuild the toolchain in build/, which the other workers are running.
+  (def- make-archive ((lib-dir str) (cc str)) -> (vec any) (!fs-ro !exec)
     (if (not (make-path-p lib-dir)) (vec 2 "" (cat "make cannot build in " lib-dir))
       (sh/exec-cmd (list (or (sh/which "make") "make") "-s" "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify"
-                         (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")))
+                         (cat "CC=" cc) (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")))
 
   ;; Replay vector file through shipped libampk.a (built with CC) across every native tier; returns failure count.
-  (def run-archive-vectors ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (let ((why (archive-skip)))
-      (if (not (equal why "")) (tc/skip (cat "bit-exact kernels through libampk.a: " why))
+  (def run-archive-vectors ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((why (archive-skip)) (cc (tc/host-cc dir)))
+      (if (or (not (equal why "")) (null cc)) (tc/skip (cat "bit-exact kernels through libampk.a: "
+                                                           (if (equal why "") "make or a C compiler not found" why)))
         (let* ((lib-dir (cat dir "/archive"))
                (al-o (cat dir "/rt-kh-host.o"))
                (ca (ensure-kh-aln-obj inputs (tc/host-alien-target) al-o))
-               (b (if (fx= (at ca 0) 0) (make-archive lib-dir) ca))
+               (b (if (fx= (at ca 0) 0) (make-archive lib-dir cc) ca))
                (bin (cat dir "/harness-archive"))
                (tail (append (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir) (cat lib-dir "/libampk.a"))
                              (tc/host-link-libs) (list "-lm" "-o" bin)))
                (c (if (fx= (at b 0) 0)
-                    (sh/exec-cmd (cons (or (sh/sys-which "clang") (sh/sys-which "gcc"))
-                                       (append (tc/base-flags) (list "-O2") (tc/host-isa nil)
-                                               (bridge-inputs inputs (tc/host-alien-target) dir) tail)) "")
+                    (sh/exec-cmd (cons cc (append (tc/base-flags) (list "-O2") (tc/host-isa nil)
+                                               (bridge-inputs inputs (tc/host-alien-target) dir "quant") tail)) "")
                     b)))
           (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers))))))
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) !fs
-    (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c"
-          (cp/probe "typed" dir) (cp/probe "math" dir)))
+    (append (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c")
+            (cp/probes (list "quant" "dots" "math" "words") dir)))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
   (def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc
@@ -615,17 +609,17 @@
   ;; Valgrind Memcheck tier for tests/tooling/run_sanitizers_test.aln: builds the native Pure-Alien rt_kernels_harness
   ;; (-O1 -g, no sanitizer runtime) in a fresh per-invocation dir, replays every valid KHV1 vector and every malformed
   ;; KHV1 canary (exit 2, exact stderr) under Memcheck; returns the failure count.
-  (def run-valgrind-kernels ((inputs HarnessInputs) (vg str) (base str) (make-lines (fn () (list str)))) -> i64 (!io !exec !fs !fs-ro)
+  (def run-valgrind-kernels ((inputs HarnessInputs) (vg str) (base str) (make-lines (fn () (list str)))) -> i64 (!io !exec !fs !fs-ro !try)
     (let* ((dir (fresh-run-dir base))
            (vfile (cat dir "/kernel_vectors.bin"))
            (lines (make-lines))
            (p-rc (kp/pack-kernel-lines lines vfile))
-           (cc (or (sh/sys-which "gcc") (sh/sys-which "clang")))
+           (cc (tc/host-cc dir))
            (vgp (vgs/valgrind-argv vg dir
                   (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))))
       (cond
         ((not (fx= p-rc 0)) (print-err "[FAIL] valgrind kernels harness: could not write KHV1 vectors") 1)
-        ((null cc) (print-err "[FAIL] valgrind kernels harness: no C compiler (gcc, clang) found") 1)
+        ((null cc) (print-err "[FAIL] valgrind kernels harness: no C compiler found") 1)
         (t (let* ((bin (cat dir "/harness-vg"))
                   (c (build-harness inputs cc (list "-O1" "-g") dir bin))
                   (vec-path (cons vfile (cat "[PASS] " (cat (str (len lines)) " kernel records bit-exact"))))
