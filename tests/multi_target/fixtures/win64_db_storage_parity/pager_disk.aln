@@ -9,6 +9,7 @@
 
 (import db.pager :as pg)
 (import emit :as em)
+(import pager_helpers :only (set-gen))
 
 ;; Scattered key permutation of 0..n-1 (7919 is coprime with n=4000).
 (def- key-at ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
@@ -62,9 +63,14 @@
   (if (or (fx>= k n) (not (fx= (i64-vec-ref st (pg/pager-ix-err)) 0))) st
     (probe-crc (pg/pager-get st k) (fx+ k 1) n)))
 
+;; Make a database with generation 7. A new one gets a random generation, and the files of two runs have to be equal.
+(def- fixed-gen ((dir str)) -> bool (!fs !fs-ro !try)
+  (and (fx= (pg/pager-close (pg/pager-open dir 8 1)) 0) (set-gen dir 7)))
+
 ;; Section 1: 4000-key B+Tree splits/merges/eviction churn/range scans with sync=1 (FlushFileBuffers/fdatasync).
 (def- run-main-btree ((dir str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((n 4000)
+         (fixed (fixed-gen dir))
          ((s0 !i64-vec) (pg/pager-open dir 8 1))
          ((s1 !i64-vec) (load-keys s0 0 n))
          (rows-after-load (i64-vec-ref s1 (pg/pager-ix-rows)))
@@ -91,7 +97,7 @@
          (rc2 (pg/pager-crash-close r2))
          (db-bytes (read-file (cat dir "/pager.db")))
          (wal-bytes (read-file (cat dir "/pager.wal"))))
-    (em/emit-ok "pager.load-4000" (fx= rows-after-load n))
+    (em/emit-ok "pager.load-4000" (and fixed (fx= rows-after-load n)))
     (em/emit-ok "pager.crud-evict-height" (and (fx= bad1 0) (fx= e1 0) (fx>= ev1 80) (fx>= ht1 2)))
     (em/emit-ok "pager.reopen-exact" (and (fx= rc1 0) (fx= rc2 0) (fx= bad2 0) (fx= rows2 3200)))
     (em/emit-ok "pager.export-wal" (and (fx= export-err 0) (fx> (len wal-bytes) 0)))

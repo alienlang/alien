@@ -214,7 +214,7 @@
   (if (null bs) nil
     (let* ((b (car bs))
            (src (cat (fixtures) "/" (build-name b) ".aln"))
-           (cmd (append (list "./build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (build-opt b) "--file" src)
+           (cmd (append (list "./build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) "--lib-dir" "tests/db/storage" (build-opt b) "--file" src)
                   (if (build-win b)
                     (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (build-path e b ".obj"))
                     (list "--bin" (build-path e b ".bin")))))

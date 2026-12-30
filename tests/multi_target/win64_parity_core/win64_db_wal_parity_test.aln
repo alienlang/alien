@@ -59,7 +59,7 @@
 ;; One build, with the directory its program should write in. The SQL program gets none.
 (def- build ((env h/Env) (name str) (opt str) (win bool)) -> h/Build
   (h/make-build name opt win
-    (h/make-more "" nil nil
+    (h/make-more "" (list "--lib-dir" "tests/db/storage") nil
       (if (null (exported name)) nil
         (list "--" "write"
           (cat (if win (win-root env) (h/env-dir env)) "/" (work-name name opt win))))

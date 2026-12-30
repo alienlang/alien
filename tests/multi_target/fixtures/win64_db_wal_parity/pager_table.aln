@@ -17,6 +17,7 @@
 (import db.pager_schema :as ps)
 (import db.types :as dbt)
 (import dbw_show :as w)
+(import pager_helpers :only (set-gen))
 
 ;; ---- The generated data, which is also the model ----
 
@@ -225,6 +226,10 @@
 (def- dept5-index-key ((pk i64)) -> i64
   (fx+ (fx+ (fxshl 2 57) (fxshl (fx+ 5 33554432) 31)) pk))
 
+;; Make a table with generation 7. A new one gets a random generation, and the files of two runs have to be equal.
+(def- fixed-gen ((dir str)) -> bool (!fs !fs-ro !try)
+  (and (fx= (ps/pschema-close (ps/pschema-open dir (cols) 16 1)) 0) (set-gen dir 7)))
+
 ;; Load the table, index it, mutate it, checkpoint it, commit one more row cleanly, and then crash with
 ;; the dirty marker set. A put the process merely staged would prove little here, because a small staging
 ;; buffer need not reach the log at all, so the pager itself commits the crash row, the marker its put
@@ -233,7 +238,8 @@
 ;; stands. Recovery therefore keeps the crash row and still cannot trust the index, and only the rebuild
 ;; at open drops the forged key from the department answers below.
 (def- build-export ((dir str)) -> str (!fs !fs-ro !try)
-  (let* (((s0 !i64-vec) (ps/pschema-open dir (cols) 16 1))
+  (let* ((fixed (fixed-gen dir))
+         ((s0 !i64-vec) (ps/pschema-open dir (cols) 16 1))
          (e0 (errs s0))
          ((s1 !i64-vec) (load s0 0))
          ((s2 !i64-vec) (ps/pschema-idx-create s1 0))
@@ -251,7 +257,7 @@
          (e9 (errs s9))
          (rc (ps/pschema-crash-close s9)))
     (w/holds "loaded, indexed and crashed with the dirty marker set"
-      (and (equal e0 (list 0 0)) (equal e9 (list 0 0)) (fx= rc 0)
+      (and fixed (equal e0 (list 0 0)) (equal e9 (list 0 0)) (fx= rc 0)
         (equal locked (list (ps/PS-ERR-PAGER) (pg/PG-ERR-LOCKED))))
       (list e0 locked e9 rc (pg/PG-ERR-LOCKED) (ps/PS-ERR-PAGER)))))
 
