@@ -115,6 +115,9 @@
     (w/near "brent min quartic" (w/must (o/brent-min quartic 0.0 3.0 1.0e-12 20)) 1.5 1.0e-9)
     (w/check "brent root wide identity" (w/must (o/brent-root (lambda ((x f64)) -> f64 x) (f64- 0.0 1.0e308) 1.0e308 1.0e-12 100)) 0.0)
     (w/near "brent min wide abs" (w/must (o/brent-min (lambda ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x)) (f64- 0.0 1.0e308) 1.0e308 1.0e-12 2000)) 0.0 1.0e-9)
+    (w/near "brent min widest abs" (w/must (o/brent-min (lambda ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x)) (f64- 0.0 1.7e308) 1.7e308 1.0e-12 2000)) 0.0 1.0e-9)
+    (let ((z (w/must (o/brent-min (lambda ((x f64)) -> f64 1.0) (f64- 0.0 1.5e308) 1.5e308 1.0e-12 2000))))
+      (w/holds "brent min wide const" (and (f64= (f64- z z) 0.0) (f64> z (f64- 0.0 1.5e308)) (f64< z 1.5e308)) z))
     (let* ((r (w/must (o/brent-root sq2 1.0 2.0 1.0e-12 100))) (d0 (f64- (f64* r r) 2.0)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))) (w/holds "brent root residual" (and (f64= d d) (or (f64< d 1.0e-9) (f64= d 1.0e-9))) r))))
 
 ;; Print every case.
