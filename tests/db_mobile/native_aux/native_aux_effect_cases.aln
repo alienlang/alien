@@ -5,6 +5,10 @@
 (import aux_sync :as sy)
 (import aux_vec :as vc)
 (import native_aux_fixtures :as fx)
+(import result :as res)
+(import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
+(import db_mobile.verified_view :as vv)
 
 ;; Emit one event without ending the case's line.
 (def- trace-call ((event str)) -> bool !io
@@ -347,8 +351,32 @@
     (hint-case "hint/empty-tag-prefix" store (cat nul "q:1"))))
 
 ;; Run both !io host specializations on native and WASI.
+
+;; Confirm qry-exec-agg-vcache and qry-exec-group-vcache evaluate snap then sid exactly once in call order.
+(def- vcache-macro-cases () -> bool !io
+  (match (en/eng-create nil 1 2 2 8388608 0 7 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let* ((snap (en/engine-pub-snap (en/createresult-engine cr)))
+         (big (qr/qry-default-budget)) (vc (vv/vv-cache-new 0))
+         (ops (list (qr/AggCountStar))) (pred (qr/QPredTrue)) (acc (qr/AccScan)))
+    (write-stdout "qry/agg-vcache")
+    (let ((_r1 (qr/qry-exec-agg-vcache
+                 (progn (trace-call "snap") snap)
+                 (progn (trace-call "sid") (qr/make-snapid 99 1))
+                 1 acc pred ops big vc)))
+      (print " => ok"))
+    (write-stdout "qry/group-vcache")
+    (let ((_r2 (qr/qry-exec-group-vcache
+                 (progn (trace-call "snap") snap)
+                 (progn (trace-call "sid") (qr/make-snapid 99 1))
+                 1 acc pred 1 ops big vc)))
+      (print " => ok"))
+    t))))
+
 (def xa-cli-main () -> i64 !io
   (hint-cases)
+  (vcache-macro-cases)
   (sync-cases)
   (let* ((mapped (mapping-cases))
          (heap (heap-cases))

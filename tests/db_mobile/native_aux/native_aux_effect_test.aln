@@ -120,9 +120,14 @@
         "hint/empty-store-prefix => -1" "hint/empty-tag-prefix => -1"))
 
 ;; Match the case driver's order on both targets.
+
+;; Confirm both vcache aggregate macros evaluate snap then sid exactly once in call order.
+(def- expected-vcache-macros () -> (list str)
+  (list "qry/agg-vcache snap sid => ok" "qry/group-vcache snap sid => ok"))
+
 (def- expected () -> (list str)
   (append (expected-hints)
-          (append (expected-sync) (append (expected-mapping) (append (expected-heap) (expected-export))))))
+          (append (expected-vcache-macros) (append (expected-sync) (append (expected-mapping) (append (expected-heap) (expected-export)))))))
 
 ;; Point at the first missing, unexpected or reordered trace line.
 (def- compare-trace ((want (list str)) (got (list str))) -> bool !io
