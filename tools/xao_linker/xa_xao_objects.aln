@@ -2637,41 +2637,46 @@
             (xal-macho-stage-srcs (cdr idxs) fvec src-map stage-dir (fx+ out-i 1) (cons sp acc))
             (values (reverse acc) (cat "Cannot write staged Mach-O source snapshot: " sp))))))))
 
-;; Compile or reuse the cached Mach-O arm64 `.o` object using the verified private compiler snapshot
-;; and private staged copies of the scanned `src-map` bytes (eliminating mid-build TOCTOU).
-(def- xal-macho-ensure-obj ((topo-idxs (list i64)) (fvec vec) (ordered-hashes xal-StrList) (src-map any)
-                            (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
-  (let* ((comp-key (at compiler 1))
+;; Compile or reuse a cached Darwin, iOS, iOS-Sim, or Win64 archive member. Keep each target's
+;; key namespace and header checks while sharing the verified compiler snapshot, staged source
+;; bytes, key-bound SHA-256 verification, and mode-0600 atomic publication.
+(def- xal-archive-ensure-obj ((target str) (topo-idxs (list i64)) (fvec vec) (ord-hashes xal-StrList)
+                          (src-map any) (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
+  (let* ((is-darwin (equal target "aarch64-apple-darwin"))
+         (is-win (equal target "x86_64-pc-windows-msvc"))
+         (comp-key (at compiler 1))
          (dbg-p (xal-dbg-mode-p tc-mode))
          (cwd (if dbg-p (xal-dbg-cwd) ""))
          (abs-paths (if dbg-p (xal-dbg-abs-paths cwd (xal-macho-idx-field topo-idxs fvec 1 nil) nil) nil))
          (dbg-srcs (if dbg-p (reverse abs-paths) nil))
-         (okey (if dbg-p
-                 (xal-hash16-multi
-                   (cons "macho-obj-dbg-v1"
-                     (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode (cons cwd (append abs-paths ordered-hashes)))))))
-                 (xal-hash16-multi (cons "macho-obj-v2" (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode ordered-hashes)))))))
-         (obj-path (xal-path-join cache-dir (cat "macho_" okey ".o")))
-         (sha-path (xal-path-join cache-dir (cat "macho_" okey ".sha256")))
+         (key-dom (if is-darwin "macho-obj-v2" "ext-obj-v1"))
+         (dbg-dom (if is-darwin "macho-obj-dbg-v1" "ext-obj-dbg-v1"))
+         (okey (if dbg-p (xal-hash16-multi (cons dbg-dom
+                     (cons comp-key (cons target (cons tc-mode (cons cwd (append abs-paths ord-hashes)))))))
+                 (xal-hash16-multi (cons key-dom (cons comp-key (cons target (cons tc-mode ord-hashes)))))))
+         (pfx (cond (is-darwin "macho_") (is-win "coff_") (t "ios_")))
+         (ext (if is-win ".obj" ".o"))
+         (dom (cond (is-darwin "MACHO-OBJ-V2\n") (is-win "COFF-OBJ-V1\n") (t "IOS-OBJ-V1\n")))
+         (obj-path (xal-path-join cache-dir (cat pfx okey ext)))
+         (sha-path (xal-path-join cache-dir (cat pfx okey ".sha256")))
          (c-obj (xal-read-input obj-path))
          (c-sha (xal-read-input sha-path))
-         (hit-p (and (stringp c-obj) (stringp c-sha)
-                     (xal-macho-arm64-valid-p c-obj)
-                     (equal (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" c-obj)) c-sha))))
+         (hit-p (and (xal-archive-obj-valid-p is-win c-obj) (stringp c-sha)
+                     (equal (xal-sha256-hex (cat dom okey "\n" c-obj)) c-sha))))
     (if hit-p
       (values obj-path c-obj t nil)
       (let* ((snap0 (at compiler 0))
              (comp-bytes (vec-get-or compiler 7 nil))
-             (comp-bin (cond
-                         ((and (stringp snap0) (fx> (len snap0) 0)) snap0)
+             (comp-bin (cond ((and (stringp snap0) (fx> (len snap0) 0)) snap0)
                          ((stringp comp-bytes) (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes))
                          (t nil))))
         (if (null comp-bin)
-          (values nil nil nil "Cannot materialize private compiler snapshot for Mach-O build")
+          (values nil nil nil (cat "Cannot materialize private compiler snapshot for " (if is-darwin "Mach-O" target) " build"))
           (let* ((tmp-tag (str (sys-time-ns)))
                  (stage-dir (cat obj-path ".src." tmp-tag)))
             (if (not (sys-mkdir stage-dir))
-              (values nil nil nil (cat "Cannot create private Mach-O source staging directory: " stage-dir))
+              (values nil nil nil (cat (if is-darwin "Cannot create private Mach-O source staging directory: "
+                                        "Cannot create private source staging directory: ") stage-dir))
               (bind (staged-paths serr) (xal-macho-stage-srcs topo-idxs fvec src-map stage-dir 0 nil)
                 (if serr
                   (progn (xal-macho-unlink-list staged-paths)
@@ -2680,37 +2685,34 @@
                   (let* ((tmp-obj (cat obj-path ".tmp." tmp-tag))
                          (single-p (and (pairp staged-paths) (null (cdr staged-paths))))
                          (tmp-man (if single-p nil (cat obj-path ".man." tmp-tag)))
-                         (_wm (if tmp-man
-                                (bytes-write-file (bytes-concat (xal-macho-man-lines staged-paths nil)) tmp-man 384)
-                                nil))
-                         (argv (xal-macho-obj-argv comp-bin tc-mode
-                                 (if tmp-man "--aln-manifest" "--file")
-                                 (or tmp-man (car staged-paths))
-                                 tmp-obj cwd dbg-srcs))
+                         (_wm (if tmp-man (bytes-write-file (bytes-concat (xal-macho-man-lines staged-paths nil)) tmp-man 384) nil))
+                         (in-flag (if tmp-man "--aln-manifest" "--file")) (input (or tmp-man (car staged-paths)))
+                         (argv (if is-darwin (xal-macho-obj-argv comp-bin tc-mode in-flag input tmp-obj cwd dbg-srcs)
+                                 (xal-ext-obj-argv comp-bin target tc-mode in-flag input tmp-obj cwd dbg-srcs)))
                          (ex (sys-exec argv "")))
                     (if tmp-man (sys-unlink tmp-man) nil)
                     (xal-macho-unlink-list staged-paths)
                     (xal-rm-empty-stage stage-dir)
                     (if (not (fx= (car ex) 0))
                       (progn (sys-unlink tmp-obj)
-                             (values nil nil nil (cat "Mach-O arm64 compile failed: " (nth 2 ex) (cadr ex))))
+                             (values nil nil nil (cat (if is-darwin "Mach-O arm64 compile failed: " (cat target " object compile failed: "))
+                                                  (nth 2 ex) (cadr ex))))
                       (let ((bs (xal-read-input tmp-obj)))
-                        (if (not (xal-macho-arm64-valid-p bs))
+                        (if (not (if is-darwin (xal-macho-arm64-valid-p bs) (xal-archive-obj-valid-p is-win bs)))
                           (progn (sys-unlink tmp-obj)
-                                 (values nil nil nil "Invalid Mach-O arm64 object emitted"))
-                          (let* ((dig (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" bs)))
+                                 (values nil nil nil (if is-darwin "Invalid Mach-O arm64 object emitted"
+                                                       (cat "Invalid object emitted for " target))))
+                          (let* ((dig (xal-sha256-hex (cat dom okey "\n" bs)))
                                  (tmp-sha (cat sha-path ".tmp." tmp-tag))
                                  (ch-ok (fx= (car (sys-exec (list "/bin/chmod" "0600" tmp-obj) "")) 0))
-                                 (pub-ok (and ch-ok
-                                              (bytes-write-file dig tmp-sha 384)
-                                              (sys-rename tmp-obj obj-path)
+                                 (pub-ok (and ch-ok (bytes-write-file dig tmp-sha 384) (sys-rename tmp-obj obj-path)
                                               (sys-rename tmp-sha sha-path))))
                             (if pub-ok
                               (values obj-path bs nil nil)
                               (progn
                                 (xa-try (lambda () (sys-unlink tmp-obj)))
                                 (xa-try (lambda () (sys-unlink tmp-sha)))
-                                (values nil nil nil (cat "Cannot publish cached Mach-O object: " obj-path))))))))))))))))))
+                                (values nil nil nil (cat (if is-darwin "Cannot publish cached Mach-O object: " "Cannot publish cached object: ") obj-path))))))))))))))))))
 
 ;; Human-readable label for a link-plan sidecar path based on its target suffix.
 (def- xal-plan-label ((plan-p str)) -> str
@@ -2948,7 +2950,7 @@
                              (topo-idxs (xal-macho-topo-all 0 n-user metas mod-owner (map) nil))
                              (ord-hashes (xal-macho-idx-field topo-idxs fvec 4 nil)))
                         (bind (obj-path obj-bytes obj-hit oerr)
-                            (xal-macho-ensure-obj topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
+                            (xal-archive-ensure-obj "aarch64-apple-darwin" topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
                           (if oerr
                             (xal-fail-staged stage-info oerr)
                             (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
