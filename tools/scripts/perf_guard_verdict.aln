@@ -486,34 +486,26 @@
       ((has base-m (at (car rows) 0)) (check-baseline-coverage base-m (cdr rows) acc))
       ((and (equal (at (car rows) 0) "size.tests_non_aln.loc") (has base-m "size.tests.loc")) (check-baseline-coverage base-m (cdr rows) acc))
       ((and (equal (at (car rows) 0) "size.examples_non_aln.loc") (has base-m "size.tests.loc")
-            (equal (if (and (has base-m "__examples_loc_scope__") (stringp (get base-m "__examples_loc_scope__")))
-                     (get base-m "__examples_loc_scope__") "") ""))
+            (equal (scope-mark base-m "examples_loc_scope") ""))
        (check-baseline-coverage base-m (cdr rows) acc))
       (t (check-baseline-coverage base-m (cdr rows) (cons (cat "--baseline: missing baseline row for " (at (car rows) 0)) acc)))))
   ;; Returns a diagnostic error string when both `--baseline` and the current run evaluate `size.examples_non_aln.loc` under incompatible `examples_loc_scope` modes (e.g. `walk-v1` vs `tracked-v1` or legacy/unmarked vs marked), else `""`.
   (def baseline-examples-scope-err ((base-m any) (cur-samples any) (cur-scope str)) -> str
     (if (or (null base-m) (not (mapp base-m)) (not (has base-m "size.examples_non_aln.loc"))
             (not (mapp cur-samples)) (not (has cur-samples "size.examples_non_aln.loc"))) ""
-      (let ((bs (if (and (has base-m "__examples_loc_scope__") (stringp (get base-m "__examples_loc_scope__")))
-                  (get base-m "__examples_loc_scope__") "")))
-        (if (equal bs cur-scope) ""
-          (cat "--baseline: incompatible size.examples_non_aln.loc scope ("
-               (if (equal bs "") "legacy/unmarked" bs) " vs "
-               (if (equal cur-scope "") "legacy/unmarked" cur-scope)
-               "); regenerate baseline with matching examples_loc_scope")))))
+      (scope-err base-m "examples_loc_scope" "size.examples_non_aln.loc" cur-scope)))
+  ;; The mark `__<field>__` of a baseline, or "" when it has none.
+  (def- scope-mark ((m any) (field str)) -> str (let* ((k (cat "__" field "__")) (v (if (has m k) (get m k) nil))) (if (stringp v) v "")))
+  ;; Error when the scope `field` of the baseline is not cur-scope, for the metrics `what`, else "".
+  (def- scope-err ((base-m any) (field str) (what str) (cur-scope str)) -> str
+    (let ((bs (scope-mark base-m field)) (name (lambda ((x str)) -> str (if (equal x "") "legacy/unmarked" x))))
+      (if (equal bs cur-scope) ""
+        (cat "--baseline: incompatible " what " scope (" (name bs) " vs " (name cur-scope) "); regenerate baseline with matching " field))))
   ;; Returns a diagnostic error string when both `--baseline` and the current run evaluate any `size.ext_*.loc` metric under incompatible `ext_loc_scope` modes (e.g. legacy/unmarked vs `non-aln-93-v1`), else `""`.
   (def baseline-ext-scope-err ((base-m any) (cur-samples any) (cur-scope str)) -> str
-    (if (not (shared-ext-loc-metric-p base-m cur-samples)) ""
-      (let ((bs (if (and (has base-m "__ext_loc_scope__") (stringp (get base-m "__ext_loc_scope__")))
-                  (get base-m "__ext_loc_scope__") "")))
-        (if (equal bs cur-scope) ""
-          (cat "--baseline: incompatible size.ext_*.loc scope ("
-               (if (equal bs "") "legacy/unmarked" bs) " vs "
-               (if (equal cur-scope "") "legacy/unmarked" cur-scope)
-               "); regenerate baseline with matching ext_loc_scope")))))
+    (if (shared-ext-loc-metric-p base-m cur-samples) (scope-err base-m "ext_loc_scope" "size.ext_*.loc" cur-scope) ""))
   ;; Reads the validated stage2_rss_mode captured from the single-read baseline snapshot ("" for legacy reports).
-  (def baseline-mode-of ((base-m any)) -> str (if (and (mapp base-m) (has base-m "__stage2_rss_mode__") (stringp (get base-m "__stage2_rss_mode__")))
-      (get base-m "__stage2_rss_mode__") ""))
+  (def baseline-mode-of ((base-m any)) -> str (if (mapp base-m) (scope-mark base-m "stage2_rss_mode") ""))
   ;; Returns the boolean pc_lib_os_rss_solo flag captured from the same baseline JSON snapshot (nil for legacy).
   (def baseline-pc-lib-os-solo-p ((base-m any)) -> bool (and (mapp base-m) (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__")))))
   ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__", "__pc_lib_os_rss_solo__", and "__tools_loc_scope__"), or a map with "error". Captures rows and scope/mode flags from ONE decoded snapshot (zero TOCTOU) and rejects malformed/unknown fields fail-closed.
@@ -592,31 +584,28 @@
     (if (equal base-ref "HEAD") "" (let ((r (sh/exec-cmd (list "git" "-C" (git-dir-of (sh/abs-path budgets-path))
                                   "-c" "trailer.separators=:" "log" "--format=%(trailers:only,unfold)" (cat base-ref "..HEAD")) ""))) (if (fx= (at r 0) 0) (at r 1) ""))))
   ;; True when str contains a valid non-empty raise trailer: Perf-Budget-Raise: <key> <old>-><new> <non-empty reason> where key matches id (or sec.id for section-qualified keys), old == bv, and new == hv.
-  (def- raise-waived-p ((waiver str) (sec str) (id str) (bv i64) (hv i64)) -> bool (if (equal (s/trim waiver) "") nil
-      (raise-lines-p (s/split-lines waiver) sec id (cat (str bv) "->" (str hv)))))
-  ;; Line scanner of raise-waived-p.
-  (def- raise-lines-p ((ls (list str)) (sec str) (id str) (want-arrow str)) -> bool (if (null ls) nil
-      (let ((ln (s/trim (car ls)))) (if (s/starts-with ln "Perf-Budget-Raise:")
-          (let* ((toks (s/split-ws (sub ln 18 (len ln)))) (qkey (cat sec "." id)) (k-ok (and (pairp toks)
-                            (if (or (equal sec "abs_limit_bytes") (equal sec "ratchet_floor_bp")) (equal (car toks) qkey)
-                              (or (equal (car toks) id) (equal (car toks) qkey)))))) (if (and k-ok (fx>= (len toks) 3) (equal (nth 1 toks) want-arrow)) t
-              (raise-lines-p (cdr ls) sec id want-arrow))) (raise-lines-p (cdr ls) sec id want-arrow)))))
+  (def- raise-waived-p ((waiver str) (sec str) (id str) (bv i64) (hv i64)) -> bool
+    (trailer-p waiver "Perf-Budget-Raise:"
+      (lambda ((rest str)) -> bool
+        (let ((toks (s/split-ws rest)))
+          (and (fx>= (len toks) 3) (key-named-p (car toks) sec id "ratchet_floor_bp") (equal (nth 1 toks) (cat (str bv) "->" (str hv))))))))
+  ;; True when a trimmed line of waiver starts with key and ok accepts the rest of it.
+  (def- trailer-p ((waiver str) (key str) (ok any)) -> bool (trailer-lines-p (s/split-lines waiver) key ok))
+  (def- trailer-lines-p ((ls (list str)) (key str) (ok any)) -> bool
+    (if (null ls) nil (let ((ln (s/trim (car ls))))
+        (or (and (s/starts-with ln key) (ok (sub ln (len key) (len ln)))) (trailer-lines-p (cdr ls) key ok)))))
+  ;; True when tok names id. In the sections abs_limit_bytes and other it must be sec.id.
+  (def- key-named-p ((tok str) (sec str) (id str) (other str)) -> bool
+    (or (equal tok (cat sec "." id)) (and (equal tok id) (not (equal sec "abs_limit_bytes")) (not (equal sec other)))))
   ;; True when waiver contains: Perf-Budget-Delete: <key> <non-empty reason>
-  (def- delete-waived-p ((waiver str) (sec str) (id str)) -> bool (if (equal (s/trim waiver) "") nil (delete-lines-p (s/split-lines waiver) sec id)))
-  ;; Line scanner of delete-waived-p.
-  (def- delete-lines-p ((ls (list str)) (sec str) (id str)) -> bool (if (null ls) nil (let ((ln (s/trim (car ls))))
-        (if (s/starts-with ln "Perf-Budget-Delete:") (let* ((toks (s/split-ws (sub ln 19 (len ln)))) (qkey (cat sec "." id))
-                 (k-ok (and (fx>= (len toks) 2) (if (or (equal sec "abs_limit_bytes") (equal sec "workloads")) (equal (car toks) qkey)
-                              (or (equal (car toks) id) (equal (car toks) qkey)))))) (if k-ok t (delete-lines-p (cdr ls) sec id)))
-          (delete-lines-p (cdr ls) sec id)))))
+  (def- delete-waived-p ((waiver str) (sec str) (id str)) -> bool
+    (trailer-p waiver "Perf-Budget-Delete:"
+      (lambda ((rest str)) -> bool (let ((toks (s/split-ws rest))) (and (fx>= (len toks) 2) (key-named-p (car toks) sec id "workloads"))))))
   ;; True when waiver contains: Perf-Workload-Update: <path> <old-sha>-><new-sha> <non-empty reason>
-  (def- workload-waived-p ((waiver str) (path str) (old-sha str) (new-sha str)) -> bool (if (equal (s/trim waiver) "") nil
-      (wl-waive-lines-p (s/split-lines waiver) path (cat old-sha "->" new-sha))))
-  ;; Line scanner of workload-waived-p.
-  (def- wl-waive-lines-p ((ls (list str)) (path str) (want-arrow str)) -> bool (if (null ls) nil
-      (let ((ln (s/trim (car ls)))) (if (s/starts-with ln "Perf-Workload-Update:") (let ((toks (s/split-ws (sub ln 21 (len ln)))))
-            (if (and (fx>= (len toks) 3) (equal (nth 0 toks) path) (equal (nth 1 toks) want-arrow)) t (wl-waive-lines-p (cdr ls) path want-arrow)))
-          (wl-waive-lines-p (cdr ls) path want-arrow)))))
+  (def- workload-waived-p ((waiver str) (path str) (old-sha str) (new-sha str)) -> bool
+    (trailer-p waiver "Perf-Workload-Update:"
+      (lambda ((rest str)) -> bool
+        (let ((toks (s/split-ws rest))) (and (fx>= (len toks) 3) (equal (nth 0 toks) path) (equal (nth 1 toks) (cat old-sha "->" new-sha)))))))
   ;; Finds renamed target host from: Perf-Profile-Rename: <old-host> -> <new-host> :: <reason>
   (def- profile-rename-target ((waiver str) (old-host str)) -> str (if (equal (s/trim waiver) "") ""
       (prof-rename-lines (s/split-lines waiver) (cat old-host " -> "))))
@@ -670,29 +659,24 @@
              (and (fx>= (len host) 3) (not (s/contains rf " ")) (fx>= (len lbls) 2) (valid-host-lbls-p lbls))))
           ((or (s/starts-with rf "#") (s/starts-with rf "D") (s/starts-with rf "T"))
            (digits-p (sub rf 1 (len rf)) 0 (fx- (len rf) 1))) (t nil)))
-  ;; True when `ls` contains exact `Perf-Policy-Change: loosen <fld> <bv>-><hv> <non-empty reason>`.
-  (def- policy-change-loosen-p ((ls (list str)) (fld str) (want-arrow str)) -> bool
-    (if (null ls) nil (let ((ln (s/trim (car ls))))
-        (if (s/starts-with ln "Perf-Policy-Change:")
-          (let ((toks (s/split-ws (sub ln 19 (len ln)))))
-            (if (and (fx>= (len toks) 4) (equal (nth 0 toks) "loosen") (equal (nth 1 toks) fld) (equal (nth 2 toks) want-arrow))
-              t (policy-change-loosen-p (cdr ls) fld want-arrow)))
-          (policy-change-loosen-p (cdr ls) fld want-arrow)))))
-  ;; True when `ls` contains valid 4-token `Maintainer-Approval: <@handle> scope=policy:<fld> subject=<subj> ref=<ref>`.
-  (def- maint-policy-approved-p ((ls (list str)) (fld str)) -> bool
-    (if (null ls) nil (let ((ln (s/trim (car ls))))
-        (if (s/starts-with ln "Maintainer-Approval:")
-          (let ((toks (s/split-str (s/trim (sub ln 20 (len ln))) " ")) (want-sc (cat "scope=policy:" fld)))
-            (if (and (fx= (len toks) 4) (valid-handle-p (nth 0 toks)) (equal (nth 1 toks) want-sc)
-                     (s/starts-with (nth 2 toks) "subject=")
-                     (valid-subject-syntax-p (sub (nth 2 toks) 8 (len (nth 2 toks))))
-                     (s/starts-with (nth 3 toks) "ref=") (valid-ref-p (sub (nth 3 toks) 4 (len (nth 3 toks)))))
-              t (maint-policy-approved-p (cdr ls) fld)))
-          (maint-policy-approved-p (cdr ls) fld)))))
+  ;; True when `waiver` contains exact `Perf-Policy-Change: loosen <fld> <bv>-><hv> <non-empty reason>`.
+  (def- policy-change-loosen-p ((waiver str) (fld str) (want-arrow str)) -> bool
+    (trailer-p waiver "Perf-Policy-Change:"
+      (lambda ((rest str)) -> bool
+        (let ((toks (s/split-ws rest)))
+          (and (fx>= (len toks) 4) (equal (nth 0 toks) "loosen") (equal (nth 1 toks) fld) (equal (nth 2 toks) want-arrow))))))
+  ;; True when `waiver` contains valid 4-token `Maintainer-Approval: <@handle> scope=policy:<fld> subject=<subj> ref=<ref>`.
+  (def- maint-policy-approved-p ((waiver str) (fld str)) -> bool
+    (trailer-p waiver "Maintainer-Approval:"
+      (lambda ((rest str)) -> bool
+        (let ((toks (s/split-str (s/trim rest) " ")))
+          (and (fx= (len toks) 4) (valid-handle-p (nth 0 toks)) (equal (nth 1 toks) (cat "scope=policy:" fld))
+               (s/starts-with (nth 2 toks) "subject=") (valid-subject-syntax-p (sub (nth 2 toks) 8 (len (nth 2 toks))))
+               (s/starts-with (nth 3 toks) "ref=") (valid-ref-p (sub (nth 3 toks) 4 (len (nth 3 toks)))))))))
   ;; True when `waiver` authorizes loosening `budgets.tolerance_bp.<c>` from `bv` to `hv` (within hard ceiling `max-tol`).
   (def- tol-loosen-waived-p ((waiver str) (c str) (bv i64) (hv i64)) -> bool
-    (if (equal (s/trim waiver) "") nil (let ((ls (s/split-lines waiver)) (fld (cat "budgets.tolerance_bp." c)))
-        (and (policy-change-loosen-p ls fld (cat (str bv) "->" (str hv))) (maint-policy-approved-p ls fld)))))
+    (let ((fld (cat "budgets.tolerance_bp." c)))
+      (and (policy-change-loosen-p waiver fld (cat (str bv) "->" (str hv))) (maint-policy-approved-p waiver fld))))
   ;; Flags any tolerance_bp ceiling breach (unwaivable) or increase without exact Perf-Policy-Change: loosen + Maintainer-Approval:.
   (def- diff-tolerances ((base any) (head any) (waiver str) (acc (list str))) -> (list str)
     (diff-tol-loop (category-names) (js/jget-map base "tolerance_bp" (make-map))
