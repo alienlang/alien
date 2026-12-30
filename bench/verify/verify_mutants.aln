@@ -3207,7 +3207,9 @@
   ;; Suites that `run-trimmed-suite` runs on trimmed proof files. A suite may join only after a complete run in which every mutant
   ;; had the same verdict as with the whole file. The last one belongs to the self-test of tools/scripts/check_mutations.aln.
   (def- trimmed-suites () -> (list str)
-    (list "cbor_checked" "elf_checked" "f32_math" "jwt_checked" "tls13_checked" "ws_checked" "x509_checked" "zstd_frame" "zstd_fse"
+    (list "bmp_checked" "cbor_checked" "elf_checked" "f32_math" "gif_checked" "gzip_checked" "jpeg_checked" "jwt_checked" "lz4_checked"
+          "macho_checked" "pe_checked" "snappy_checked" "sqlite_checked" "tls13_checked" "ttf_checked" "wav_checked" "webp_checked"
+          "ws_checked" "x509_checked" "xz_checked" "zip_checked" "zstd_checked" "zstd_frame" "zstd_fse"
           "self-test-trims"))
   ;; Say in the outcome of each mutant that came as far as its proof which file that was.
   (def- mark-outcomes ((os (list MutantOutcome)) (files (map str str)) (acc (list MutantOutcome))) -> (list MutantOutcome)
