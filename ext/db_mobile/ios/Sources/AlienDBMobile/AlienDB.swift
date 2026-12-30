@@ -3,7 +3,8 @@ import AlienDBMobileCore
 
 /// Result metadata returned when opening a database handle.
 public struct AlienDBOpenResult: Sendable, Equatable, Hashable {
-    public let writable, durabilityDegraded: Bool
+    public let writable: Bool
+    public let durabilityDegraded: Bool
     public let manifestGeneration: UInt64
 
     public init(writable: Bool, durabilityDegraded: Bool, manifestGeneration: UInt64 = 0) {
@@ -19,7 +20,8 @@ public struct AlienDBOpenResult: Sendable, Equatable, Hashable {
 /// When passing keys across the C ABI, `AlienDB` copies key bytes into temporary stack/heap buffers
 /// and zeroes those temporary copies via `adm_seal_wipe_bytes` immediately after each call.
 public struct SealConfig: Sendable {
-    public let dbId, dekAtRest: Data
+    public let dbId: Data
+    public let dekAtRest: Data
     public let groupId: UInt64
     public let dekSync: Data?
     public let minGeneration: UInt64
@@ -39,8 +41,8 @@ public struct SealConfig: Sendable {
     }
 
     internal func withCKeyConfig<R>(_ body: (UnsafePointer<AdmSealKeyConfig>) throws -> R) throws -> R {
-        try AlienDBError.require(dbId.count == Int(ADM_SEAL_DB_ID_BYTES) && dekAtRest.count == Int(ADM_SEAL_KEY_BYTES), .wrongKey)
-        try AlienDBError.require(max(groupId, minGeneration) <= (UInt64(1) << 60) - 1, .badArg)
+        try require(dbId.count == Int(ADM_SEAL_DB_ID_BYTES) && dekAtRest.count == Int(ADM_SEAL_KEY_BYTES), .wrongKey)
+        try require(max(groupId, minGeneration) <= (UInt64(1) << 60) - 1, .badArg)
         if let sy = dekSync, (sy.count != Int(ADM_SEAL_KEY_BYTES) || groupId < 1) {
             throw AlienDBError.wrongKey
         }
@@ -73,13 +75,8 @@ public struct SealConfig: Sendable {
 
 /// Typed ADMQ v1 value tree with signed 61-bit integer and finite f64 validation.
 public indirect enum ADMQValue: Sendable, Equatable {
-    case null
-    case bool(Bool)
-    case int64(Int64)
-    case double(Double)
-    case string(String)
-    case bytes(Data)
-    case list([ADMQValue])
+    case null, bool(Bool), int64(Int64), double(Double)
+    case string(String), bytes(Data), list([ADMQValue])
 
     /// Maximum nesting depth permitted by ADMQ v1 (body is level 1).
     public static let maxDepth = AlienDBCodec.maxDepth
@@ -114,6 +111,27 @@ public actor AlienDB {
     /// Relative storage root inside the app's own private container (no shared App Group containers).
     public static let relativeStorageRoot = "Library/Application Support/AlienDB-Mobile-v1"
 
+    /// One value behind a lock, for the holders that nonisolated code can reach.
+    private final class Locked<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ value: Value) { self.value = value }
+
+        func with<R>(_ body: (inout Value) -> R) -> R {
+            lock.withLock { body(&value) }
+        }
+
+        /// Replace the value and return what it was, so that only one caller can release it.
+        func swap(_ replacement: Value) -> Value {
+            with { value in
+                let taken = value
+                value = replacement
+                return taken
+            }
+        }
+    }
+
     /// Lock-protected stream observers. A terminated stream removes itself at once from any thread, without a job
     /// on an executor that may already be shut down, and deinit can finish the streams that are still open.
     private final class Observers<Event: Sendable>: @unchecked Sendable {
@@ -137,10 +155,12 @@ public actor AlienDB {
 
         /// Send `body` each continuation for `tag`, or every one for nil. Delivery runs without the lock.
         private func each(tag: String? = nil, emptying: Bool = false, _ body: (AsyncStream<Event>.Continuation) -> Void) {
-            lock.withLock { () -> [AsyncStream<Event>.Continuation] in
-                defer { if emptying { entries.removeAll() } }
-                return entries.values.filter { tag == nil || $0.tag == tag }.map { $0.continuation }
-            }.forEach(body)
+            let targets = lock.withLock {
+                let targets = entries.values.filter { tag == nil || $0.tag == tag }.map { $0.continuation }
+                if emptying { entries.removeAll() }
+                return targets
+            }
+            targets.forEach(body)
         }
 
         func yield(_ event: Event, tag: String = "") { each(tag: tag) { $0.yield(event) } }
@@ -151,61 +171,51 @@ public actor AlienDB {
     /// adm_db_close reach still-open observers before observation streams are finished.
     private final class DurabilityHub: @unchecked Sendable {
         let observers = Observers<AlienDBDurabilityLossEvent>()
-        private let lock = NSLock()
-        private var lastLoss: AlienDBDurabilityLossEvent?
+        private let lastLoss = Locked<AlienDBDurabilityLossEvent?>(nil)
 
         func deliver(_ event: AlienDBDurabilityLossEvent) {
-            lock.withLock {
-                lastLoss = .init(
-                    fromLsn: min(lastLoss?.fromLsn ?? event.fromLsn, event.fromLsn),
-                    toLsn: max(lastLoss?.toLsn ?? event.toLsn, event.toLsn)
+            lastLoss.with { last in
+                last = .init(
+                    fromLsn: min(last?.fromLsn ?? event.fromLsn, event.fromLsn),
+                    toLsn: max(last?.toLsn ?? event.toLsn, event.toLsn)
                 )
             }
             observers.yield(event)
         }
 
-        func takeLastLoss() -> AlienDBDurabilityLossEvent? {
-            lock.withLock {
-                defer { lastLoss = nil }
-                return lastLoss
-            }
-        }
+        func takeLastLoss() -> AlienDBDurabilityLossEvent? { lastLoss.swap(nil) }
     }
 
     private struct NativeHandles: @unchecked Sendable {
-        var handle, shell: OpaquePointer?
+        var handle: OpaquePointer?
+        var shell: OpaquePointer?
     }
 
     /// Thread-safe leaf-lock holder owning native shell and DB handle pointers so nonisolated
     /// `requestCheckpointCancel()`, `close()`, `shutdown()`, and Swift 6 `deinit` can safely
     /// inspect or atomically take handles without touching actor-isolated properties.
     private final class HandleBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var current = NativeHandles()
+        private let current = Locked(NativeHandles())
 
         subscript(slot: WritableKeyPath<NativeHandles, OpaquePointer?>) -> OpaquePointer? {
-            get { lock.withLock { current[keyPath: slot] } }
-            set { lock.withLock { current[keyPath: slot] = newValue } }
+            get { current.with { $0[keyPath: slot] } }
+            set { current.with { $0[keyPath: slot] = newValue } }
         }
 
         /// Clear one pointer and return what it was, so that only one caller can release it.
         func take(_ slot: WritableKeyPath<NativeHandles, OpaquePointer?>) -> OpaquePointer? {
-            lock.withLock {
-                defer { current[keyPath: slot] = nil }
-                return current[keyPath: slot]
+            current.with { handles in
+                let taken = handles[keyPath: slot]
+                handles[keyPath: slot] = nil
+                return taken
             }
         }
 
-        func takeAllForCleanup() -> NativeHandles {
-            lock.withLock {
-                defer { current = NativeHandles() }
-                return current
-            }
-        }
+        func takeAllForCleanup() -> NativeHandles { current.swap(NativeHandles()) }
 
         func requestCancel() {
-            lock.withLock {
-                if let h = current.handle {
+            current.with { handles in
+                if let h = handles.handle {
                     adm_db_request_ckpt_cancel(h)
                 }
             }
@@ -214,7 +224,8 @@ public actor AlienDB {
 
     private let executor: AlienDBSerialExecutor
     private let ownsExecutor: Bool
-    private let rootPath, containerPath: String
+    private let rootPath: String
+    private let containerPath: String
     private let processBudgetBytes: UInt64
     private let maxOpenSlots: UInt32
     private var isShutdown = false
@@ -225,9 +236,7 @@ public actor AlienDB {
     private let bridgeEmitter = AlienDBBridgeEmitter()
 
     /// Dedicated custom SerialExecutor preventing actor jobs from hopping across OS threads.
-    public nonisolated var unownedExecutor: UnownedSerialExecutor {
-        executor.asUnownedSerialExecutor()
-    }
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
     /// Compute the private app-container storage root without creating directories prematurely.
     /// Shared App Group containers are explicitly unsupported in v1 (design section 5.6).
@@ -245,8 +254,8 @@ public actor AlienDB {
     /// Initialize an AlienDB Mobile instance strictly scoped to the app's private container.
     /// Native shell creation runs lazily on the dedicated executor pthread.
     public init(
-        processBudgetBytes: UInt64 = defaultProcessBudgetBytes,
-        maxOpenSlots: UInt32 = defaultMaxOpenSlots,
+        processBudgetBytes: UInt64 = AlienDB.defaultProcessBudgetBytes,
+        maxOpenSlots: UInt32 = AlienDB.defaultMaxOpenSlots,
         executor: AlienDBSerialExecutor? = nil
     ) throws {
         let defaults = Self.defaultStoragePaths()
@@ -263,8 +272,8 @@ public actor AlienDB {
     internal init(
         rootDirectory: URL,
         containerDirectory: URL,
-        processBudgetBytes: UInt64 = defaultProcessBudgetBytes,
-        maxOpenSlots: UInt32 = defaultMaxOpenSlots,
+        processBudgetBytes: UInt64 = AlienDB.defaultProcessBudgetBytes,
+        maxOpenSlots: UInt32 = AlienDB.defaultMaxOpenSlots,
         executor: AlienDBSerialExecutor? = nil
     ) throws {
         let resolvedRoot = rootDirectory.standardizedFileURL.path
@@ -272,9 +281,9 @@ public actor AlienDB {
 
         let sharedMarkers = ["/GroupContainers/", "/Group Containers/", "/Shared/AppGroup/"]
         for path in [resolvedRoot, resolvedContainer] {
-            try AlienDBError.require(!path.isEmpty && !sharedMarkers.contains { path.contains($0) }, .badArg)
+            try require(!path.isEmpty && !sharedMarkers.contains { path.contains($0) }, .badArg)
         }
-        try AlienDBError.require(maxOpenSlots > 0, .badArg)
+        try require(maxOpenSlots > 0, .badArg)
 
         self.rootPath = resolvedRoot
         self.containerPath = resolvedContainer
@@ -306,16 +315,12 @@ public actor AlienDB {
         if (taken.handle == nil && taken.shell == nil) || !executor.scheduleCleanup(cleanup) {
             cleanup()
         }
-        if ownsExecutor {
-            executor.shutdown()
-        }
+        if ownsExecutor { executor.shutdown() }
     }
 
     private func ensureShell() throws -> OpaquePointer {
-        guard !isShutdown else { throw AlienDBError.poisoned }
-        if let existing = handleBox[\.shell] {
-            return existing
-        }
+        try require(!isShutdown, .poisoned)
+        if let existing = handleBox[\.shell] { return existing }
         var createdShell: OpaquePointer?
         let status = rootPath.withCString { cRoot in
             containerPath.withCString { cContainer in
@@ -338,14 +343,14 @@ public actor AlienDB {
     /// The native shell for a call that names a database. An open also needs that no database is open.
     private func shell(for name: String, opening: Bool = false) throws -> OpaquePointer {
         let s = try ensureShell()
-        try AlienDBError.require(!opening || handleBox[\.handle] == nil, .locked)
-        try AlienDBError.require(name.isAccepted(by: adm_raw_name_valid), .badArg)
+        try require(!opening || handleBox[\.handle] == nil, .locked)
+        try require(name.isAccepted(by: adm_raw_name_valid), .badArg)
         return s
     }
 
     /// The open database handle, else the error of a wrapper that is shut down or has none.
     private func requireHandle() throws -> OpaquePointer {
-        guard !isShutdown else { throw AlienDBError.poisoned }
+        try require(!isShutdown, .poisoned)
         guard let h = handleBox[\.handle] else { throw AlienDBError.notOpen }
         return h
     }
@@ -358,6 +363,11 @@ public actor AlienDB {
         }
         try AlienDBError.throwIfError(status)
     }
+
+    /// A native call on a shell or handle that reads a request and fills the response buffer.
+    private typealias NativeCall = (
+        OpaquePointer, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>
+    ) throws -> Int32
 
     /// Run a native call that fills one scalar, throwing the error of its status.
     private func scalar<T: FixedWidthInteger>(
@@ -379,19 +389,20 @@ public actor AlienDB {
         var length = 0
         let status = try responseBuffer.withUnsafeMutableBufferPointer { try call($0.baseAddress, $0.count, &length) }
         try check(status, reportLoss: reportLoss)
-        try AlienDBError.require(length <= Self.maxResponseBytes, .responseTooLarge(length))
+        try require(length <= Self.maxResponseBytes, .responseTooLarge(length))
         return Data(responseBuffer[0..<length])
     }
 
-    /// Run a native call that also reads `request`, which must not be empty or over the ADMQ limit.
+    /// Run a native call on `pointer`, the shell or the open handle, that also reads `request`,
+    /// which must not be empty or over the ADMQ limit.
     private func respond(
-        to request: Data, reportLoss: Bool = false,
-        _ call: (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>) throws -> Int32
+        to request: Data, from pointer: OpaquePointer, reportLoss: Bool = false, _ call: NativeCall
     ) throws -> Data {
-        try AlienDBError.require(!request.isEmpty && request.count <= Self.maxRequestBytes, .requestTooLarge(request.count))
+        try require(!request.isEmpty && request.count <= Self.maxRequestBytes, .requestTooLarge(request.count))
         return try request.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            return try respond(reportLoss: reportLoss) { try call(bytes.baseAddress, bytes.count, $0, $1, $2) }
+            try respond(reportLoss: reportLoss) {
+                try call(pointer, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, $0, $1, $2)
+            }
         }
     }
 
@@ -402,9 +413,8 @@ public actor AlienDB {
         heapBudgetBytes: UInt64 = 32 * 1024 * 1024,
         createRequest: Data
     ) async throws -> Data {
-        let s = try shell(for: name)
-        return try respond(to: createRequest) {
-            adm_db_create(s, name, durabilityMode.rawValue, heapBudgetBytes, $0, $1, $2, $3, $4)
+        try respond(to: createRequest, from: shell(for: name)) {
+            adm_db_create($0, name, durabilityMode.rawValue, heapBudgetBytes, $1, $2, $3, $4, $5)
         }
     }
 
@@ -444,11 +454,8 @@ public actor AlienDB {
         var outGen: UInt64 = 0
         _ = adm_db_manifest_generation(opened, &outGen)
 
-        return AlienDBOpenResult(
-            writable: outWritable != 0,
-            durabilityDegraded: outDegraded != 0,
-            manifestGeneration: outGen
-        )
+        return AlienDBOpenResult(writable: outWritable != 0, durabilityDegraded: outDegraded != 0,
+            manifestGeneration: outGen)
     }
 
     /// Open an existing database and attach the durability-lost observation callback.
@@ -479,7 +486,7 @@ public actor AlienDB {
     /// Atomically change the runtime ADMS checkpoint segment format (`.v1` or `.v2`) on the open handle
     /// via `adm_db_set_seg_format`. Rejects `.defaultFormat` with `AlienDBError.badArg`.
     public func setSegFormat(_ segFormat: AlienDBSegFormat) async throws {
-        guard segFormat != .defaultFormat else { throw AlienDBError.badArg }
+        try require(segFormat != .defaultFormat, .badArg)
         guard let h = handleBox[\.handle] else { throw AlienDBError.notOpen }
         try check(adm_db_set_seg_format(h, segFormat.rawValue))
     }
@@ -492,8 +499,7 @@ public actor AlienDB {
         heapBudgetBytes: UInt64 = 32 * 1024 * 1024,
         createRequest: Data
     ) async throws -> Data {
-        let s = try shell(for: name)
-        return try respond(to: createRequest) { request, count, out, capacity, length in
+        try respond(to: createRequest, from: shell(for: name)) { s, request, count, out, capacity, length in
             try seal.withCKeyConfig {
                 adm_db_create_sealed(
                     s, name, durabilityMode.rawValue, heapBudgetBytes, $0, request, count, out, capacity, length
@@ -522,14 +528,16 @@ public actor AlienDB {
 
     /// Seal a raw ADMC sync envelope with ADME v1 direction separation (1 = SyncReq, 2 = SyncResp).
     public func syncSeal(direction: Int32, rawAdmc: Data) async throws -> Data {
-        let h = try requireHandle()
-        return try respond(to: rawAdmc) { adm_db_sync_seal(h, direction, $0, $1, $2, $3, $4) }
+        try respond(to: rawAdmc, from: requireHandle()) {
+            adm_db_sync_seal($0, direction, $1, $2, $3, $4, $5)
+        }
     }
 
     /// Open and authenticate an ADME v1 sealed ADMC sync envelope with expected direction (1 = SyncReq, 2 = SyncResp).
     public func syncOpen(expectedDirection: Int32, sealedEnvelope: Data) async throws -> Data {
-        let h = try requireHandle()
-        return try respond(to: sealedEnvelope) { adm_db_sync_open(h, expectedDirection, $0, $1, $2, $3, $4) }
+        try respond(to: sealedEnvelope, from: requireHandle()) {
+            adm_db_sync_open($0, expectedDirection, $1, $2, $3, $4, $5)
+        }
     }
 
     /// Run a sealed sync call, checking its peer and integers first and returning its envelope and flags.
@@ -539,9 +547,10 @@ public actor AlienDB {
     ) throws -> (Data, Int32, Bool) {
         let h = try requireHandle()
         // A C string ends at NUL, so the core would take another peer.
-        guard valid, !peerId.utf8.contains(0) else { throw AlienDBError.badArg }
+        try require(valid && !peerId.utf8.contains(0), .badArg)
         try checkSigned61(values)
-        var kind: Int32 = 0, skew: Int32 = 0
+        var kind: Int32 = 0
+        var skew: Int32 = 0
         let envelope = try call(h, &kind, &skew)
         return (envelope, kind, skew != 0)
     }
@@ -552,10 +561,9 @@ public actor AlienDB {
         passId: Int64,
         budgetRoundTrips: Int64 = 16
     ) async throws -> (outEnvelope: Data, kind: Int32, clockSkew: Bool) {
-        let step = try sealedSync(peerId, [passId, budgetRoundTrips]) { h, kind, skew in
+        try sealedSync(peerId, [passId, budgetRoundTrips]) { h, kind, skew in
             try respond { adm_db_sync_pass_sealed(h, peerId, passId, budgetRoundTrips, $0, $1, $2, kind, skew) }
         }
-        return (step.0, step.1, step.2)
     }
 
     /// Execute one ADME v1 sealed sync step: open incoming ADMC envelope, run durable OP-SYNC-STEP,
@@ -567,42 +575,40 @@ public actor AlienDB {
         physicalTimeMs: Int64 = 0,
         maxRespRows: Int64 = 256
     ) async throws -> (outEnvelope: Data, kindOrChanged: Int32, clockSkew: Bool) {
-        let step = try sealedSync(peerId, [physicalTimeMs, maxRespRows], valid: role == 0 || role == 1) { h, kind, skew in
-            try respond(to: inSealedEnvelope) {
-                adm_db_sync_step_sealed(h, role, peerId, $0, $1, physicalTimeMs, maxRespRows, $2, $3, $4, kind, skew)
+        try sealedSync(peerId, [physicalTimeMs, maxRespRows], valid: role == 0 || role == 1) { h, kind, skew in
+            try respond(to: inSealedEnvelope, from: h) {
+                adm_db_sync_step_sealed($0, role, peerId, $1, $2, physicalTimeMs, maxRespRows, $3, $4, $5, kind, skew)
             }
         }
-        return (step.0, step.1, step.2)
     }
 
     /// Execute one framed ADMQ request on the open database handle and return the ADMR response.
     /// Rejects raw storage-pump and storage-report operations with `AlienDBError.badArg`.
     public func execRaw(_ request: Data) async throws -> Data {
         let h = try requireHandle()
-        if request.count <= Self.maxRequestBytes && AlienDBCodec.requiresDurableExecution(request) {
-            throw AlienDBError.badArg
-        }
-        return try respond(to: request, reportLoss: true) { adm_db_exec_raw(h, $0, $1, $2, $3, $4) }
+        try require(request.count > Self.maxRequestBytes
+            || !AlienDBCodec.requiresDurableExecution(request), .badArg)
+        return try respond(to: request, from: h, reportLoss: true, adm_db_exec_raw)
     }
 
     /// Encode a typed request before checking the handle, run it through `call` and return the values of its answer:
     /// `count` of them, or any number for nil. Every typed request is a list of values, or null for nil.
-    private func exec(
-        _ op: AlienDBOpcode, _ body: [AlienDBValue]?, count: Int? = nil,
-        via call: (
-            OpaquePointer, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>
-        ) -> Int32 = adm_db_exec_raw
+    private func execBody(
+        _ op: AlienDBOpcode, _ body: [AlienDBValue]?, count: Int? = nil, via call: NativeCall = adm_db_exec_raw
     ) throws -> [AlienDBValue] {
         let request = try AlienDBCodec.encodeRequest(opCode: op.rawValue, body: body.map(AlienDBValue.list) ?? .null)
-        let h = try requireHandle()
         return try AlienDBCodec.decodeFields(
-            respond(to: request, reportLoss: true) { call(h, $0, $1, $2, $3, $4) }, count: count)
+            respond(to: request, from: requireHandle(), reportLoss: true, call), count: count)
+    }
+
+    /// A typed request whose values a caller knows, or a null body when it has none.
+    private func exec(_ op: AlienDBOpcode, _ body: AlienDBValue..., count: Int? = nil) throws -> [AlienDBValue] {
+        try execBody(op, body.isEmpty ? nil : body, count: count)
     }
 
     private func sampleFreeBytesInt64() -> Int64 {
         guard let s = handleBox[\.shell] else { return 0 }
-        var bytes: UInt64 = 0
-        guard adm_shell_free_space(s, &bytes) == Int32(ADM_OK) else { return 0 }
+        let bytes = (try? scalar { adm_shell_free_space(s, $0) }) ?? 0
         return Int64(min(bytes, UInt64(AlienDBIntegerLimits.maxSigned61)))
     }
 
@@ -610,7 +616,7 @@ public actor AlienDB {
     public func newId() async throws -> Int64 {
         var rnd = Data(count: 8)
         try check(rnd.withUnsafeMutableBytes { adm_shell_random_bytes($0.baseAddress, $0.count) })
-        return try exec(.newId, [.bytes(rnd)], count: 1).int(0)
+        return try exec(.newId, .bytes(rnd), count: 1).int(0)
     }
 
     /// Execute one durable write batch via adm_db_write_raw (append + OP-PERSISTED + optional flush + OP-FLUSHED).
@@ -619,17 +625,14 @@ public actor AlienDB {
         physicalTimeMs: Int64 = 0,
         flush: Bool = false
     ) async throws -> AlienDBWriteResult {
-        guard !ops.isEmpty else { throw AlienDBError.badArg }
+        try require(!ops.isEmpty, .badArg)
         let body: [AlienDBValue] = [.list(ops.map { $0.toValue() }), .int(sampleFreeBytesInt64())]
             + (physicalTimeMs > 0 ? [.int(physicalTimeMs)] : [])
-        let items = try exec(.write, body, count: 3) { h, request, count, out, capacity, length in
+        let items = try execBody(.write, body, count: 3) { h, request, count, out, capacity, length in
             adm_db_write_raw(h, request, count, flush ? 1 : 0, out, capacity, length)
         }
-        return AlienDBWriteResult(
-            publishedLsn: try items.int(0),
-            durableFrontier: try items.int(1),
-            dirtySubscriptionIds: try items[2].values(\.asInt)
-        )
+        return try AlienDBWriteResult(publishedLsn: items.int(0), durableFrontier: items.int(1),
+            dirtySubscriptionIds: items[2].values(\.asInt))
     }
 
     /// Flush any pending appended frames in the active log (zero syscalls in none mode).
@@ -639,27 +642,25 @@ public actor AlienDB {
 
     /// Point-read a single row by (tableId, pk) via OP-GET.
     public func get(tableId: Int64, pk: Int64) async throws -> AlienDBRow? {
-        let items = try exec(.get, [.int(tableId), .int(pk)], count: 2)
-        guard try items.bool(0), items[1] != .null else {
-            return nil
-        }
+        let items = try exec(.get, .int(tableId), .int(pk), count: 2)
+        guard try items.bool(0), items[1] != .null else { return nil }
         return try items[1].row()
     }
 
     /// Execute an AQL query spec list via OP-QUERY.
     public func query(spec: [AlienDBValue]) async throws -> AlienDBQueryResult {
-        let items = try exec(.query, spec)
-        guard items.count >= 5 else { throw AlienDBError.badRecord }
+        let items = try execBody(.query, spec)
+        try require(items.count >= 5, .badRecord)
         // A page of rows has 7 values. Any other answer is left to the caller in rawBody.
         let isPage = items.count == 7
-        return AlienDBQueryResult(
-            handleId: try items.int(0),
-            lsn: try items.int(1),
-            rows: try isPage ? items.field(2, \.asList).map { try $0.row() } : [],
-            hasMore: try isPage && items.bool(3),
-            nextPk: try isPage ? items.int(4) : 0,
-            workCharged: try isPage ? items.int(5) : items[3].asInt ?? 0,
-            heapCharged: try isPage ? items.int(6) : items[4].asInt ?? 0,
+        return try AlienDBQueryResult(
+            handleId: items.int(0),
+            lsn: items.int(1),
+            rows: isPage ? items.field(2, \.asList).map { try $0.row() } : [],
+            hasMore: isPage && items.bool(3),
+            nextPk: isPage ? items.int(4) : 0,
+            workCharged: isPage ? items.int(5) : items[3].asInt ?? 0,
+            heapCharged: isPage ? items.int(6) : items[4].asInt ?? 0,
             rawBody: items
         )
     }
@@ -672,18 +673,15 @@ public actor AlienDB {
         allPrefix: Bool = false,
         unrankedOnly: Bool = false
     ) async throws -> AlienDBSearchResult {
-        let items = try exec(
-            .search,
-            [.int(tableId), .string(query), .int(k), .bool(allPrefix), .bool(unrankedOnly)],
-            count: 5
-        )
-        return AlienDBSearchResult(
-            handleId: try items.int(0),
-            lsn: try items.int(1),
-            hits: try unrankedOnly ? [] : items[2].hits(AlienDBSearchHit.init),
-            pks: try unrankedOnly ? items[2].values(\.asInt) : [],
-            cacheHit: try items.bool(3),
-            indexGen: try items.int(4)
+        let items = try exec(.search, .int(tableId), .string(query), .int(k), .bool(allPrefix),
+            .bool(unrankedOnly), count: 5)
+        return try AlienDBSearchResult(
+            handleId: items.int(0),
+            lsn: items.int(1),
+            hits: unrankedOnly ? [] : items[2].hits(AlienDBSearchHit.init),
+            pks: unrankedOnly ? items[2].values(\.asInt) : [],
+            cacheHit: items.bool(3),
+            indexGen: items.int(4)
         )
     }
 
@@ -698,43 +696,25 @@ public actor AlienDB {
         bm25Pks: [Int64]? = nil,
         rrfK: Double = 60.0
     ) async throws -> [AlienDBVectorHit] {
-        func ids(_ pks: [Int64]?) -> AlienDBValue {
-            pks.map { .list($0.map { .int($0) }) } ?? .null
-        }
-        return try exec(
-            .vectorSearch,
-            [
-                .int(structId),
-                .list(vector.map { .real($0) }),
-                .int(k),
-                .int(efSearch),
-                .bool(exact),
-                ids(allowedPks),
-                ids(bm25Pks),
-                .real(rrfK),
-            ],
-            count: 1
-        )[0].hits(AlienDBVectorHit.init)
+        func ids(_ pks: [Int64]?) -> AlienDBValue { pks.map { .list($0.map { .int($0) }) } ?? .null }
+        return try exec(.vectorSearch, .int(structId), .list(vector.map { .real($0) }), .int(k), .int(efSearch),
+            .bool(exact), ids(allowedPks), ids(bm25Pks), .real(rrfK), count: 1)[0].hits(AlienDBVectorHit.init)
     }
 
     /// Request cooperative cancellation of an in-flight or upcoming maintainCheckpoint() from any thread.
-    public nonisolated func requestCheckpointCancel() {
-        handleBox.requestCancel()
-    }
+    public nonisolated func requestCheckpointCancel() { handleBox.requestCancel() }
 
     /// Return the number of live POSIX-mmap-backed segments currently attached to this open handle.
     public var mappedSegmentCount: UInt32 {
-        get throws {
-            adm_db_mapped_segment_count(try requireHandle())
-        }
+        get throws { adm_db_mapped_segment_count(try requireHandle()) }
     }
 
     /// Encode a registered HNSW vector sidecar into an ADMH v1 / ADMV snapshot (OP-MAINTAIN action 25).
     /// Inline ADMR export is bounded at `maxInlineVectorExportBytes` (4,194,274 bytes, matching ADM_ADMR_MAX_BYTES = 4,194,304).
     public func saveVectorIndex(structId: Int64) async throws -> Data {
         try checkSigned61([structId])
-        guard structId >= 1 else { throw AlienDBError.badArg }
-        return try exec(.maintain, [.int(25), .int(structId)], count: 1).field(0, \.asBytes)
+        try require(structId >= 1, .badArg)
+        return try exec(.maintain, .int(25), .int(structId), count: 1).field(0, \.asBytes)
     }
 
     /// Reopen and register an ADMH v1 / ADMV vector snapshot on a quiescent writable handle (OP-MAINTAIN action 26).
@@ -750,14 +730,11 @@ public actor AlienDB {
         let owner = tableId.map { [$0] } ?? []
         let limits = [structId, maxBytes] + owner
         try checkSigned61(limits)
-        try AlienDBError.require(limits.allSatisfy { $0 >= 1 } && !bytes.isEmpty, .badArg)
-        try AlienDBError.require(bytes.count <= Self.maxRequestBytes - 128, .requestTooLarge(bytes.count))
-        let items = try exec(
+        try require(limits.allSatisfy { $0 >= 1 } && !bytes.isEmpty, .badArg)
+        try require(bytes.count <= Self.maxRequestBytes - 128, .requestTooLarge(bytes.count))
+        let items = try execBody(
             .maintain, [.int(26), .int(structId), .int(maxBytes), .bytes(bytes)] + owner.map { .int($0) }, count: 2)
-        return AlienDBVectorLoadResult(
-            liveCount: try items.int(0),
-            shardCount: try items.int(1)
-        )
+        return try AlienDBVectorLoadResult(liveCount: items.int(0), shardCount: items.int(1))
     }
 
     /// Run a complete durable checkpoint via adm_db_maintain_checkpoint.
@@ -770,7 +747,7 @@ public actor AlienDB {
 
     /// Query engine and handle counters via OP-STATS.
     public func stats() async throws -> AlienDBStats {
-        let items = try exec(.stats, nil)
+        let items = try exec(.stats)
         // An open database answers with two lists: 8 values with its first counters, and 6 more counters.
         var state = items
         var counters = [AlienDBValue](repeating: .int(0), count: 8)
@@ -778,12 +755,11 @@ public actor AlienDB {
             state = try items.field(0, \.asList)
             counters = try state.suffix(2) + items.field(1, \.asList)
         }
-        guard state.count >= 6, items.count != 2 || (state.count == 8 && counters.count == 8) else {
-            throw AlienDBError.badRecord
-        }
+        try require(state.count >= 6 && (items.count != 2 || (state.count == 8 && counters.count == 8)),
+            .badRecord)
         // Two strict counter tables, read in answer order around the flags.
         let head = try Array(state.prefix(4)).fields(\.asInt)
-        let flags = [try state.bool(4), try state.bool(5)]
+        let flags = try [state.bool(4), state.bool(5)]
         let tail = try counters.fields(\.asInt)
         return AlienDBStats(
             phase: head[0], profile: head[1], durMode: head[2], durClass: head[3],
@@ -795,13 +771,9 @@ public actor AlienDB {
 
     /// Poll dirty live subscriptions and handle status flags via OP-POLL.
     public func poll() async throws -> AlienDBPollResult {
-        let items = try exec(.poll, nil, count: 4)
-        return AlienDBPollResult(
-            dirtyIds: try items[0].values(\.asInt),
-            poisoned: try items.bool(1),
-            readOnly: try items.bool(2),
-            rebuildFencePending: try items.bool(3)
-        )
+        let items = try exec(.poll, count: 4)
+        return try AlienDBPollResult(dirtyIds: items[0].values(\.asInt), poisoned: items.bool(1),
+            readOnly: items.bool(2), rebuildFencePending: items.bool(3))
     }
 
     /// Create and durably bind a new CRDT sync group via OP-SYNC-CREATE-GROUP.
@@ -815,17 +787,14 @@ public actor AlienDB {
     }
 
     /// Run a durable sync request.
-    private func sync(_ op: AlienDBOpcode, _ body: [AlienDBValue], count: Int) throws -> [AlienDBValue] {
-        try exec(op, body, count: count, via: adm_db_sync_step_durable)
+    private func sync(_ op: AlienDBOpcode, _ body: AlienDBValue..., count: Int) throws -> [AlienDBValue] {
+        try execBody(op, body, count: count, via: adm_db_sync_step_durable)
     }
 
     private func bindSyncGroup(_ op: AlienDBOpcode, _ groupId: Int64, _ freeBytes: Int64?) throws -> AlienDBSyncBindResult {
-        let items = try sync(op, [.int(groupId), .int(freeBytes ?? sampleFreeBytesInt64())], count: 4)
-        return AlienDBSyncBindResult(
-            groupId: try items.int(0),
-            lsn: try items.int(1),
-            flushBeforePublish: try items.bool(3)
-        )
+        let items = try sync(op, .int(groupId), .int(freeBytes ?? sampleFreeBytesInt64()), count: 4)
+        return try AlienDBSyncBindResult(groupId: items.int(0), lsn: items.int(1),
+            flushBeforePublish: items.bool(3))
     }
 
     /// Start or resume a CRDT requester sync pass via OP-SYNC-PASS.
@@ -834,17 +803,13 @@ public actor AlienDB {
         passId: Int64,
         budgetRoundTrips: Int64 = 16
     ) async throws -> AlienDBSyncPassStep {
-        try passStep(sync(.syncPass, [.string(peerId), .int(passId), .int(budgetRoundTrips)], count: 6))
+        try passStep(sync(.syncPass, .string(peerId), .int(passId), .int(budgetRoundTrips), count: 6))
     }
 
     /// The requester's view of a sync answer.
     private func passStep(_ items: [AlienDBValue]) throws -> AlienDBSyncPassStep {
-        AlienDBSyncPassStep(
-            kind: try items.int(0),
-            wire: items[1].asBytes,
-            clockSkew: try items.bool(2),
-            stageLsn: try items.int(3)
-        )
+        try AlienDBSyncPassStep(kind: items.int(0), wire: items[1].asBytes, clockSkew: items.bool(2),
+            stageLsn: items.int(3))
     }
 
     /// Execute one durable CRDT sync step via OP-SYNC-STEP (role 0=responder, 1=requester).
@@ -863,10 +828,8 @@ public actor AlienDB {
     private func stepValues(
         _ role: Int64, _ peerId: String, _ wire: Data, _ physicalTimeMs: Int64, _ maxRespRows: Int64, _ freeBytes: Int64?
     ) throws -> [AlienDBValue] {
-        try sync(.syncStep, [
-            .int(role), .string(peerId), .bytes(wire), .int(physicalTimeMs), .int(maxRespRows),
-            .int(freeBytes ?? sampleFreeBytesInt64()),
-        ], count: 6)
+        try sync(.syncStep, .int(role), .string(peerId), .bytes(wire), .int(physicalTimeMs), .int(maxRespRows),
+            .int(freeBytes ?? sampleFreeBytesInt64()), count: 6)
     }
 
     /// Execute responder-role CRDT sync step (role=0) with durable merge persistence.
@@ -878,12 +841,8 @@ public actor AlienDB {
         freeBytes: Int64? = nil
     ) async throws -> AlienDBSyncRespondResult {
         let items = try stepValues(0, peerId, wire, physicalTimeMs, maxRespRows, freeBytes)
-        return AlienDBSyncRespondResult(
-            responseWire: items[0].asBytes,
-            changed: try items.bool(1),
-            clockSkew: try items.bool(2),
-            stageLsn: try items.int(3)
-        )
+        return try AlienDBSyncRespondResult(responseWire: items[0].asBytes, changed: items.bool(1),
+            clockSkew: items.bool(2), stageLsn: items.int(3))
     }
 
     /// Execute requester-role CRDT sync step (role=1) with durable merge persistence.
@@ -899,7 +858,7 @@ public actor AlienDB {
 
     /// Abort an in-progress CRDT sync pass with peerId via OP-SYNC-ABORT; returns remaining active passes.
     public func syncAbort(peerId: String) async throws -> Int64 {
-        try exec(.syncAbort, [.string(peerId)], count: 1).int(0)
+        try exec(.syncAbort, .string(peerId), count: 1).int(0)
     }
 
     /// Synchronous actor-isolated close helper (no suspension points; safe against actor reentrancy).
@@ -909,9 +868,7 @@ public actor AlienDB {
             liveObservers.finishAll()
             _ = bridgeEmitter.drainCoalescedHints()
         }
-        if let h = handleBox.take(\.handle) {
-            try check(adm_db_close(h), reportLoss: true)
-        }
+        if let h = handleBox.take(\.handle) { try check(adm_db_close(h), reportLoss: true) }
     }
 
     /// Run the clean close fence on the open database handle, cancelling any in-flight checkpoint
@@ -955,7 +912,7 @@ public actor AlienDB {
 
     /// Emit a validated touch.bridge.db.v1 hint to matching live-query observers and the bridge emitter.
     public func notifyLiveHint(storeId: String, queryTag: String, generation: UInt64) throws {
-        guard !isShutdown else { throw AlienDBError.poisoned }
+        try require(!isShutdown, .poisoned)
         if let hint = try bridgeEmitter.deliver(storeId: storeId, queryTag: queryTag, generation: generation) {
             liveObservers.yield(hint, tag: queryTag)
         }
