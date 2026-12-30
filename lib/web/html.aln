@@ -420,11 +420,40 @@
   (struct ProgPlan (prog str) (state i64) (lit-bytes i64) (segs (list ProgSeg)) (opened (list sym)) (w i64) (maxh i64)
     (attr-first bool))
 
+  ;; Emitted aw-* script ids, newest first, with the same ids in a set for O(1) duplicate
+  ;; and collision checks. The set stays nil until the first script, so script-free
+  ;; documents never allocate a map; rebuilding it per check would still be quadratic
+  ;; when a document adds one script (or embeds one fragment) at a time.
+  (type ScriptIds (pair (list str) (? (map str bool))))
+
+  ;; No script ids yet.
+  (def- ids-empty () -> ScriptIds (cons nil nil))
+
+  ;; Add every id in xs to set s.
+  (def- ids-set-add ((xs (list str)) (s (map str bool))) -> (map str bool)
+    (if (null xs) s (ids-set-add (cdr xs) (put s (car xs) t))))
+
+  ;; ids plus the document-order ids xs, keeping the list newest first and the set in step.
+  (def- ids-add ((ids ScriptIds) (xs (list str))) -> ScriptIds
+    (if (null xs) ids
+      (let ((s (cdr ids)))
+        (cons (esc/prepend-ids xs (car ids)) (ids-set-add xs (if (null s) (map) s))))))
+
+  ;; True iff id is already in ids.
+  (def- ids-has-p ((ids ScriptIds) (id str)) -> bool
+    (let ((s (cdr ids))) (and (not (null s)) (has s id))))
+
+  ;; True iff some id in xs is already in ids.
+  (def- ids-collide-set-p ((xs (list str)) (ids ScriptIds)) -> bool
+    (let ((s (cdr ids)))
+      (and (not (null s)) (not (null xs))
+           (or (has s (car xs)) (ids-collide-set-p (cdr xs) ids)))))
+
   ;; Builder metadata that changes only rarely (kept out of the per-operation builder record): byte cap, skip state (-1
   ;; once the cap was exceeded, which freezes the builder, else twice the depth of the dropped (disallowed) subtree
   ;; plus 1 while a suppressed void tag, which only RCDATA or the depth bound causes, awaits its seal), emitted aw-*
-  ;; script ids (newest first) and the document's compiled builder programs (most recent first, at most 16).
-  (struct ShbMeta (max-bytes i64) (skip i64) (script-ids (list str)) (plans (list ProgPlan)))
+  ;; script ids (see ScriptIds) and the document's compiled builder programs (most recent first, at most 16).
+  (struct ShbMeta (max-bytes i64) (skip i64) (script-ids ScriptIds) (plans (list ProgPlan)))
 
   ;; Opaque streaming builder: reversed list of already-escaped chunks, open-element stack (innermost first), state
   ;; word w and the ShbMeta metadata. w packs everything an operation updates, so each update is one or two additions:
@@ -440,7 +469,7 @@
   ;; exact-cap behavior deterministically without 16 MiB documents).
   (def html-builder-new-with-limit ((max-bytes i64)) -> SafeHtmlBuilder
     (let ((cap (cond ((fx< max-bytes 0) 0) ((fx> max-bytes (HTML-MAX-BUILDER-BYTES)) (HTML-MAX-BUILDER-BYTES)) (t max-bytes))))
-      (make-safehtmlbuilder nil nil (fxshl cap 26) (make-shbmeta cap 0 nil nil))))
+      (make-safehtmlbuilder nil nil (fxshl cap 26) (make-shbmeta cap 0 (ids-empty) nil))))
 
   ;; Fresh empty builder with the default 16 MiB byte cap.
   (def html-builder-new () -> SafeHtmlBuilder
@@ -1012,13 +1041,13 @@
   ;; aw-live-root, not already emitted, RFC 8259 payload). Refusals are no-ops; a byte-cap miss overflows.
   (def html-sb-json-script ((b SafeHtmlBuilder) (id str) (json-str str)) -> SafeHtmlBuilder
     (let* ((m (safehtmlbuilder-meta b)) (ids (shbmeta-script-ids m)))
-      (if (or (not (shb-block-ok-p b)) (not (esc/valid-json-script-id-p id)) (esc/str-member-p id ids))
+      (if (or (not (shb-block-ok-p b)) (not (esc/valid-json-script-id-p id)) (ids-has-p ids id))
         b
         (match (html-escape-json-script json-str)
           ((res/Err _) b)
           ((res/Ok safe-js)
            (shb-emit-block b (cat "<script type=\"application/json\" id=\"" id "\">" safe-js "</script>") (fx+ (shb-eff-depth b) 1) 0
-             (shbmeta-with-script-ids m (cons id ids))))))))
+             (shbmeta-with-script-ids m (ids-add ids (list id)))))))))
 
   ;; Emit the manifest-only classic bootstrap <script src nonce defer> with the HScriptBootstrap rules (manifest hit
   ;; with a local single-slash URL and a valid CSP nonce). Refusals are no-ops; a byte-cap miss overflows.
@@ -1035,7 +1064,7 @@
 
   ;; Structural refusal code at the post-seal depth and stack, or 0 when frag can be embedded.
   (def- embed-why ((frag SafeHtml) (ed i64) (es (list sym)) (tot i64) (root bool) (live bool) (form bool) (inter bool)
-                   (ids (list str))) -> i64
+                   (ids ScriptIds)) -> i64
     (cond
       ((or (fx>= ed 128) (fx> (fx+ ed (safehtml-max-depth frag)) 128)) 3)
       ((rcdata-top-p es) 4)
@@ -1045,7 +1074,7 @@
       ((and (safehtml-has-doc-root frag) (or (pairp es) (fx> tot 0) root)) 8)
       ((and form (safehtml-contains-form frag)) 9)
       ((and inter (safehtml-contains-interactive frag)) 10)
-      ((esc/ids-collide-p (safehtml-script-ids frag) ids) 11)
+      ((ids-collide-set-p (safehtml-script-ids frag) ids) 11)
       (t 0)))
 
   ;; Error text of refusal code c of embed-refusal.
@@ -1079,7 +1108,7 @@
     (let* ((b (shb-seal b0)) (m (safehtmlbuilder-meta b)) (w (safehtmlbuilder-w b)) (s (doc-raw-str frag)))
       (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b)
         (fxor (w-deeper (fx- w (fxshl (len s) 26)) (fx+ (w-depth w) (safehtml-max-depth frag))) (fxshl (frag-flags frag) 4))
-        (shbmeta-with-script-ids m (esc/prepend-ids (safehtml-script-ids frag) (shbmeta-script-ids m))))))
+        (shbmeta-with-script-ids m (ids-add (shbmeta-script-ids m) (safehtml-script-ids frag))))))
 
   ;; Embed a pre-sealed SafeHtml. A structural refusal (see embed-refusal) returns b unchanged; bytes beyond the cap
   ;; make b overflowed (sticky) without sealing or emitting.
@@ -1110,7 +1139,7 @@
     (let* ((b (shb-close-all b0)) (w (safehtmlbuilder-w b)) (tot (shb-total b)) ((sb !strbuf) (strbuf-new tot)))
       (make-safehtml (strbuf-to-str (esc/push-chunks! sb (reverse (safehtmlbuilder-chunks b)))) nil tot nil 1
         (fxand (fxshr w 16) 255) (not (fx= (fxand w 16) 0)) (not (fx= (fxand w 32) 0)) (not (fx= (fxand w 64) 0))
-        (reverse (shbmeta-script-ids (safehtmlbuilder-meta b))) nil (not (fx= (fxand w 128) 0)))))
+        (reverse (car (shbmeta-script-ids (safehtmlbuilder-meta b)))) nil (not (fx= (fxand w 128) 0)))))
 
   ;; Close every open element and seal the document into an unforgeable SafeHtml (the empty document if the builder
   ;; overflowed its byte cap).
@@ -1381,7 +1410,7 @@
   ;; Validate and merge metadata for an embedded document in dx-exec / dx-exec-flat.
   ;; Returns (values tag maxd flags ids pr): tag 0=refused (skip), 1=accepted, -1=byte-cap overflow.
   (def- dx-embed-check ((doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (cur-bytes i64)
-                        (maxd i64) (flags i64) (ids (list str))) -> (values i64 i64 i64 (list str) bool)
+                        (maxd i64) (flags i64) (ids ScriptIds)) -> (values i64 i64 i64 ScriptIds bool)
     (let* ((pr (and pend (fx= (fxand flags 16) 0))) (tot (if pr (fx+ cur-bytes 1) cur-bytes))
            (why (embed-why doc d st tot (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 8) 0))
                   (and (safehtml-contains-form doc) (dx-open-p st nil))
@@ -1391,7 +1420,7 @@
         ((not (fx= why 0)) (values 0 maxd flags ids nil))
         ((fx> (fx+ (fx+ tot res) (safehtml-nbytes doc)) 16777216) (values -1 maxd flags ids nil))
         (t (values 1 (if (fx> dm maxd) dm maxd) (fxor (fxor (fxand flags 15) (frag-flags doc)) (if pend 16 0))
-             (esc/prepend-ids (safehtml-script-ids doc) ids) pr)))))
+             (ids-add ids (safehtml-script-ids doc)) pr)))))
 
   ;; Leave a repeat body: the next frame reruns it, otherwise the enclosing frame resumes.
   (defmacro dx-end-step ()
@@ -1404,14 +1433,14 @@
 
   ;; Stream the plan from segment i (one self tail-recursive loop; repeats keep an explicit control stack) into sb
   ;; after the flushed chunks cs (newest first, tot bytes).
-  (def- dx-exec ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
+  (def- dx-exec ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids ScriptIds)
                  (cs (list str)) (tot i64) (sb !strbuf) (steps i64)) -> SafeHtml
     (cond
       ((fx>= i (len plan))
        (if (pairp ctl) (dx-empty)
          (let ((raw (if (null cs) (sb-str! sb) (bytes-concat (reverse (cons (sb-str! sb) cs))))))
            (make-safehtml raw nil (len raw) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-             (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))))
+             (not (fx= (fxand flags 4) 0)) (reverse (car ids)) nil (not (fx= (fxand flags 8) 0))))))
       ((fx<= steps 0) (dx-empty))
       (t
        (let ((st1 (fx- steps 1)))
@@ -1453,7 +1482,7 @@
            ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb st1))
            ((DxEmbed k pend st d res)
             (match (dx-kid fr k)
-              ((DxDoc doc) (bind ((et i64) (md i64) (fl i64) (id (list str)) (pr bool))
+              ((DxDoc doc) (bind ((et i64) (md i64) (fl i64) (id ScriptIds) (pr bool))
                                   (dx-embed-check doc pend st d res (fx+ tot (strbuf-len sb)) maxd flags ids)
                               (cond
                                 ((fx< et 0) (dx-empty))
@@ -1483,7 +1512,7 @@
   (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
     (let* ((p (html-dx-compile-flat prog)) (segs (dxplan-segs p)))
       (if (null segs) (dx-empty)
-        (dx-exec segs 0 fr nil (fx+ (dxplan-maxd p) 0) (fx+ (dxplan-flags p) 0) nil nil 0 (strbuf-new (dx-cap cap-hint)) (DX-MAX-STEPS)))))
+        (dx-exec segs 0 fr nil (fx+ (dxplan-maxd p) 0) (fx+ (dxplan-flags p) 0) (ids-empty) nil 0 (strbuf-new (dx-cap cap-hint)) (DX-MAX-STEPS)))))
 
   ;; Flat repeat frame for html-dx-render-flat: resume index and remaining iterations.
   (struct DxFlatCtl (body i64) (rem i64))
@@ -1511,17 +1540,17 @@
   ;; (plan, i, ss, is, sb, lbody) in x86-64 register slots and defers multi-chunk concatenation until serialization.
   (def- dx-exec-flat ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
                       (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl))
-                      (maxd i64) (flags i64) (ids (list str)) (cs (list str)) (tot i64) (steps i64)) -> SafeHtml
+                      (maxd i64) (flags i64) (ids ScriptIds) (cs (list str)) (tot i64) (steps i64)) -> SafeHtml
     (cond
       ((fx>= i (len plan))
        (if (or (fx>= lbody 0) (pairp ctl)) (dx-empty)
          (let ((n (strbuf-len sb)))
            (if (null cs)
              (make-safehtml (sb-str! sb) nil n nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-               (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))
+               (not (fx= (fxand flags 4) 0)) (reverse (car ids)) nil (not (fx= (fxand flags 8) 0)))
              (make-safehtml "" (reverse (if (fx> n 0) (cons (sb-str! sb) cs) cs)) (fx+ tot n) nil 1 maxd
                (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-               (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))))))
+               (not (fx= (fxand flags 4) 0)) (reverse (car ids)) nil (not (fx= (fxand flags 8) 0)))))))
       ((fx<= steps 0) (dx-empty))
       (t
        (let ((st1 (fx- steps 1)))
@@ -1586,7 +1615,7 @@
            ((DxEmbed _k pend st d res)
             (if (null ds) (dx-empty)
               (let ((doc (car ds)))
-                (bind ((et i64) (md i64) (fl i64) (id (list str)) (pr bool))
+                (bind ((et i64) (md i64) (fl i64) (id ScriptIds) (pr bool))
                        (dx-embed-check doc pend st d res (fx+ tot (strbuf-len sb)) maxd flags ids)
                    (cond
                      ((fx< et 0) (dx-empty))
@@ -1611,7 +1640,7 @@
   (def html-dx-exec-compiled ((plan DxPlan) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
     (let ((segs (dxplan-segs plan)))
       (if (null segs) (dx-empty)
-        (dx-exec-flat segs 0 strs ints (strbuf-new (dx-cap cap-hint)) -1 0 docs nil (fx+ (dxplan-maxd plan) 0) (fx+ (dxplan-flags plan) 0) nil nil 0 (DX-MAX-STEPS)))))
+        (dx-exec-flat segs 0 strs ints (strbuf-new (dx-cap cap-hint)) -1 0 docs nil (fx+ (dxplan-maxd plan) 0) (fx+ (dxplan-flags plan) 0) (ids-empty) nil 0 (DX-MAX-STEPS)))))
 
   ;; Render direct program prog over flat sequential operand lists: html-dx-compile-flat then html-dx-exec-compiled.
   (def html-dx-render-flat ((prog str) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml

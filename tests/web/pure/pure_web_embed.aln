@@ -1,7 +1,7 @@
 ;;; tests/web/pure/pure_web_embed.aln -- pure_web_embed helper for pure_web_test.
 
 (module pure_web_embed
-  (export test-html-dx-embed-stack test-html-fast-escape-urls)
+  (export test-html-dx-embed-stack test-html-fast-escape-urls test-html-script-ids-linear)
   (import web.html :as wh)
   (import web.html_escape :as esc)
   (import web_unit_helpers :only (chk))
@@ -59,4 +59,43 @@
              (and (equal (strbuf-to-str (esc/push-json-script-loop "a<b>c" -5 999 -5 (strbuf-new 16))) "a\\u003cb\\u003ec")
                   (equal (strbuf-to-str (esc/push-json-script-loop "abc" 10 100 0 (strbuf-new 8))) "abc")
                   (equal (strbuf-to-str (esc/push-json-script-loop "abc" 0 -1 0 (strbuf-new 8))) ""))))))
+  ;; JSON script nodes aw-s0..aw-s(n-1), in document order.
+  (def- script-nodes ((i i64) (n i64) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+    (if (fx>= i n) (reverse acc)
+      (script-nodes (fx+ i 1) n (cons (wh/HJsonScript (cat "aw-s" (str i)) "{}") acc))))
+
+  ;; Builder with JSON scripts aw-s0..aw-s(n-1) emitted one at a time.
+  (def- build-scripts ((i i64) (n i64) (b wh/SafeHtmlBuilder)) -> wh/SafeHtmlBuilder
+    (if (fx>= i n) b (build-scripts (fx+ i 1) n (wh/html-sb-json-script b (cat "aw-s" (str i)) "{}"))))
+
+  ;; One sealed fragment per script id aw-s0..aw-s(n-1), in document order.
+  (def- script-docs ((i i64) (n i64) (acc (list wh/SafeHtml))) -> (list wh/SafeHtml)
+    (if (fx>= i n) (reverse acc)
+      (script-docs (fx+ i 1) n (cons (wh/html-render-safe (wh/HJsonScript (cat "aw-s" (str i)) "{}")) acc))))
+
+  ;; Embed every fragment in ds into b, in order.
+  (def- embed-all ((ds (list wh/SafeHtml)) (b wh/SafeHtmlBuilder)) -> wh/SafeHtmlBuilder
+    (if (null ds) b (embed-all (cdr ds) (wh/html-sb-embed b (car ds)))))
+
+  ;; Script-id duplicate and collision checks stay linear however ids arrive: all at once in a
+  ;; tree, one builder call at a time, or one embedded fragment at a time in either renderer.
+  ;; At 32,000 scripts the list rescans took 1.4 s (tree) and 4.5 s (builder) at -O2, against
+  ;; 86 ms and 141 ms for 8,000; they also have to keep refusing a repeated id at the end.
+  (def test-html-script-ids-linear () -> bool
+    (let* ((n 16000)
+           (tree (wh/html-render-safe (wh/HFrag (script-nodes 0 n nil))))
+           (want (wh/safehtml-bytes tree))
+           (built (wh/html-sb-finish (wh/html-sb-json-script (build-scripts 0 n (wh/html-builder-new)) "aw-s0" "{}")))
+           (ds (script-docs 0 n nil))
+           (embedded (wh/html-sb-finish (wh/html-sb-embed (embed-all ds (wh/html-builder-new)) (car ds))))
+           (prog (cat "[" (wh/html-prog-char 0) "m" (wh/html-prog-char 0) "]"))
+           (dx (wh/html-dx-render-flat prog nil (list (fx+ n 1)) (cons (car ds) ds) 1024))
+           (dup (wh/html-render-safe (wh/HFrag (list (wh/HJsonScript "aw-s0" "{}") (wh/HJsonScript "aw-s0" "{}")))))
+           (refused (wh/html-sb-finish (wh/html-sb-embed (wh/html-builder-new) dup))))
+      (and (chk "html-script-ids-16000-tree" (fx> (len want) 900000))
+           (chk "html-script-ids-16000-builder" (equal (wh/safehtml-bytes built) want))
+           (chk "html-script-ids-16000-embeds" (equal (wh/safehtml-bytes embedded) want))
+           (chk "html-script-ids-16000-dx-embeds" (equal (wh/safehtml-bytes dx) want))
+           (chk "html-script-ids-dup-tree-refused" (equal (wh/safehtml-bytes refused) "")))))
+
 )

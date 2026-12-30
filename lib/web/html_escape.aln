@@ -533,10 +533,25 @@
 
   ;; True iff s is an element of xs.
   (def str-member-p ((s str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal (car xs) s) t) (t (str-member-p s (cdr xs)))))
-  ;; True iff some id occurs twice in xs.
-  (def ids-dup-p ((xs (list str))) -> bool (cond ((null xs) nil) ((str-member-p (car xs) (cdr xs)) t) (t (ids-dup-p (cdr xs)))))
-  ;; True iff some id in xs is also in ys.
-  (def ids-collide-p ((xs (list str)) (ys (list str))) -> bool (cond ((null xs) nil) ((str-member-p (car xs) ys) t) (t (ids-collide-p (cdr xs) ys))))
+  ;; Add every id in xs to set s.
+  (def- ids-set-go ((xs (list str)) (s (map str bool))) -> (map str bool)
+    (if (null xs) s (ids-set-go (cdr xs) (put s (car xs) t))))
+  ;; True iff some id in xs is in set s.
+  (def- ids-in-set-p ((xs (list str)) (s (map str bool))) -> bool
+    (and (not (null xs)) (or (has s (car xs)) (ids-in-set-p (cdr xs) s))))
+  ;; True iff some id in xs repeats an id already in s, adding ids as it goes.
+  (def- ids-dup-go ((xs (list str)) (s (map str bool))) -> bool
+    (cond ((null xs) nil) ((has s (car xs)) t) (t (ids-dup-go (cdr xs) (put s (car xs) t)))))
+  ;; True iff some id occurs twice in xs. A tree-rendered document can carry tens of thousands
+  ;; of JSON script ids within the byte cap, so this indexes them once instead of rescanning
+  ;; the tail for every id; the usual zero- or one-script document still allocates no map.
+  (def ids-dup-p ((xs (list str))) -> bool
+    (cond ((or (null xs) (null (cdr xs))) nil)
+          ((null (cdr (cdr xs))) (equal (car xs) (car (cdr xs))))
+          (t (ids-dup-go (cdr xs) (put (map) (car xs) t)))))
+  ;; True iff some id in xs is also in ys, indexing ys once rather than rescanning it per id.
+  (def ids-collide-p ((xs (list str)) (ys (list str))) -> bool
+    (and (not (null xs)) (not (null ys)) (ids-in-set-p xs (ids-set-go ys (map)))))
   ;; Push every element of xs (in order) onto ys.
   (def prepend-ids ((xs (list str)) (ys (list str))) -> (list str) (if (null xs) ys (prepend-ids (cdr xs) (cons (car xs) ys))))
   ;; Prepend each chunk of xs (in order) onto reversed chunk accumulator cs.
