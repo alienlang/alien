@@ -1,13 +1,24 @@
 #!/usr/bin/env alien-run
 ;;; tools/ci/check_make_test_coverage.aln -- Fail-closed gate: `make test` runs each test file, or an audited entry says why not.
-;;; The job plan comes from `build/alien-runner list-jobs`, the command that prints what `make test` runs, and the sections from
+;;; In the bare form, the job plan comes from `build/alien-runner list-jobs`, the command that prints what `make test` runs, and the sections from
 ;;; `tests/run_pkg_test.aln --list-sections`. No runner source is read. tools/ci/make_test_coverage.aln has the rules,
 ;;; and tools/ci/make_test_allowlist.sexp the audited gaps.
 ;;; A stale build/alien-runner fails: it must print the same plan, byte for byte, as tools/xa_run_tests.aln run from source.
-;;; This gate starts programs of the checkout. check_pre_push.aln must not, so it only makes the static checks of
-;;; lib/devtools/ci_coverage.aln.
+;;; The bare form above audits the working tree and keeps that binary check. `--staged` and `--rev` instead read every
+;;; file and name from Git, including the tree that the job runner scans, and they never need a built runner. The checker
+;;; runs an unchanged job or section runner from an archive of the trusted ref. A local push may run the pusher's own
+;;; changed runner from an archive of the pushed tree, under a 120 s limit and without variables that could point it at
+;;; another checkout. An untrusted pull request (`--pr`) never executes a changed runner or its imports: static checks
+;;; still run, an unchanged runner still contributes what it can, and isolated CI runs the part that was left out.
+;;; With a trusted ref, a Git audit also judges a baseline when the candidate has problems: the trusted ref for a
+;;; merged tree that contains it, and otherwise its merge-base with the branch. That merge-base is a real ancestor
+;;; of the trusted ref, so nobody can forge debt into it. Every tree runs a runner from its own revision, or the
+;;; candidate's own runner on a local push that changed it. Identical problems that this change did not touch only
+;;; warn, while new and touched problems fail. Bare mode has no baseline and fails on all.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln [--self-test]
+;;;   build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln (--staged | --rev REV)
+;;;     [--trusted-ref REF] [--head REV] [--merged-trusted] [--pr | --no-untrusted-exec] [--runner PATH]
 
 (import sh :as sh)
 (import str :as s)
@@ -30,10 +41,12 @@
 (def- run ((argv (list str))) -> (vec any) !exec
   (sh/exec-env (list (cons "ALIEN_TEST_VERIFIED" nil) (cons "ALIEN_REPO_ROOT" nil) (cons "ALIEN_SCRIPT_PATH" nil) (cons "MAKEFLAGS" nil)) argv ""))
 
+;; One program result as (output . problem), naming the program as `what` rather than by a temporary path.
+(def- result-of ((what str) (r (vec any))) -> (pair str str)
+  (if (fx= (at r 0) 0) (cons (at r 1) "") (cons "" (cat what " ended with exit " (str (at r 0)) ": " (s/trim (cat (at r 1) (at r 2)))))))
+
 ;; Run argv for its output, as (output . problem).
-(def- output-of ((argv (list str))) -> (pair str str) !exec
-  (let ((r (run argv)))
-    (if (fx= (at r 0) 0) (cons (at r 1) "") (cons "" (cat (string-join argv " ") " ended with exit " (str (at r 0)) ": " (s/trim (at r 2)))))))
+(def- output-of ((argv (list str))) -> (pair str str) !exec (result-of (string-join argv " ") (run argv)))
 
 ;; Split NUL-terminated paths. Alien and .expected files that are gone from the disk are left out, as a deletion need not be staged.
 (def- split-paths ((x str) (i i64) (acc (list str))) -> (list str) !fs-ro
@@ -80,6 +93,13 @@
 ;; Return a missing-file error when `x` is nil, or "".
 (def- no-text ((path str) (x (? str))) -> str (if (null x) (cat "cannot read " path) ""))
 
+;; Print the verdict on inputs `in`. The bare audit has no `label`; a Git audit names `staged` or its revision.
+(def- verdict ((label str) (in mc/Inputs)) -> i64 (!io !try !dyn)
+  (let* ((res (mc/judge in)) (errs (at res 1)) (where (if (equal label "") "" (cat " (" label ")"))))
+    (if (pairp errs)
+      (fail (cat (if (equal label "") "" (cat "(" label "): ")) (str (length errs)) " violation(s) (" (at res 0) "):") errs)
+      (progn (print (cat "[PASS] check_make_test_coverage" where ": " (at res 0) ", 0 uncovered, 0 stale")) 0))))
+
 ;; Audit the checkout in the current directory.
 (def- run-audit () -> i64 (!io !fs-ro !exec !try !dyn)
   (let* ((plan (live-plan)) (all (sections-of (list "all"))) (live (sections-of (car (pl/job-sections (car (pl/parse-jobs (car plan)))))))
@@ -89,22 +109,339 @@
                       (no-text "Makefile" mk) (no-text (hook/make-test-allowlist-path) allow)))))
     (if (pairp bad)
       (fail "cannot read the plan of `make test`" bad)
-      (let* ((in (map "plan" (car plan) "all" (car all) "live" (car live) "files" (car files) "roots" (s/uniq-sorted (s/sort-strings (append disk (car tracked))))
-                   "mk" mk "allow" allow "load" (lambda ((p str)) (text-of p))))
-             (res (mc/judge in)) (errs (at res 1)))
-        (if (pairp errs)
-          (fail (cat (str (length errs)) " violation(s) (" (at res 0) "):") errs)
-          (progn (print (cat "[PASS] check_make_test_coverage: " (at res 0) ", 0 uncovered, 0 stale")) 0))))))
+      (verdict "" (map "plan" (car plan) "all" (car all) "live" (car live) "files" (car files) "roots" (s/uniq-sorted (s/sort-strings (append disk (car tracked))))
+                    "mk" mk "allow" allow "load" (lambda ((p str)) (text-of p)))))))
+
+;; ===========================================================================
+;; The index or a tree, read from Git
+;; ===========================================================================
+
+;; Run Git without a hook path or a pathspec mode inherited from a hook, because the archives below use `:(glob)`.
+(def- git ((args (list str))) -> (vec any) !exec
+  (sh/exec-env (list (cons "GIT_LITERAL_PATHSPECS" nil) (cons "GIT_GLOB_PATHSPECS" nil) (cons "GIT_NOGLOB_PATHSPECS" nil) (cons "GIT_ICASE_PATHSPECS" nil))
+    (append (list "git" "-c" "core.hooksPath=/dev/null") args) ""))
+
+;; The tree that `ref` names, as an object id, or "" when Git cannot resolve it. Later commands use the id alone.
+(def- tree-oid ((ref str)) -> str !exec
+  (let ((r (git (list "rev-parse" "--verify" "--end-of-options" (cat ref "^{tree}"))))) (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; The commit that `ref` names, or "" when it names a tree or nothing at all.
+(def- commit-oid ((ref str)) -> str !exec
+  (let ((r (git (list "rev-parse" "--verify" "--end-of-options" (cat ref "^{commit}"))))) (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Tree of the merge-base of the trusted commit and the branch parents, or "" when they share no ancestor. Git
+;; reads several parents as the merge they are about to become, so a staged merge gets the baseline of the same
+;; merge once committed, even when the trusted ref has moved past MERGE_HEAD. That base is an ancestor of the
+;; trusted ref by construction, which is what keeps it unforgeable.
+(def- baseline-of ((trusted str) (parents (list str))) -> str !exec
+  (if (or (equal trusted "") (null parents))
+    ""
+    (let ((r (git (append (list "merge-base" trusted) parents)))) (if (fx= (at r 0) 0) (tree-oid (s/trim (at r 1))) ""))))
+
+;; Commits named by MERGE_HEAD, one per line for an octopus merge, or nil when no merge is staged.
+(def- merge-parents () -> (list str) (!fs-ro !exec !try)
+  (let* ((r (git (list "rev-parse" "--git-path" "MERGE_HEAD"))) (text (if (fx= (at r 0) 0) (text-of (s/trim (at r 1))) nil)))
+    (if (stringp text) (commits-of (s/split-lines text) nil) nil)))
+(def- commits-of ((ls (list str)) (acc (list str))) -> (list str) !exec
+  (if (null ls) (reverse acc) (let ((c (commit-oid (s/trim (car ls))))) (commits-of (cdr ls) (if (equal c "") acc (cons c acc))))))
+
+;; Split NUL-terminated Git records.
+(def- split-nul ((x str) (i i64) (acc (list str))) -> (list str)
+  (let ((e (if (fx< i (len x)) (bytes-find-byte x i 0) -1)))
+    (if (fx< e 0) (reverse acc) (split-nul x (fx+ e 1) (if (fx= e i) acc (cons (sub x i e) acc))))))
+
+;; Collect `ls-tree` records as #(paths path-to-mode), keeping Git's path order.
+(def- collect-entries ((rs (list str)) (paths (list str)) (modes (map str str))) -> (vec any)
+  (if (null rs)
+    (vec (reverse paths) modes)
+    (let* ((x (car rs)) (tab (bytes-find-byte x 0 9)) (p (if (fx< tab 0) "" (sub x (fx+ tab 1) (len x)))))
+      (collect-entries (cdr rs) (if (equal p "") paths (cons p paths)) (if (equal p "") modes (put modes p (sub x 0 6)))))))
+
+;; Every entry of tree `tree` as #(paths path-to-mode problem).
+(def- tree-entries ((tree str)) -> (vec any) !exec
+  (let ((r (git (list "ls-tree" "-r" "-z" tree))))
+    (if (fx= (at r 0) 0)
+      (let ((e (collect-entries (split-nul (at r 1) 0 nil) nil (map)))) (vec (at e 0) (at e 1) ""))
+      (vec nil (map) (cat "git ls-tree ended with exit " (str (at r 0)) ": " (s/trim (at r 2)))))))
+
+;; True when a Git mode is a regular file.
+(def- regular-p ((mode str)) -> bool (or (equal mode "100644") (equal mode "100755")))
+
+;; The text of a regular file of `tree`, or nil. A name that the tree does not hold is never handed to Git.
+(def- blob-of ((tree str) (modes (map str str)) (path str)) -> (? str) !exec
+  (if (regular-p (get-or modes path ""))
+    (let ((r (git (list "show" (cat tree ":" path))))) (if (fx= (at r 0) 0) (at r 1) nil))
+    nil))
+
+;; Those paths that the rules read as repository files.
+(def- files-of ((paths (list str)) (acc (list str))) -> (list str)
+  (if (null paths)
+    (reverse acc)
+    (files-of (cdr paths)
+      (if (or (s/starts-with (car paths) "tests/") (s/starts-with (car paths) "tools/") (s/starts-with (car paths) "bench/")
+              (s/starts-with (car paths) "examples/") (s/starts-with (car paths) "lib/"))
+        (cons (car paths) acc)
+        acc))))
+
+;; The names in the root of a tree, from its paths.
+(def- roots-of ((paths (list str)) (m (map str bool))) -> (list str)
+  (if (null paths)
+    (s/sort-strings (map-keys m))
+    (let* ((p (car paths)) (i (s/index-of p "/"))) (roots-of (cdr paths) (put m (if (fx< i 0) p (sub p 0 i)) t)))))
+
+;; Code that each runner may load. All of `lib/` counts, because a narrower import closure computed here could drift
+;; from the one that alien-run resolves, and a missed module would be a trust hole rather than a slower audit. Each
+;; archive holds only these trees, so another file of the candidate cannot shadow a module or join the program.
+(def- plan-code () -> (list str) (list "lib" ":(glob)tools/xa_run_tests*.aln" "tools/runner"))
+(def- section-code () -> (list str) (list "lib" "tests/run_pkg_test.aln" "tests/stdlib"))
+
+;; Whether the candidate changed `paths` from the trusted tree, as (changed . problem). Git compares the trees itself,
+;; so an added, deleted, renamed or retyped file counts just as an edited one does.
+(def- changed-of ((trusted str) (cand str) (paths (list str))) -> (pair bool str) !exec
+  (let ((r (git (append (list "diff" "--quiet" "--no-ext-diff" "--no-textconv" trusted cand "--") paths))))
+    (cond ((fx= (at r 0) 0) (cons nil "")) ((fx= (at r 0) 1) (cons t ""))
+          (t (cons t (cat "git diff ended with exit " (str (at r 0)) ": " (s/trim (at r 2))))))))
+
+;; Those of `paths` that `tree` holds, because an archive fails for a path that is not there.
+(def- present-of ((tree str) (paths (list str))) -> (list str) !exec
+  (let ((r (git (append (list "ls-tree" "-z" tree "--") paths))))
+    (if (fx= (at r 0) 0) (at (collect-entries (split-nul (at r 1) 0 nil) nil (map)) 0) nil)))
+
+;; Archive the runner code of `tree` below `td/name`, as (folder . problem). Callers archive the trusted tree for an
+;; unchanged runner, and the candidate only for the pusher's own changed runner on a local push.
+(def- archive-code ((td str) (name str) (tree str)) -> (pair str str) (!fs !exec)
+  (let* ((dir (cat td "/" name)) (tar (cat td "/" name ".tar")) (_m (sh/mkdir-p dir))
+         (paths (append (list "lib" ":(glob)tools/xa_run_tests*.aln" "tests/run_pkg_test.aln") (present-of tree (list "tools/runner" "tests/stdlib"))))
+         (ra (git (append (list "archive" "--format=tar" "-o" tar tree "--") paths)))
+         (r (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tar "-C" dir) "") ra)))
+    (if (fx= (at r 0) 0) (cons dir "") (cons "" (cat "cannot archive the runner code: " (s/trim (cat (at r 1) (at r 2))))))))
+
+;; True when a tree path stays below the folder that receives it. Git tree names already promise this.
+(def- safe-path-p ((p str)) -> bool
+  (and (fx> (len p) 0) (not (s/starts-with p "/")) (not (equal p "..")) (not (s/starts-with p "../")) (not (s/contains p "/../")) (not (s/ends-with p "/.."))))
+
+;; Names of the tree as empty regular files below `root`, with folder markers kept whole. The job runner derives its
+;; scanned jobs from file names, so an empty file gives it exactly the candidate's names without a candidate byte to
+;; read. A link or gitlink gets no file here; the rules still judge its path from Git.
+(def- make-names ((root str) (tree str) (modes (map str str)) (paths (list str)) (dirs (map str bool))) -> str (!fs !fs-ro !exec)
+  (if (null paths)
+    ""
+    (let ((p (car paths)))
+      (cond
+        ((not (regular-p (get-or modes p ""))) (make-names root tree modes (cdr paths) dirs))
+        ((not (safe-path-p p)) (cat "the tree holds an unsafe path: " p))
+        (t
+         (let* ((full (cat root "/" p)) (dir (sh/dirname full)) (known (has dirs dir))
+                (made (or known (sh/mkdir-p dir)))
+                (text (if (or (equal p "TOPIC-FOLDERS") (s/ends-with p "/TOPIC-FOLDERS")) (or (blob-of tree modes p) "") "")))
+           (if (and made (write-file full text))
+             (make-names root tree modes (cdr paths) (if known dirs (put dirs dir t)))
+             (cat "cannot materialize the tree name " p))))))))
+
+;; The root markers that keep the job runner inside `root`, even when the candidate deleted or linked one and the
+;; temporary folder itself sits inside a checkout. The Makefile is already a regular file of the tree.
+(def- anchor-tree ((root str)) -> str (!fs !fs-ro)
+  (if (and (sh/mkdir-p (cat root "/src")) (sh/mkdir-p (cat root "/tools")) (marker-of (cat root "/tools/xa_cli.aln"))
+           (marker-of (cat root "/tools/xa_run_tests.aln")))
+    ""
+    "cannot anchor the tree names in their own folder"))
+
+;; One root marker, kept when the tree has it and written empty when it does not.
+(def- marker-of ((p str)) -> bool (!fs !fs-ro) (or (sh/file-p p) (write-file p "")))
+
+;; Run one archived runner in the candidate's names at `root`, for its output. Caches and temporary files stay below
+;; `td`, and variables that could point the program at another checkout, mark tests as done, hand it this runner's
+;; repository, or pass flags of an outer make do not reach it.
+(def- run-code ((td str) (root str) (what str) (argv (list str))) -> (pair str str) (!fs !fs-ro !exec)
+  (let* ((_m (sh/mkdir-p (cat td "/tmp"))) (tbin (sh/find-timeout))
+         (env (list (cons "ALIEN_TEST_VERIFIED" nil) (cons "ALIEN_REPO_ROOT" nil) (cons "ALIEN_SCRIPT_PATH" nil) (cons "MAKEFLAGS" nil)
+                    (cons "ALIEN_TEST_JOBS" nil) (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil)
+                    (cons "GIT_COMMON_DIR" nil) (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+                    (cons "ALIEN_STDLIB_CACHE" nil) (cons "GIT_IMPLICIT_WORK_TREE" nil) (cons "GIT_QUARANTINE_PATH" nil)
+                    (cons "ALIEN_DERIVED_CACHE" (cat td "/derived")) (cons "ALIEN_MACRO_CACHE" (cat td "/macro"))
+                    (cons "ALIEN_MOD_CACHE" (cat td "/mod")) (cons "TMPDIR" (cat td "/tmp")))))
+    (if (null tbin)
+      (cons "" "timeout not found, so no runner starts without a time limit")
+      (result-of what (sh/exec-in-dir root env (append (list tbin "-k" "2" "--" "120") argv) "")))))
+
+;; Names that the archived section runner prints for selectors `names`, as (names . problem).
+(def- tree-sections ((td str) (root str) (code str) (runner str) (names (list str))) -> (pair (list str) str) (!fs !fs-ro !exec)
+  (if (null names)
+    (cons nil "")
+    (let ((r (run-code td root (cat "tests/run_pkg_test.aln --list-sections " (string-join names " "))
+               (append (list runner "--cache-dir" (cat td "/cache") "--lib-dir" (cat code "/lib") (cat code "/" (pl/pkg-runner)) "--list-sections") names))))
+      (cons (if (equal (cdr r) "") (pl/parse-sections (car r)) nil) (cdr r)))))
+
+;; The sections that `allow` lists. When a pull request keeps its section runner unrun, the rules receive exactly
+;; these names and no live section, so every other rule still runs and no section rule pretends to have run.
+(def- listed-sections ((es (list hook/AllowEntry)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (listed-sections (cdr es) (if (equal (at (car es) 0) "section") (cons (at (car es) 1) acc) acc))))
+
+;; Audit tree `cand` with code archived below `td`, as #(summary problems failures-to-run). `plan-tree` and
+;; `section-tree` already carry the trust decision; an empty `section-tree` means an untrusted section runner stays
+;; unrun. The candidate and the trusted ref get separate folders, so their caches cannot meet either.
+(def- audit-td ((td str) (cand str) (paths (list str)) (modes (map str str)) (mk str) (allow str)
+                (plan-tree str) (section-tree str) (runner str)) -> (vec any) (!fs !fs-ro !exec !try !dyn)
+  (let* ((_d (sh/mkdir-p td)) (root (cat td "/tree")) (_m (sh/mkdir-p root)) (names0 (make-names root cand modes paths (map)))
+         (names (if (equal names0 "") (anchor-tree root) names0))
+         (code (if (equal names "") (archive-code td "code" plan-tree) (cons "" names)))
+         (more (cond ((not (equal (cdr code) "")) code)
+                     ((or (equal section-tree "") (equal section-tree plan-tree)) code)
+                     (t (archive-code td "sections" section-tree))))
+         (bad (real (list (cdr code) (cdr more)))))
+    (if (pairp bad)
+      (vec "" nil bad)
+      (let* ((plan (run-code td root "tools/xa_run_tests.aln list-jobs"
+                     (list runner "--cache-dir" (cat td "/cache") "--lib-dir" (cat (car code) "/lib") "--lib-dir" (cat (car code) "/tools")
+                           (cat (car code) "/tools/xa_run_tests.aln") "list-jobs")))
+             (listed (listed-sections (at (hook/parse-make-test-allowlist allow) 1) nil))
+             (all (if (equal section-tree "") (cons listed "") (tree-sections td root (car more) runner (list "all"))))
+             (live (if (equal section-tree "") (cons nil "")
+                     (tree-sections td root (car more) runner (car (pl/job-sections (car (pl/parse-jobs (car plan))))))))
+             (bad2 (real (list (cdr plan) (cdr all) (cdr live)))))
+        (if (pairp bad2)
+          (vec "" nil bad2)
+          (let ((res (mc/judge (map "plan" (car plan) "all" (car all) "live" (car live) "files" (files-of paths nil) "roots" (roots-of paths (map))
+                                 "mk" mk "allow" allow "load" (lambda ((p str)) (blob-of cand modes p))))))
+            (vec (at res 0) (at res 1) nil)))))))
+
+;; What an audit of `tree` reads from Git, as #(paths modes Makefile allowlist problem).
+(def- tree-data ((tree str)) -> (vec any) !exec
+  (let* ((e (tree-entries tree)) (paths (at e 0)) (modes (at e 1))
+         (mk (blob-of tree modes "Makefile")) (allow (blob-of tree modes (hook/make-test-allowlist-path))))
+    (vec paths modes mk allow (at e 2))))
+
+;; Problems that a tree audit cannot start without, or nil.
+(def- data-bad ((d (vec any))) -> (list str)
+  (real (list (at d 4) (no-text "Makefile" (at d 2)) (no-text (hook/make-test-allowlist-path) (at d 3)))))
+
+;; Audit the baseline tree in its own folder with its own runners, which are trusted whether the baseline is the
+;; trusted ref or its merge-base with the branch. A baseline
+;; that gives no complete report excuses nothing, so its problems are simply absent here.
+(def- base-errs ((td str) (base str) (runner str)) -> (list str) (!fs !fs-ro !exec !try !dyn)
+  (let ((d (tree-data base)))
+    (if (pairp (data-bad d))
+      nil
+      (let ((r (audit-td (cat td "/base") base (at d 0) (at d 1) (or (at d 2) "") (or (at d 3) "") base base runner)))
+        (if (pairp (at r 2)) nil (at r 1))))))
+
+;; Whose runner may judge the candidate: the trusted ref's when the candidate's runner files match it, the
+;; merge-base's when they match that trusted ancestor instead, and otherwise the candidate's own on a local push.
+;; A pull request gets "" there, so changed untrusted code never starts.
+(def- runner-source ((cand str) (trusted str) (mb str) (from-trusted (pair bool str)) (from-mb (pair bool str)) (pr bool)) -> str
+  (cond ((not (car from-trusted)) trusted)
+        ((and (fx> (len mb) 0) (not (car from-mb))) mb)
+        (pr "")
+        (t cand)))
+
+;; Every path that changes from the trusted tree to the candidate, as (paths . problem). Renames count at both ends.
+(def- touched-of ((trusted str) (cand str)) -> (pair (list str) str) !exec
+  (let ((r (git (list "diff" "--name-only" "-z" "--no-renames" "--no-ext-diff" "--no-textconv" trusted cand "--"))))
+    (if (fx= (at r 0) 0) (cons (split-nul (at r 1) 0 nil) "")
+      (cons nil (cat "git diff ended with exit " (str (at r 0)) ": " (s/trim (at r 2)))))))
+
+;; Print one warning for each untouched problem that the trusted ref already had.
+(def- print-warns ((ls (list str))) -> bool !io
+  (or (null ls) (progn (print (hook/make-test-old-line (car ls))) (print-warns (cdr ls)))))
+
+;; Static problems of one tree: what would switch the gate off, plus the pure Makefile rules.
+(def- static-errs ((d (vec any))) -> (list str) !try
+  (append (hook/push-static-errs nil (at d 0) (at d 3) nil) (mc/makefile-errs (or (at d 2) "") (or (at d 3) ""))))
+
+;; Audit the index tree or revision `cand` against trusted tree `trusted`. This is the one place that decides whose
+;; runner code may start, and a changed untrusted runner never reaches `audit-td` as a tree to archive. When the
+;; candidate has problems and `base` names a tree, that tree says which of them this change inherited untouched.
+;; `touched-from` and `touched-tree` bound the branch's own diff, which never includes the trusted ref's changes.
+(def- run-tree-audit ((label str) (cand str) (trusted str) (base str) (mb str) (touched-from str) (touched-tree str) (pr bool) (runner str)) -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let* ((d (tree-data cand)) (plan (changed-of trusted cand (plan-code))) (secs (changed-of trusted cand (section-code)))
+         (plan-m (if (fx> (len mb) 0) (changed-of mb cand (plan-code)) (cons t "")))
+         (secs-m (if (fx> (len mb) 0) (changed-of mb cand (section-code)) (cons t "")))
+         (baseline (fx> (len base) 0)) (touched (if baseline (touched-of touched-from touched-tree) (cons nil "")))
+         (plan-tree (runner-source cand trusted mb plan plan-m pr))
+         (section-tree (runner-source cand trusted mb secs secs-m pr))
+         (own-plan-r (changed-of (if baseline base trusted) cand (plan-code)))
+         (own-secs-r (changed-of (if baseline base trusted) cand (section-code)))
+         (own-plan (car own-plan-r)) (own-secs (car own-secs-r))
+         (bad (append (data-bad d) (real (list (cdr plan) (cdr secs) (cdr plan-m) (cdr secs-m) (cdr touched) (cdr own-plan-r) (cdr own-secs-r))))))
+    (cond
+      ((pairp bad) (fail (cat "(" label "): cannot read the plan of `make test`") bad))
+      ((equal plan-tree "")
+       (let* ((errs (static-errs d)) (bd (if (and baseline (pairp errs)) (tree-data base) nil))
+              (old (if (and bd (null (data-bad bd))) (static-errs bd) nil))
+              (j (hook/make-test-partition errs old (car touched) nil nil)))
+         (print-warns (at j 1))
+         (if (pairp (at j 0)) (fail (cat "(" label "): static checks failed:") (at j 0)) (progn (print (hook/make-test-plan-skip label)) 0))))
+      (t
+       (let* ((td (sh/mktemp-dir "make-test-cov-"))
+              (rc (if (not (stringp td))
+                    (fail (cat "(" label "): cannot create a temporary directory (check TMPDIR)") nil)
+                    (progn
+                      (if (equal section-tree "") (print (hook/make-test-section-note label)) nil)
+                      (let* ((r (audit-td (cat td "/cand") cand (at d 0) (at d 1) (or (at d 2) "") (or (at d 3) "")
+                                  plan-tree section-tree runner))
+                             (old (if (and baseline (pairp (at r 1)) (null (at r 2))) (base-errs td base runner) nil))
+                             (j (hook/make-test-partition (at r 1) old (car touched) own-plan own-secs)))
+                        (print-warns (at j 1))
+                        (cond ((pairp (at r 2)) (fail (cat "(" label "): cannot read the plan of `make test`") (at r 2)))
+                              ((pairp (at j 0)) (fail (cat "(" label "): " (str (length (at j 0))) " violation(s) (" (at r 0) "):") (at j 0)))
+                              (t (progn (print (cat "[PASS] check_make_test_coverage (" label "): " (at r 0) ", 0 new or touched violations")) 0)))))))
+              (_rm (if (stringp td) (sh/rm-rf td) nil)))
+         rc)))))
+
+;; `runner` as a path that still names the same program in another folder, or a bare name for PATH to find.
+(def- abs-runner ((runner str)) -> str !fs-ro
+  (if (or (s/starts-with runner "/") (not (s/contains runner "/"))) runner (cat (or (sh/cwd) ".") "/" runner)))
 
 ;; True on the one host where `make test` runs a short native plan instead of the Linux plan that the entries describe.
 (def- native-mac-p () -> bool !exec
   (let ((r (sh/exec-cmd (list "/usr/bin/uname" "-sm") ""))) (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin arm64"))))
 
-;; CLI entrypoint for `--self-test` and the live `make test` coverage audit.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try !dyn)
+;; Arguments of a Git audit as a map, or nil for an unknown, repeated or incomplete argument.
+(def- parse-args ((args (list str)) (m (map str str))) -> (? (map str str))
+  (if (null args)
+    m
+    (let ((a (car args)))
+      (cond
+        ((and (equal a "--staged") (not (has m "mode"))) (parse-args (cdr args) (put m "mode" "staged")))
+        ((and (equal a "--merged-trusted") (not (has m a))) (parse-args (cdr args) (put m a "1")))
+        ((and (or (equal a "--pr") (equal a "--no-untrusted-exec")) (not (has m "pr"))) (parse-args (cdr args) (put m "pr" "1")))
+        ((and (member a (list "--rev" "--trusted-ref" "--head" "--runner")) (pairp (cdr args)) (not (has m a))
+              (or (not (equal a "--rev")) (not (has m "mode"))))
+         (parse-args (cddr args) (put (if (equal a "--rev") (put m "mode" "rev") m) a (cadr args))))
+        (t nil)))))
+
+;; The tree that the modes name and its label, as (tree . label), or a problem in place of the tree.
+(def- candidate-of ((m (map str str))) -> (pair str str) !exec
+  (if (equal (get-or m "mode" "") "staged")
+    (let ((r (git (list "write-tree"))))
+      (if (fx= (at r 0) 0) (cons (s/trim (at r 1)) "staged") (cons "" "git write-tree cannot read the index")))
+    (let ((rev (get-or m "--rev" ""))) (cons (tree-oid rev) rev))))
+
+;; CLI entrypoint for the self-test, the live working tree, and the index or a tree read from Git.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal args (list "--self-test")) (if (fx= (st/run-self-test) 0) 0 1))
-      ((pairp args) (print-err "usage: tools/ci/check_make_test_coverage.aln [--self-test]") 2)
-      ((native-mac-p) (print "[SKIP] check_make_test_coverage: the job plan of an Apple Silicon host is not the Linux plan") 0)
-      (t (run-audit)))))
+      ((null args)
+       (if (native-mac-p) (progn (print "[SKIP] check_make_test_coverage: the job plan of an Apple Silicon host is not the Linux plan") 0) (run-audit)))
+      (t
+       (let ((m (parse-args args (map))))
+         (if (or (null m) (not (has m "mode")) (and (has m "pr") (not (has m "--trusted-ref"))))
+           (progn (print-err "usage: tools/ci/check_make_test_coverage.aln [--self-test | (--staged | --rev REV) [--trusted-ref REF] [--head REV] [--merged-trusted] [--pr | --no-untrusted-exec] [--runner PATH]]") 2)
+           (let* ((c (candidate-of m)) (label (if (equal (car c) "") (get-or m "--rev" "staged") (cdr c)))
+                  (trusted (if (has m "--trusted-ref") (tree-oid (get m "--trusted-ref")) (car c)))
+                  (head-ref (get-or m "--head" (if (equal (get-or m "mode" "") "staged") "HEAD" (get-or m "--rev" ""))))
+                  (head (if (has m "--trusted-ref") (commit-oid head-ref) ""))
+                  (tcommit (if (has m "--trusted-ref") (commit-oid (get m "--trusted-ref")) ""))
+                  (staged (equal (get-or m "mode" "") "staged"))
+                  (parents (if (equal head "") nil (cons head (if staged (merge-parents) nil))))
+                  (mb (baseline-of tcommit parents))
+                  (merged (and (fx> (len mb) 0) (has m "--merged-trusted")))
+                  (base (if merged trusted mb))
+                  (touched-from (if merged trusted mb))
+                  (touched-tree (if (or staged merged (equal head "")) (car c) (tree-oid head))))
+             (cond
+               ((equal (car c) "") (fail (cat "(" label "): cannot read the index or revision from Git") (list (if (equal (get-or m "mode" "") "staged") (cdr c) (cat "cannot resolve " label)))))
+               ((equal trusted "") (fail (cat "(" label "): cannot resolve the trusted ref " (get m "--trusted-ref")) nil))
+               ((native-mac-p) (progn (print (hook/make-test-mac-skip label)) 0))
+               (t (run-tree-audit label (car c) trusted base mb touched-from touched-tree (has m "pr") (abs-runner (get-or m "--runner" "build/alien-run"))))))))))))

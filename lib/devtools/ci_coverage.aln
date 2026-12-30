@@ -1,13 +1,15 @@
 ;;; lib/devtools/ci_coverage.aln -- Hook-side policy for the fail-closed CI coverage gate.
 ;;; The audit engine lives in tools/ci/ci_coverage.aln. check_pre_push.aln must load from archives that carry only
 ;;; lib/ plus itself, so it imports only this module and runs the engine from the trusted ref.
-;;; The `make test` gate (tools/ci/check_make_test_coverage.aln) starts repository programs, so the hook never runs it. The
-;;; hook only refuses the changes that would switch it off, with the static checks here. That gate uses the same checks.
+;;; The hook also runs the `make test` gate (tools/ci/check_make_test_coverage.aln) from the trusted ref when a change can
+;;; affect test coverage. That gate reads the index or tree from Git, runs each unchanged runner from the trusted ref, runs
+;;; the pusher's own changed runner only on a local push, and never executes an untrusted pull request file. The static
+;;; checks here apply in every mode, including the pull request cases where CI must run the full audit instead.
 
 (module devtools.ci_coverage
   (import sh :as sh)
   (import str :as s)
-  (export AllowEntry AllowList any-trigger-p gate-source-p push-deletion-errs push-static-errs gate-errs compile-gate merged-tree
+  (export AllowEntry AllowList any-trigger-p make-test-trigger-p make-test-doc-paths gate-source-p push-deletion-errs push-static-errs gate-errs make-test-gate-errs make-test-section-note make-test-plan-skip make-test-mac-skip make-test-old-line make-test-partition compile-gate merged-tree
           make-test-allowlist-path make-test-optional-doc shadow-makefile-p test-path-p parse-make-test-allowlist run-self-test)
 
   ;; One audited gap of `make test`: kind (section, domain or file), name, explicit test files of a domain entry, then what covers
@@ -39,18 +41,43 @@
        t)
       (t (any-trigger-p (cdr paths)))))
 
+  ;; True when `p` can change what `make test` covers or how its gate judges that coverage. The named library
+  ;; files are the direct and transitive imports of the runners (tools/xa_run_tests*.aln, tools/runner/*.aln
+  ;; and tests/run_pkg_test.aln) that sit outside lib/devtools/. The coverage self-test walks that closure on
+  ;; the real tree, so this list can't drift from what the runners actually load.
+  (def- make-test-path-p ((p str)) -> bool
+    (or (s/starts-with p "tests/") (equal p "Makefile")
+        (and (s/starts-with p "tools/xa_run_tests") (s/ends-with p ".aln") (not (s/contains (sub p 6 (len p)) "/")))
+        (s/starts-with p "tools/runner/") (s/starts-with p "lib/devtools/") (s/starts-with p "tools/ci/make_test_") (s/starts-with p "tools/ci/check_make_test_coverage")
+        (member-p p (list "tools/ci/ci_coverage.aln" "tools/ci/ci_required.aln" "tools/ci/ci_ml_parts.aln" "docs/internals/make-test-coverage.md"
+                          "lib/audit_mods/shard_plan.aln" "lib/cli.aln" "lib/internal_util.aln" "lib/json_scan.aln"
+                          "lib/sh.aln" "lib/sjson.aln" "lib/str.aln" "lib/testkit.aln"))))
+
+  ;; True when any of `paths` starts the gate by itself or names a document of the set `docs`.
+  (def- make-test-trigger-loop ((paths (list str)) (docs (map str bool))) -> bool
+    (and (pairp paths) (or (make-test-path-p (car paths)) (has docs (car paths)) (make-test-trigger-loop (cdr paths) docs))))
+
+  ;; True when any changed path needs the `make test` coverage gate. `docs` holds every document that either allowlist
+  ;; names, and it becomes a map once here, so the decision stays linear in paths plus documents.
+  (def make-test-trigger-p ((paths (list str)) (docs (list str))) -> bool
+    (make-test-trigger-loop paths (path-map docs (map))))
+
+  ;; Documents named by entries `es`, each once in the map `m`.
+  (def- doc-paths-of ((es (list AllowEntry)) (m (map str bool))) -> (map str bool)
+    (if (null es) m (doc-paths-of (cdr es) (if (equal (at (car es) 3) "make") m (put m (car (at (car es) 4)) t)))))
+
+  ;; Every document that the trusted or candidate allowlist names. A list that Git cannot read adds nothing; the
+  ;; gate itself still fails closed for it whenever another path starts it.
+  (def- docs-of-text ((x (? str)) (m (map str bool))) -> (map str bool) !try
+    (if (stringp x) (doc-paths-of (at (parse-make-test-allowlist x) 1) m) m))
+  (def make-test-doc-paths ((old (? str)) (new (? str))) -> (list str) !try
+    (map-keys (docs-of-text new (docs-of-text old (map)))))
+
   ;; True when `paths` has a source that the gate may be built from. When it no longer compiles on main, it refuses every later
   ;; push, also the one that repairs it.
   (def gate-source-p ((paths (list str))) -> bool
     (and (pairp paths)
          (or (and (s/ends-with (car paths) ".aln") (or (s/starts-with (car paths) "lib/") (s/starts-with (car paths) "tools/ci/"))) (gate-source-p (cdr paths)))))
-
-  ;; True when `paths` has a source of the `make test` gate.
-  (def- make-test-source-p ((paths (list str))) -> bool
-    (and (pairp paths)
-         (or (s/starts-with (car paths) "tools/ci/make_test_") (s/starts-with (car paths) "tools/ci/check_make_test_coverage")
-             (equal (car paths) "lib/devtools/ci_coverage.aln")
-             (make-test-source-p (cdr paths)))))
 
   ;; Build each script of `names` in the folder `td`; the first failure, or the last result.
   (def- build-each ((run str) (td str) (names (list str)) (r (vec any))) -> (vec any) !exec
@@ -62,25 +89,28 @@
           (list run "--build-only" "--cache-dir" (cat td "/cache") "--lib-dir" (cat td "/lib") (cat td "/" (car names))) ""))))
 
   ;; Compile, but never run, the engine of the index (`rev == ""`) or commit `rev`, from the files that the hook would take from the trusted
-  ;; ref, and prepend an error when that fails; a change of the `make test` gate in `paths` compiles that gate too. `run` is
+  ;; ref, and prepend an error when that fails. The `make test` checker compiles too whenever the candidate has it,
+  ;; because any library or CI module can be one that it imports. `run` is
   ;; alien-run and `env-pfx` the start of the git command. All caches and temporary files stay in a folder of its own, and each
   ;; build takes at most 120 s. Only for the pusher's own change: compiling runs its macros.
-  (def compile-gate ((run str) (env-pfx (list str)) (rev str) (paths (list str)) (errs (list str))) -> (list str) (!fs-ro !fs !exec)
+  (def compile-gate ((run str) (env-pfx (list str)) (rev str) (errs (list str))) -> (list str) (!fs-ro !fs !exec)
     (let* ((td (or (sh/mktemp-dir "prepush-gate-") "")) (in (lambda ((name str)) -> str (cat td "/" name)))
            (tree (if (equal rev "") (s/trim (at (sh/exec-cmd (list "git" "write-tree") "") 1)) rev))
            (ra (if (equal td "") (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
                  (sh/exec-cmd (append env-pfx (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" (in "gate.tar") tree "--" ":(glob)lib/*.aln" "lib/devtools" "tools/ci")) "")))
            (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" (in "gate.tar") "-C" td) "") ra))
-           (names (cons "tools/ci/check_ci_coverage.aln" (if (make-test-source-p paths) (list "tools/ci/check_make_test_coverage.aln") nil)))
+           (names (cons "tools/ci/check_ci_coverage.aln" (if (and (fx= (at rx 0) 0) (sh/file-p (in "tools/ci/check_make_test_coverage.aln"))) (list "tools/ci/check_make_test_coverage.aln") nil)))
            (r (build-each run td names rx))
            (_rm (if (equal td "") nil (sh/rm-rf td))))
       (if (fx= (at r 0) 0) errs
         (cons (cat "ci-coverage: " (string-join names " or ") " of this change does not compile. On main it would refuse every later push, also the one that repairs it: "
                    (s/trim (cat (at r 1) (at r 2)))) errs))))
 
-  ;; Tree of the merge of a pull request, or `head` when there are conflicts, which fail elsewhere.
-  (def merged-tree ((base str) (head str)) -> str !exec
-    (let ((r (sh/exec-cmd (list "git" "merge-tree" "--write-tree" "--no-messages" base head) ""))) (if (fx= (at r 0) 0) (s/trim (at r 1)) head)))
+  ;; #(tree merged) for a pull request. Conflicts fall back to `head` and fail elsewhere, and the caller must not
+  ;; treat that fallback as a tree that contains the base.
+  (def merged-tree ((base str) (head str)) -> (vec any) !exec
+    (let ((r (sh/exec-cmd (list "git" "merge-tree" "--write-tree" "--no-messages" base head) "")))
+      (if (fx= (at r 0) 0) (vec (s/trim (at r 1)) t) (vec head nil))))
 
   ;; Prepend one error per protected path of `prot` found in `dels`.
   (def- push-deletion-loop ((prot (list str)) (dels (list str)) (errs (list str))) -> (list str)
@@ -265,17 +295,17 @@
   (def- bad-list ((why str)) -> AllowList (vec 0 nil (in-allowlist (list why) nil) nil))
 
   ;; Collect the `  - ` diagnostic lines printed by the gate CLI, newest first.
-  (def- diag-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (def- diag-loop ((pfx str) (lines (list str)) (acc (list str))) -> (list str)
     (cond
       ((null lines) acc)
       ((s/starts-with (car lines) "  - ")
-       (diag-loop (cdr lines) (cons (cat "ci-coverage: " (sub (car lines) 4 (len (car lines)))) acc)))
-      (t (diag-loop (cdr lines) acc))))
+       (diag-loop pfx (cdr lines) (cons (cat pfx (sub (car lines) 4 (len (car lines)))) acc)))
+      (t (diag-loop pfx (cdr lines) acc))))
 
   ;; Turn one gate CLI run into errors. Only exit 0, one complete PASS line for the requested audit `label`
   ;; (`staged` or the commit SHA) and no failure output pass, so a runner that dies early still fails closed.
   (def gate-errs ((label str) (rc i64) (out str) (err str)) -> (list str)
-    (let ((diags (diag-loop (s/split-lines err) nil)) (pfx (cat "[PASS] check_ci_coverage (" label "): targets=")))
+    (let ((diags (diag-loop "ci-coverage: " (s/split-lines err) nil)) (pfx (cat "[PASS] check_ci_coverage (" label "): targets=")))
       (cond
         ((pairp diags) diags)
         ((and (fx= rc 0) (s/ends-with out ", 0 violations\n") (s/starts-with out pfx) (fx>= (at out (len pfx)) 48) (fx<= (at out (len pfx)) 57)
@@ -284,6 +314,111 @@
          nil)
         (t
           (list (cat "ci-coverage: trusted gate failed (exit " (str rc) "): " (s/trim (cat out "\n" err))))))))
+
+  ;; The exact lines with which the trusted `make test` gate reports work that only isolated CI may do.
+  (def make-test-section-note ((label str)) -> str
+    (cat "[NOTE] check_make_test_coverage (" label "): tests/run_pkg_test.aln or its imports differ from the trusted ref, so this untrusted change does not run them here and sections are left to make check-ci-coverage in CI"))
+  (def make-test-plan-skip ((label str)) -> str
+    (cat "[SKIP] check_make_test_coverage (" label "): tools/xa_run_tests.aln or its imports differ from the trusted ref, so this untrusted change does not run them here; static checks passed and make check-ci-coverage in CI runs the full audit"))
+  (def make-test-mac-skip ((label str)) -> str
+    (cat "[SKIP] check_make_test_coverage (" label "): the job plan of an Apple Silicon host is not the Linux plan"))
+  (def make-test-old-line ((ln str)) -> str (cat "[WARN] make-test-coverage: already broken before this change: " ln))
+
+  ;; True when `ln` is one complete PASS line of the `make test` gate for `label`.
+  (def- make-test-pass-p ((label str) (ln str)) -> bool
+    (let ((pfx (cat "[PASS] check_make_test_coverage (" label "): jobs=")))
+      (and (s/starts-with ln pfx) (fx> (len ln) (len pfx)) (fx>= (at ln (len pfx)) 48) (fx<= (at ln (len pfx)) 57)
+           (s/contains ln ", sections=") (s/ends-with ln ", 0 new or touched violations"))))
+
+  ;; True when every line of `ls` warns about one untouched problem that the trusted ref already had.
+  (def- make-test-warns-p ((ls (list str))) -> bool
+    (or (null ls)
+        (let ((pfx (make-test-old-line ""))) (and (s/starts-with (car ls) pfx) (fx> (len (car ls)) (len pfx)) (make-test-warns-p (cdr ls))))))
+
+  ;; Turn one run of the trusted `make test` gate into errors. A pass holds an optional section note, warnings for
+  ;; untouched debt, and one complete PASS line. A note or a plan skip counts only for an untrusted pull request, so
+  ;; a local push cannot quietly leave either runner unexamined.
+  (def make-test-gate-errs ((label str) (pr bool) (rc i64) (out str) (err str)) -> (list str)
+    (let* ((diags (diag-loop "make-test-coverage: " (s/split-lines err) nil)) (ls0 (s/split-lines out))
+           (ls (if (and pr (pairp ls0) (equal (car ls0) (make-test-section-note label))) (cdr ls0) ls0)) (rv (reverse ls)))
+      (cond
+        ((pairp diags) diags)
+        ((and (fx= rc 0) (s/ends-with out "\n") (not (s/contains err "[FAIL]")) (pairp rv)
+              (or (and (fx= (len ls0) 1) (equal (car ls0) (make-test-mac-skip label)))
+                  (and (or (make-test-pass-p label (car rv)) (and pr (equal (car rv) (make-test-plan-skip label)))) (make-test-warns-p (cdr rv)))))
+         nil)
+        (t (list (cat "make-test-coverage: trusted gate failed (exit " (str rc) "): " (s/trim (cat out "\n" err))))))))
+
+  ;; Every folder above the touched paths, with its slash, so a problem about tests/m/ counts when this change
+  ;; touches a file in it.
+  (def- dirs-of ((p str) (m (map str bool))) -> (map str bool)
+    (let ((i (s/last-index-of p "/"))) (if (fx< i 0) m (dirs-of (sub p 0 i) (put m (cat (sub p 0 i) "/") t)))))
+  (def- touched-dirs ((ps (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ps) m (touched-dirs (cdr ps) (dirs-of (car ps) m))))
+  (def- path-map ((ps (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ps) m (path-map (cdr ps) (put m (car ps) t))))
+
+  ;; `x` split at every `sep`, and `x` up to the first `sep` when it has one.
+  (def- split-on ((x str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((j (string-find x sep i)))
+      (if (fx< j 0) (reverse (cons (sub x i (len x)) acc)) (split-on x sep (fx+ j (len sep)) (cons (sub x i j) acc)))))
+  (def- before-of ((x str) (sep str)) -> str (let ((j (string-find x sep 0))) (if (fx< j 0) x (sub x 0 j))))
+
+  ;; Path slots of one diagnostic. The real separator behind a path is ": ", ", " or a fixed phrase, never a bare
+  ;; colon or space, so a path holding those bytes stays whole. Segments give the paths a line begins or resumes
+  ;; with, and fixed phrases give the paths inside it. Advice naming the allowlist forms no slot, which is why
+  ;; listing another test there doesn't claim the remaining debt.
+  (def- slot-prefixes ((x str) (seps (list str)) (acc (list str))) -> (list str)
+    (if (null seps) (cons x acc) (slot-prefixes x (cdr seps) (cons (before-of x (car seps)) acc))))
+  (def- segment-slots ((segs (list str)) (acc (list str))) -> (list str)
+    (if (null segs) acc
+      (segment-slots (cdr segs)
+        (append (slot-prefixes (car segs) (list ", " " does" " in the" " names" " has" " is " " must" " cannot") nil) acc))))
+  (def- phrase-slots ((ln str) (phrases (list str)) (acc (list str))) -> (list str)
+    (if (null phrases)
+      acc
+      (let ((j (string-find ln (car phrases) 0)))
+        (phrase-slots ln (cdr phrases)
+          (if (fx< j 0) acc (append (slot-prefixes (sub ln (fx+ j (len (car phrases))) (len ln)) (list ", " ": " " (") nil) acc))))))
+  (def- line-slots ((ln str)) -> (list str)
+    (append (segment-slots (split-on ln ": " 0 nil) nil)
+      (phrase-slots ln (list " runs " " does not run " " does not name " " names to " " deletion of " " root file "
+                             " cannot read " ": file " " of ") nil)))
+  (def- any-slot-p ((xs (list str)) (touched (map str bool)) (dirs (map str bool))) -> bool
+    (and (pairp xs) (or (has touched (car xs)) (has dirs (car xs)) (any-slot-p (cdr xs) touched dirs))))
+
+  ;; Whether a problem is about this change. A problem that names a touched file, folder or document is, and so is a
+  ;; plan or section problem when the code that produces that plan or those sections changed. The Makefile and the
+  ;; allowlist decide the Makefile problems together, through the rules and the pins, and a Makefile edit also
+  ;; claims every entry and job-floor problem, because one line can name only the first file a target lost.
+  (def- problem-touched-p ((ln str) (touched (map str bool)) (dirs (map str bool)) (plan bool) (secs bool)) -> bool
+    (let ((mk (has touched "Makefile")) (al (has touched (make-test-allowlist-path))))
+      (or (and (or mk al) (s/starts-with ln "Makefile:"))
+          (and mk (or (s/starts-with ln (cat (make-test-allowlist-path) ":")) (s/starts-with ln "`make test` has")))
+          (and plan (or (s/starts-with ln "list-jobs") (s/starts-with ln "`make test` has") (s/starts-with ln "job ")))
+          (and secs (s/starts-with ln "section "))
+          (any-slot-p (line-slots ln) touched dirs))))
+
+  ;; Count the problems of the trusted ref. Each one excuses one identical candidate problem, so the same line
+  ;; twice still leaves a new one.
+  (def- tally-of ((ls (list str)) (m (map str i64))) -> (map str i64)
+    (if (null ls) m (tally-of (cdr ls) (put m (car ls) (fx+ (if (has m (car ls)) (get m (car ls)) 0) 1)))))
+
+  ;; Partition candidate problems against the trusted ref's tally.
+  (def- partition-loop ((ls (list str)) (left (map str i64)) (touched (map str bool)) (dirs (map str bool))
+                        (plan bool) (secs bool) (bad (list str)) (old (list str))) -> (vec any)
+    (if (null ls)
+      (vec (reverse bad) (reverse old))
+      (let* ((x (car ls)) (n (if (has left x) (get left x) 0))
+             (inherited (and (fx> n 0) (not (problem-touched-p x touched dirs plan secs)))))
+        (partition-loop (cdr ls) (if (fx> n 0) (put left x (fx- n 1)) left) touched dirs plan secs
+          (if inherited bad (cons x bad)) (if inherited (cons x old) old)))))
+
+  ;; Split candidate problems into #(new-or-touched old). Only an identical problem that this change did not touch
+  ;; is old; a base that gives no report passes no problems here and therefore excuses nothing. The touched paths
+  ;; and folders become maps once, so the whole partition stays linear in problems plus touched paths.
+  (def make-test-partition ((ls (list str)) (base (list str)) (touched (list str)) (plan bool) (secs bool)) -> (vec any)
+    (partition-loop ls (tally-of base (map)) (path-map touched (map)) (touched-dirs touched (map)) plan secs nil nil))
 
   ;; An allowlist that holds the entry text `e` alone.
   (def- st-list ((e str)) -> str (cat "(make-test-allowlist (version 1) (min-jobs 5) (make-pins) (entries " e "))"))
@@ -335,10 +470,49 @@
            (fx= (len (push-static-errs nil (list al) "(" nil)) 1)
            (equal (push-static-errs (list al) (list al) nil (list "x")) (list (cat "forbidden deletion of " al) "x")))))
 
+  ;; The exact trigger of the `make test` gate, and which of its results a local push may accept.
+  (def- make-test-self-test () -> bool !try
+    (let ((ok "[PASS] check_make_test_coverage (staged): jobs=1, sections=1/1, 0 new or touched violations\n")
+          (note (cat (make-test-section-note "staged") "\n")) (skip (cat (make-test-plan-skip "staged") "\n")))
+      (and (make-test-trigger-p (list "tests/a.txt") nil) (make-test-trigger-p (list "Makefile") nil) (make-test-trigger-p (list "tools/xa_run_tests_lib.aln") nil)
+           (make-test-trigger-p (list "tools/ci/make_test_allowlist.sexp") nil) (make-test-trigger-p (list "tools/ci/check_make_test_coverage_selftest.aln") nil)
+           (make-test-trigger-p (list "docs/internals/make-test-coverage.md") nil) (make-test-trigger-p (list "lib/devtools/ci_coverage.aln") nil)
+           (make-test-trigger-p (list "tools/runner/stage0_map.aln") nil) (make-test-trigger-p (list "tools/ci/ci_required.aln") nil)
+           (make-test-trigger-p (list "tools/ci/ci_ml_parts.aln") nil) (make-test-trigger-p (list "tools/ci/ci_coverage.aln") nil)
+           (make-test-trigger-p (list "docs/cli-and-tooling.md") (list "docs/cli-and-tooling.md"))
+           (make-test-trigger-p (list "lib/audit_mods/shard_plan.aln") nil) (make-test-trigger-p (list "lib/cli.aln") nil)
+           (make-test-trigger-p (list "lib/sh.aln") nil) (make-test-trigger-p (list "lib/str.aln") nil)
+           (make-test-trigger-p (list "lib/testkit.aln") nil) (make-test-trigger-p (list "lib/internal_util.aln") nil)
+           (make-test-trigger-p (list "lib/json_scan.aln") nil) (make-test-trigger-p (list "lib/sjson.aln") nil)
+           (equal (make-test-doc-paths (st-list "(file \"tests/a_test.aln\" (unwired \"docs/cli-and-tooling.md\") \"a reason that is long enough\")") nil) (list "docs/cli-and-tooling.md"))
+           (not (make-test-trigger-p (list "lib/unrelated_mod.aln" "src/x.aln" "docs/a.md" "tools/xa_run_tests/x.aln" "tools/ci/ci_acr_jobs.aln" "Makefile.local")
+                                     (list "docs/b.md" "docs/c.md")))
+           (null (make-test-gate-errs "staged" nil 0 (cat (make-test-old-line "old") "\n" ok) ""))
+           (null (make-test-gate-errs "staged" t 0 (cat note (make-test-old-line "old") "\n" ok) ""))
+           (fx= (len (make-test-gate-errs "staged" nil 0 (cat "[WARN] other\n" ok) "")) 1)
+           (null (make-test-gate-errs "staged" nil 0 ok "")) (null (make-test-gate-errs "staged" t 0 (cat note ok) ""))
+           (null (make-test-gate-errs "staged" t 0 skip "")) (null (make-test-gate-errs "staged" nil 0 (cat (make-test-mac-skip "staged") "\n") ""))
+           (fx= (len (make-test-gate-errs "staged" nil 0 (cat note ok) "")) 1) (fx= (len (make-test-gate-errs "staged" nil 0 skip "")) 1)
+           (fx= (len (make-test-gate-errs "abc" t 0 ok "")) 1) (fx= (len (make-test-gate-errs "staged" t 0 (cat ok ok) "")) 1)
+           (fx= (len (make-test-gate-errs "staged" t 1 ok "")) 1) (fx= (len (make-test-gate-errs "staged" t 0 ok "[FAIL] x\n")) 1)
+           (equal (make-test-gate-errs "staged" nil 1 "" "[FAIL] x:\n  - a\n") (list "make-test-coverage: a"))
+           (let* ((gone "tests/a/old_test.aln: `make test` does not run it: add it to a job, or say in tools/ci/make_test_allowlist.sexp what covers it")
+                  )
+             (and (equal (make-test-partition (list gone) (list gone) (list "tools/ci/make_test_allowlist.sexp") nil nil) (vec nil (list gone)))
+                  (equal (make-test-partition (list gone) (list gone) (list "tests/a/old_test.aln") nil nil) (vec (list gone) nil))
+                  (equal (make-test-partition (list gone gone) (list gone) nil nil nil) (vec (list gone) (list gone)))
+                  (equal (make-test-partition (list "tests/m/: no job") (list "tests/m/: no job") (list "tests/m/x.aln") nil nil) (vec (list "tests/m/: no job") nil))
+                  (equal (make-test-partition (list "tests/a/odd:name_test.aln: `make test` does not run it") (list "tests/a/odd:name_test.aln: `make test` does not run it") (list "tests/a/odd:name_test.aln") nil nil) (vec (list "tests/a/odd:name_test.aln: `make test` does not run it") nil))
+                  (equal (make-test-partition (list "tests/a/odd name_test.aln: `make test` does not run it") (list "tests/a/odd name_test.aln: `make test` does not run it") (list "tests/a/odd name_test.aln") nil nil) (vec (list "tests/a/odd name_test.aln: `make test` does not run it") nil))
+                  (equal (make-test-partition (list "tests/a/x_test.aln:more_test.aln: `make test` does not run it") (list "tests/a/x_test.aln:more_test.aln: `make test` does not run it") (list "tests/a/x_test.aln") nil nil) (vec nil (list "tests/a/x_test.aln:more_test.aln: `make test` does not run it")))
+                  (equal (make-test-partition (list "Makefile: a variable changed") (list "Makefile: a variable changed") (list "tools/ci/make_test_allowlist.sexp") nil nil) (vec (list "Makefile: a variable changed") nil))
+                  (equal (make-test-partition (list "list-jobs printed no job") (list "list-jobs printed no job") nil t nil) (vec (list "list-jobs printed no job") nil)))))))
+
   ;; Positive and negative checks of the hook-side policy. Returns t when every check holds.
   (def run-self-test () -> bool !try
     (and (allowlist-self-test)
          (static-self-test)
+         (make-test-self-test)
          (any-trigger-p (list "docs/a.md" "tests/db/a.aln"))
          (any-trigger-p (list "docs/a.md" "tests/db/a.als"))
          (any-trigger-p (list "tools/ci/multi-target.yml"))

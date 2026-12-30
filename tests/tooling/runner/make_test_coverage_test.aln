@@ -75,7 +75,7 @@
 ;; Materialize the isolated small git checkout inside `dir`.
 (def- make-small ((root str) (dir str)) -> bool (!fs !fs-ro !exec)
   (and (sh/mkdir-p dir) (write-files dir (small-files))
-       (shell-ok root dir "chmod 755 build/alien-runner; ln -s \"$1/build/alien-run\" build/alien-run; mkdir -p lib/devtools; cp \"$1\"/lib/*.aln lib/; cp \"$1/lib/devtools/ci_coverage.aln\" \"$1/lib/devtools/mod_path.aln\" lib/devtools/; cp \"$1\"/tools/ci/*.aln tools/ci/; git init -q .; printf 'build/\\nlib\\n' > .git/info/exclude")))
+       (shell-ok root dir "chmod 755 build/alien-runner; ln -s \"$1/build/alien-run\" build/alien-run; mkdir -p lib/devtools; cp \"$1\"/lib/*.aln lib/; cp \"$1/lib/devtools/ci_coverage.aln\" \"$1/lib/devtools/import_scan.aln\" \"$1/lib/devtools/mod_path.aln\" lib/devtools/; cp \"$1\"/tools/ci/*.aln tools/ci/; git init -q .; printf 'build/\\nlib\\n' > .git/info/exclude")))
 
 ;; Each way to break the small checkout: label, shell text, and part of the problem that the gate must report.
 (def- faults () -> (list (tuple str str str))
@@ -174,7 +174,7 @@
          (not (runs-gate-p (s/replace-all mk live (cat "#" live)) line))
          (not (runs-gate-p (cat (s/replace-all mk live "") "\nnever-run:\n" live) line)))))
 
-;; make check-ci-coverage runs the gate, a change of it needs three reviews, and the pre-push hook never starts the job runner.
+;; make check-ci-coverage runs the gate, a change of it needs three reviews, and the pre-push hook reaches it only through the trusted ref, never through a built job runner.
 (def- wiring-cases ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((mk (read-file (sh/path-join root "Makefile"))) (hook (read-file (sh/path-join root "tools/scripts/check_pre_push.aln"))) (prog (sh/path-join tmp "tier.aln"))
          (line (cat "PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib " (gate)))
@@ -187,7 +187,9 @@
     (->> (check "make check-ci-coverage runs the self-test and the gate" (runs-gate-p mk line) line)
       (fx+ (check "moving the gate out of the recipe is noticed" (moved-gate-p mk line) line))
       (fx+ (check "the gate, its list and the shadow Makefiles are Tier 3" (equal (at r 1) "(3 3 3 3 3 3 3 3 3)\n") (str r)))
-      (fx+ (check "the pre-push hook starts neither the runner nor the gate" (not (or (s/contains hook "alien-runner") (s/contains hook "check_make_test_coverage"))) "found one of them")))))
+      (fx+ (check "the pre-push hook runs the gate from the trusted ref and never starts a built runner"
+             (and (not (s/contains hook "alien-runner"))
+                  (s/contains hook "run-trusted-script trusted-sha (list \"lib/devtools\" \"tools/ci\") \"tools/ci/check_make_test_coverage.aln\"")) "the wiring changed")))))
 
 ;; Run the live, synthetic, fault-injection and wiring suites in an isolated temp root.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)

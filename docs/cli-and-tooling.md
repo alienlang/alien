@@ -1568,7 +1568,16 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     - The scope is `tests/`; test files in `bench/` and `examples/` are outside it.
     - It rejects `GNUmakefile` and `makefile` in the repository root, any rule for `test` other than one unconditional
       rule that runs `build/alien-runner test`, `$(eval ...)`, computed variable names and any change of the variables that
-      its proofs rely on (pinned by `make-pins`). The pre-push hook repeats only the static checks and starts no job.
+      its proofs rely on (pinned by `make-pins`).
+    - The pre-push hook runs the same gate from the trusted ref when a change can affect coverage, reading the staged
+      index or the pushed tree from Git. A merged tree takes the trusted ref as its baseline, while an unrebased
+      branch takes their merge-base, and every tree runs a runner from its own revision. Problems that the baseline
+      already had and this change did not touch only warn, while new and touched problems fail. Editing the Makefile
+      claims its entry and job-floor problems too, because one diagnostic can name only the first file a target lost.
+      A local `lib/` or runner edit likewise claims inherited plan and section debt, since either can change what
+      the runners emit.
+      A pull request never executes a changed runner or its imports: the static checks still run, sections may carry
+      a note, and isolated CI runs whatever the hook had to skip.
     - `make test` runs the gate too, through
       [`tests/tooling/runner/make_test_coverage_test.aln`](../tests/tooling/runner/make_test_coverage_test.aln).
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with Tier-3 review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).

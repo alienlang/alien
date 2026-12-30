@@ -1470,6 +1470,16 @@
 (def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
   (let ((rr (run-trusted-script trusted-sha (list "lib/devtools" "tools/ci") "tools/ci/check_ci_coverage.aln" (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev)))))
     (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))
+;; Audits `make test` coverage of the staged index (`rev == ""`), commit or tree `rev` with the gate of the trusted ref. The gate decides whose runner code may start, so a pull request never executes a changed runner here. Its notes about work left to isolated CI still reach the user.
+(def- run-trusted-make-test-coverage ((trusted-sha str) (rev str) (head str) (merged bool) (pr bool)) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((args (append (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev))
+                 (append (list "--trusted-ref" trusted-sha "--runner" (pgv/cov-resolve-run (or (sh/cwd) ".")))
+                   (append (append (if (fx> (len head) 0) (list "--head" head) nil) (if merged (list "--merged-trusted") nil)) (if pr (list "--pr") nil)))))
+         (rr (run-trusted-script trusted-sha (list "lib/devtools" "tools/ci") "tools/ci/check_make_test_coverage.aln" args)))
+    (print-lines (s/split-lines (at rr 1)) "[NOTE] check_make_test_coverage " t)
+    (print-lines (s/split-lines (at rr 1)) "[WARN] make-test-coverage: " t)
+    (print-lines (s/split-lines (at rr 1)) "[SKIP] check_make_test_coverage " t)
+    (cicov/make-test-gate-errs (if (fx= (len rev) 0) "staged" rev) pr (at rr 0) (at rr 1) (at rr 2))))
 ;; The chart generators and the test registry in a listing of the trusted ref. An archive fails for a path that is not there, so only what the ref has is named.
 (def- tree-tools ((ls (list str))) -> (list str)
   (cond ((null ls) nil) ((and (s/ends-with (car ls) ".aln") (or (s/contains (car ls) "/gen_") (s/ends-with (car ls) "/adsp_fetch.aln") (s/starts-with (car ls) "tests/"))) (cons (car ls) (tree-tools (cdr ls)))) (t (tree-tools (cdr ls)))))
@@ -1515,22 +1525,37 @@
            (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
       (cond ((and (fx= (at r 0) 0) (s/ends-with (at r 1) "[PASS] pure-moves\n")) (drop-paths files (path-set (split-nul (at r 1)) (make-map)) nil))
         (t (progn (if (fx= (at r 0) -1) nil (print (cat "[WARN] pure-moves failed, so moved files are format-checked too: " (s/trim (at r 2))))) files))))))
-;; Text of the `make test` allowlist in the index (`rev == ""`) or commit `rev`, or nil. Only static checks read it: the full gate starts repository programs, so this hook never runs it.
+;; Text of the `make test` allowlist in the index (`rev == ""`) or commit `rev`, or nil, for the static checks that apply even when CI must run the full audit.
 (def- make-test-list-text ((rev str)) -> (? str) !exec (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat rev ":" (cicov/make-test-allowlist-path))) ""))) (if (fx= (at r 0) 0) (at r 1) nil)))
+;; Runs the `make test` gate when a path can affect its coverage. A trusted ref from before the gate skips cleanly only when it holds neither the gate nor its list, and one whose checker predates the Git modes cannot be handed them. A partial gate, a missing list on either side, or an unreadable ref fails closed.
+(def- run-make-test-check ((trusted-sha str) (rev str) (head str) (merged bool) (pr bool) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (not (or (cicov/make-test-trigger-p all-paths nil)
+               (cicov/make-test-trigger-p all-paths (cicov/make-test-doc-paths (make-test-list-text trusted-sha) (make-test-list-text rev))))) errs
+    (let* ((gate (pgv/cov-path-state trusted-sha "tools/ci/check_make_test_coverage.aln")) (al (cicov/make-test-allowlist-path))
+           (old (pgv/cov-path-state trusted-sha al)) (new (pgv/cov-path-state rev al))
+           (script (if (equal gate "present") (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat trusted-sha ":tools/ci/check_make_test_coverage.aln")) "") (vec 0 "" ""))))
+      (cond ((or (equal gate "error") (equal old "error") (equal new "error")) (cons "make-test-coverage: git cannot inspect the trusted gate or its allowlist (fail-closed)" errs))
+        ((and (equal gate "absent") (equal old "absent")) (progn (print "[PENDING] check_make_test_coverage.aln is not on the trusted ref yet") errs))
+        ((equal gate "absent") (cons "make-test-coverage: missing tools/ci/check_make_test_coverage.aln on trusted ref (fail-closed)" errs))
+        ((or (equal old "absent") (equal new "absent")) (cons (cat "make-test-coverage: missing " al " (fail-closed)") errs))
+        ((not (fx= (at script 0) 0)) (cons "make-test-coverage: git cannot read the trusted gate (fail-closed)" errs))
+        ((not (s/contains (at script 1) "\"--trusted-ref\"")) (progn (print "[PENDING] the Git modes of check_make_test_coverage.aln are not on the trusted ref yet") errs))
+        (t (append (run-trusted-make-test-coverage trusted-sha rev head merged pr) errs))))))
 ;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
 ;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
 ;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
 ;; if the allowlist is deleted or missing on any real Alien tree). A pull request (`pr`) may be a stranger's, so its files are only read here. Its own CI job compiles and runs its gate, without any rights.
 ;; Its path probes are root-relative; `xa-cli-main` already rejects runs outside the repo root.
-(def- run-ci-coverage-check ((trusted-sha str) (rev str) (pr bool) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+(def- run-ci-coverage-check ((trusted-sha str) (rev str) (head str) (merged bool) (pr bool) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((e00 (cicov/push-static-errs del-paths all-paths (make-test-list-text rev) errs)) (al "tools/ci/ci_test_allowlist.sexp")
-         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (pgv/cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (pgv/cov-resolve-run (or (sh/cwd) ".")) (ci-cov-archive-env) rev all-paths e00) e00)))
-    (if (not (cicov/any-trigger-p all-paths)) e0
-      (let ((st (pgv/cov-path-state rev al)))
-        (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
-          ((equal st "error") (cons "ci-coverage: git cannot inspect tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
-          ((and (equal (pgv/cov-path-state rev ".github/workflows/multi-target.yml") "absent") (equal (pgv/cov-path-state trusted-sha al) "absent")) e0)
-          (t (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0)))))))
+         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (pgv/cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (pgv/cov-resolve-run (or (sh/cwd) ".")) (ci-cov-archive-env) rev e00) e00)))
+    (run-make-test-check trusted-sha rev head merged pr all-paths
+      (if (not (cicov/any-trigger-p all-paths)) e0
+        (let ((st (pgv/cov-path-state rev al)))
+          (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
+            ((equal st "error") (cons "ci-coverage: git cannot inspect tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
+            ((and (equal (pgv/cov-path-state rev ".github/workflows/multi-target.yml") "absent") (equal (pgv/cov-path-state trusted-sha al) "absent")) e0)
+            (t (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))))))))
 ;; True when the trusted gate reached a verdict (pass or violations) instead of failing to run, so the self-test never depends on HEAD or the index being violation-free.
 (def- ci-cov-ran-p ((errs (list str))) -> bool
   (cond ((null errs) t) ((s/starts-with (car errs) "ci-coverage: trusted gate failed") nil) (t (ci-cov-ran-p (cdr errs)))))
@@ -1557,7 +1582,7 @@
          (rs (clean-exec-in-dir nil repo-cwd (pgv/cov-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
          (f2 (st-chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "[PASS] ci_coverage self-test: 46/46 ") (s/contains (at rs 1) "[PASS] ML CPU parts self-test: 52/52 cases passed\n")) "fail-closed ci_coverage self-test suite passes (46/46 positive & negative mutants)" f1)))
     (st-chk (and (ci-cov-ran-p (run-trusted-ci-coverage head head)) (ci-cov-ran-p (run-trusted-ci-coverage head "")) (pairp (run-trusted-ci-coverage head mt)) (pairp (run-trusted-ci-coverage z head))
-                 (pairp (run-ci-coverage-check z head nil nil mk nil)) (pairp (run-ci-coverage-check head z nil nil mk nil)) (pairp (run-ci-coverage-check z mt nil nil mk nil)) (null (run-ci-coverage-check mt mt nil nil mk nil))
+                 (pairp (run-ci-coverage-check z head head nil nil nil mk nil)) (pairp (run-ci-coverage-check head z z nil nil nil mk nil)) (pairp (run-ci-coverage-check z mt mt nil nil nil mk nil)) (null (run-ci-coverage-check mt mt mt nil nil nil mk nil))
                  (fx> (len (at rl 1)) 0) (equal (pgv/cov-listing-state (vec 128 "" "fatal")) "error") (equal (pgv/cov-listing-state (vec 0 "" "")) "absent"))
             "trusted-snapshot ci_coverage run audits HEAD & the index, skips only verified gate-free trees, survives --literal-pathspecs, and fails closed on empty trees & unreadable revisions" f2)))
 ;; Print the lines that start with `pfx`, or when `with` is nil all others.
@@ -1611,7 +1636,7 @@
                      (e5 (cond ((member bud del-paths) (cons (cat "forbidden deletion of " bud) e4))
                            ((member bud all-paths) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-tier1-list "" del-paths all-paths (check-staged-tradeoff-policy tr-sha del-paths all-paths e5)))
-                     (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" nil del-paths all-paths e6))))
+                     (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" "" nil nil del-paths all-paths e6))))
                      (e6b (check-os-d2 tr-sha (list "--staged") (check-dir-density tr-sha (list "--staged") e6a)))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (check-doc-links tr-sha (list "--staged") (provenance-gate tr-sha "HEAD" ":index" nil e7))))) (if (null errs)
@@ -1684,8 +1709,9 @@
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
                        (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)))
+                       (mrg (if pr (cicov/merged-tree base0 head-sha) (vec head-sha nil)))
                        (e4d (wp/pin-check-gate (if pr base0 mb-sha) head-sha trusted-sha pr
-                              (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha (if pr (cicov/merged-tree base0 head-sha) head-sha) pr del-paths all-paths e4b))))
+                              (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha (at mrg 0) head-sha (and (at mrg 1) (equal base0 trusted-sha)) pr del-paths all-paths e4b))))
                        (dens (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))))
                        (e4o (if (and skip-review (not force-3)) e4d (check-os-audit trusted-sha fresh e4d))) (e4c (check-os-d2 trusted-sha cmp (check-dir-density trusted-sha dens e4o)))
                        (errs (reverse (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean require-ff cmp e4c))))

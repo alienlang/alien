@@ -1,6 +1,6 @@
 ;;; tools/ci/check_make_test_coverage_selftest.aln -- Self-test of the coverage gate of `make test`.
 ;;; One small repository passes. Each case edits some of its texts, and the gate must then report the stated problem, or still
-;;; pass where the change is harmless. The rules run as they are; only their inputs are made up. Most cases are ways to make a
+;;; pass where the change is harmless. The rules run as they are; only their inputs are made up, apart from the import closure of the real runners at the end. Most cases are ways to make a
 ;;; test count as run when it may not be, and each of them must fail.
 
 (module check_make_test_coverage_selftest
@@ -8,6 +8,9 @@
   (import devtools.ci_coverage :as hook)
   (import make_test_coverage :as mc)
   (import make_test_make :as mk)
+  (import devtools.import_scan :as imp)
+  (import devtools.mod_path :as mp)
+  (import sh :as sh)
   (export run-self-test)
 
   ;; Label, edits of the inputs, and part of the expected problem, or "" for a pass.
@@ -378,13 +381,121 @@
              (ok (and (not (null x)) (if (equal (at c 2) "") (null errs) (any-contains-p errs (at c 2))))))
         (run-cases (cdr cs) m (check ok (cat (at c 0) ": got " (str errs)) fails)))))
 
+  ;; Alien sources among `names` whose names carry `prefix`, as paths below `dir`.
+  (def- dir-names ((dir str) (prefix str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (let ((n (car names)))
+        (dir-names dir prefix (cdr names)
+          (if (and (s/starts-with n prefix) (or (s/ends-with n ".aln") (s/ends-with n ".als"))) (cons (cat dir "/" n) acc) acc)))))
+
+  ;; `#(sources problems)` for one seed folder. An unreadable or missing folder is a problem, never an
+  ;; empty listing, because the result form tells that apart from a folder that simply holds nothing.
+  (def- dir-sources ((dir str) (prefix str)) -> (vec any) !fs-ro
+    (let ((names (sys-readdir-result dir)))
+      (if (numberp names) (vec nil (list (cat dir " cannot be listed (" (str names) ")")))
+        (vec (dir-names dir prefix names nil) nil))))
+
+  ;; `#(problem imports)` for one source file, read with the same parser and import scanner the runner uses.
+  (def- imports-of ((p str)) -> (vec any) (!fs-ro !try)
+    (let ((got (xa-try (lambda () -> str (read-file p)))))
+      (if (not (eq (at got 0) 'ok)) (vec (cat p " cannot be read") nil)
+        (let ((parsed (try-parse-lisp (at got 1))))
+          (if (not (eq (at parsed 0) 'ok)) (vec (cat p " does not parse: " (str (at parsed 1))) nil)
+            (let ((r (imp/scan-imports (at parsed 1))))
+              (if (car r) (vec "" (imp/external-imports (at (cdr r) 1) (at (cdr r) 0)))
+                (vec (cat p ": " (str (cdr r))) nil))))))))
+
+  ;; `#(search queue problems)` after resolving each import of `p` through the shared module lookup.
+  (def- add-imports ((p str) (imps (list str)) (entry str) (libs (list str)) (srch mp/Search) (queue (list str)) (bad (list str))) -> (vec any) (!fs-ro !try)
+    (if (null imps) (vec srch queue bad)
+      (let* ((r (imp/find-import srch (car imps) entry libs)) (found (cdr r)))
+        (if (eq (car found) 'ok)
+          (add-imports p (cdr imps) entry libs (car r) (cons (cdr found) queue) bad)
+          (add-imports p (cdr imps) entry libs (car r) queue (cons (cat p " imports " (car imps) ": " (str (cdr found))) bad))))))
+
+  ;; `#(seen problems)` for the transitive import closure of a queue under one entry directory. The seen
+  ;; set bounds the walk, so a cycle adds no work and no file is read twice.
+  (def- closure-walk ((queue (list str)) (entry str) (libs (list str)) (srch mp/Search) (seen (map str bool)) (bad (list str))) -> (vec any) (!fs-ro !try)
+    (cond ((null queue) (vec seen bad))
+      ((has seen (car queue)) (closure-walk (cdr queue) entry libs srch seen bad))
+      (t (let* ((p (car queue)) (r (imports-of p))
+                (added (add-imports p (at r 1) entry libs srch (cdr queue)
+                         (if (equal (at r 0) "") bad (cons (at r 0) bad)))))
+           (closure-walk (at added 1) entry libs (at added 0) (put seen p t) (at added 2))))))
+
+  ;; Files of `seen` that don't start the coverage gate, in sorted order for a readable failure.
+  (def- untriggered ((ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (untriggered (cdr ps) (if (hook/make-test-trigger-p (list (car ps)) nil) acc (cons (car ps) acc)))))
+
+  ;; `seen` with every file of `ps` added, which unions two walks without sharing either walk's set.
+  (def- seen-with ((ps (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null ps) seen (seen-with (cdr ps) (put seen (car ps) t))))
+
+  ;; `#(files problems)` for the runners below `root`, which is "" for this checkout. The job runner
+  ;; loads from tools/ with lib/ and tools/ behind it, exactly as the gate starts it, and the section
+  ;; runner loads from tests/ with lib/ behind it. Each walk gets its own seen set, because a shared
+  ;; library file resolves its imports against the entry folder it was reached from: reusing one set
+  ;; would skip that file in the second context and hide whatever only the second context loads.
+  (def- runner-files ((root str)) -> (vec any) (!fs-ro !try)
+    (let* ((a (dir-sources (cat root "tools") "xa_run_tests")) (b (dir-sources (cat root "tools/runner") ""))
+           (seeds (append (at a 0) (at b 0)))
+           (tools (cat root "tools")) (libs (list (cat root "lib") tools))
+           (job (closure-walk seeds tools libs (mp/open-search tools libs) (make-map) nil))
+           (tests (cat root "tests"))
+           (sec (closure-walk (list (cat root "tests/run_pkg_test.aln")) tests (list (cat root "lib"))
+                  (mp/open-search tests (list (cat root "lib"))) (make-map) nil)))
+      (vec (s/sort-strings (map-keys (seen-with (map-keys (at sec 0)) (at job 0))))
+        (append (append (at a 1) (at b 1))
+          (append (reverse (at job 1))
+            (append (reverse (at sec 1)) (if (null seeds) (list "no job runner sources under tools/") nil)))))))
+
+  ;; `(count . problems)` for the runners of this checkout.
+  (def- runner-closure () -> (pair i64 (list str)) (!fs-ro !try)
+    (let* ((r (runner-files "")) (files (at r 0)) (missing (untriggered files nil)))
+      (cons (length files)
+        (append (at r 1)
+          (if (null missing) nil (list (cat "editing these runner imports would not start the gate: " (string-join missing ", "))))))))
+
+  ;; Write one fixture file, answering whether it landed.
+  (def- put-file ((p str) (text str)) -> bool !fs (write-file p text))
+
+  ;; Problems of a fixture where both runners import one shared library module, and that module imports
+  ;; a name present in both entry folders. Only the tests/ copy reaches an extra library file, so a walk
+  ;; that reuses the tools/ seen set reports a clean closure while missing both of those files.
+  (def- collision-at ((td str)) -> (list str) (!fs !fs-ro !try)
+    (let* ((root (cat td "/"))
+           (ok (and (sh/mkdir-p (cat root "tools/runner")) (sh/mkdir-p (cat root "tests")) (sh/mkdir-p (cat root "lib"))
+                 (put-file (cat root "tools/xa_run_tests.aln") "(import shared_a :as a)\n")
+                 (put-file (cat root "tools/runner/stage0_map.aln") "(def z () -> i64 1)\n")
+                 (put-file (cat root "tools/ambig_b.aln") "(module ambig_b (export b) (def b () -> i64 1))\n")
+                 (put-file (cat root "tests/run_pkg_test.aln") "(import shared_a :as a)\n")
+                 (put-file (cat root "tests/ambig_b.aln") "(module ambig_b (import secret_lib :as q) (export b) (def b () -> i64 42))\n")
+                 (put-file (cat root "lib/shared_a.aln") "(module shared_a (import ambig_b :as b) (export a) (def a () -> i64 1))\n")
+                 (put-file (cat root "lib/secret_lib.aln") "(module secret_lib (export q) (def q () -> i64 42))\n")))
+           (r (if ok (runner-files root) (vec nil (list "the collision fixture could not be written"))))
+           (files (at r 0))
+           (want (list (cat root "lib/secret_lib.aln") (cat root "tests/ambig_b.aln") (cat root "tools/ambig_b.aln"))))
+      (append (at r 1)
+        (if (and (member (nth 0 want) files) (member (nth 1 want) files) (member (nth 2 want) files)) nil
+          (list (cat "the closure missed a file only one entry folder loads: " (string-join files ", ")))))))
+
+  ;; The collision fixture in a fresh folder of its own.
+  (def- collision-problems () -> (list str) (!fs !fs-ro !exec !try)
+    (sh/with-temp-dir "q32-closure-" (lambda ((td str)) -> (list str) (collision-at td))))
+
   ;; Run every case and the checks that the pre-push hook shares. Returns the number of failures.
-  (def run-self-test () -> i64 (!io !try !dyn)
+  (def run-self-test () -> i64 (!io !fs !fs-ro !exec !try !dyn)
     (let* ((more (append (kind-cases) (append (order-cases) (append (slash-cases) (append (reading-cases) (append (text-cases) (append (fixed-cases) (descriptor-cases))))))))
            (all (append (plan-cases) (append (executor-cases) (append (entry-cases)
                   (append (make-cases) (append (shell-cases) (append (make-proof-cases) more)))))))
-           (fails (check (hook/run-self-test) "static checks of the pre-push hook" (run-cases all (base) 0)))
-           (n (fx+ (length all) 1)))
+           (closure (runner-closure)) (collision (collision-problems))
+           (fails (check (null collision)
+                    (cat "a shared module resolves in each runner context: " (string-join collision "; "))
+                    (check (null (cdr closure))
+                    (cat "every file the runners import starts the gate (" (str (car closure)) " files): " (string-join (cdr closure) "; "))
+                    (check (hook/run-self-test) "static checks of the pre-push hook" (run-cases all (base) 0)))))
+           (n (fx+ (length all) 3)))
       (if (fx= fails 0)
         (print (cat "[PASS] check_make_test_coverage self-test: " (str n) "/" (str n) " cases passed"))
         (print-err (cat "[FAIL] check_make_test_coverage self-test: " (str fails) " of " (str n) " cases failed")))

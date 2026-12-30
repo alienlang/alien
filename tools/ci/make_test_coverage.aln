@@ -20,7 +20,7 @@
   (import ci_required :as req)
   (import make_test_plan :as pl)
   (import make_test_make :as mk)
-  (export Inputs judge)
+  (export Inputs judge makefile-errs)
 
   ;; What the gate reads, by key: plan (output of list-jobs), all and live (names of every section and of the selected ones),
   ;; files (tests/, tools/, lib/, bench/ and examples/ paths in the repository), roots (names in its root), mk (Makefile),
@@ -115,6 +115,11 @@
             (list (cat "Makefile: a variable that the run of `make test` expands or exports, or one with a fixed reading, "
                     "changed: check that it starts, hides and skips no test, then set (make-pins \"" h "\") in "
                     (hook/make-test-allowlist-path))))))))
+
+  ;; Every pure problem of the Makefile text, for a change whose runners isolated CI must run. The pins come from
+  ;; the allowlist text, and no repository program starts here.
+  (def makefile-errs ((text str) (allow str)) -> (list str) !try
+    (append (test-rule-errs text) (integrity-errs text (mk/parse-makefile text) (at (hook/parse-make-test-allowlist allow) 3))))
 
   ;; ===========================================================================
   ;; What the targets prove
