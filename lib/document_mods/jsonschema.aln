@@ -1376,33 +1376,22 @@
                   (let ((yi (if (f64< y 0.0) (fx- 0 (f64->int (f64+ (f64* y -1.0) 0.5))) (f64->int (f64+ y 0.5)))))
                     (if (and (f64= (f64/ (f64 yi) sc) x) (fx= (fxmod yi (pl/fplan-c p)) 0)) (pk (fx- s1 1) 0) (pk s1 1))))))))))))
 
-  ;; Lean optional-property dispatch for fd-obj-loop's 1-way tail: inlines pre-clamped tag-6 b==0 JInt.
-  (defmacro fd-val-opt-m (cx kp x d1 steps s1)
-    `(let ((kp# ,kp) (x# ,x) (s1# ,s1))
-       (match x#
-         ((jp/JInt xi#)
-          (if (and (fx= (pl/fplan-tag kp#) 6) (fx= (pl/fplan-b kp#) 0) (not (fx= (fxand (pl/fplan-mask kp#) 12) 0)))
-            (if (or (fx< xi# (pl/fplan-d kp#)) (fx> xi# (pl/fplan-e kp#))) (pk s1# 1) (pk s1# 0))
-            (fd-plan ,cx kp# x# ,d1 ,steps)))
-         (_ (fd-plan ,cx kp# x# ,d1 ,steps)))))
-
   ;; Lean property dispatch for fd-obj-loop & fd-arr-obj3-loop (direct zero-frame SWAR, pre-clamped tag-6 JInt, f64/str/enum).
-  (defmacro fd-val-obj-m (cx kp x d1 steps s1)
-    `(let ((kp# ,kp) (x# ,x) (s1# ,s1))
-       (match x#
-         ((jp/JStr xs#)
-          (case (pl/fplan-tag kp#)
-            ((15) (pk (fx- s1# (fx+ 1 (fxshr (string-length xs#) 4))) (fx- 1 (jsf/bv-str-leaf kp# xs#))))
-            ((5) (fd-enum-s kp# xs# s1#))
-            ((3 17 18) (fd-str-s kp# xs# s1#))
-            (else (fd-plan ,cx kp# x# ,d1 ,steps))))
-         ((jp/JInt xi#)
-          (if (and (fx= (pl/fplan-tag kp#) 6) (fx= (pl/fplan-b kp#) 0) (not (fx= (fxand (pl/fplan-mask kp#) 12) 0)))
-            (if (or (fx< xi# (pl/fplan-d kp#)) (fx> xi# (pl/fplan-e kp#))) (pk s1# 1) (pk s1# 0))
-            (fd-plan ,cx kp# x# ,d1 ,steps)))
-         ((jp/JFloat xf#)
-          (if (fx= (pl/fplan-tag kp#) 6) (fd-plan-num-f64 ,cx kp# xf# ,d1 ,steps s1#) (fd-plan ,cx kp# x# ,d1 ,steps)))
-         (_ (fd-plan ,cx kp# x# ,d1 ,steps)))))
+  (def- fd-val-obj-f ((cx FCx) (kp pl/FPlan) (x jp/JVal) (d1 i64) (steps i64) (s1 i64)) -> i64
+    (match x
+      ((jp/JStr xs)
+       (case (pl/fplan-tag kp)
+         ((15) (pk (fx- s1 (fx+ 1 (fxshr (string-length xs) 4))) (fx- 1 (jsf/bv-str-leaf kp xs))))
+         ((5) (fd-enum-s kp xs s1))
+         ((3 17 18) (fd-str-s kp xs s1))
+         (else (fd-plan cx kp x d1 steps))))
+      ((jp/JInt xi)
+       (if (and (fx= (pl/fplan-tag kp) 6) (fx= (pl/fplan-b kp) 0) (not (fx= (fxand (pl/fplan-mask kp) 12) 0)))
+         (if (or (fx< xi (pl/fplan-d kp)) (fx> xi (pl/fplan-e kp))) (pk s1 1) (pk s1 0))
+         (fd-plan cx kp x d1 steps)))
+      ((jp/JFloat xf)
+       (if (fx= (pl/fplan-tag kp) 6) (fd-plan-num-f64 cx kp xf d1 steps s1) (fd-plan cx kp x d1 steps)))
+      (_ (fd-plan cx kp x d1 steps))))
 
   ;; @opt-hot Six-register loop over declared object properties (required 0..rcnt-1 first, optional rcnt..nn-1 after) with
   ;; 2-way required-property MLP batching, direct scalar/container leaf dispatch, required fail-fast, and pigeonhole break.
@@ -1419,7 +1408,7 @@
              ((fx<= steps 0) 2)
              (t
               (let* ((d1 (fxand (fxshr st 32) 63))
-                     (r0 (fd-val-obj-m cx (at kids i) x0 d1 steps (fx- steps 1))))
+                     (r0 (fd-val-obj-f cx (at kids i) x0 d1 steps (fx- steps 1))))
                 (if (fx> (pk-code r0) 0)
                   (fxor (fxshl (pk-steps r0) 10) (pk-code r0))
                   (let ((s2 (pk-steps r0)))
@@ -1427,7 +1416,7 @@
                       ((null x1) (fxor (fxshl (fx- s2 1) 10) 1))
                       ((fx<= s2 0) 2)
                       (t
-                       (let ((r1 (fd-val-obj-m cx (at kids (fx+ i 1)) x1 d1 s2 (fx- s2 1))))
+                       (let ((r1 (fd-val-obj-f cx (at kids (fx+ i 1)) x1 d1 s2 (fx- s2 1))))
                          (if (fx> (pk-code r1) 0)
                            (fxor (fxshl (pk-steps r1) 10) (pk-code r1))
                            (let ((found2 (fx+ (fxand (fxshr st 8) 255) 2))
@@ -1442,7 +1431,7 @@
               (if (fx< i rcnt) (fxor (fxshl (fx- steps 1) 10) 1) (fd-obj-loop cx names kids m (fx+ st 1) (fx- steps 1))))
              ((fx<= steps 0) 2)
              (t
-              (let ((r (fd-val-opt-m cx (at kids i) x (fxand (fxshr st 32) 63) steps (fx- steps 1))))
+              (let ((r (fd-val-obj-f cx (at kids i) x (fxand (fxshr st 32) 63) steps (fx- steps 1))))
                 (if (fx> (pk-code r) 0)
                   (fxor (fxshl (pk-steps r) 10) (pk-code r))
                   (let ((found1 (fx+ (fxand (fxshr st 8) 255) 1))
@@ -1500,9 +1489,10 @@
         (let ((r (fd-plan cx ip (at xs i) d1 steps)))
           (if (fx> (pk-code r) 0) r (fd-arr-loop cx ip xs (fx+ in 1) d1 (pk-steps r)))))))
 
-  ;; Array-of-objects fast loop for rcnt >= 3 (unbounded/combinator arrays): hoists n0/n1/n2 hashes once per array
+  ;; Array-of-objects fast loop for rcnt >= 3 (unbounded/combinator arrays): hoists n0/n1/n2 and k0/k1/k2 once per array
   ;; with exact step/depth accounting, pigeonhole-breaking when rcnt==3==mlen and delegating wider items to fd-obj-loop.
-  (def- fd-arr-obj3-loop ((cx FCx) (ip pl/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str) (meta i64) (steps i64))
+  (def- fd-arr-obj3-loop ((cx FCx) (ip pl/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str)
+                          (k0 pl/FPlan) (k1 pl/FPlan) (k2 pl/FPlan) (meta i64) (steps i64))
                          -> (values i64 i64)
     (let ((i (fxand meta 65535)) (n (fxand (fxshr meta 16) 65535)))
       (cond
@@ -1517,31 +1507,31 @@
                   ((fx< mlen rcnt) (values (pk s1 1) -1))
                   ((or (fx< s1 4096) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8))) (values (pk steps 0) i))
                   (t
-                   (let ((x0 (str-map-get m n0)) (x1 (str-map-get m n1)) (x2 (str-map-get m n2)) (ikids (pl/fplan-kids ip)))
+                   (let ((x0 (str-map-get m n0)) (x1 (str-map-get m n1)) (x2 (str-map-get m n2)))
                      (if (null x0) (values (pk (fx- s1 1) 1) -1)
-                       (let ((r0 (fd-val-obj-m cx (at ikids 0) x0 d2 s1 (fx- s1 1))))
+                       (let ((r0 (fd-val-obj-f cx k0 x0 d2 s1 (fx- s1 1))))
                          (if (fx> (pk-code r0) 0) (values r0 -1)
                            (let ((s2 (pk-steps r0)))
                              (cond
                                ((null x1) (values (pk (fx- s2 1) 1) -1))
                                ((fx<= s2 0) (values 2 -1))
                                (t
-                                (let ((r1 (fd-val-obj-m cx (at ikids 1) x1 d2 s2 (fx- s2 1))))
+                                (let ((r1 (fd-val-obj-f cx k1 x1 d2 s2 (fx- s2 1))))
                                   (if (fx> (pk-code r1) 0) (values r1 -1)
                                     (let ((s3 (pk-steps r1)))
                                       (cond
                                         ((null x2) (values (pk (fx- s3 1) 1) -1))
                                         ((fx<= s3 0) (values 2 -1))
                                         (t
-                                         (let ((r2 (fd-val-obj-m cx (at ikids 2) x2 d2 s3 (fx- s3 1))))
+                                         (let ((r2 (fd-val-obj-f cx k2 x2 d2 s3 (fx- s3 1))))
                                            (if (fx> (pk-code r2) 0) (values r2 -1)
                                              (let ((s4 (pk-steps r2)) (reqlen (fxand (fxshr meta 46) 63)))
                                                (if (and (fx= rcnt 3) (fx= mlen 3))
-                                                 (fd-arr-obj3-loop cx ip xs n0 n1 n2 (fx+ meta 1) (fx- (fx- s4 (fx- nn 3)) reqlen))
+                                                 (fd-arr-obj3-loop cx ip xs n0 n1 n2 k0 k1 k2 (fx+ meta 1) (fx- (fx- s4 (fx- nn 3)) reqlen))
                                                  (let* ((st3 (fxor 771 (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d2 32) (fxshl mlen 39))))))
-                                                        (res (fd-obj-loop cx (pl/fplan-names ip) ikids m st3 s4))
+                                                        (res (fd-obj-loop cx (pl/fplan-names ip) (pl/fplan-kids ip) m st3 s4))
                                                         (rf (fd-obj-finish cx res mlen (fx- (fxand (fxshr meta 44) 3) 1) reqlen d2)))
-                                                   (if (fx> (pk-code rf) 0) (values rf -1) (fd-arr-obj3-loop cx ip xs n0 n1 n2 (fx+ meta 1) (pk-steps rf))))))))))))))))))))))))
+                                                   (if (fx> (pk-code rf) 0) (values rf -1) (fd-arr-obj3-loop cx ip xs n0 n1 n2 k0 k1 k2 (fx+ meta 1) (pk-steps rf))))))))))))))))))))))))
              (_ (values (pk s1 1) -1))))))))
 
   ;; Six-register array-of-objects loop hoisting item names/kids once per array (reuses fd-obj-finish for compact code).
@@ -1614,7 +1604,8 @@
                                         (fxor (fxshl (fx+ (pl/fplan-b ip) 1) 44) (fxor (fxshl (pl/fplan-a ip) 46) (fxshl (fx+ d1 1) 52))))))))
                            (bind ((ra i64) (bi i64))
                                  (if (fx>= rcnt 3)
-                                   (fd-arr-obj3-loop cx ip xs (at inames 0) (at inames 1) (at inames 2) meta s2)
+                                   (let ((ik (pl/fplan-kids ip)))
+                                     (fd-arr-obj3-loop cx ip xs (at inames 0) (at inames 1) (at inames 2) (at ik 0) (at ik 1) (at ik 2) meta s2))
                                    (fd-arr-obj-loop cx inames (pl/fplan-kids ip) xs meta s2))
                              (if (fx>= bi 0) (fd-arr-loop cx ip xs (fxor bi (fxshl n 32)) d1 (pk-steps ra)) ra))))
                         ((and (or (fx= itg 3) (fx= itg 17)) (fx<= d1 (fcx-max-depth cx)))

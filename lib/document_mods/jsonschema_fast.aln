@@ -74,8 +74,8 @@
            (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 1) (fx+ (fxshr kb 8) 1)))))
         ((7)
          (let* ((pd (pl/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)) (ak (pl/fplan-b p)))
-           ;; nn <= 32 and <= 8 optional props guarantee nn <= 2*ml + 8 (no sparse bailouts) and keep wide objects on fd-obj-loop.
-           (if (or (fx= (pl/fplan-c p) 0) (fx> ak 0) (fx> nn 32) (fx> (fx- nn rcnt) 8))
+           ;; nn <= 32 keeps wide objects on fd-obj-loop; bv-obj never takes fd-obj-loop's sparse bailout.
+           (if (or (fx= (pl/fplan-c p) 0) (fx> ak 0) (fx> nn 32))
              -1
              (let ((kb (bv-kids-bounds (pl/fplan-names p) (pl/fplan-kids p) (fxor (fxshl nn 16) (fxshl (fx+ d 1) 32)) 0)))
                (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 1) (fx+ (fx+ 4 (fx+ nn (pl/fplan-a p))) (fxshr kb 8))))))))
@@ -405,43 +405,41 @@
                (t 0)))))
         (_ (if is16 (let ((rm (bv-mask-ok ip (at xs i)))) (if (fx= rm 1) (bv-arr-enum ip xs (fx+ i 1) n t) rm)) 0)))))
 
-  ;; @opt-hot Six-register loop for arrays of >= 3-required objects hoisting n0/n1/n2 hashes once per array (3-way MLP);
-  ;; pigeonhole-breaks when ml==rcnt==3 and delegates any remaining required/optional fields to bv-obj-req/bv-obj-opt.
-  (def- bv-arr-obj3 ((ip pl/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str) (in i64)) -> i64
+  ;; @opt-hot Hoisted loop for arrays of >= 3-required objects unpacking n0/n1/n2 and k0/k1/k2 once per array;
+  ;; pigeonhole-breaks when ml==rcnt==3 and delegates any remaining required/optional fields to bv-obj-loop.
+  (def- bv-arr-obj3 ((ip pl/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str)
+                     (k0 pl/FPlan) (k1 pl/FPlan) (k2 pl/FPlan) (in i64) (ometa i64)) -> i64
     (let ((i (fxand in 65535))
           (n (fxshr in 16)))
       (if (fx>= i n)
         1
         (match (at xs i)
           ((jp/JObj m)
-            (let* ((ml (map-len m))
-                   (ipd (pl/fplan-d ip))
-                   (rcnt (fxand ipd 255)))
-              (cond
-                ((fx< ml rcnt) 0)
-                ((fx>= ml 65535) -1)
-                (t
-                 (let ((x0 (smg m n0))
-                       (x1 (smg m n1))
-                       (x2 (smg m n2))
-                       (ks (pl/fplan-kids ip)))
-                   (if (or (null x0) (null x1) (null x2))
-                     0
-                     (let ((r0 (bv-chk (at ks 0) x0)))
-                       (if (not (fx= r0 1))
-                         r0
-                         (let ((r1 (bv-chk (at ks 1) x1)))
-                           (if (not (fx= r1 1))
-                             r1
-                             (let ((r2 (bv-chk (at ks 2) x2)))
-                               (cond
-                                 ((not (fx= r2 1)) r2)
-                                 ((and (fx= rcnt 3) (fx= ml 3)) (bv-arr-obj3 ip xs n0 n1 n2 (fx+ in 1)))
-                                 (t
-                                  (let* ((nn (fxshr ipd 8)) (ak (pl/fplan-b ip))
-                                         (meta (fxor nn (fxor (fxshl ml 8) (fxor (fxshl (if (fx< ak 0) 0 1) 24) (fxshl rcnt 25)))))
-                                         (rt (bv-obj-loop (pl/fplan-names ip) ks m 3 3 meta)))
-                                    (if (not (fx= rt 1)) rt (bv-arr-obj3 ip xs n0 n1 n2 (fx+ in 1)))))))))))))))))
+           (let ((ml (map-len m)) (rcnt (fxand ometa 255)))
+             (cond
+               ((fx< ml rcnt) 0)
+               ((fx>= ml 65535) -1)
+               (t
+                (let ((x0 (smg m n0)) (x1 (smg m n1)) (x2 (smg m n2)))
+                  (if (or (null x0) (null x1) (null x2))
+                    0
+                    (let ((r0 (bv-chk k0 x0)))
+                      (if (not (fx= r0 1))
+                        r0
+                        (let ((r1 (bv-chk k1 x1)))
+                          (if (not (fx= r1 1))
+                            r1
+                            (let ((r2 (bv-chk k2 x2)))
+                              (cond
+                                ((not (fx= r2 1)) r2)
+                                ((and (fx= rcnt 3) (fx= ml 3))
+                                 (bv-arr-obj3 ip xs n0 n1 n2 k0 k1 k2 (fx+ in 1) ometa))
+                                (t
+                                 (let* ((meta (fxor (fxand (fxshr ometa 8) 255)
+                                                (fxor (fxshl ml 8) (fxor (fxshl (fxshr ometa 16) 24) (fxshl rcnt 25)))))
+                                        (rt (bv-obj-loop (pl/fplan-names ip) (pl/fplan-kids ip) m 3 3 meta)))
+                                   (if (not (fx= rt 1)) rt
+                                     (bv-arr-obj3 ip xs n0 n1 n2 k0 k1 k2 (fx+ in 1) ometa))))))))))))))))
           (_ 0)))))
 
   ;; @opt-hot Hoisted loop for bounded arrays of 0..2-required objects (avoids bv-val -> bv-compound per item).
@@ -489,7 +487,9 @@
                      ((and (fx= itg 7) (fx= (pl/fplan-mask ip) 64))
                       (let* ((ns (pl/fplan-names ip)) (ipd (pl/fplan-d ip)) (rcnt (fxand ipd 255)))
                         (if (fx>= rcnt 3)
-                          (bv-arr-obj3 ip xs (at ns 0) (at ns 1) (at ns 2) (fxshl n 16))
+                          (let ((ks (pl/fplan-kids ip))
+                                (ometa (fxor rcnt (fxor (fxshl (fxshr ipd 8) 8) (fxshl (if (fx< (pl/fplan-b ip) 0) 0 1) 16)))))
+                            (bv-arr-obj3 ip xs (at ns 0) (at ns 1) (at ns 2) (at ks 0) (at ks 1) (at ks 2) (fxshl n 16) ometa))
                           (let ((info (fxor (fxshl n 8) (fxor (fxshl (fxshr ipd 8) 16)
                                         (fxor (fxshl rcnt 24) (fxshl (if (fx< (pl/fplan-b ip) 0) 0 1) 32))))))
                             (bv-arr-obj ns (pl/fplan-kids ip) xs info)))))
