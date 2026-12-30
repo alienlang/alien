@@ -1060,6 +1060,104 @@
       (cons "hello: n = 0 writes nothing"
             (equal (run-hello 0) '(99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0))))))
 
+;; A load that answers the widest handle the cache can hold, whatever image it was given.
+(def- cb-load-max ((out int) (image int) (n-opts i64) (opts int) (vals int)) -> i64 !ffi
+  (ffi-write-ptr out 0 1152921504606846975) 0)
+
+;; The same load one past that width, which no fixnum handle can name.
+(def- cb-load-wide ((out int) (image int) (n-opts i64) (opts int) (vals int)) -> i64 !ffi
+  (ffi-write-ptr out 0 1152921504606846976) 0)
+
+;; "code: message" of a step, so a boundary refusal is pinned whole rather than by a substring.
+(def- step-text ((p pm/PtxStep)) -> str
+  (cat (e/rt-err-code (pm/ptxstep-res p)) ": " (e/rt-err-msg (pm/ptxstep-res p))))
+
+;; True when unloading with rc keeps the module as one orphan under its exact error.
+(def- kept-rc! ((rc i64)) -> bool !ffi
+  (let* ((a (rec-new))
+         (s1 (load! (pm/ptx-cache-new) "m" a))
+         (_ (wr! a (w-unload-rc) rc))
+         (u (pm/ptx-unload-all! (pm/ptxstep-cache s1) (unload-fn)))
+         (ok (and (equal (step-text u)
+                         (cat (if (fx= rc 2) "ERR_OOM" "ERR_CUDA") ": cuModuleUnload failed for m: CUresult " (str rc)))
+                  (fx= (orphans u) 1) (equal (sizes u) '(0 0)))))
+    (c-free a)
+    ok))
+
+;; Exact launch and cache boundaries. The groups above proved each limit refuses; these pin which
+;; refusal it is, that the codes beside a proven-gone handle keep their module, and that a handle
+;; at the fixnum ceiling works while the next word doesn't. Refusals leave driver counters alone.
+(def- boundary-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (c0 (pm/ptx-cache-new))
+         (wide (pm/ptx-get-or-load! c0 "m" (lambda () "x")
+                 (ffi-callback cb-load-wide ((o c-ptr) (i c-ptr) (n u32) (k c-ptr) (v c-ptr)) -> i32)))
+         (maxh (pm/ptx-get-or-load! c0 "m" (lambda () "x")
+                 (ffi-callback cb-load-max ((o c-ptr) (i c-ptr) (n u32) (k c-ptr) (v c-ptr)) -> i32)))
+         (nul-name (find! c0 "m" a (cat "f" (bytes-byte 0))))
+         (lead-colon (find! c0 "m" a ":f"))
+         (trail-colon (find! c0 "m" a "f:"))
+         (_ (wr! a (w-nargs) 0))
+         (before (rd a (w-launch-n)))
+         (neg-fn (kl/launch-ptx! -1 a 1 1 1 1 1 1 0 0 nil))
+         (neg-kernel (kl/launch-ptx! (launch-fn) -1 1 1 1 1 1 1 0 0 nil))
+         (out (list
+                (cons "dims: each limit names its own refusal, and the limits themselves pass"
+                      (equal (list (kl/launch-dims-err 2147483647 65535 65535 1024 1 1 4294967295)
+                                   (kl/launch-dims-err 0 1 1 1 1 1 0)
+                                   (kl/launch-dims-err 2147483648 1 1 1 1 1 0)
+                                   (kl/launch-dims-err 1 1 1 0 1 1 0)
+                                   (kl/launch-dims-err 1 1 1 1025 1 1 0)
+                                   (kl/launch-dims-err 1 1 1 32 32 2 0)
+                                   (kl/launch-dims-err 1 1 1 1 1 1 4294967296)
+                                   (kl/launch-dims-err 1 1 1 1 1 1 -1))
+                             '("" "kernel launch: grid dimensions must be at least 1"
+                               "kernel launch: grid exceeds 2147483647 x 65535 x 65535"
+                               "kernel launch: block dimensions must be at least 1"
+                               "kernel launch: block exceeds 1024 threads"
+                               "kernel launch: block exceeds 1024 threads"
+                               "kernel launch: shared memory size out of range"
+                               "kernel launch: shared memory size out of range")))
+                (cons "cluster: a cluster the size of the grid passes, and its neighbours name their refusal"
+                      (equal (list (kl/launch-cluster-err 8 6 4 8 6 4)
+                                   (kl/launch-cluster-err 8 6 4 1 1 1)
+                                   (kl/launch-cluster-err 8 6 4 0 1 1)
+                                   (kl/launch-cluster-err 8 6 4 -1 1 1)
+                                   (kl/launch-cluster-err 8 6 4 9 1 1)
+                                   (kl/launch-cluster-err 8 6 4 8 6 5))
+                             '("" "" "kernel launch: cluster dimensions must be at least 1"
+                               "kernel launch: cluster dimensions must be at least 1"
+                               "kernel launch: cluster dimensions must divide the grid"
+                               "kernel launch: cluster dimensions must divide the grid")))
+                (cons "args: the widest tagged values pass, and a bad neighbour is named whole"
+                      (equal (list (kl/launch-args-err (list (list 'ptr 18446744073709551615)
+                                                             (list 'i64 -9223372036854775808)
+                                                             (list 'u32 4294967295) (list 'i32 -2147483648)))
+                                   (kl/launch-args-err (list (list 'i32 1) (list 'u32 -1)))
+                                   (kl/launch-args-err (list (list 'ptr 18446744073709551616))))
+                             '("" "kernel argument 1: bad tag or value out of range: (u32 -1)"
+                               "kernel argument 0: bad tag or value out of range: (ptr 18446744073709551616)")))
+                (cons "gone handles: every code beside a proven-gone one keeps its orphan"
+                      (and (kept-rc! 2) (kept-rc! 5) (kept-rc! 399) (kept-rc! 401)
+                           (kept-rc! 708) (kept-rc! 710)))
+                (cons "handle width: the fixnum ceiling loads, and the next word caches nothing"
+                      (and (fx= (step-ok maxh) 1152921504606846975) (equal (sizes maxh) '(1 0))
+                           (equal (step-text wide) "ERR_CUDA: cuModuleLoadDataEx returned an invalid handle for m")
+                           (equal (sizes wide) '(0 0)) (fx= (orphans wide) 0)))
+                (cons "function names: a NUL or a colon at either end refuses before the thunk"
+                      (and (equal (step-text nul-name) "ERR_INVALID_ARG: ptx-get-fn!: invalid function name for module m")
+                           (equal (step-text lead-colon) (step-text nul-name))
+                           (equal (step-text trail-colon) (step-text nul-name))
+                           (fx= (rd a (w-thunk-n)) 0) (fx= (rd a (w-load-n)) 0)))
+                (cons "launch handles: a negative entry point or kernel reaches no driver"
+                      (and (equal (cat (e/rt-err-code neg-fn) ": " (e/rt-err-msg neg-fn))
+                                  "ERR_NO_CUDA: kernel launch: the driver entry point is not resolved")
+                           (equal (cat (e/rt-err-code neg-kernel) ": " (e/rt-err-msg neg-kernel))
+                                  "ERR_INVALID_ARG: kernel launch: NULL function handle")
+                           (fx= (rd a (w-launch-n)) before))))))
+    (c-free a)
+    out))
+
 ;; ---- report ----
 
 ;; Prints each check and returns the number that failed.
@@ -1073,7 +1171,7 @@
 (def main () -> i64 (!ffi !fs-ro !io !try)
   (let* ((cs (append (cache-checks) (unload-retry-checks) (orphan-checks) (gone-checks) (many-orphan-checks) (cache-error-checks)
                      (fn-name-edge-checks) (cache-key-edge-checks) (cache-hit-edge-checks) (refusal-edge-checks) (unload-edge-checks)
-                     (marshal-checks) (launch-checks) (cluster-checks) (leak-checks) (hello-checks)))
+                     (marshal-checks) (launch-checks) (cluster-checks) (boundary-checks) (leak-checks) (hello-checks)))
          (failed (report! cs 0)))
     (print (cat (if (fx= failed 0) "[PASS]" "[FAIL]") " p1_core_ptx: " (str (fx- (length cs) failed)) " checks passed, "
                 (str failed) " failed"))

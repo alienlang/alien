@@ -40,19 +40,20 @@
   ;; Keep the close status for explicit unload; lookup and host allocation use the shared boundary.
   (extern-c lt-dlclose "dlclose" ((lib c-ptr)) -> i32)
 
-  ;; Loaded libraries and their function addresses. Zero denotes an absent optional export.
+  ;; Loaded libraries and their function addresses, at full unsigned width so a tagged ARM64 address survives.
+  ;; Zero denotes an absent optional export.
   (struct CublasLtApi
-    (lt-lib i64) (cb-lib i64)
-    (create i64) (destroy i64) (matmul i64)
-    (desc-create i64) (desc-destroy i64) (desc-set i64)
-    (layout-create i64) (layout-destroy i64) (layout-set i64)
-    (pref-create i64) (pref-destroy i64) (pref-set i64) (heuristic i64)
-    (transform-create i64) (transform-destroy i64) (transform-set i64) (transform i64)
-    (algo-check i64) (algo-config-get i64) (algo-config-set i64) (algo-get-ids i64)
-    (algo-init i64) (algo-cap-get i64) (get-version i64)
-    (cb-create i64) (cb-destroy i64) (cb-set-stream i64) (cb-set-math-mode i64)
-    (cb-sgemm i64) (cb-dgemm i64) (cb-sgemm-strided-batched i64) (cb-dgemm-strided-batched i64)
-    (cb-set-workspace i64) (cb-gemm-ex i64) (cb-gemm-strided-batched-ex i64))
+    (lt-lib int) (cb-lib int)
+    (create int) (destroy int) (matmul int)
+    (desc-create int) (desc-destroy int) (desc-set int)
+    (layout-create int) (layout-destroy int) (layout-set int)
+    (pref-create int) (pref-destroy int) (pref-set int) (heuristic int)
+    (transform-create int) (transform-destroy int) (transform-set int) (transform int)
+    (algo-check int) (algo-config-get int) (algo-config-set int) (algo-get-ids int)
+    (algo-init int) (algo-cap-get int) (get-version int)
+    (cb-create int) (cb-destroy int) (cb-set-stream int) (cb-set-math-mode int)
+    (cb-sgemm int) (cb-dgemm int) (cb-sgemm-strided-batched int) (cb-dgemm-strided-batched int)
+    (cb-set-workspace int) (cb-gemm-ex int) (cb-gemm-strided-batched-ex int))
 
   ;; CUDA binary32 element or scale type.
   (def CUDA_R_32F () -> i64 0)
@@ -230,7 +231,7 @@
       "cublasSetWorkspace_v2" "cublasGemmEx" "cublasGemmStridedBatchedEx"))
 
   ;; Resolve in ABI table order and report the first absent mandatory export.
-  (def- resolve-symbols ((lib i64) (names (list str)) (required i64) (acc (list i64))) -> (pair sym any) !ffi
+  (def- resolve-symbols ((lib int) (names (list str)) (required i64) (acc (list int))) -> (pair sym any) !ffi
     (if (null names)
       (cons 'ok (reverse acc))
       (let ((fp (dl/dl-sym lib (car names))))
@@ -259,7 +260,7 @@
             (if (equal (rt/rt-err-code r) "ERR_NO_SYMBOL") r previous))))))
 
   ;; Pack exactly the slots above into the typed record. An absent classic library has no live addresses.
-  (def- assemble-api ((lt (list i64)) (cb (list i64))) -> (pair sym any)
+  (def- assemble-api ((lt (list int)) (cb (list int))) -> (pair sym any)
     (let ((l (apply vec lt))
           (b (if (null cb) (vec 0 0 0 0 0 0 0 0 0 0 0 0) (apply vec cb))))
       (cons 'ok (make-cublasltapi (at l 0) (at b 0)
@@ -306,10 +307,10 @@
       (if (and (= sc 0) (= sl 0)) (rt/rt-ok nil) (rt/rt-err "ERR_DLCLOSE" "could not close cuBLAS libraries"))))
 
   ;; Allocate a zeroed out-cell so a success that omits its output fails closed.
-  (def- lt-out-cell () -> i64 !ffi (dl/c-calloc 1 8))
+  (def- lt-out-cell () -> int !ffi (dl/c-calloc 1 8))
 
   ;; Consume the out-cell even when the driver fails; its output is valid only on success.
-  (def- finish-create ((name str) (cell i64) (status i64)) -> (pair sym any) !ffi
+  (def- finish-create ((name str) (cell int) (status i64)) -> (pair sym any) !ffi
     (let ((handle (if (= status 0) (ffi-read-ptr cell 0) 0)))
       (dl/c-free cell)
       (if (and (= status 0) (= handle 0))
@@ -320,13 +321,13 @@
   (def- oom () -> (pair sym any) (rt/rt-err (rt/ERR-OOM) "could not allocate cuBLASLt host scratch"))
 
   ;; Shared constructor ABI for handle and preference creation.
-  (def- create-one ((name str) (fp i64)) -> (pair sym any) !ffi
+  (def- create-one ((name str) (fp int)) -> (pair sym any) !ffi
     (if (= fp 0) (missing-symbol name)
       (let ((cell (lt-out-cell)))
         (if (= cell 0) (oom) (finish-create name cell (call-c-fn (c-fn (c-ptr) -> i32) fp cell))))))
 
   ;; Shared destructor ABI for an opaque handle, layout, descriptor or preference.
-  (def- destroy-one ((name str) (fp i64) (handle int)) -> (pair sym any) !ffi
+  (def- destroy-one ((name str) (fp int) (handle int)) -> (pair sym any) !ffi
     (cond
       ((= fp 0) (missing-symbol name))
       ((= handle 0) (bad-arg name))
@@ -355,7 +356,7 @@
     (destroy-one "cublasLtMatmulDescDestroy" (cublasltapi-desc-destroy api) desc))
 
   ;; Pass a correctly sized native value slot, never the attribute's value as a void pointer.
-  (def- set-attribute ((name str) (fp i64) (obj int) (attr i64) (value int) (width i64)) -> (pair sym any) !ffi
+  (def- set-attribute ((name str) (fp int) (obj int) (attr i64) (value int) (width i64)) -> (pair sym any) !ffi
     (cond
       ((= fp 0) (missing-symbol name))
       ((or (= obj 0) (not (fits-i32? attr))) (bad-arg name))

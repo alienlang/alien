@@ -406,14 +406,15 @@
   (def- on-device ((who str)) -> (pair sym any)
     (rt-err (ERR-INVALID-ARG) (cat who ": tensor is in device memory; copy it through the driver")))
 
-  ;; Copies the bytes of a host tensor: (ok . str). At most 256 MiB, like one DOWNLOAD reply of the C runtime.
+  ;; Copies the bytes of a host tensor: (ok . str). At most 64 MiB, because that's the longest string the
+  ;; runtime holds; a larger tensor gets a clean refusal here rather than a trap inside the copy.
   (def tensor-read-bytes ((tbl TensorTable) (handle i64)) -> (pair sym any) !ffi
     (let* ((i (find-slot tbl handle))
            (n (if (fx< i 0) 0 (sget tbl i (F-NBYTES)))))
       (cond
         ((fx< i 0) (stale handle))
         ((fx= (sget tbl i (F-CUDA)) 1) (on-device "tensor-read-bytes"))
-        ((fx> n 268435456) (rt-err (ERR-INVALID-ARG) "tensor-read-bytes: tensor is larger than 256 MiB"))
+        ((fx> n 67108864) (rt-err (ERR-INVALID-ARG) "tensor-read-bytes: tensor is larger than 64 MiB"))
         ((fx= n 0) (rt-ok ""))
         (t (rt-ok (ffi-read-str (sget tbl i (F-PTR)) n))))))
 

@@ -52,9 +52,13 @@
   -> i64 !ffi
   (ffi-write-i32 count 0 (cond ((= h 998) 0) ((= h 999) -1) (t h))) 0)
 
-;; Accepts every matmul that validation let through.
+;; Accepts an ordinary matmul, and a tagged one only when every tagged word arrives whole.
 (def- mock-matmul ((h int) (desc int) (alpha int) (a int) (la int) (b int) (lb int) (beta int)
-                   (c int) (lc int) (d int) (ld int) (algo int) (ws int) (size int) (stream int)) -> i64 0)
+                   (c int) (lc int) (d int) (ld int) (algo int) (ws int) (size int) (stream int)) -> i64
+  (if (or (< h 1152921504606846976)
+          (and (= h 12970366926827032576) (= desc 12970366926827036672) (= a 12970366926827040768)
+               (= b 12970366926827044864) (= d 12970366926827048960) (= stream 12970366926827053056)))
+    0 7))
 
 ;; The three exports whose wrappers look for their function before they judge their arguments.
 (def- mock-api () -> lt/CublasLtApi !ffi
@@ -171,8 +175,8 @@
 ;; ---- The dynamic loader ----
 
 ;; True when a zero-sized allocation is a real block the caller can free, which is what C doesn't promise.
-(def- freeable? ((p i64)) -> bool !ffi
-  (let ((ok (not (fx= p 0)))) (dl/c-free p) ok))
+(def- freeable? ((p int)) -> bool !ffi
+  (let ((ok (not (= p 0)))) (dl/c-free p) ok))
 
 ;; Loader flags at both ends of a nonnegative C int, the shortest library name, zero-sized allocations whose
 ;; other dimension would otherwise hide a negative one, and the top of an int32_t cell. A missing library
@@ -197,11 +201,11 @@
                       (invalid? (dl/dl-open-first (list "") 1))))
                ;; A zero size takes the unique-pointer path, so it can't be what refuses the negative count.
                (check "calloc of no elements works and a negative count doesn't"
-                 (and (freeable? (dl/c-calloc 0 8)) (fx= (dl/c-calloc -1 0) 0)))
+                 (and (freeable? (dl/c-calloc 0 8)) (= (dl/c-calloc -1 0) 0)))
                (check "calloc of zero-sized elements works and a negative size doesn't"
-                 (and (freeable? (dl/c-calloc 8 0)) (fx= (dl/c-calloc 0 -1) 0)))
+                 (and (freeable? (dl/c-calloc 8 0)) (= (dl/c-calloc 0 -1) 0)))
                (check "a zero-byte allocation works and a negative size doesn't"
-                 (and (freeable? (dl/c-alloc 0)) (fx= (dl/c-alloc -1) 0))))))
+                 (and (freeable? (dl/c-alloc 0)) (= (dl/c-alloc -1) 0))))))
     (dl/c-free p)
     n))
 
@@ -238,12 +242,12 @@
 ;; rather than trapping in the FFI narrowing. Size and pointer guards stay exactly as strict as before.
 (def- check-memset () -> i64 (!io !ffi !try)
   (let ((p (dl/c-calloc 1 16)))
-    (if (fx= p 0)
+    (if (= p 0)
       (error "test block allocation")
       (let* ((hi (xa-try (lambda () (dl/c-memset! p 2147483713 4))))
              (a (check "c-memset! fills the low byte above the C int range"
                   (and (eq (at hi 0) 'ok) (equal (ffi-read-str p 4) "AAAA") (fx= (ffi-read-u8 p 4) 0))))
-             (lo (xa-try (lambda () (dl/c-memset! (fx+ p 4) -2147483649 4))))
+             (lo (xa-try (lambda () (dl/c-memset! (+ p 4) -2147483649 4))))
              (n (+ a
                    (check "c-memset! fills the low byte below the C int range"
                      (and (eq (at lo 0) 'ok) (fx= (ffi-read-u8 p 4) 255) (fx= (ffi-read-u8 p 7) 255)
@@ -309,8 +313,40 @@
          (and (equal (rt/rt-err-code (nc/nccl-comm-deregister api 0 0)) "ERR_INVALID_ARG")
               (equal (rt/rt-err-code (nc/nccl-comm-deregister (nc/nccl-null-api) 101 0)) "ERR_NOT_FOUND"))))))
 
+
+;; 0xb400000000001000: an ARM64 TBI/MTE-tagged address, far above the i64 fixnum range. Nothing here
+;; dereferences it, since this host may not tag its pointers; the stored word and the zero-length blocks are
+;; what prove the loader keeps every bit instead of trapping on a sign test it has no business making.
+(def- TAG () -> int 12970366926827032576)
+
+;; Tagged pointers through the loader's cells and blocks, and through a cuBLASLt call whose library and
+;; function addresses now share that width.
+(def- check-tagged () -> i64 (!ffi !io !try)
+  (let* ((p (dl/c-calloc 1 16))
+         (_ (if (= p 0) (error "test scratch OOM") nil))
+         (_w (progn (dl/c-write-ptr! p 0 (TAG)) (dl/c-write-ptr! p 8 18446744073709551615)))
+         (n (+ (check "a pointer cell keeps a tagged address and the largest u64"
+                 (and (= (dl/c-read-ptr p 0) (TAG)) (= (dl/c-read-ptr p 8) 18446744073709551615)))
+               (check "zero-length blocks accept a tagged address on either side"
+                 (progn (dl/c-memcpy! (TAG) p 0) (dl/c-memmove! p (TAG) 0) (dl/c-memset! (TAG) 255 0)
+                        (and (= (dl/c-read-ptr p 0) (TAG)) (= (dl/c-read-ptr p 8) 18446744073709551615))))
+               (check "a tagged block with a negative size allocates nothing"
+                 (and (= (dl/c-realloc (TAG) -1) 0)
+                      (raises "negative size" (dl/c-memcpy! (TAG) p -1))
+                      (= (dl/c-read-ptr p 0) (TAG))))
+               (check "a tagged handle still finds nothing under a bad name"
+                 (and (= (dl/dl-sym (TAG) "") 0) (invalid? (dl/dl-sym-req (TAG) ""))
+                      (invalid? (dl/dl-sym-req 0 "free"))))
+               (check "a matmul carries tagged handles, buffers and stream"
+                 (equal (lt/cublaslt-matmul (mock-api) (TAG) 12970366926827036672 101 12970366926827040768 103
+                          12970366926827044864 105 106 107 108 12970366926827048960 110 0 4096 256
+                          12970366926827053056) '(ok))))))
+    (dl/c-free p)
+    n))
+
 ;; Runs every group and prints the marker with their number.
 (def main () -> i64 (!ffi !io !try)
-  (let ((n (+ (check-attributes) (check-gemm) (check-raw) (check-loader) (check-pool-round) (check-memset) (check-nccl))))
+  (let ((n (+ (+ (check-attributes) (check-gemm) (check-raw) (check-loader))
+              (+ (check-pool-round) (check-memset) (check-nccl) (check-tagged)))))
     (print (cat "P3_CUBLASLT_LOADER_BOUNDS_OK (" (str n) " checks)"))
     0))

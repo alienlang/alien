@@ -1327,6 +1327,89 @@
       (chk c (err-is (mp/host-mem-alloc -1) "ERR_INVALID_ARG" "negative") "host-mem-alloc refuses a negative size")
       (mp/pool-destroy! p2 mp/host-mem-free))))
 
+;; "code: message" of a refusal, so a boundary isn't pinned by a substring that another refusal shares.
+(def- err-text ((r (pair sym any))) -> str
+  (cat (e/rt-err-code r) ": " (e/rt-err-msg r)))
+
+;; The first handle a table with this seed hands out.
+(def- first-handle ((seed i64)) -> i64 !ffi
+  (let* ((tbl (e/rt-val (tt/tensor-table-new seed)))
+         (h (val-i64 (halloc tbl (tt/DT-U8) (list 1)))))
+    (hfree tbl h)
+    (tt/tensor-table-destroy! tbl)
+    h))
+
+;; Limits the groups above only approached: the seed mask, a dimension past the fixnum range, the
+;; 64 MiB read ceiling and the host pool's idle ceiling, each beside the first value that fails.
+;; A refused read or write leaves the bytes and the counters exactly where they were.
+(def- test-boundaries ((c i64)) -> nil (!io !ffi)
+  (chk c (equal (list (first-handle 549755813887) (first-handle 549755813888) (first-handle -1) (first-handle 0))
+                (list (fxshl 549755813888 20) (fxshl 1 20) (fxshl 549755813888 20) (fxshl 1 20)))
+       "only the low 39 seed bits count")
+  (chk c (equal (list (tt/shape-numel (list 1152921504606846975))
+                      (err-text (tt/shape-numel (list 1152921504606846976)))
+                      (err-text (tt/shape-numel (append (ones 16) (list -1))))
+                      (err-text (mp/bytes-mul -1 1))
+                      (err-text (mp/bytes-mul 2 576460752303423488)))
+                (list (cons 'ok 1152921504606846975)
+                      "ERR_SHAPE: dimension is not a 61-bit integer"
+                      "ERR_SHAPE: shape has more than 16 dimensions"
+                      "ERR_INVALID_ARG: negative size"
+                      "ERR_INVALID_ARG: byte size overflow"))
+       "shape refusals name their own limit")
+  (let* ((z (val-i64 (mp/host-mem-alloc 0)))
+         (n (list (err-text (mp/host-mem-alloc -1))
+                  (err-text (mp/host-mem-alloc 140737488355329))
+                  (fxand z 63) (not (fx= z 0)))))
+    (mp/host-mem-free z)
+    (chk c (equal n (list "ERR_INVALID_ARG: negative host allocation size"
+                          "ERR_OOM: host allocation failed" 0 t))
+         "host allocation takes zero and refuses a negative or 2^47+1 bytes"))
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 41)))
+         (page (x-mmap 0 67108864 3 34 -1 0))
+         (_m (if (or (u64= page 18446744073709551615) (= page 0)) (error "p1_core_tensor: big mmap failed") 0))
+         (_w (progn (ffi-write-u8 page 0 65) (ffi-write-u8 page 67108863 66)))
+         (exact (val-i64 (tt/tensor-adopt-mmap! tbl (tt/DT-U8) (list 67108864) page)))
+         (over (val-i64 (tt/tensor-adopt-mmap! tbl (tt/DT-U8) (list 67108865) page)))
+         (before (e/rt-val (tt/tensor-stats tbl)))
+         (refused (tt/tensor-read-bytes tbl over))
+         (after (e/rt-val (tt/tensor-stats tbl))))
+    (chk c (and (fx= (len (e/rt-val (tt/tensor-read-bytes tbl exact))) 67108864)
+                (equal (err-text refused) "ERR_INVALID_ARG: tensor-read-bytes: tensor is larger than 64 MiB")
+                (fx= (tt/tensorstats-live after) (tt/tensorstats-live before))
+                (fx= (tt/tensorstats-host-bytes after) (tt/tensorstats-host-bytes before))
+                (fx= (ffi-read-u8 page 0) 65) (fx= (ffi-read-u8 page 67108863) 66))
+         "a 64 MiB tensor reads whole and one more byte refuses untouched")
+    (chk c (equal (list (err-text (tt/tensor-adopt-mmap! tbl (tt/DT-U8) (list 1) -1))
+                        (err-text (tt/tensor-adopt-mmap! tbl (tt/DT-U8) (list 1) 0))
+                        (tt/tensorstats-live (e/rt-val (tt/tensor-stats tbl))))
+                  (list "ERR_INVALID_ARG: tensor-adopt-mmap!: NULL pointer"
+                        "ERR_INVALID_ARG: tensor-adopt-mmap!: NULL pointer" 2))
+         "a mapped tensor needs a real address")
+    (tt/tensor-free-all! tbl mp/host-mem-free)
+    (tt/tensor-table-destroy! tbl)
+    (x-munmap page 67108864))
+  (let* ((p (e/rt-val (mp/host-pool-new 0)))
+         (exact (val-i64 (mp/host-pool-alloc! p 16777216)))
+         (_ (mp/host-pool-free! p exact))
+         (kept (bytes-are p 0 16777216))
+         (again (val-i64 (mp/host-pool-alloc! p 16777217)))
+         (_2 (mp/host-pool-free! p again)))
+    (chk c (and kept (not (fx= again exact)) (bytes-are p 0 16777216))
+         "the host pool keeps exactly 16 MiB idle and releases one byte more")
+    (mp/pool-destroy! p mp/host-mem-free))
+  (let* ((m (mock-new 100))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (w (val-i64 (dscratch p m 1 1024)))
+         (same (dscratch p m 1 1024))
+         (grown (val-i64 (dscratch p m 1 1025))))
+    (chk c (and (ok-is same w) (not (fx= grown w))
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 1536)
+                (equal (err-text (dscratch p m 1 -1)) "ERR_INVALID_ARG: memory pool: negative allocation size")
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 1536))
+         "a workspace serves its exact size, grows for one byte more, and survives a refusal")
+    (close-pool c p m nil 0)))
+
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !ffi !try)
   (let ((c (val-i64 (mp/host-mem-alloc 16)))
@@ -1365,6 +1448,7 @@
     (test-tagged-pool-state c)
     (test-random c)
     (test-pooled-tensors c)
+    (test-boundaries c)
     (let ((passed (ffi-read-i64-fx c 0))
           (failed (ffi-read-i64-fx c 8)))
       (mp/host-mem-free c)

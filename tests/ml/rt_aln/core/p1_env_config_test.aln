@@ -599,10 +599,92 @@
             '("ERR_INVALID_ARG: no room left for the session dir among 16 allowed roots" t t)
             "sixteen roots take no new session directory, only one of their own")))
 
+;; One numeric spec at both ends. A num refuses past its ceiling with that ceiling in the text, a cap
+;; and a clamp saturate there, and only a clamp answers its default below the floor.
+(def- chk-spec ((n Tally) (row (list any))) -> Tally !io
+  (let* ((name (nth 0 row)) (kind (nth 1 row)) (lo (nth 2 row)) (hi (nth 3 row)) (dflt (nth 4 row))
+         (over (if (eq kind 'num)
+                 (err-text (parse (map name (str (fx+ hi 1)))))
+                 (c/env-int (one name (str (fx+ hi 1))) name)))
+         (want-over (if (eq kind 'num)
+                      (cat "ERR_INVALID_ARG: invalid " name ": expected at most " (str hi))
+                      hi))
+         (under (cond ((fx= lo 0) "no floor")
+                      ((eq kind 'clamp) (c/env-int (one name (str (fx- lo 1))) name))
+                      (t (err-text (parse (map name (str (fx- lo 1))))))))
+         (want-under (cond ((fx= lo 0) "no floor")
+                           ((eq kind 'clamp) dflt)
+                           (t (cat "ERR_INVALID_ARG: invalid " name ": expected at least " (str lo))))))
+    (chk-eq n (list (c/env-int (one name (str lo)) name) (c/env-int (one name (str hi)) name) over under)
+            (list lo hi want-over want-under) (cat name " at both ends"))))
+
+;; Checks every (name kind lo hi default) row on its own.
+(def- chk-specs ((n Tally) (rows (list any))) -> Tally !io
+  (if (null rows) n (chk-specs (chk-spec n (car rows)) (cdr rows))))
+
+;; Every refusing, saturating and clamping number in the registry, at its floor, its ceiling and the
+;; first value past each. The window and between knobs keep their own table above, since their answers
+;; aren't this shape. A refused value fails the whole parse, so no half-built configuration escapes.
+(def- test-spec-boundaries ((n0 Tally)) -> Tally !io
+  (let* ((n (chk-specs
+              n0
+              '(("ALIEN_ML_CUDA_POOL_MAX_MB" num 0 16777216 0)
+                ("ALIEN_ML_CUDA_POOL_MIN_FREE_MB" num 0 16777216 0)
+                ("ALIEN_ML_CU_POOL_MAX_MB" num 0 16777216 0)
+                ("ALIEN_ML_DEVICE_ID" num 0 2147483647 0)
+                ("ALIEN_ML_DIST_ASYNC_AUDIT" cap 0 1048576 0)
+                ("ALIEN_ML_DIST_HOSTRED_BYTES" num 0 2147483648 0)
+                ("ALIEN_ML_DIST_HOSTRED_THREADS" num 0 15 0)
+                ("ALIEN_ML_DIST_INLINE_BYTES" cap 0 1048576 0)
+                ("ALIEN_ML_DIST_ONESHOT_BYTES" cap 0 1048576 0)
+                ("ALIEN_ML_DIST_TRUSTED_BYTES" cap 0 1073741824 0)
+                ("ALIEN_ML_DIST_TWOSHOT_BYTES" cap 0 1048577 0)
+                ("ALIEN_ML_HSTU_SCRATCH_FLOATS" clamp 1 1073741824 16777216)
+                ("ALIEN_ML_LLAMA3_ONESHOT_BYTES" cap 0 1048576 0)
+                ("ALIEN_ML_LLAMA3_OV_BLOCKS" num 1 32 0)
+                ("ALIEN_ML_LT_TUNE_MIN_HITS" num 1 1000000 0)
+                ("ALIEN_ML_LT_TUNE_SCRATCH_MB" cap 0 2048 0)
+                ("ALIEN_ML_NCCL_LAUNCH_WAIT_MS" num 0 86400000 0)
+                ("ALIEN_ML_NCCL_TIMEOUT_MS" num 0 86400000 0)
+                ("ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES" cap 1 68719476736 0)
+                ("ALIEN_ML_POOL_SPIN_US" cap 0 1000000 0)
+                ("ALIEN_ML_SHM_DMA_CHUNK_KB" num 1 2048 0)
+                ("ALIEN_ML_SHM_DMA_MIN_BYTES" num 0 17592186044416 0)
+                ("ALIEN_ML_SHM_DMA_ZC_CTAS" num 1 32 0)
+                ("ALIEN_ML_TBE_PREFETCH" cap 0 64 0)
+                ("ALIEN_ML_THREADS" clamp 1 16 8)
+                ("ALIEN_ML_VIT_GEMM_SWEEP_MS" clamp 1 3600000 1000))))
+         (n (chk-eq n (list (c/env-int (one "ALIEN_ML_HSTU_FAST" "2") "ALIEN_ML_HSTU_FAST")
+                            (err-text (parse (map "ALIEN_ML_HSTU_FAST" "3")))
+                            (err-text (parse (map "ALIEN_ML_DETERMINISTIC" "2")))
+                            (c/env-int (one "ALIEN_C1D_TILE" "3") "ALIEN_C1D_TILE")
+                            (err-text (parse (map "ALIEN_C1D_TILE" "4"))))
+                    '(2 "ERR_INVALID_ARG: invalid ALIEN_ML_HSTU_FAST: expected at most 2"
+                        "ERR_INVALID_ARG: invalid ALIEN_ML_DETERMINISTIC: expected at most 1" 3
+                        "ERR_INVALID_ARG: invalid ALIEN_C1D_TILE: expected at most 3")
+                    "modes and switches stop at their own digit"))
+         (long (cat "/" (s/repeat "a" 4094)))
+         (n (chk-eq n (list (c/env-text (one "ALIEN_ML_CUDA_LIB" long) "ALIEN_ML_CUDA_LIB")
+                            (err-text (parse (map "ALIEN_ML_CUDA_LIB" (cat long "a")))))
+                    (list long "ERR_INVALID_ARG: invalid ALIEN_ML_CUDA_LIB: value is longer than 4095 bytes")
+                    "a 4095-byte value parses whole and one more byte refuses"))
+         (full (c/RtEnvConfig-with-allowed-dirs (cfg-of (map))
+                 '("/r1" "/r2" "/r3" "/r4" "/r5" "/r6" "/r7" "/r8" "/r9" "/r10" "/r11" "/r12" "/r13" "/r14" "/r15" "/r16")))
+         (n (chk-eq n (list (err-text (c/env-config-with-session-dir full "/data/sess"))
+                            (c/RtEnvConfig-allowed-dirs full) (c/RtEnvConfig-session-dir full)
+                            (car (c/env-config-with-session-dir full "/r16")))
+                    (list "ERR_INVALID_ARG: no room left for the session dir among 16 allowed roots"
+                          '("/r1" "/r2" "/r3" "/r4" "/r5" "/r6" "/r7" "/r8" "/r9" "/r10" "/r11" "/r12" "/r13" "/r14" "/r15" "/r16")
+                          "" 'ok)
+                    "sixteen roots leave no room for a new session, though an existing root still works")))
+    (chk-eq n (err-text (parse (map "ALIEN_ML_THREADS" "4" "ALIEN_ML_DEVICE_ID" "2147483648")))
+            "ERR_INVALID_ARG: invalid ALIEN_ML_DEVICE_ID: expected at most 2147483647"
+            "one bad knob fails the whole parse, however good its neighbours are")))
+
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((n (test-hostile (test-limits-and-faults (test-empty-and-clamps (test-closure (test-overrides (test-defaults (cons 0 0))))))))
-         (n (test-edges (test-lexical (test-roots n))))
+         (n (test-spec-boundaries (test-edges (test-lexical (test-roots n)))))
          (n (sh/with-temp-dir-in "/tmp" "p1_env_config" (lambda (dir) (test-filesystem n dir)))))
     (print (if (fx= (cdr n) 0)
              (cat "P1_ENV_CONFIG_TEST_PASSED " (str (car n)) " checks, "

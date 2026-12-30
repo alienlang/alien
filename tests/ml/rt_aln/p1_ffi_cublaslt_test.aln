@@ -126,7 +126,7 @@
     (t 7)))
 
 ;; Bind CPU callback addresses with the same signature as the vendor exports.
-(def- mock-api-with ((create i64) (desc-set i64) (heuristic i64) (matmul i64)) -> lt/CublasLtApi !ffi
+(def- mock-api-with ((create int) (desc-set int) (heuristic int) (matmul int)) -> lt/CublasLtApi !ffi
   (lt/make-cublasltapi 0 0 create
     (ffi-callback mock-destroy ((h c-ptr)) -> i32)
     matmul
@@ -206,22 +206,22 @@
                     (lt/cublaslt-heuristic-workspace-offset) (lt/cublaslt-heuristic-state-offset)) '(1 3 2 96 64 72)))))
 
 ;; Each fixture export has a unique return code; a wrong, duplicate or null binding fails at its slot.
-(def- verify-slots ((slots (list i64)) (id i64)) -> bool !ffi
+(def- verify-slots ((slots (list int)) (id i64)) -> bool !ffi
   (if (null slots) t
     (let ((fp (car slots)))
-      (if (and (fx> fp 0) (fx= (call-c-fn (c-fn () -> i32) fp) id))
+      (if (and (not (= fp 0)) (fx= (call-c-fn (c-fn () -> i32) fp) id))
         (verify-slots (cdr slots) (fx+ id 1))
         (error (cat "wrong cuBLAS binding for stub " (str id)))))))
 
 ;; Bracket stub calls with their hosted runtime lifecycle, without taking another loader reference.
-(def- fixture-call ((lib i64) (name str)) -> bool !ffi
+(def- fixture-call ((lib int) (name str)) -> bool !ffi
   (fx= (call-c-fn (c-fn () -> i32) (rt/rt-val (dl/dl-sym-req lib name))) 0))
 
 ;; RTLD_NOW | RTLD_NOLOAD observes an existing mapping and cannot remap a closed library.
-(def- still-mapped? ((path str) (name str) (addr i64)) -> bool !ffi
+(def- still-mapped? ((path str) (name str) (addr int)) -> bool !ffi
   (let ((resident (dl/dl-open-first (list path) 6)))
     (and (rt/rt-ok? resident)
-         (let* ((lib (cdr resident)) (same (fx= (dl/dl-sym lib name) addr)))
+         (let* ((lib (cdr resident)) (same (= (dl/dl-sym lib name) addr)))
            (dl/dl-close lib) same))))
 
 ;; Test both physical DSOs independently, so classic addresses cannot be resolved through Lt.

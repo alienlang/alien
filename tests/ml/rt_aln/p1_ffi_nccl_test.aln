@@ -65,6 +65,11 @@
 ;; Writes a distinct device ordinal to catch misordered symbol slots.
 (def mock-device ((comm int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 9) 0)
 
+;; 0xb400000000001000 and neighbours: ARM64 TBI/MTE tags in the top byte, far above the i64 fixnum range.
+(def- TAG () -> int 12970366926827032576)
+;; A tagged communicator beside the tagged buffer.
+(def- TAG-COMM () -> int 12970366926827044864)
+
 ;; Verifies the signed split key and caller-supplied config pointer, including exclusion and malformed success.
 (def mock-split ((comm int) (color i64) (key i64) (out int) (config int)) -> i64 !ffi
   (cond
@@ -72,6 +77,8 @@
      (ffi-write-ptr out 0 404) 0)
     ((and (= comm 101) (fx= color 17) (fx= key 2147483647) (= config 55))
      (ffi-write-ptr out 0 505) 0)
+    ((and (= comm (TAG-COMM)) (fx= color 18) (= key -2147483648) (= config 12970366926827048960))
+     (ffi-write-ptr out 0 12970366926827053056) 0)
     ((not (and (= comm 101) (= key -2147483648) (= config 55))) 4)
     ((fx= color 17) (ffi-write-ptr out 0 303) 0)
     ((or (fx= color -1) (fx= color 16)) 0)
@@ -83,7 +90,9 @@
 
 ;; All-reduce and reduce-scatter expect distinct counts and operators.
 (def mock-all-reduce ((src int) (dst int) (count int) (dtype i64) (op i64) (comm int) (stream int)) -> i64
-  (if (and (coll-args-p src dst count dtype comm stream) (fx= op 4)) 0 4))
+  (if (or (and (coll-args-p src dst count dtype comm stream) (fx= op 4))
+          (and (= src (TAG)) (= dst 12970366926827036672) (= count 1) (fx= dtype 0) (fx= op 0)
+               (= comm (TAG-COMM)) (= stream 12970366926827048960))) 0 4))
 
 ;; Verifies that scatter forwards its per-rank count without multiplying it.
 (def mock-scatter ((src int) (dst int) (count int) (dtype i64) (op i64) (comm int) (stream int)) -> i64
@@ -126,10 +135,16 @@
 ;; Grouped operations must alternate send/recv, visit every peer, and take count * dtype-width strides.
 (def- p2p-mock ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int) (recv bool)) -> i64 !ffi
   (if (= stream 0)
-    (if (and (= comm 101) (= count 18446744073709551615) (fx= dtype 0) (fx= peer 7)
-             (= buf (if recv 2001 1001))) 0 4)
-    (let* ((base (cond ((= stream 45) (if recv 4096 4132)) ((not recv) 4096) ((= stream 44) 4132) (t 8192))) (index (fx+ (fx* peer 2) (if recv 1 0)))
-           (expected (fx+ base (fx* peer 12))))
+    (if (or (and (= comm 101) (= count 18446744073709551615) (fx= dtype 0) (fx= peer 7)
+                 (= buf (if recv 2001 1001)))
+            (and (= comm (TAG-COMM)) (= count 1) (fx= dtype 0) (fx= peer 7) (= buf (TAG)))) 0 4)
+    (let* ((base (cond ((= stream 46) (if recv 12970366926827036672 (TAG)))
+                       ((= stream 45) (if recv 4096 4132))
+                       ((not recv) 4096)
+                       ((= stream 44) 4132)
+                       (t 8192)))
+           (index (fx+ (fx* peer 2) (if recv 1 0)))
+           (expected (+ base (fx* peer 12))))
       (if (and (equal (group-state) "open") (= count 3) (fx= dtype 7) (= expected buf) (<= 0 peer) (< peer 3)
                (fx= (ffi-read-i32 comm 0) index))
         (if (or (and (= stream 42) (fx= index 2)) (and (= stream 43) (fx= index 3))) 4
@@ -146,22 +161,26 @@
 
 ;; The allocator must forward more than 32 bits of size and read a pointer-sized result.
 (def mock-alloc ((out int) (count int)) -> i64 !ffi
-  (if (= count 4294967303) (progn (ffi-write-ptr out 0 4294967311) 0) 4))
+  (cond ((= count 4294967303) (ffi-write-ptr out 0 4294967311) 0)
+        ((= count 65536) (ffi-write-ptr out 0 (TAG)) 0)
+        (t 4)))
 
 ;; Accepts only the pointer produced by the allocator.
-(def mock-free ((ptr int)) -> i64 (if (= ptr 4294967311) 0 4))
+(def mock-free ((ptr int)) -> i64 (if (or (= ptr 4294967311) (= ptr (TAG))) 0 4))
 
 ;; Produces a separate registration handle.
 (def mock-register ((comm int) (ptr int) (count int) (out int)) -> i64 !ffi
-  (if (and (= comm 101) (= ptr 4294967311) (= count 4294967303))
-    (progn (ffi-write-ptr out 0 4294967323) 0) 4))
+  (cond ((and (= comm 101) (= ptr 4294967311) (= count 4294967303)) (ffi-write-ptr out 0 4294967323) 0)
+        ((and (= comm (TAG-COMM)) (= ptr (TAG)) (= count 65536)) (ffi-write-ptr out 0 12970366926827040768) 0)
+        (t 4)))
 
 ;; Deregistration uses the registration, not the device pointer.
 (def mock-deregister ((comm int) (reg int)) -> i64
-  (if (and (= comm 101) (= reg 4294967323)) 0 4))
+  (if (or (and (= comm 101) (= reg 4294967323))
+          (and (= comm (TAG-COMM)) (= reg 12970366926827040768))) 0 4))
 
 ;; Constructs a non-owning API from native callback pointers. Rank init uses the independent DSO fixture.
-(def- mock-api ((start i64) (end i64)) -> n/NcclApi !ffi
+(def- mock-api ((start int) (end int)) -> n/NcclApi !ffi
   (n/make-ncclapi 0
     (ffi-callback mock-version ((out c-ptr)) -> i32)
     (ffi-callback mock-id ((out c-ptr)) -> i32) 0
@@ -213,10 +232,10 @@
                                                "ERR_INVALID_ARG" "NUL")))
 
 ;; Each fixture export has a unique return code, including those with the same real NCCL signature.
-(def- verify-slots ((slots (list i64)) (id i64)) -> bool !ffi
+(def- verify-slots ((slots (list int)) (id i64)) -> bool !ffi
   (if (null slots) t
     (let ((fp (car slots)))
-      (if (and (fx> fp 0) (fx= (call-c-fn (c-fn () -> i32) fp) id))
+      (if (and (not (= fp 0)) (fx= (call-c-fn (c-fn () -> i32) fp) id))
         (verify-slots (cdr slots) (fx+ id 1))
         (error (cat "wrong NCCL binding for stub " (str id)))))))
 
@@ -278,7 +297,7 @@
   (let ((uid (e/rt-val (n/nccl-get-unique-id api))) (out (dl/c-calloc 1 24)))
     (check "version" (equal (n/nccl-get-version api) '(ok . 22304)))
     (check "binary UID callback" (and (fx= (len uid) 128) (id-matches uid 0)))
-    (check "test init-all allocation" (not (fx= out 0)))
+    (check "test init-all allocation" (not (= out 0)))
     (ffi-write-i32 out 20 3)
     (check "init all writes two output handles" (and (equal (n/nccl-comm-init-all api out 2 (ffi-ptr-add out 16)) '(ok))
                                                    (= (ffi-read-ptr out 0) 101) (= (ffi-read-ptr out 8) 202)))
@@ -321,7 +340,7 @@
          (err-has (n/nccl-reduce api 1001 2001 1 9 2 2147483648 101 401) "ERR_INVALID_ARG" "ncclReduce"))))
 
 ;; Checks group ordering, exact buffer strides, error precedence and close-on-error.
-(def- test-groups ((api n/NcclApi) (start i64) (end i64) (cell i64)) -> nil (!io !ffi !try)
+(def- test-groups ((api n/NcclApi) (start int) (end int) (cell int)) -> nil (!io !ffi !try)
   (check "group start opens group" (and (equal (n/nccl-group-start api) '(ok)) (equal (group-state) "open")))
   (check "group end closes group" (and (equal (n/nccl-group-end api) '(ok)) (equal (group-state) "closed")))
   (check "all-to-all submits send/recv pairs for all peers before closing"
@@ -334,7 +353,7 @@
   (check "all-to-all rejects overlapping buffers and overflow"
     (and (err-has (n/nccl-all-to-all api 4096 4112 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
          (err-has (n/nccl-all-to-all api 4096 8192 18446744073709551615 8 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
-         (err-has (n/nccl-all-to-all api 1152921504606846970 8192 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
+         (err-has (n/nccl-all-to-all api 18446744073709551610 8192 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
          (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
   (let ((bad-start (mock-api (ffi-callback mock-start-fail () -> i32) end))
         (bad-end (mock-api start (ffi-callback mock-end-fail () -> i32))))
@@ -378,14 +397,14 @@
     (ffi-callback gap-group () -> i32) (ffi-callback gap-group () -> i32) 0 0 0 0 0))
 
 ;; A fresh communicator cell for a world of this size, whose count query returns rc.
-(def- gap-cell ((world i64) (rc i64)) -> i64 !ffi
+(def- gap-cell ((world i64) (rc i64)) -> int !ffi
   (let ((cell (dl/c-calloc 1 128)))
     (ffi-write-i32 cell 0 world)
     (ffi-write-i32 cell 8 rc)
     cell))
 
 ;; Every buffer a grouped mock received, in order.
-(def- gap-buffers ((cell i64) (i i64)) -> (list int) !ffi
+(def- gap-buffers ((cell int) (i i64)) -> (list int) !ffi
   (if (fx= i (ffi-read-i32 cell 4))
     nil
     (cons (ffi-read-ptr cell (fx+ 16 (fx* i 8))) (gap-buffers cell (fx+ i 1)))))
@@ -417,14 +436,20 @@
       (and (equal (n/nccl-all-to-all gap 4096 8192 5 0 cell 0) '(ok))
            (equal (gap-buffers cell 0) '(4096 8192 4101 8197 4106 8202))))
     (ffi-write-i32 cell 4 0)
-    (check "a buffer may end at the largest fixnum, and no further"
-      (and (equal (n/nccl-all-to-all gap 1152921504606846939 4096 3 7 cell 0) '(ok))
+    (check "a buffer may end at the unsigned 64-bit ceiling, and no further"
+      (and (equal (n/nccl-all-to-all gap 18446744073709551580 4096 3 7 cell 0) '(ok))
            (fx= (ffi-read-i32 cell 4) 6)
-           (err-has (n/nccl-all-to-all gap 1152921504606846940 4096 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
-           (err-has (n/nccl-all-to-all gap 4096 1152921504606846940 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 18446744073709551581 4096 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 4096 18446744073709551581 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
            (fx= (ffi-read-i32 cell 4) 6)
-           (equal (n/nccl-all-to-all gap 4096 1152921504606846939 3 7 cell 0) '(ok))
+           (equal (n/nccl-all-to-all gap 4096 18446744073709551580 3 7 cell 0) '(ok))
            (fx= (ffi-read-i32 cell 4) 12)))
+    (ffi-write-i32 cell 4 0)
+    (check "single-byte all-to-all fits up to exact 2^64 and refuses +1"
+      (and (equal (n/nccl-all-to-all gap 18446744073709551613 4096 1 0 cell 0) '(ok))
+           (fx= (ffi-read-i32 cell 4) 6)
+           (err-has (n/nccl-all-to-all gap 18446744073709551614 4096 1 0 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (fx= (ffi-read-i32 cell 4) 6)))
     (dl/c-free cell)
     (let ((empty (gap-cell 0 0)) (broken (gap-cell 3 4)))
       (check "a miscounted world never reaches a transfer"
@@ -447,14 +472,14 @@
 ;; Ordinals and extents at their limits. The mocks recognize each boundary tuple and hand back a distinct
 ;; handle or status, so a wrapper that narrows one step early cannot pass as a refusal one step late.
 ;; no-group can't start a group, and shows any attempt.
-(def- test-boundaries ((api n/NcclApi) (no-group n/NcclApi) (cell i64)) -> nil (!io !ffi !try)
+(def- test-boundaries ((api n/NcclApi) (no-group n/NcclApi) (cell int)) -> nil (!io !ffi !try)
   (check "error status at the C int limit"
     (equal (n/nccl-error-string api 2147483647) '(ok . "callback error")))
   (check "error status one past a C int"
     (err-has (n/nccl-error-string api 2147483648) "ERR_INVALID_ARG" "ncclGetErrorString"))
   (let ((out (dl/c-calloc 1 8)))
     (check "device count at the C int limit writes its handle"
-      (and (not (fx= out 0)) (equal (n/nccl-comm-init-all api out 2147483647 0) '(ok))
+      (and (not (= out 0)) (equal (n/nccl-comm-init-all api out 2147483647 0) '(ok))
            (= (ffi-read-ptr out 0) 101)))
     (check "device count one past a C int"
       (err-has (n/nccl-comm-init-all api out 2147483648 0) "ERR_INVALID_ARG" "ncclCommInitAll"))
@@ -494,6 +519,42 @@
     (and (err-has (n/nccl-all-to-all no-group 4131 4096 3 7 cell 45) "ERR_INVALID_ARG" "ncclAllToAll")
          (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed"))))
 
+;; A tagged address the allocator hands out has to come back through free and registration unchanged, and the
+;; same holds for a tagged communicator, config, stream and buffer. A sign test or an i64 anywhere in that path
+;; would trap or refuse, while a word past the unsigned range still earns a clean refusal before any call.
+(def- test-tagged ((api n/NcclApi) (cell int)) -> nil (!io !ffi !try)
+  (ffi-write-i32 cell 0 0)
+  (check "tagged mem alloc" (equal (n/nccl-mem-alloc api 65536) (cons 'ok (TAG))))
+  (check "tagged comm register" (equal (n/nccl-comm-register api (TAG-COMM) (TAG) 65536)
+                                        '(ok . 12970366926827040768)))
+  (check "tagged comm deregister" (equal (n/nccl-comm-deregister api (TAG-COMM) 12970366926827040768) '(ok)))
+  (check "tagged mem free" (equal (n/nccl-mem-free api (TAG)) '(ok)))
+  (check "tagged comm count and split"
+    (and (equal (n/nccl-comm-count api (TAG-COMM)) '(ok . 3))
+         (equal (n/nccl-comm-split api (TAG-COMM) 18 -2147483648 12970366926827048960)
+                '(ok . 12970366926827053056))))
+  (check "tagged collective and send"
+    (and (equal (n/nccl-all-reduce api (TAG) 12970366926827036672 1 0 0 (TAG-COMM) 12970366926827048960) '(ok))
+         (equal (n/nccl-send api (TAG) 1 0 7 (TAG-COMM) 0) '(ok))))
+  (check "tagged all-to-all buffers submit every peer"
+    (and (equal (n/nccl-all-to-all api (TAG) 12970366926827036672 3 7 cell 46) '(ok))
+         (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))
+  (ffi-write-i32 cell 0 0)
+  (check "tagged overlap and wrapping extents submit nothing"
+    (and (err-has (n/nccl-all-to-all api (TAG) (+ (TAG) 16) 3 7 cell 46) "ERR_INVALID_ARG" "ncclAllToAll: invalid argument")
+         (err-has (n/nccl-all-to-all api 18446744073709551610 (TAG) 3 7 cell 46) "ERR_INVALID_ARG" "ncclAllToAll")
+         (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+  (check "addresses past the unsigned range are refused, not trapped"
+    (and (err-has (n/nccl-mem-free api -1) "ERR_INVALID_ARG" "ncclMemFree: invalid argument")
+         (err-has (n/nccl-mem-free api 18446744073709551616) "ERR_INVALID_ARG" "ncclMemFree")
+         (err-has (n/nccl-comm-register api (TAG-COMM) -1 8) "ERR_INVALID_ARG" "ncclCommRegister")
+         (err-has (n/nccl-send api (TAG) 1 0 7 (TAG-COMM) -1) "ERR_INVALID_ARG" "ncclSend")
+         (err-has (n/nccl-all-reduce api -1 (TAG) 1 0 0 (TAG-COMM) 0) "ERR_INVALID_ARG" "ncclAllReduce")
+         (err-has (n/nccl-comm-deregister api (TAG-COMM) -1) "ERR_INVALID_ARG" "ncclCommDeregister")
+         (err-has (n/nccl-comm-deregister api (TAG-COMM) 18446744073709551616) "ERR_INVALID_ARG" "ncclCommDeregister")
+         (err-has (n/nccl-comm-abort api -1) "ERR_INVALID_ARG" "ncclCommAbort")
+         (err-has (n/nccl-comm-abort api 18446744073709551616) "ERR_INVALID_ARG" "ncclCommAbort"))))
+
 ;; Runs all native CPU checks. The exact marker is also checked by the ML runner.
 (def main () -> i64 (!io !ffi !try)
   (test-enums)
@@ -503,7 +564,7 @@
   (let* ((start (ffi-callback mock-start () -> i32)) (end (ffi-callback mock-end () -> i32))
          (api (mock-api start end)) (cell (dl/c-calloc 1 4)))
     (check "mock fixture initialized"
-      (and (not (fx= cell 0)) (fx= (c-setenv "ALIEN_TEST_NCCL_TEXT" "callback error" 1) 0)
+      (and (not (= cell 0)) (fx= (c-setenv "ALIEN_TEST_NCCL_TEXT" "callback error" 1) 0)
            (fx= (c-setenv "ALIEN_TEST_NCCL_GROUP" "closed" 1) 0)))
     (test-comm api)
     (test-collectives api)
@@ -511,6 +572,7 @@
     (test-gaps api)
     (let ((touch (ffi-callback mock-start-touch () -> i32)))
       (test-boundaries api (mock-api touch touch) cell))
+    (test-tagged api cell)
     (dl/c-free cell))
   (print "P1_FFI_NCCL_TEST_PASSED")
   0)
