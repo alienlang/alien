@@ -1928,6 +1928,123 @@
                (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 6)) 0)
                (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 5)) 0)))))))
 
+;; Lead bytes of s from byte i on, counted one byte at a time.
+(def- leads ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (leads s (fx+ i 1) (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))
+
+;; True when deleting code points at p, p + step, ... from d (text s) matches the same cuts on s after every delete.
+(def- cuts-ok-p ((d rga/RgaText) (s str) (p i64) (step i64)) -> bool
+  (and (equal (rga/rga-text d) s) (fx= (rf/cp-count s 0 0) (leads s 0 0)) (fx= (rf/cp-count s 1 2) (leads s 1 2))
+       (or (fx>= p (rga/rga-len d))
+           (let* ((a (rf/utf8-skip-cps s 0 p)) (b (rf/utf8-skip-cps s a 1)))
+             (cuts-ok-p (deld d p 1) (cat (sub s 0 a) (sub s b (len s))) (fx+ p step) step)))))
+
+;; True when one code point from cps at any slot j of a full block survives export, before and after sparse deletes.
+(def- slots-ok-p ((cps (list i64)) (j i64)) -> bool
+  (cond ((null cps) t) ((fx>= j 48) (slots-ok-p (cdr cps) 0))
+        (t (let ((s (rf/push-cp-list (strbuf-new 64) (append (th/rep-list 126 j nil) (cons (car cps) (th/rep-list 65 (fx- 47 j) nil))))))
+             (and (cuts-ok-p (ins (doc 1) 0 (strbuf-to-str s)) (strbuf-to-str s) (fxmod j 7) 19) (slots-ok-p cps (fx+ j 1)))))))
+
+;; True when fill-tags-run writes the tag of every id and no other byte, for runs of ln tags from each seq in [s, e).
+(def- tag-runs-ok-p ((rid i64) (s i64) (e i64) (ln i64)) -> bool
+  (or (fx>= s e)
+      (let ((v (rf/fill-tags-run (u8-vec-make 40 0) 3 (fx+ 3 ln) (rf/id-c24 rid s))))
+        (and (tags-ok-p v rid s 3 (fx+ 3 ln)) (fx= (u8-vec-ref v 2) 0) (fx= (u8-vec-ref v (fx+ 3 ln)) 0)
+             (tag-runs-ok-p rid (fx+ s 1) e (fxmod (fx+ ln 5) 30))))))
+
+;; True when bytes [p, e) of v are the tags of rid's seqs s, s + 1, ...
+(def- tags-ok-p ((v u8-vec) (rid i64) (s i64) (p i64) (e i64)) -> bool
+  (or (fx>= p e) (and (fx= (u8-vec-ref v p) (fxand (fxxor s (fxxor (fxshr s 16) (fxshl rid 4))) 255)) (tags-ok-p v rid (fx+ s 1) (fx+ p 1) e))))
+
+;; One 32B block at serial ser holding rid's seqs s.. (n of them).
+(def- wide-run ((ser i64) (rid i64) (s i64) (n i64)) -> (pair u8-vec i64)
+  (car (car (rf/stream-empty-blks rid s s n 0 (th/rep "w" n) 0 -1 t 2 48 ser nil))))
+
+;; CRC-32 of the digest of d.
+(def- dig-sum ((d rga/RgaText)) -> i64 (crc32-ieee-str 0 (rga/rga-digest d) 0 64))
+
+;; Metadata words of a piece list.
+(def- metas ((ps (list (pair u8-vec i64)))) -> (list i64) (if (null ps) nil (cons (cdr (car ps)) (metas (cdr ps)))))
+
+;; The ops of ops that clock vc does not cover.
+(def- uncovered ((ops (list rga/RgaOp)) (vc cr/VClock) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (null ops) (reverse acc)
+    (let ((op (car ops))) (uncovered (cdr ops) vc (if (fx> (rga/rga-op-seq op) (cr/vc-get vc (rga/rga-op-replica op))) (cons op acc) acc)))))
+
+;; True when for every clock the one-character delta of d is the full one-character history without the covered ops.
+(def- deltas-ok-p ((d rga/RgaText) (cs (list (list (pair i64 i64))))) -> bool
+  (or (null cs) (let ((vc (clock-of (car cs)))) (and (equal (rga/rga-diff-since-with d vc 1) (uncovered (rga/rga-diff-since-with d (cr/vc-empty) 1) vc nil)) (deltas-ok-p d (cdr cs))))))
+
+;; Clocks that cover replicas a..b except k, for every k in [k, b], in front of acc.
+(def- all-but ((a i64) (b i64) (k i64) (j i64) (cur (list (pair i64 i64))) (acc (list (list (pair i64 i64))))) -> (list (list (pair i64 i64)))
+  (cond ((fx> k b) acc) ((fx> j b) (all-but a b (fx+ k 1) a nil (cons cur acc)))
+        (t (all-but a b k (fx+ j 1) (if (fx= j k) cur (cons (cons j 99) cur)) acc))))
+
+;; d after replicas k..n each merge it, make 12 edits and hand it on, so that all their ops alternate in its logs.
+(def- relay ((d rga/RgaText) (k i64) (n i64)) -> rga/RgaText
+  (if (fx> k n) d (relay (walk-edits (walk-edits (merged (doc k) d) (fx+ k 40) 6) (fx+ k 90) 6) (fx+ k 1) n)))
+
+;; W16 run loops: packed text export, tag and location fills, implied origins, and dead-flag windows. The checksums
+;; were taken from the element-at-a-time loops these replaced.
+(def- t-w16-run-loops ((tl th/Tally)) -> th/Tally
+  (let* ((a (walk-edits (appends (doc 1) 0 60) 5 120)) (b (walk-edits (merged (doc 2) a) 3 40)) (m (merged (walk-edits a 9 9) b))
+         (big (ins (ins (doc 1) 0 (th/rep "0123456" 600)) 2000 (th/rep "xyz" 600))) (wbig (ins (ins (doc 20) 0 (th/rep "0123456" 100)) 350 (th/rep "xyz" 90)))
+         (r3 (relay (relay (doc 1) 1 3) 1 3)) (r5 (relay (relay (doc 1) 1 5) 1 5)) (r6 (deld (merged (doc 6) r5) 0 3)) (rw (relay (relay (doc 1) 14 17) 14 17))
+         (cs (all-but 1 6 1 1 nil (all-but 14 17 14 14 nil (list (list (cons 1 14) (cons 2 13) (cons 3 9) (cons 4 12)) (list (cons 1 5) (cons 2 99) (cons 3 12) (cons 5 14))
+                                                              (list (cons 14 9) (cons 15 12) (cons 16 11)) (list (cons 5 11))))))
+         (dead (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 60 0) 7 1) 8 1) 28 1) 33 1))
+         ;; Seqs 5, 6, 7 of replicas 1, 2 and 1: consecutive seqs that are not one id run.
+         (mix (rf/write-elem-c8 (rf/write-elem-c8 (rf/write-elem-c8 (u8-vec-make 24 0) 0 (rf/id-c24 1 5) 9 65) 8 (rf/id-c24 2 6) 9 65) 16 (rf/id-c24 1 7) 9 65))
+         (mixed (car (rf/cut-flat mix 0 (u8-vec-make 3 0) 3 24 0 1))) (mb (car (car mixed))) (z (vec (u8-vec-make 128 0)))
+         ;; Seqs 2,097,090, 2,097,091 and 2,097,094 in one 32B block.
+         (gw (wide-run 9 1 2097090 3)) (gap (cons (u8-vec-set (car gw) 120 198) (cdr gw))))
+    (->> tl
+      (th/ckb "text export and code point counts are exact for every width at every slot"
+        (slots-ok-p (list 127 128 2047 2048 65535 65536 1114111) 0))
+      (th/ckb "tag runs are exact across low-byte and 16-bit seq carries" (and (tag-runs-ok-p 5 225 262 0) (tag-runs-ok-p 15 65500 65540 7)))
+      (th/ck "digests with implied, explicit and batch origins are unchanged" "(1820024178 2127371916 228076411 3448215839 3178524000)"
+        (format-sexp (list (dig-sum a) (dig-sum b) (dig-sum m) (dig-sum big) (dig-sum wbig))))
+      (th/ck "history with implied, explicit and batch origins is unchanged" "1126783700" (str (walk-sum (rga/rga-diff-since m (clock-of (list (cons 1 30)))) 0 0 0 0)))
+      (th/ckb "deltas for partial clocks match the filtered history with 3 to 6 replicas"
+        (and (deltas-ok-p r3 cs) (deltas-ok-p r5 cs) (deltas-ok-p (merged r6 (relay r6 1 5)) cs) (deltas-ok-p rw cs)))
+      (th/ckb "a large paste in a later chunk and in 32B blocks keeps every index" (and (null (rga/rga-check big)) (null (rga/rga-check wbig))))
+      (th/ck "dead flags on both sides of an 8-lane window reach their pieces" "(324259173170676096 324259173170684160 360287970189639680)"
+        (format-sexp (metas (car (rf/cut-flat (u8-vec-make 480 1) 0 dead 60 24 0 1)))))
+      (th/ckb "consecutive seqs of two replicas are not one id run"
+        (bind ((wt (vec u8-vec)) (ov (map i64 i64)) (_hi (map i64 i32-vec))) (rf/index-multi-blks mixed 100663298 0 1 0 0 7 (vec) (map) (map))
+          (and (fx= (rf/find-in-blk mb (pid 2 6) 0) 1) (fx= (rf/find-in-blk mb (pid 1 7) 0) 2) (fx= (map-len ov) 1)
+               (fx= (rf/wt-pages-get wt 4) 1) (fx= (rf/wt-pages-get wt 5) 0) (fx= (rf/wt-pages-get wt 6) 1))))
+      (th/ckb "run fills stop at page 0's end, at an id gap, at seq 2^21 and at serial 65,534"
+        (bind ((wt (vec u8-vec)) (ov (map i64 i64)) (hi (map i64 i32-vec)))
+              (rf/index-multi-blks (list (wide-run 7 1 2097146 9) (wide-run 65534 1 2097100 3) gap) 2 0 1 0 2097086 2097160 z (map) (map))
+          (and (fx= (vec-len wt) 2) (fx= (rf/wt-pages-get wt 59) 8) (fx= (rf/wt-pages-get wt 63) 8) (fx= (rf/wt-pages-get wt 65) 8) (fx= (rf/wt-pages-get wt 66) 0)
+               (fx= (rf/wt-pages-get wt 13) 65535) (fx= (rf/wt-pages-get wt 15) 65535) (fx= (rf/wt-pages-get wt 4) 10) (fx= (rf/wt-pages-get wt 5) 0) (fx= (rf/wt-pages-get wt 7) 10)
+               (fx= (map-len ov) 3) (fx= (or (map-get ov (pid 1 2097102)) 0) 8388354) (fx= (map-len hi) 1)))))))
+
+;; True when rid's two inserts, logged below an entry the peer has, reach that peer with their origins and merge to one text.
+(def- below-ok-p ((rid i64) (want str)) -> bool
+  (let* ((c (ins (doc 1) 0 "c")) (z (merged (ins (ins (doc rid) 0 "a") 0 "b") c)))
+    (and (equal (rga/rga-diff-since z (rga/rga-vclock c)) (list (rga/RgaIns rid 1 1 0 "a") (rga/RgaIns rid 2 2 0 "b")))
+         (equal (rga/rga-text z) want) (equal (rga/rga-text (merged c z)) want))))
+
+;; W16 delta ends: the origin walk must reach every replica of the slots and take no seq from 2^18 on for a covered one.
+;; An origin that is lost there reads as id - 1, and the peer's text diverges. The delete walk must reach a fifth replica.
+(def- t-w16-delta-ends ((tl th/Tally)) -> th/Tally
+  (let* ((paste (th/rep "0123456" 37450)) (long (ins (doc 1) 0 paste)) (two (deld (ins (ins long 0 "x") 0 "y") 1 1))
+         (rec (lambda ((k i64) (s i64)) -> rf/DelRec (rf/make-delrec (pid k s) (pid 1 1) (fx+ 9 s)))))
+    (->> tl
+      (th/ckb "inserts of replicas 0 and 15 below a covered entry keep their origins" (and (below-ok-p 0 "bca") (below-ok-p 15 "bac")))
+      (th/ckb "ops after seq 2^18 keep their origins and targets"
+        (equal (rga/rga-diff-since two (rga/rga-vclock long))
+          (list (rga/RgaIns 1 262151 262151 0 "x") (rga/RgaIns 1 262152 262152 0 "y") (rga/RgaDel 1 262153 262153 (pid 1 262151)))))
+      (th/ckb "a peer that lacks the ops after seq 2^18 merges to the same text"
+        (and (equal (rga/rga-text two) (cat "y" paste)) (equal (rga/rga-text (merged long two)) (cat "y" paste))))
+      (th/ckb "deletes of replicas 5 and 6 below covered entries of all four slots are found, covered ones are not"
+        (equal (rf/del-ops-collect (list (rec 1 8) (rec 2 9) (rec 2 8) (rec 3 8) (rec 4 8) (rec 1 6) (rec 5 9) (rec 6 9) (rec 5 8) (rec 6 8) (rec 2 7))
+                 (list (list (fxor (fxshl 7 41) 1))) nil 1 (fxor 2 (fxshl 3 25)) (fxor 4 (fxshl 5 25))
+                 (clock-of (list (cons 1 7) (cons 2 8) (cons 3 8) (cons 4 8) (cons 5 8) (cons 6 8))))
+          (list (rec 6 9) (rec 5 9) (rec 2 9) (rec 1 8)))))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
@@ -1936,7 +2053,8 @@
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
               (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
               (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries) (t-rope-single-descent-indexes)
-              (t-history-order) (t-replay-local-inserts) (t-history-walk) (t-w16-fastpaths) (t-w16-faultkills))))
+              (t-history-order) (t-replay-local-inserts) (t-history-walk) (t-w16-fastpaths) (t-w16-faultkills) (t-w16-run-loops)
+              (t-w16-delta-ends))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (error (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl))))))))
