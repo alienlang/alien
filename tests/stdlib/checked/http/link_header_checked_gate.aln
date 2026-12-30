@@ -46,6 +46,89 @@
         (need (cat mode " exact full-API scratch allocation") (fx= (delta bin "gc-probe") 33600))
         (print (cat "[PASS] link_header_checked " mode " oracle=100000 core-alloc-delta=0 B full-API-delta=33600 B"))
         (modes alien src lib tmp (cdr xs))))))
+;; Caller that imports all ten checked HTTP codecs and exercises every literal-reading path, so a
+;; top-level byte in the importer proves it can neither break compilation nor change a result.
+(def- capture-src ((shadow str) (own str)) -> str
+  (cat
+    "(import accept_checked :as a)\n"
+    "(import cache_control_checked :as cc)\n"
+    "(import content_disp_checked :as cd)\n"
+    "(import hsts_checked :as hs)\n"
+    "(import http_date_checked :as hd)\n"
+    "(import link_header_checked :as lh)\n"
+    "(import permissions_policy_checked :as pp)\n"
+    "(import proxy_status_checked :as ps)\n"
+    "(import qpack_checked :as q)\n"
+    "(import range_header_checked :as rg)\n"
+    shadow
+    ";; Copy bytes.\n"
+    "(def- fill ((b !u8-vec) (s str) (i i64)) -> !u8-vec\n"
+    "  (if (fx>= i (len s)) b (fill (u8-vec-set b i (at s i)) s (fx+ i 1))))\n"
+    ";; Fresh vector.\n"
+    "(def- v ((s str)) -> !u8-vec (fill (u8-vec-make (len s) 0) s 0))\n"
+    ";; Bytes to string loop.\n"
+    "(def- txt-loop ((b &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb) (txt-loop b (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref b i)))))\n"
+    ";; First n bytes as text.\n"
+    "(def- txt ((b &u8-vec) (n i64)) -> str (txt-loop b 0 n (strbuf-new n)))\n"
+    ";; Fill from list.\n"
+    "(def- fill-list ((b !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec\n"
+    "  (if (null xs) b (fill-list (u8-vec-set b i (car xs)) (cdr xs) (fx+ i 1))))\n"
+    ";; Vector from list.\n"
+    "(def- bv ((xs (list i64))) -> !u8-vec (fill-list (u8-vec-make (len xs) 0) xs 0))\n"
+    ";; Exact validator, matcher and emitter results for all ten codecs.\n"
+    "(def- results () -> str\n"
+    "  (let* ((acc \"a/b;CHarsET=UTF-8;q=0.4\") (mt \"a/b;chARSet=utf-8\")\n"
+    "         (r1 (a/accept-match-qval (v acc) 0 (len acc) 0 (v mt) 0 (len mt)))\n"
+    "         (ccs \"Public, max-age=60\") (r2 (cc/cc-validate (v ccs) 0 (len ccs) 999 99 0))\n"
+    "         ((cco !u8-vec) (cc/cc-emit-into 1025 60 -1 -1 -1 (u8-vec-make 32 170) 0))\n"
+    "         (cds \"attachment; filename*=utf-8''a.txt\") (r3 (cd/cdisp-validate (v cds) 0 (len cds) 0 4096 64))\n"
+    "         ((cdo !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make 48 170) 0 48 (v cds) 0 (len cds) 0 4096 64))\n"
+    "         (hss \"Max-Age=31536000; includeSubDomains; preload\") (r4 (hs/hsts-validate (v hss) 0 (len hss) 0 999 99))\n"
+    "         ((hso !u8-vec) (hs/hsts-emit-canonical-into (v hss) 0 (len hss) 0 999 99 (u8-vec-make 48 170) 0))\n"
+    "         (hds \"Sunday, 06-Nov-94 08:49:37 GMT\") (r5 (hd/http-date-validate (v hds) 0 (len hds) 2 999))\n"
+    "         ((hdo !u8-vec) (hd/http-date-emit-canonical-into (u8-vec-make 29 170) 0 (v hds) 0 (len hds) 2 999))\n"
+    "         (lhs \"<a>;rel=next;title*=UTF-8''x\") (r6 (lh/link-validate (v lhs) 0 (len lhs) 4 999 99 99))\n"
+    "         (r6b (lh/link-validate (v \"<a>;rel=next\") 0 12 4 999 99 99))\n"
+    "         (pps \"geolocation=(self \\\"https://Example.com:443\\\")\")\n"
+    "         ((ppm !i64-vec) (pp/pp-validate-into (v pps) 0 (len pps) 0 999 99 (pp/pp-meta-new (len pps))))\n"
+    "         (r7 (pp/pp-meta-rc ppm)) (r7b (pp/pp-meta-origin-count ppm))\n"
+    "         (pss \"fred;error=dns_error\") (r8 (ps/ps-validate (v pss) 0 (len pss) 1 999 99 32))\n"
+    "         (r8b (ps/ps-error-id (v \"connection_refused\") 0 18))\n"
+    "         ((qm !i64-vec) (q/qpack-str-validate-range (bv (list 132 185 88 211 63)) 0 5 7 8 1 (i64-vec-make 6 0)))\n"
+    "         ((qm2 !i64-vec) (q/qpack-str-validate-range (bv (list 140 241 227 194 229 242 58 107 160 171 144 244 255)) 0 13 7 16 0 (i64-vec-make 6 0)))\n"
+    "         (rgs \"bytes=0-4,-2\") (r9 (rg/range-validate (v rgs) 0 (len rgs) 0 999 99 9999))\n"
+    "         ((rgm !i64-vec) (rg/range-validate-into (v rgs) 0 (len rgs) 0 999 99 9999 (rg/range-meta-new))))\n"
+    "    (cat \"acc=\" (str r1) \" cc=\" (str r2) \"/\" (txt cco 18) \" cd=\" (str r3) \"/\" (txt cdo 34)\n"
+    "      \" hs=\" (str r4) \"/\" (txt hso 44) \" hd=\" (str r5) \"/\" (txt hdo 29)\n"
+    "      \" lh=\" (str r6) \",\" (str r6b) \" pp=\" (str r7) \",\" (str r7b) \" ps=\" (str r8) \",\" (str r8b)\n"
+    "      \" q=\" (str (q/qpack-str-ref qm 0)) \",\" (str (q/qpack-str-ref qm 3)) \",\" (str (q/qpack-str-ref qm2 0)) \",\" (str (q/qpack-str-ref qm2 3))\n"
+    "      \" rg=\" (str r9) \",\" (str (rg/range-meta-is-bytes rgm)) \",\" (str (rg/range-meta-range-count rgm)))))\n"
+    "\n"
+    ";; The importer's own byte must stay usable while every codec keeps its unshadowed result.\n"
+    "(def main () -> str\n"
+    "  (let ((got (results)))\n"
+    "    (if (and \n"
+    own
+    "             (equal got \"acc=400 cc=0/public, max-age=60 cd=0/attachment; filename*=UTF-8''a.txt hs=0/max-age=31536000; includeSubDomains; preload hd=0/Sun, 06 Nov 1994 08:49:37 GMT lh=0,0 pp=0,1 ps=0,7 q=0,5,0,15 rg=0,1,2\"))\n"
+    "      \"BYTE_CAPTURE_OK\" (error (cat \"byte capture changed a codec: \" got)))))\n"))
+;; Compile and run one shadowed caller in scratch space; the exact marker means every codec matched.
+(def- capture-one ((alien str) (lib str) (tmp str) (label str) (shadow str) (own str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp (cat "byte-capture-" label ".aln")))
+         (bin (sh/path-join tmp (cat "byte-capture-" label))))
+    (progn (write-file src (capture-src shadow own)) (build alien src lib bin "-O2")
+      (let ((r (run (list bin "--call" "main") 30)))
+        (need (cat label " byte caller " (at r 1) (at r 2))
+          (and (fx= (at r 0) 0) (s/contains (at r 1) "BYTE_CAPTURE_OK")))))))
+;; A one-argument byte used to fail arity in the codecs, and a two-argument one silently hijacked them.
+;; The third caller guards the fix itself: its one-based char-code-at worked on the base, so the codecs
+;; must not have started calling that name either.
+(def- capture ((alien str) (lib str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (progn (capture-one alien lib tmp "one-arg" "(def byte ((x i64)) -> i64 (fx+ x 1))\n" "(fx= (byte 41) 42)")
+    (capture-one alien lib tmp "two-arg" "(def byte ((a str) (b i64)) -> i64 0)\n" "(fx= (byte \"x\" 0) 0)")
+    (capture-one alien lib tmp "char-code-at" "(def char-code-at ((s str) (i i64)) -> i64 (byte s (fx- i 1)))\n"
+      "(fx= (char-code-at \"Az\" 1) 65)")
+    (print "[PASS] checked HTTP codecs ignore caller byte and char-code-at definitions") 0))
 ;; Each manifest row pins a unique executable pattern, never a brittle offset.
 (def- mutate ((source str) (row any)) -> str
   (let* ((old (at row 0)) (new (at row 1)) (pos (s/index-of source old)))
@@ -136,6 +219,7 @@
               (progn (need "all eight review faults killed" (fx= count 8))
                 (print "[PASS] link_header_checked review faults a..h: 8 of 8 planted faults killed")))
             (progn
+          (capture alien lib tmp)
           (modes alien test lib tmp (if (equal profile "--fast") (list "-O2") (list "-O1" "-O2" "-Os")))
           ;; The package already runs timing and full-API callers in fast mode.
           (if (equal profile "--fast") nil

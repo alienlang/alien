@@ -135,7 +135,7 @@
   (defmacro huff-c7-tbl ()
     (let ((go (lambda (me c acc) (if (< c 0) acc (let* ((bl (cond ((< c 40) 5) ((< c 92) 6) (t 7)))
                   (rank (cond ((< c 40) (fxshr c 2)) ((< c 92) (- (fxshr c 1) 10)) (t (- c 56))))
-                  (e (+ (* bl 256) (byte (rfc/huff-canon-syms) rank))))
+                  (e (+ (* bl 256) (fxand (bytes-u16-at (rfc/huff-canon-syms) rank) 255))))
                 (me me (- c 1) (cons (bytes-byte (fxand e 255)) (cons (bytes-byte (fxshr e 8)) acc))))))))
       (bytes-concat (go go 123 nil))))
   ;; Decode one short symbol from its next 7 bits, below 124, as (bits << 8) | sym, with one table load.

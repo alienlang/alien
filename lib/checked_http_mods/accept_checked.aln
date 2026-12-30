@@ -342,9 +342,10 @@
 
   ;; 5. Matcher `b` in lower case.
   (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-  ;; True iff the name `b[j..j+7)` is `charset` from its letter `k` on, letter case aside.
+  ;; True iff the name `b[j..j+7)` is `charset` from its letter `k` on, letter case aside. The word packs
+  ;; into one fixnum, little-endian, so no capturable string read decides a caller's result.
   (def- charset? ((b &u8-vec) (j i64) (k i64)) -> bool (decreases (fx- 7 k))
-    (cond ((fx>= k 7) t) ((fx= (lower (u8-vec-ref b (fx+ j k))) (byte "charset" k)) (charset? b j (fx+ k 1)))
+    (cond ((fx>= k 7) t) ((fx= (lower (u8-vec-ref b (fx+ j k))) (fxand (fxshr 32762643813066851 (fxshl k 3)) 255)) (charset? b j (fx+ k 1)))
       (t nil)))
   ;; First offset from `p` on where the name that goes on there has its `=` or differs from the name that goes on at
   ;; `b[i]`, letter case aside. An `=`, which no token has, ends that one too.

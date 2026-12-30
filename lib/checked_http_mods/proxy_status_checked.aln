@@ -295,49 +295,55 @@
                   (num-end buf (if (fx= b 45) (fx+ p 1) p) end 0 0) (values q k (cond ((or (fx< k 0) (fx= k 2)) v)
                       ((fx= b 45) (fx- 0 v)) (t v)))))) ((or (alpha? b) (fx= b 42)) (values (token-end buf p end) 4
                 0)) (t (values p -9 0)))))))
-  ;; True when buf[p..e) equals the literal s byte for byte.
-  (def- same?
-    ((buf &u8-vec) (p i64) (e i64) (s str) (i i64)) -> bool (requires (fx<= i (len s))) (decreases (fx- (len s) i))
-    (if (fx= i (len s)) (fx= p e) (and (fx< p e) (fx= (byte s i) (u8-vec-ref buf p)) (same? buf (fx+ p 1) e s
-          (fx+ i 1)))))
+  ;; Pack `n` bytes from `p` into one fixnum, seven bytes at most.
+  (def- pack ((buf &u8-vec) (p i64) (n i64) (acc i64)) -> i64 (decreases n)
+    (if (fx= n 0) acc (pack buf (fx+ p 1) (fx- n 1) (fx+ (fx* acc 256) (u8-vec-ref buf p)))))
+  ;; True when buf[p..e) equals a packed literal of length `n` byte for byte, seven bytes to a word.
+  ;; Integer constants keep a caller's string helpers out of this module.
+  (def- same? ((buf &u8-vec) (p i64) (e i64) (a i64) (b i64) (c i64) (d i64) (f i64) (n i64)) -> bool
+    (and (fx= (fx- e p) n) (fx= (pack buf p (if (fx< n 7) n 7) 0) a)
+      (or (fx<= n 7) (and (fx= (pack buf (fx+ p 7) (if (fx< (fx- n 7) 7) (fx- n 7) 7) 0) b)
+            (or (fx<= n 14) (and (fx= (pack buf (fx+ p 14) (if (fx< (fx- n 14) 7) (fx- n 14) 7) 0) c)
+                  (or (fx<= n 21) (and (fx= (pack buf (fx+ p 21) (if (fx< (fx- n 21) 7) (fx- n 21) 7) 0) d)
+                        (or (fx<= n 28) (fx= (pack buf (fx+ p 28) (fx- n 28) 0) f))))))))))
   ;; True when buf[p..e) equals buf[q..q+(e-p)); callers force equal lengths.
   (def- same-span? ((buf &u8-vec) (i i64) (e i64) (d i64)) -> bool (requires (fx<= i e)) (decreases (fx- e i))
     (if (fx= i e) t (and (fx= (u8-vec-ref buf i) (u8-vec-ref buf (fx+ i d))) (same-span? buf (fx+ i 1) e d))))
-  ;; IANA error id of buf[start..end): 1..32 for a registry token, 33 for an unknown token, -1 for an out-of-range
+  ;; IANA error id of buf[start..end): 1..32 for the packed registry tokens below, grouped by length,
+  ;; 33 for an unknown token, -1 for an out-of-range
   ;; span. The full span is preflighted before any arithmetic or load.
   (def ps-error-id ((buf &u8-vec) (start i64) (end i64)) -> i64
     (if (and (size? start) (fx<= start end) (fx<= end (u8-vec-len buf))) (let ((n (fx- end start)))
-        (cond ((fx= n 9) (if (same? buf start end "dns_error" 0) 2 33)) ((fx= n 11) (if
-              (same? buf start end "dns_timeout" 0) 1 33)) ((fx= n 18) (cond ((same? buf start end
-                  "connection_refused" 0) 7) ((same? buf start end "connection_timeout" 0) 9)
-              ((same? buf start end "tls_protocol_error" 0) 13) ((same? buf start end "tls_alert_received" 0) 15)
-              ((same? buf start end "http_request_error" 0) 16) (t 33))) ((fx= n 19) (cond
-              ((same? buf start end "http_request_denied" 0) 17) ((same? buf start end "http_upgrade_failed" 0) 27)
-              ((same? buf start end "http_protocol_error" 0) 28) ((same? buf start end "proxy_loop_detected" 0) 32)
-              (t 33))) ((fx= n 20) (if (same? buf start end "proxy_internal_error" 0) 30 33))
-          ((fx= n 21) (cond ((same? buf start end "destination_not_found" 0) 3) ((same? buf start end
-                  "connection_terminated" 0) 8) ((same? buf start end "tls_certificate_error" 0) 14)
-              ((same? buf start end "http_response_timeout" 0) 26) (t 33))) ((fx= n 23)
-            (cond ((same? buf start end "destination_unavailable" 0) 4) ((same? buf start end
-                  "connection_read_timeout" 0) 10) ((same? buf start end "http_response_body_size" 0) 21)
-              ((same? buf start end "proxy_internal_response" 0) 29) (t 33))) ((fx= n 24)
-            (cond ((same? buf start end "connection_write_timeout" 0) 11) ((same? buf start end
-                  "connection_limit_reached" 0) 12) ((same? buf start end "http_response_incomplete" 0) 18) (t 33)))
-          ((fx= n 25) (cond ((same? buf start end "destination_ip_prohibited" 0) 5) ((same? buf start end
-                  "destination_ip_unroutable" 0) 6) ((same? buf start end "http_response_header_size" 0) 20)
-              ((same? buf start end "proxy_configuration_error" 0) 31) (t 33))) ((fx= n 26)
-            (if (same? buf start end "http_response_trailer_size" 0) 23 33)) ((fx= n 28)
-            (if (same? buf start end "http_response_content_coding" 0) 25 33)) ((fx= n 29)
-            (if (same? buf start end "http_response_transfer_coding" 0) 24 33)) ((fx= n 33)
-            (if (same? buf start end "http_response_header_section_size" 0) 19 33)) ((fx= n 34)
-            (if (same? buf start end "http_response_trailer_section_size" 0) 22 33)) (t 33))) -1))
+        (cond ((fx= n 9) (if (same? buf start end 28268939471843954 28530 0 0 0 9) 2 33)) ((fx= n 11) (if
+              (same? buf start end 28268939472824685 1701803380 0 0 0 11) 1 33)) ((fx= n 18) (cond ((same? buf start end
+                  27988542783578996 29677392393037158 1970496868 0 0 18) 7) ((same? buf start end 27988542783578996 29677392393169261 1701803380 0 0 18) 9)
+              ((same? buf start end 32770340076679791 32773570160254821 1920102258 0 0 18) 13) ((same? buf start end 32770340075695205 32216100634977125 1769366884 0 0 18) 15)
+              ((same? buf start end 29401441028239973 31935750957457253 1920102258 0 0 18) 16) (t 33))) ((fx= n 19) (cond
+              ((same? buf start end 29401441028239973 31935750957457252 435644097892 0 0 19) 17) ((same? buf start end 29401441028240752 29117685222956902 418380539236 0 0 19) 27)
+              ((same? buf start end 29401441028239474 31371744173321311 435711799154 0 0 19) 28) ((same? buf start end 31651020479749996 31366250842318196 435460269412 0 0 19) 32)
+              (t 33))) ((fx= n 20) (if (same? buf start end 31651020479749993 31090226498527596 104889316437874 0 0 20) 30 33))
+          ((fx= n 21) (cond ((same? buf start end 28259044219776609 32767024612470383 32755990859705956 0 0 21) 3) ((same? buf start end
+                  27988542783578996 29677392393168242 30796695263798628 0 0 21) 8) ((same? buf start end 32770340075824498 32766985874137460 28533861964214130 0 0 21) 14)
+              ((same? buf start end 29401441028239973 32493246218462559 32767015872591220 0 0 21) 26) (t 33))) ((fx= n 23)
+            (cond ((same? buf start end 28259044219776609 32767024612472174 27433233493549410 27749 0 23) 4) ((same? buf start end
+                  27988542783578996 29677392393037153 28252451260687727 30068 0 23) 10) ((same? buf start end 29401441028239973 32493246218462559 27707025041355625 31333 0 23) 21)
+              ((same? buf start end 31651020479749993 31090226498527596 26865902841524078 29541 0 23) 29) (t 33))) ((fx= n 24)
+            (cond ((same? buf start end 27988542783578996 29677392393368169 32762557947800933 7304564 0 24) 11) ((same? buf start end
+                  27988542783578996 29677392392644973 29682825844580707 6841700 0 24) 12) ((same? buf start end 29401441028239973 32493246218462559 29676245904879724 6648933 0 24) 18) (t 33)))
+          ((fx= n 25) (cond ((same? buf start end 28259044219776609 32767024612469104 26863759585208674 1769235812 0 25) 5) ((same? buf start end
+                  28259044219776609 32767024612469104 26869240014271860 1633840229 0 25) 6) ((same? buf start end 29401441028239973 32493246218462559 29384866548511327 1936292453 0 25) 20)
+              ((same? buf start end 31651020479749987 31365108548990322 27431068930826085 1920102258 0 25) 31) (t 33))) ((fx= n 26)
+            (if (same? buf start end 29401441028239973 32493246218462559 32776860004541810 409958185573 0 26) 23 33)) ((fx= n 28)
+            (if (same? buf start end 29401441028239973 32493246218462559 27988542884245108 26849452864663143 0 28) 25 33)) ((fx= n 29)
+            (if (same? buf start end 29401441028239973 32493246218462559 32776860088886885 32193028020267374 103 29) 24 33)) ((fx= n 33)
+            (if (same? buf start end 29401441028239973 32493246218462559 29384866548511327 32481100150959982 409958185573 33) 19 33)) ((fx= n 34)
+            (if (same? buf start end 29401441028239973 32493246218462559 32776860004541810 26867002084977007 121356237240933 34) 22 33)) (t 33))) -1))
   ;; The kind of a key: 1 error, 2 next-hop, 4 next-protocol, 8 received-status, 16 details, 0 unknown. Lengths are
   ;; distinct, so one compare follows.
   (def- kind ((buf &u8-vec) (ns i64) (ne i64)) -> i64
     (let ((n (fx- ne ns)))
-      (cond ((fx= n 5) (if (same? buf ns ne "error" 0) 1 0)) ((fx= n 8) (if (same? buf ns ne "next-hop" 0) 2 0))
-        ((fx= n 13) (if (same? buf ns ne "next-protocol" 0) 4 0)) ((fx= n 15) (if (same? buf ns ne "received-status"
-              0) 8 0)) ((fx= n 7) (if (same? buf ns ne "details" 0) 16 0)) (t 0))))
+      (cond ((fx= n 5) (if (same? buf ns ne 435711799154 0 0 0 0 5) 1 0)) ((fx= n 8) (if (same? buf ns ne 31073815457785967 112 0 0 0 8) 2 0))
+        ((fx= n 13) (if (same? buf ns ne 31073815457788018 122545875677036 0 0 0 13) 4 0)) ((fx= n 15) (if (same? buf ns ne 32199624922592869 28197471568098421 115 0 0 15) 8 0)) ((fx= n 7) (if (same? buf ns ne 28259048195976307 0 0 0 0 7) 16 0)) (t 0))))
   ;; True when buf[ns..ne) occurs as a key in the region base..stop, a run of already validated parameters. At most 31
   ;; earlier keys are compared.
   (def- dup? ((buf &u8-vec) (base i64) (stop i64) (ns i64) (ne i64)) -> bool

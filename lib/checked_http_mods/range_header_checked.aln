@@ -89,13 +89,14 @@
   ;; Skip only SP/HTAB and return the already loaded next byte.
   (def- skip-ows ((buf &u8-vec) (p i64) (end i64) (b i64)) -> (values i64 i64) (decreases (fx- end p))
     (if (ows? b) (let ((q (fx+ p 1))) (skip-ows buf q end (peek buf q end))) (values p b)))
-  ;; Read the token and '=' without revisiting it for the bytes comparison.
+  ;; Read the token and '=' without revisiting it for the bytes comparison. The unit bytes are integer
+  ;; constants, so a caller cannot capture the comparison by naming a helper after a string builtin.
   (def- scan-unit ((buf &u8-vec) (p i64) (end i64) (b i64) (start i64) (prefix? bool)) -> (values i64 i64)
     (decreases (fx- end p)) (let ((n (fx- p start)))
       (cond ((and (fx= b 61) (fx> n 0)) (values p (if (and prefix? (fx= n 5)) 1 0)))
         ((not (token? b)) (values p (if (fx= n 0) -3 -4))) (t (let ((q (fx+ p 1)))
             (scan-unit buf q end (peek buf q end) start
-              (and prefix? (fx< n 5) (fx= (fxor b 32) (byte "bytes" n)))))))))
+              (and prefix? (fx< n 5) (fx= (fxor b 32) (case n (0 98) (1 121) (2 116) (3 101) (else 115))))))))))
   ;; Check the bounded decimal before multiplying, retaining the canonical width (all-zero runs have width one) and
   ;; the already loaded terminator.
   (def- decimal-rest ((buf &u8-vec) (p i64) (end i64) (b i64) (cap i64) (n i64)

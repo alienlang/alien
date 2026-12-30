@@ -11,9 +11,11 @@
   ;; when v is the code itself (up to 12 bits) or '1' when it is the complement of the code within its length (13 up).
   (defmacro huff-src () "M701WW01\\M01\\L01\\K01\\J01\\I01\\H01\\G01XE01^301\\F01\\E01^201\\D01\\C01\\B01\\A01\\@01\\?01\\>01\\=01^101\\<01\\;01\\:01\\901\\801\\701\\601\\501\\401FD00Jh?0Ji?0Ljo0M601FE00Hh30KjO0Jj?0Jk?0Hi30KkO0Hj30FF00FG00FH00E000E100E200FI00FJ00FK00FL00FM00FN00FO00GL10Hk30O301FP00Lko0Jl?0M501FQ00GM10GN10GO10GP10GQ10GR10GS10GT10GU10GV10GW10GX10GY10GZ10G[10G\\10G]10G^10G_10G`10Ga10Gb10Hl30Gc10Hm30M401S?01M301N301FR00O201E300FS00E400FT00E500FU00FV00FW00E600Gd10Ge10FX00FY00FZ00E700F[00Gf10F\\00E800E900F]00Gg10Gh10Gi10Gj10Gk10O101KlO0N201M201\\301TI01V]01TH01TG01V\\01V[01VZ01WV01VY01WU01WT01WS01WR01WQ01XD01WP01XC01XB01VX01WO01XA01WN01WM01WL01WK01US01VW01WJ01VV01WI01WH01X@01VU01UR01TF01VT01VS01WG01WF01UQ01WE01VR01VQ01X?01UP01VP01WD01WC01UO01UN01VO01UM01WB01VN01WA01W@01TE01VM01VL01VK01W?01VJ01VI01W>01ZO01ZN01TD01S>01VH01W=01VG01YC01ZM01ZL01ZK01[Q01[P01ZJ01X>01YB01S=01UL01ZI01[O01[N01ZH01[M01X=01UK01UJ01ZG01ZF01\\201[L01[K01[J01TC01X<01TB01UI01VF01UH01UG01W<01VE01VD01YA01Y@01X;01X:01ZE01W;01ZD01[I01ZC01ZB01[H01[G01[F01[E01[D01\\101[C01[B01[A01[@01[?01ZA01")
 
-  ;; Static 26-byte printable-ASCII table of RFC 7541 symbol counts per bit length 5..30 (byte syms only; EOS excluded), biased by +32.
+  ;; Static printable-ASCII table of 26 RFC 7541 symbol counts per bit length 5..30 (byte syms only;
+  ;; EOS excluded), biased by +32 and padded by one byte, so a 16-bit read can take the last count too.
+  ;; Table bytes come through bytes-u16-at, which this module already called, rather than a new string read.
   (defmacro huff-len-counts ()
-    "*:@& %#\"&\"#   #(-:=,$/3= #")
+    "*:@& %#\"&\"#   #(-:=,$/3= # ")
 
   ;; Expand to the 256 byte symbols in canonical order (by bit length, then value), computed at compile time. Indices 0..67
   ;; are the symbols of at most 7 bits.
@@ -21,7 +23,7 @@
     (let ((go (lambda (me bl i acc)
                 (cond ((< bl 5) acc)
                       ((< i 0) (me me (- bl 1) 255 acc))
-                      ((= (- (byte (huff-src) (* i 4)) 64) bl) (me me bl (- i 1) (cons (bytes-byte i) acc)))
+                      ((= (- (fxand (bytes-u16-at (huff-src) (* i 4)) 255) 64) bl) (me me bl (- i 1) (cons (bytes-byte i) acc)))
                       (t (me me bl (- i 1) acc))))))
       (bytes-concat (go go 30 255 nil))))
 
@@ -32,10 +34,11 @@
   ;; the first code of i + 5 bits and base its index in canonical order.
   (def- huff-canon-long ((c30 i64) (i i64) (fc i64) (base i64)) -> i64
     (if (fx>= i 26) -1
-      (let* ((cnt (fx- (byte (huff-len-counts) i) 32)) (ec (fx+ fc cnt)) (sh (fx- 25 i)))
+      (let* ((cnt (fx- (fxand (bytes-u16-at (huff-len-counts) i) 255) 32)) (ec (fx+ fc cnt)) (sh (fx- 25 i)))
         (if (fx< c30 (fxshl ec sh))
           (let* ((idx (fx+ base (fx- (fxshr c30 sh) fc)))
-                 (sym (byte (huff-canon-syms) idx)))
+                 (sym (if (fx< idx 255) (fxand (bytes-u16-at (huff-canon-syms) idx) 255)
+                       (fxshr (bytes-u16-at (huff-canon-syms) 254) 8))))
             (fxor sym (fxshl (fx+ i 5) 8)))
           (huff-canon-long c30 (fx+ i 1) (fxshl ec 1) (fx+ base cnt))))))
 
@@ -51,8 +54,8 @@
   (defmacro huff-enc-lit ()
     (let ((go (lambda (me i acc)
                 (if (< i 0) acc
-                  (let* ((bl (- (byte (huff-src) (* i 4)) 64))
-                         (v (+ (- (byte (huff-src) (+ (* i 4) 1)) 48) (* 64 (- (byte (huff-src) (+ (* i 4) 2)) 48))))
+                  (let* ((bl (- (fxand (bytes-u16-at (huff-src) (* i 4)) 255) 64))
+                         (v (+ (- (fxand (bytes-u16-at (huff-src) (+ (* i 4) 1)) 255) 48) (* 64 (- (fxand (bytes-u16-at (huff-src) (+ (* i 4) 2)) 255) 48))))
                          (e (if (< bl 13) (+ (* (- bl 5) 4096) v) (+ 32768 (+ (* bl 256) v)))))
                     (me me (- i 1) (cons (bytes-byte (fxand e 255)) (cons (bytes-byte (fxshr e 8)) acc))))))))
       (bytes-concat (go go 255 nil))))

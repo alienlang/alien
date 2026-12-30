@@ -118,15 +118,20 @@
                (if (and (fx>= (fx- e i) 2) (qp? (u8-vec-ref b (fx+ i 1))))
                  (quote-end b (fx+ i 2) e) i))
               ((qd? c) (quote-end b (fx+ i 1) e)) (t i)))))
-  ;; Compare a bounded key to a static ASCII spelling in constant-size space.
-  (def- same ((b &u8-vec) (s i64) (e i64) (word str) (i i64)) -> bool (decreases (fx- e s))
-    (if (fx>= s e) (fx= i (len word))
-      (and (fx< i (len word)) (fx= (lower (u8-vec-ref b s)) (byte word i)) (same b (fx+ s 1) e word (fx+ i 1)))))
-  ;; Fixed singleton bitset avoids quadratic duplicate searches.
-  (def- key-bit ((b &u8-vec) (s i64) (e i64)) -> i64 (case (fx- e s) (3 (if (same b s e "rel" 0) 1 0))
-      (4 (if (same b s e "type" 0) 16 0))
-      (5 (cond ((same b s e "media" 0) 2) ((same b s e "title" 0) 4) (t 0)))
-      (6 (if (same b s e "title*" 0) 8 0)) (else 0)))
+  ;; Pack `n` lowered bytes from `s` into one fixnum, seven bytes at most.
+  (def- pack ((b &u8-vec) (s i64) (n i64) (acc i64)) -> i64 (decreases n)
+    (if (fx= n 0) acc (pack b (fx+ s 1) (fx- n 1) (fx+ (fx* acc 256) (lower (u8-vec-ref b s))))))
+  ;; Compare a bounded key with a packed ASCII spelling of length `n` in constant-size space. Integer
+  ;; constants keep a caller's string helpers out of this module.
+  (def- same ((b &u8-vec) (s i64) (e i64) (a i64) (c i64) (n i64)) -> bool
+    (and (fx= (fx- e s) n) (fx= (pack b s (if (fx< n 7) n 7) 0) a)
+      (or (fx<= n 7) (fx= (pack b (fx+ s 7) (fx- n 7) 0) c))))
+  ;; Fixed singleton bitset avoids quadratic duplicate searches; its packed keys are rel, type, media,
+  ;; title and title*.
+  (def- key-bit ((b &u8-vec) (s i64) (e i64)) -> i64 (case (fx- e s) (3 (if (same b s e 7497068 0 3) 1 0))
+      (4 (if (same b s e 1954115685 0 4) 16 0))
+      (5 (cond ((same b s e 469852514657 0 5) 2) ((same b s e 499985443941 0 5) 4) (t 0)))
+      (6 (if (same b s e 127996273648938 0 6) 8 0)) (else 0)))
   ;; Find the first apostrophe in the ext-value charset component.
   (def- charset-end ((b &u8-vec) (i i64) (e i64)) -> i64 (decreases (fx- e i))
     (if (and (fx< i e) (not (fx= (u8-vec-ref b i) 39)))
@@ -145,9 +150,9 @@
       (let ((c (u8-vec-ref b i)))
         (cond ((fx= c 37) (if (pct? b i e) (ext-end b (fx+ i 3) e) i))
               ((attr? c) (ext-end b (fx+ i 1) e)) (t i)))))
-  ;; Return the exact invalid ext-value offset, or -1 on success.
+  ;; Return the exact invalid ext-value offset, or -1 on success. The packed charsets are utf-8 and iso-8859-1.
   (def- ext-error ((b &u8-vec) (s i64) (e i64)) -> i64 (let ((a (charset-end b s e)))
-      (cond ((not (or (same b s a "utf-8" 0) (same b s a "iso-8859-1" 0))) s)
+      (cond ((not (or (same b s a 504464026936 0 5) (same b s a 29681793891842101 3747121 10))) s)
             ((fx>= a e) a)
             (t (let ((l (lang-scan b (fx+ a 1) e 0 t))) (if (fx< l 0) (fx- -1 l)
                    (let ((v (ext-end b (fx+ l 1) e))) (if (fx= v e) -1 v))))))))

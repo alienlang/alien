@@ -157,11 +157,12 @@
   (def- key-end ((b &u8-vec) (i i64) (e i64)) -> i64
     (requires (fx<= i e)) (decreases (fx- e i))
     (if (and (fx< i e) (key? (u8-vec-ref b i))) (key-end b (fx+ i 1) e) i))
-  ;; Compare fixed text in a bounded slice.
-  (def- text? ((b &u8-vec) (s i64) (e i64) (x str) (i i64)) -> bool
-    (if (fx= i (len x)) t
-      (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte x i))
-           (text? b s e x (fx+ i 1)))))
+  ;; Compare fixed text in a bounded slice. Callers pack the ASCII text seven bits to a byte, first byte
+  ;; lowest, so no capturable string read decides the result.
+  (def- text? ((b &u8-vec) (s i64) (e i64) (x i64) (n i64) (i i64)) -> bool
+    (if (fx= i n) t
+      (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (fxand (fxshr x (fx* i 7)) 127))
+           (text? b s e x n (fx+ i 1)))))
   ;; Compare bounded equal-length byte spans, optionally case-insensitive.
   (def- equal-span ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (j i64) (ci bool)) -> bool
     (requires (fx<= i e)) (decreases (fx- e i))
@@ -233,7 +234,7 @@
   ;; Origin end, host start/end, effective port, scheme length (7/8), wildcard bit.
   ;; A fault returns port=-1 and the fault offset as end.
   (def- origin ((b &u8-vec) (s i64) (e i64) (f i64)) -> (values i64 i64 i64 i64 i64 i64)
-    (let* ((sc (cond ((text? b s e "https://" 0) 8) ((text? b s e "http://" 0) 7) (t 0)))
+    (let* ((sc (cond ((text? b s e 26667379968522856 8 0) 8) ((text? b s e 208338899778152 7 0) 7) (t 0)))
            (h (fx+ s sc)) (wild (and (fx< (fx+ h 1) e) (fx= (u8-vec-ref b h) 42)
                                     (fx= (u8-vec-ref b (fx+ h 1)) 46)))
            (hs (if wild (fx+ h 2) h)))
@@ -250,7 +251,7 @@
   (def- item ((b &u8-vec) (s i64) (e i64) (f i64)) -> (values i64 i64 i64)
     (cond ((fx>= s e) (values e -7 0))
       ((fx= (u8-vec-ref b s) 42) (values (fx+ s 1) 1 0))
-      ((text? b s e "self" 0) (values (fx+ s 4) 2 0))
+      ((text? b s e 215692019 4 0) (values (fx+ s 4) 2 0))
       ((fx= (u8-vec-ref b s) 34)
        (bind (oe hs he pt sc wi) (origin b (fx+ s 1) e f)
          (if (or (fx< pt 0) (fx>= oe e) (not (fx= (u8-vec-ref b oe) 34))) (values oe -9 0)

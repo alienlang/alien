@@ -36,7 +36,7 @@
 ;;; obs-text is also refused), names and values must be `tchar` tokens (or
 ;;; quoted-strings for the value), directive names match case-insensitively
 ;;; but `FLAG_REQUIRE_CANONICAL_LOWER` rejects any `A-Z` in a directive name
-;;; (`-8`). Known directives (16, single table `name-of-kind`): `public`,
+;;; (`-8`). Known directives (16, single packed name table): `public`,
 ;;; `private`, `no-cache`, `no-store`, `must-revalidate`, `proxy-revalidate`,
 ;;; `must-understand`, `no-transform`, `immutable`, `only-if-cached`
 ;;; (valueless); `no-cache` / `private` with an optional `=field-name` or
@@ -267,24 +267,50 @@
   ;; 4. Directive Classification: Case-Insensitive Literal Match by Length
   ;; ==========================================================================
   ;; Case-insensitive literal match loop for `lit[i]` against `buf[ds+i..)`.
-  (def- lit-eq-loop ((buf &u8-vec) (ds i64) (lit str) (i i64) (n i64) (rem i64)) -> bool (requires (>= rem 0))
+  (def- lit-eq-loop ((buf &u8-vec) (ds i64) (lit i64) (i i64) (n i64) (rem i64)) -> bool (requires (>= rem 0))
     (decreases rem)
     (cond ((fx>= i n) t) ((fx<= rem 0) nil)
-      ((fx= (lower-byte (get-u8 buf (fx+ ds i))) (byte lit i)) (lit-eq-loop buf ds lit (fx+ i 1) n (fx- rem 1)))
+      ((fx= (lower-byte (get-u8 buf (fx+ ds i))) (lit-byte lit i)) (lit-eq-loop buf ds lit (fx+ i 1) n (fx- rem 1)))
       (t nil)))
   ;; True iff `buf[ds..de)` equals lowercase literal `lit` (length prechecked).
-  (def- lit-eq? ((buf &u8-vec) (ds i64) (de i64) (lit str)) -> bool (lit-eq-loop buf ds lit 0 (len lit) (len lit)))
-  ;; Single canonical name table for kinds `1..16` (`""` for unknown).
-  (def- name-of-kind ((kind i64)) -> str
-    (case kind (1 "public") (2 "private") (3 "no-cache") (4 "no-store") (5 "must-revalidate") (6 "proxy-revalidate")
-      (7 "no-transform") (8 "immutable") (9 "only-if-cached") (10 "must-understand") (11 "max-age") (12 "s-maxage")
-      (13 "max-stale") (14 "min-fresh") (15 "stale-while-revalidate") (16 "stale-if-error") (else "")))
+  (def- lit-eq? ((buf &u8-vec) (ds i64) (de i64) (lit i64)) -> bool (lit-eq-loop buf ds lit 0 (name-len lit) (name-len lit)))
+  ;; Single canonical name table for kinds `1..16`, packed seven bits to an ASCII byte across three
+  ;; words, first byte lowest in each. Integer constants keep a caller's string helpers out of here;
+  ;; the kinds run public, private, no-cache, no-store, must-revalidate, proxy-revalidate,
+  ;; no-transform, immutable, only-if-cached, must-understand, max-age, s-maxage, max-stale,
+  ;; min-fresh, stale-while-revalidate and stale-if-error.
+  (def- name-len ((kind i64)) -> i64
+    (case kind (1 6) (2 7) (3 8) (4 8) (5 15) (6 16) (7 12) (8 9) (9 14) (10 15) (11 7) (12 8) (13 9) (14 9) (15 22) (16 14) (else 0)))
+  ;; Word `j` of the packed name of `kind`.
+  (def- name-word ((kind i64) (j i64)) -> i64
+    (cond
+      ((fx= kind 1) (cond ((fx= j 0) 3430027934448) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 2) (cond ((fx= j 0) 448214714710384) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 3) (cond ((fx= j 0) 57318769993414638) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 4) (cond ((fx= j 0) 57363167909214190) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 5) (cond ((fx= j 0) 66876226536274669) ((fx= j 1) 448214676960865) (t 0)))
+      ((fx= kind 6) (cond ((fx= j 0) 57360901520226672) ((fx= j 1) 57371478650990838) (t 0)))
+      ((fx= kind 7) (cond ((fx= j 0) 65226393499957230) ((fx= j 1) 230471654) (t 0)))
+      ((fx= kind 8) (cond ((fx= j 0) 61232967807891177) ((fx= j 1) 101) (t 0)))
+      ((fx= kind 9) (cond ((fx= j 0) 25784968755754863) ((fx= j 1) 3463305556195) (t 0)))
+      ((fx= kind 10) (cond ((fx= j 0) 56782812872506093) ((fx= j 1) 443610505738597) (t 0)))
+      ((fx= kind 11) (cond ((fx= j 0) 447767885263085) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 12) (cond ((fx= j 0) 57314309398288115) ((fx= j 1) 0) (t 0)))
+      ((fx= kind 13) (cond ((fx= j 0) 61229222177157357) ((fx= j 1) 101) (t 0)))
+      ((fx= kind 14) (cond ((fx= j 0) 65187391827850477) ((fx= j 1) 104) (t 0)))
+      ((fx= kind 15) (cond ((fx= j 0) 59071736218942067) ((fx= j 1) 55128616001435241) (t 3501677163756)))
+      ((fx= kind 16) (cond ((fx= j 0) 57884263660943987) ((fx= j 1) 3947047465645) (t 0))) (t 0)))
+  ;; Byte `i` of a packed name.
+  (def- lit-byte ((kind i64) (i i64)) -> i64
+    (fxmod (fx/ (name-word kind (fx/ i 8))
+             (case (fxmod i 8) (0 1) (1 128) (2 16384) (3 2097152) (4 268435456) (5 34359738368)
+               (6 4398046511104) (else 562949953421312)))
+      128))
   ;; Scan kinds `kind..16` for a length and case-insensitive match.
   (def- kind-scan-loop ((buf &u8-vec) (ds i64) (de i64) (kind i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond ((fx> kind 16) 0) ((fx<= rem 0) 0) (t (let ((lit (name-of-kind kind)))
-          (if (and (fx= (fx- de ds) (len lit)) (lit-eq? buf ds de lit)) kind
-            (kind-scan-loop buf ds de (fx+ kind 1) (fx- rem 1)))))))
+    (cond ((fx> kind 16) 0) ((fx<= rem 0) 0) (t (if (and (fx= (fx- de ds) (name-len kind)) (lit-eq? buf ds de kind)) kind
+            (kind-scan-loop buf ds de (fx+ kind 1) (fx- rem 1))))))
   ;; Map a directive name span to its kind id (`0` unknown, `1..16` known).
   (def- kind-of ((buf &u8-vec) (ds i64) (de i64)) -> i64 (kind-scan-loop buf ds de 1 16))
   ;; Directive bitmask bit for a known kind (`0` for unknown / unstated kinds).
@@ -578,8 +604,8 @@
   ;; Directive kind of emission part `idx` (`0..13` in emit order).
   (def- emit-kind ((idx i64)) -> i64
     (case idx (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (6 10) (7 7) (8 11) (9 12) (10 15) (11 16) (12 9) (13 8) (else 0)))
-  ;; Canonical lowercase name of emission part `idx` (via the single table).
-  (def- part-lit ((idx i64)) -> str (name-of-kind (emit-kind idx)))
+  ;; Kind whose packed name emission part `idx` writes (via the single table).
+  (def- part-lit ((idx i64)) -> i64 (emit-kind idx))
   ;; Directive bit of emission part `idx` (via the single table).
   (def- part-bit ((idx i64)) -> i64 (bit-of (emit-kind idx)))
   ;; Delta-seconds payload of emission part `idx` (`-1` for valueless parts).
@@ -613,12 +639,12 @@
   (def- write-num ((out !u8-vec) (wp i64) (n i64)) -> !u8-vec
     (let* ((w (digits-width n)) (div (pow10-loop (fx- w 1) 1 w))) (write-num-loop out wp n div w w)))
   ;; Copy the lowercase literal `lit[0..n)` into `out` at `wp`.
-  (def- emit-lit-loop ((out !u8-vec) (wp i64) (lit str) (i i64) (n i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
+  (def- emit-lit-loop ((out !u8-vec) (wp i64) (lit i64) (i i64) (n i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
     (decreases rem)
     (cond ((fx>= i n) out) ((fx<= rem 0) out)
-      (t (emit-lit-loop (put-u8 out wp (byte lit i)) (fx+ wp 1) lit (fx+ i 1) n (fx- rem 1)))))
+      (t (emit-lit-loop (put-u8 out wp (lit-byte lit i)) (fx+ wp 1) lit (fx+ i 1) n (fx- rem 1)))))
   ;; Copy literal `lit` into `out` at `wp`.
-  (def- emit-lit ((out !u8-vec) (wp i64) (lit str)) -> !u8-vec (emit-lit-loop out wp lit 0 (len lit) (len lit)))
+  (def- emit-lit ((out !u8-vec) (wp i64) (lit i64)) -> !u8-vec (emit-lit-loop out wp lit 0 (name-len lit) (name-len lit)))
   ;; Write the comma-space separator at `wp`.
   (def- emit-sep ((out !u8-vec) (wp i64)) -> !u8-vec (put-u8 (put-u8 out wp 44) (fx+ wp 1) 32))
   ;; Exact wire size accumulated over emission parts `idx..13`.
@@ -628,7 +654,7 @@
     (cond ((fx>= idx 14) acc) ((fx<= rem 0) acc) ((not (bit-set? bits (part-bit idx)))
         (wire-acc-loop (fx+ idx 1) acc first bits maxage smaxage swr sie (fx- rem 1)))
       (t (let* ((lit (part-lit idx)) (d (part-delta idx maxage smaxage swr sie))
-            (part (if (fx< d 0) (len lit) (fx+ (fx+ (len lit) 1) (digits-width d))))
+            (part (if (fx< d 0) (name-len lit) (fx+ (fx+ (name-len lit) 1) (digits-width d))))
             (acc1 (fx+ acc (if (fx= first 1) part (fx+ part 2)))))
           (wire-acc-loop (fx+ idx 1) acc1 0 bits maxage smaxage swr sie (fx- rem 1))))))
   ;; Exact canonical header byte length, or `-1` on invalid arguments.
@@ -648,9 +674,9 @@
         (emit-loop out wp first (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1)))
       (t (let* ((lit (part-lit idx)) (d (part-delta idx maxage smaxage swr sie))
             ((base !u8-vec) (if (fx= first 1) out (emit-sep out wp))) (wp1 (if (fx= first 1) wp (fx+ wp 2)))
-            ((o1 !u8-vec) (emit-lit base wp1 lit)) (w2 (fx+ wp1 (len lit))))
+            ((o1 !u8-vec) (emit-lit base wp1 lit)) (w2 (fx+ wp1 (name-len lit))))
           (cond ((fx< d 0) (emit-loop o1 w2 0 (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1))) (t
-              (emit-loop (write-num (put-u8 o1 (fx+ wp1 (len lit)) 61) (fx+ w2 1) d) (fx+ w2 (fx+ 1 (digits-width d)))
+              (emit-loop (write-num (put-u8 o1 (fx+ wp1 (name-len lit)) 61) (fx+ w2 1) d) (fx+ w2 (fx+ 1 (digits-width d)))
                 0 (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1))))))))
   ;; Emit the canonical lowercase header into `dst` at `wp`; validates `wp >= 0`, the bitmask, delta-seconds, and
   ;; exact-fit room FIRST and returns `dst` completely unchanged on any error.

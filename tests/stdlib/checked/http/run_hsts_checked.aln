@@ -165,9 +165,9 @@
         (progn (require-text out "HSTS_ORACLE_OK COUNT=50000") (print "HSTS_ORACLE_OK COUNT=50000") 0)))))
 
 ;; Execute one exact scratch-library mutant. Compile/process failures are NOT kills.
-(def- mutant ((alien str) (tmp str) (source str) (old str) (new str) (id i64)) -> i64 (!io !fs !exec)
+(def- mutant-text ((alien str) (tmp str) (source str) (old str) (new str) (text str) (id i64)) -> i64 (!io !fs !exec)
   (let* ((lib (sh/path-join tmp "mutlib")) (path (sh/path-join lib "hsts_checked.aln"))
-         (bin (sh/path-join tmp "mutant")) (text (s/replace-all source old new)))
+         (bin (sh/path-join tmp "mutant")))
     (if (equal text source) (error (cat "HSTS_GATE missing mutant site " old))
       (let* ((_ (write-file path text))
              (_b (build alien "-O2" "tests/stdlib/checked/http/hsts_checked_test.aln" bin (list "--lib-dir" lib)))
@@ -179,26 +179,45 @@
             (if (and (s/starts-with r0 "0\n") (s/starts-with r1 "0\n") (fx> a0 0) (fx> a1 a0))
               (progn (print (cat "HSTS_MUTANT_ALLOC_KILL ID=" (str id) " DELTA=" (str (fx- a1 a0)))) 1)
               (error (cat "HSTS_GATE survived mutant " (str id) " " old " -> " new "\n" out r0 r1)))))))))
+;; Replace every occurrence of one exact site, as the semantic sites below expect.
+(def- mutant ((alien str) (tmp str) (source str) (old str) (new str) (id i64)) -> i64 (!io !fs !exec)
+  (mutant-text alien tmp source old new (s/replace-all source old new) id))
+;; Source with one byte of canonical literal `k` changed. The production table holds integer constants,
+;; so the gate finds that literal's clause first and then its byte `p`, rather than replacing a string.
+(def- emit-mutant-text ((source str) (lit str) (k i64) (p i64) (v i64)) -> str
+  (let* ((marker (cat "((fx= k " (str k) ") (cond ")) (at (s/index-of source marker))
+         (old (cat "((fx= i " (str p) ") " (str (byte lit p)) ")"))
+         (pos (if (fx< at 0) -1 (string-find source old at)))
+         (new (cat "((fx= i " (str p) ") " (str (cond ((fx= v 0) 90) ((fx= v 1) 48) (t 33))) ")")))
+    (if (fx< pos 0) source (cat (sub source 0 pos) new (sub source (fx+ pos (len old)) (len source))))))
+;; One packed word of a recognition name, seven bytes at most from `p`.
+(def- packed-word ((lit str) (p i64) (n i64) (acc i64)) -> i64
+  (if (or (fx= n 0) (fx>= p (len lit))) acc
+    (packed-word lit (fx+ p 1) (fx- n 1) (fx+ (fx* acc 256) (byte lit p)))))
+;; The three packed words and length of a recognition name, exactly as the production table spells them.
+(def- packed-name ((lit str)) -> str
+  (cat (str (packed-word lit 0 7 0)) " " (str (packed-word lit 7 7 0)) " "
+    (str (packed-word lit 14 7 0)) " " (str (len lit))))
 ;; Change each canonical literal byte to three distinct ASCII bytes (108 mutants).
-(def- literal-mutants ((alien str) (tmp str) (source str) (lit str) (p i64) (v i64) (count i64)) -> i64 (!io !fs !exec)
+(def- literal-mutants ((alien str) (tmp str) (source str) (lit str) (k i64) (p i64) (v i64) (count i64)) -> i64 (!io !fs !exec)
   (cond ((fx>= p (len lit)) count)
-        ((fx>= v 3) (literal-mutants alien tmp source lit (fx+ p 1) 0 count))
-        (t (let* ((new (cat (sub lit 0 p) (cond ((fx= v 0) "Z") ((fx= v 1) "0") (t "!")) (sub lit (fx+ p 1) (len lit))))
-                  (k (mutant alien tmp source (cat "\"" lit "\"") (cat "\"" new "\"") count)))
-             (literal-mutants alien tmp source lit p (fx+ v 1) (fx+ count k))))))
+        ((fx>= v 3) (literal-mutants alien tmp source lit k (fx+ p 1) 0 count))
+        (t (let ((m (mutant-text alien tmp source lit (cat "byte " (str p) " variant " (str v))
+                        (emit-mutant-text source lit k p v) count)))
+             (literal-mutants alien tmp source lit k p (fx+ v 1) (fx+ count m))))))
 ;; Recognition byte mutations (31 distinct additional semantic faults).
 (def- name-mutants ((alien str) (tmp str) (source str) (lit str) (p i64) (count i64)) -> i64 (!io !fs !exec)
   (if (fx>= p (len lit)) count
     (let* ((new (cat (sub lit 0 p) "!" (sub lit (fx+ p 1) (len lit))))
-           (k (mutant alien tmp source (cat "\"" lit "\"") (cat "\"" new "\"") count)))
+           (k (mutant alien tmp source (packed-name lit) (packed-name new) count)))
       (name-mutants alien tmp source lit (fx+ p 1) (fx+ count k)))))
 ;; Named policy/grammar/bounds faults complement literal-byte sensitivity.
 (def- semantic-sites () -> (list (list str))
   (list (list "(fx+ count 1)" "count")
         (list "(fx< b 48)" "(fx< b 47)")
         (list "(fx> b 57)" "(fx> b 58)")
-        (list "(literal? src p \"max-age\" 0 7)" "(literal? src p \"max-age\" 1 7)")
-        (list "(cond ((fx>= i n) t) ((fx=" "(cond ((fx>= i (fx- n 1)) t) ((fx=")
+        (list "(literal? src p 30787941246789477 0 0 7)" "(literal? src p 30787941246789478 0 0 7)")
+        (list "(if (fx= n 0) acc (pack" "(if (fx= n 1) acc (pack")
         (list "(and (not escaped) (fx= b 92))" "(fx= b 92)")
         (list "(cond ((fx>= p end) (fail 9 end))" "(cond ((fx> p end) (fail 9 end))")
         (list "(fx> (fx- end start) ml) (iter-result meta -2"
@@ -293,9 +312,9 @@
 (def- mutation-gate ((alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((source (read-file "lib/checked_http_mods/hsts_checked.aln"))
          (_ (exec (list "mkdir" "-p" (sh/path-join tmp "mutlib"))))
-         (a (literal-mutants alien tmp source "max-age=" 0 0 0))
-         (b (literal-mutants alien tmp source "; includeSubDomains" 0 0 a))
-         (c (literal-mutants alien tmp source "; preload" 0 0 b))
+         (a (literal-mutants alien tmp source "max-age=" 0 0 0 0))
+         (b (literal-mutants alien tmp source "; includeSubDomains" 1 0 0 a))
+         (c (literal-mutants alien tmp source "; preload" 2 0 0 b))
          (d (name-mutants alien tmp source "max-age" 0 c))
          (e (name-mutants alien tmp source "includesubdomains" 0 d))
          (f (name-mutants alien tmp source "preload" 0 e))
