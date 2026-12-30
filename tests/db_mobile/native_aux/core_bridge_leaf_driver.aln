@@ -1,5 +1,6 @@
 ;;; tests/db_mobile/native_aux/core_bridge_leaf_driver.aln -- Exact call sequences of the mapping registry, the unmap
-;;; quarantine and the trap drain in ext/db_mobile/core/adm_s/adm_core_bridge_s.aln, which used to be C functions of adm_core.c. The
+;;; quarantine, the trap drain, admission, engine replies, the shell, sealed segments, creation refusals and readback in
+;;; ext/db_mobile/core/adm_s/adm_core_bridge_s.aln, which used to be C functions of adm_core.c. The
 ;;; native policy host "revoke" checks single revocations against the real core; this driver checks what happens around them:
 ;;; which thread maps a file, what is undone after each way to fail, and in which order a drain gives things back. The runner in
 ;;; core_bridge_leaf_test.aln links the module with the other leaves and sends everything that it asks of adm_core.c, the store,
@@ -12,6 +13,9 @@
 (import adm_abi :only (abi-off))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-malloc-real "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free-real "free" ((p c-ptr)) -> void)
 (extern-c c-self "pthread_self" () -> u64)
 (extern-c c-word "wb_word" ((i i64)) -> u64)
 (extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
@@ -28,13 +32,42 @@
 (extern-c c-loss-done "adm_c_loss_done" ((h c-ptr)) -> void)
 (extern-c c-drain-all "adm_c_drain_all" ((s c-ptr)) -> void)
 (extern-c c-poison "adm_s_poison_handle" ((h c-ptr)) -> i32)
+(extern-c c-crc "adm_crc32c" ((p c-ptr) (n i64)) -> i64)
+(extern-c c-admit "adm_c_admit_reserve" ((s c-ptr) (slots u32) (n u64) (jetsam u64) (check i64)) -> i32)
+(extern-c c-release "adm_c_release" ((s c-ptr) (slots i64) (n i64)) -> void)
+(extern-c c-scratch "adm_c_scratch" ((h c-ptr) (need i64)) -> i32)
+(extern-c c-clear "adm_c_clear_pending" ((h c-ptr)) -> void)
+(extern-c c-send "adm_c_send" ((h c-ptr) (req c-ptr) (n i64) (own i64) (r c-ptr)) -> i32)
+(extern-c c-destroy-shell "adm_shell_destroy" ((s c-ptr)) -> i32)
+(extern-c c-detect "adm_shell_detect_class" ((s c-ptr) (out c-ptr)) -> i32)
+(extern-c c-space "adm_shell_free_space" ((s c-ptr) (out c-ptr)) -> i32)
+(extern-c c-boot-id "adm_shell_boot_id" ((s c-ptr) (out c-ptr) (cap i64) (known c-ptr)) -> i32)
+(extern-c c-rbytes "adm_shell_reserved_bytes" ((s c-ptr)) -> u64)
+(extern-c c-rslots "adm_shell_reserved_slots" ((s c-ptr)) -> u32)
+(extern-c c-set-mmap "adm_shell_set_mmap_enabled" ((s c-ptr) (enabled i64)) -> i32)
+(extern-c c-mmap-on "adm_shell_mmap_enabled" ((s c-ptr)) -> i64)
+(extern-c c-cancel "adm_db_request_ckpt_cancel" ((h c-ptr)) -> void)
+(extern-c c-mapped-count "adm_db_mapped_segment_count" ((h c-ptr)) -> u32)
+(extern-c c-seal "adm_c_seal" ((s c-ptr) (a c-ptr)) -> i32)
+(extern-c c-seal-close "adm_c_seal_close" ((h c-ptr)) -> i32)
+(extern-c c-cleanup "adm_c_cleanup_keyrings" ((s c-ptr)) -> void)
+(extern-c c-salt "adm_c_salt" ((out c-ptr)) -> i32)
+(extern-c c-open-seg "adm_c_seal_open_segment_from_file" ((s c-ptr) (st c-ptr) (kr i64) (kind i64) (nm c-str) (n u64) (exact i64) (out c-ptr) (len c-ptr)) -> i32)
+(extern-c c-create "adm_db_create" ((s c-ptr) (nm c-str) (dur i32) (heap u64) (req c-ptr) (n i64) (resp c-ptr) (cap i64) (out c-ptr)) -> i32)
+(extern-c c-create-sealed "adm_db_create_sealed" ((s c-ptr) (nm c-str) (dur i32) (heap u64) (cfg c-ptr) (req c-ptr) (n i64) (resp c-ptr) (cap i64) (out c-ptr)) -> i32)
+(extern-c c-readback "adm_c_verify_unsealed_ckpt_readback" ((st c-ptr) (nm c-str) (kind i32) (fmt u32) (n u64) (crc u32)) -> i32)
+(extern-c c-read-all "adm_c_read_all" ((fd i64) (p c-ptr) (n i64)) -> i32)
+(extern-c c-seal-manifest "adm_c_seal_manifest" ((h c-ptr) (man c-ptr) (pairs c-ptr) (cnt i64) (out c-ptr)) -> i32)
+(extern-c c-seal-segment "adm_c_seal_segment" ((h c-ptr) (kind i64) (nm c-str) (p c-ptr) (n i64) (out c-ptr)) -> i32)
 
 ;; Shared words: 0 the log and 1 its length, 2 and 5 two handles, 3 the shell and 4 the quarantine. The rest script the hooks:
 ;; 6 a status of the RPC, and the results 7 of the reservation, 8 of the mapping, 9 of the registration and 10 of munmap, 11 the
 ;; length of the engine's answer and 12 its status, 13 an engine error, 14 the result of a revoke, 15 of the quarantine lookup,
 ;; 16 of the engine's close and 17 of a log flush, 18 the LSN that the flush reached, 19 whether an open maps for random reads,
 ;; 20 what a concurrent close leaves in the callback slot once a drain has published its handle (0: there is none), 21 whether
-;; an operation poisons the handles once a drain has claimed them, and 22 a third handle that a close already has.
+;; an operation poisons the handles once a drain has claimed them, and 22 a third handle that a close already has. 23 is what the
+;; system still offers, 24 the engine reply mode, 25 a seal result, 26 the random mode, 27 how many bytes a read gives, 28 the
+;; readback open mode, 29 a shutdown status, 30 a store read length and 31 an engine handle.
 (def- w ((i i64)) -> int !ffi (c-word i))
 (def- w! ((i i64) (v int)) -> i64 !ffi (c-set-word i v) 0)
 
@@ -54,6 +87,60 @@
 ;; The same with a result.
 (def- noted ((s str) (rc i64)) -> i64 !ffi (note s) rc)
 
+;; State of the wipe checks, in the second half of the log block: 0 whether the allocator hooks watch, 1 whether the next
+;; allocation fails, 2 key rings opened less those closed, 3 whether the engine answers a creation, 4 the length its
+;; sealed log header claims (0: the exact 100), 5 how many allocations the hooks have recorded, then {pointer, size} pairs
+;; from word 16. setup clears it, so a check that doesn't watch sees the real allocator alone.
+(def- sw-base () -> int !ffi (ffi-ptr-add (w 0) 4096))
+(def- sw ((i i64)) -> i64 !ffi (ffi-read-i64 (sw-base) (fx* i 8)))
+(def- sw! ((i i64) (v int)) -> i64 !ffi (ffi-write-i64 (sw-base) (fx* i 8) v) 0)
+
+;; True iff any of the n bytes at p from i on isn't zero, a word at a time where one fits.
+(def- nonzero-p ((p int) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) nil)
+        ((fx<= (fx+ i 8) n) (or (not (= (ffi-read-u64 p i) 0)) (nonzero-p p (fx+ i 8) n)))
+        (t (or (not (fx= (ffi-read-u8 p i) 0)) (nonzero-p p (fx+ i 1) n)))))
+
+;; The module's wipe, watched when a check asks: the log says how much it wiped and whether anything was there, because a
+;; wipe of bytes that were already zero proves nothing about the salt or request that should have filled them.
+(def- on-wipe ((p int) (n i64)) -> i64 !ffi
+  (if (and (fx= (sw 0) 1) (not (= p 0))) (note (cat "wipe:" (str n) "." (if (nonzero-p p 0 n) "1" "0"))) 0)
+  (if (= p 0) 0 (progn (c-memset p 0 n) 0)))
+(export-c "bridge_wipe" on-wipe ((p c-ptr) (n i64)) -> void)
+
+;; The module's allocator while a check watches: a scripted failure, else a block filled with a nonzero pattern and
+;; recorded, so the free hook can say whether the key material in it was still there when the block went back.
+(def- on-malloc ((n i64)) -> int !ffi
+  (if (and (fx= (sw 0) 1) (fx= (sw 1) 1))
+    (progn (sw! 1 0) 0)
+    (let ((p (c-malloc-real n)))
+      (if (and (fx= (sw 0) 1) (not (= p 0)))
+        (let ((k (sw 5)))
+          (c-memset p 165 n) (sw! (fx+ 16 (fx* k 2)) p) (sw! (fx+ 17 (fx* k 2)) n) (sw! 5 (fx+ k 1)))
+        0)
+      p)))
+(export-c "bridge_malloc" on-malloc ((n i64)) -> c-ptr)
+
+;; Recorded allocation k of p, or -1. Freed records are cleared, so a reused address never answers for its predecessor.
+(def- recorded ((p int) (k i64)) -> i64 !ffi
+  (cond ((fx>= k (sw 5)) -1)
+        ((= (ffi-read-u64 (sw-base) (fx* (fx+ 16 (fx* k 2)) 8)) p) k)
+        (t (recorded p (fx+ k 1)))))
+
+;; The module's free: for a recorded block the log says its size and whether it came back clean, before the real free
+;; runs. The 196-byte creation block still holds the sealed files and their header on purpose, so only its log salt and
+;; salt pair at 24..80 have to be clean; every other block is judged whole, which leaves sealed answers dirty.
+(def- on-free ((p int)) -> i64 !ffi
+  (let ((k (if (and (fx= (sw 0) 1) (not (= p 0))) (recorded p 0) -1)))
+    (if (fx>= k 0)
+      (let* ((n (sw (fx+ 17 (fx* k 2)))) (clean (not (if (fx= n 196) (nonzero-p p 24 80) (nonzero-p p 0 n)))))
+        (sw! (fx+ 16 (fx* k 2)) 0)
+        (note (cat "free:" (str n) "." (if clean "clean" "dirty"))))
+      0)
+    (c-free-real p)
+    0))
+(export-c "bridge_free" on-free ((p c-ptr)) -> void)
+
 ;; Offset of a private member on x86-64 Linux, or the same number on the other hosts: only sizes of mutexes differ.
 (defmacro off (s m) `(let ((v# (at (abi-off ,s ,m) 0))) (if (fixnump v#) v# 0)))
 
@@ -71,6 +158,7 @@
     (cond ((= m (+ (w 2) o)) (cat (which (w 2)) "op"))
           ((and (not (= (w 5) 0)) (= m (+ (w 5) o))) (cat (which (w 5)) "op"))
           ((= m (+ (w 3) (off "AdmShell" "adm_mu"))) "adm")
+          ((= m (+ (w 3) (off "AdmShell" "q_mu"))) "q")
           ((= m (+ (w 4) 16584)) "quar")
           (t "?"))))
 
@@ -194,6 +282,103 @@
 ;; The loss callback says which range is lost, and for whom.
 (def- on-loss ((ctx int) (from i64) (to i64)) -> i64 !ffi (noted (cat "loss:" (str ctx) "." (str from) "-" (str to)) 0))
 
+;; Admission, the engine, the seal library, the store and descriptors, as the bridge sees them. A reply is a 21-byte ADMR
+;; of status 0; mode 1 damages its checksum and mode 2 asks for a separate read of it.
+(def- fill ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i v) (fill p (fx+ i 1) n v))))
+(def- reply! ((p int)) -> i64 !ffi
+  (fill p 0 21 0) (ffi-write-bytes p 4 "ADMR") (ffi-write-i32 p 4 1) (ffi-write-i32 p 8 21)
+  (ffi-write-i32 p 17 (if (fx= (num 24) 1) 0 (c-crc p 17)))
+  21)
+
+;; A creation reply: a ten-byte genesis, a log header whose first LSN is 5, and a valid 64 KiB ADMN slot of mode and
+;; class 1. Only a reply the real parsers accept can reach the sealing of a new database.
+(def- creation! ((p int)) -> i64 !ffi
+  (c-memset p 0 65622) (ffi-write-bytes p 4 "ADMR") (ffi-write-i32 p 4 1) (ffi-write-i32 p 8 65622)
+  (let* ((b (ffi-ptr-add p 16)) (man (ffi-ptr-add b 66)))
+    (ffi-write-u8 b 0 7) (ffi-write-i32 b 1 5)
+    (ffi-write-u8 b 5 6) (ffi-write-i32 b 6 10) (c-memset (ffi-ptr-add b 10) 65 10)
+    (ffi-write-u8 b 20 6) (ffi-write-i32 b 21 36) (ffi-write-u8 b 49 5)
+    (ffi-write-u8 b 61 6) (ffi-write-i32 b 62 65536)
+    (ffi-write-bytes man 4 "ADMN") (ffi-write-i32 man 4 1) (ffi-write-u64 man 8 1)
+    (ffi-write-u8 man 16 1) (ffi-write-u8 man 17 1) (ffi-write-u64 man 20 8388608)
+    (ffi-write-i32 man 65532 (c-crc man 65532)))
+  (ffi-write-i32 p 65618 (c-crc p 65618))
+  65622)
+(def- on-available () -> int !ffi (note "avail") (w 23))
+(def- on-call ((_s int) (op i64) (eh i64) (p int) (n i64) (rc int)) -> i64 !ffi
+  (note (cat "call:" (str op) "." (str eh) "." (str n)))
+  (ffi-write-i64 rc 0 (cond ((fx= op 1) (num 31)) ((fx= op 3) (if (fx= (sw 3) 1) (creation! p) (progn (reply! p) 21))) ((fx= op 2) 21) (t 0)))
+  0)
+(def- on-exec-at ((rc int) (_s int) (eh i64) (_req int) (n i64) (dst int) (cap i64)) -> i64 !ffi
+  (note (cat "exec:" (str eh) "." (str n) "." (str cap)))
+  (ffi-write-i64 rc 0 (cond ((fx= (sw 3) 1) -65686) ((fx= (num 24) 2) -85) (t (reply! dst))))
+  0)
+(def- on-seal-rpc ((s int) (f int) (a int) (rc int)) -> i64 !ffi
+  (note "seal-rpc")
+  (if (= (w 6) 0) (progn (ffi-write-i64 rc 0 (call-c-fn (c-fn (c-ptr c-ptr) -> i64) f s a)) 0) (st 6)))
+(def- on-shell-fini ((_s int)) -> i64 !ffi (noted "fini" 0))
+(def- on-retry-free ((_h int)) -> i64 !ffi (noted "retry-free" 0))
+(def- on-detect ((st int)) -> i64 !ffi (note (cat "detect:" (str st))) 2)
+(def- on-space ((st int)) -> int !ffi (note (cat "space:" (str st))) 123456)
+(def- on-random ((p int) (n i64)) -> i64 !ffi
+  (note (cat "random:" (str n)))
+  (cond ((fx= (num 26) 2) -16) ((fx= (num 26) 1) (progn (fill p 0 n 0) 0)) (t (progn (fill p 0 n 7) 0))))
+(def- on-boot ((st int) (out int) (cap i64)) -> i64 !ffi
+  (note (cat "boot:" (str st) "." (str cap))) (ffi-write-bytes out 4 "boot") 1)
+(def- on-read-file ((_st int) (nm int) (_off i64) (buf int) (n i64) (got int)) -> i64 !ffi
+  (note (cat "read-file:" (text nm) "." (str n)))
+  (let ((g (if (= (w 30) 0) n (num 30)))) (fill buf 0 g 120) (ffi-write-i64 got 0 g) 0))
+(def- on-create-ed ((_st int) (nm int) (mode i64) (_cls i64) (_b i64) (_cf int) (_out int) (_cap i64)) -> i64 !ffi
+  (noted (cat "create-ed:" (text nm) "." (str mode) "." (str (ffi-read-u64 _cf 8)) "." (str (ffi-read-u64 _cf 24))
+              "." (str (ffi-read-u64 _cf 40))) 0))
+(def- on-rb-open ((_st int) (nm int) (o int)) -> i64 !ffi
+  (note (cat "rb-open:" (text nm)))
+  (ffi-write-i64 o 0 (if (fx= (num 28) 2) 0 1)) (ffi-write-i64 o 8 184)
+  (if (fx= (num 28) 1) -1 9))
+(def- on-read-retry ((fd i64) (_p int) (n i64) (off i64)) -> i64 !ffi
+  (note (cat "read:" (str fd) "." (str n) "." (str off)))
+  (cond ((and (not (= (w 27) 0)) (fx= n 1) (= (w 28) 0)) 0) ((and (not (= (w 27) 0)) (fx< (num 27) n)) (num 27)) (t n)))
+(def- on-close-fd ((fd i64)) -> i64 !ffi (noted (cat "close-fd:" (str fd)) 0))
+(def- on-join ((tid int) (_out int)) -> i64 !ffi (noted (cat "join:" (str tid)) 0))
+(def- on-mu-destroy ((_m int)) -> i64 !ffi (noted "mu-destroy" 0))
+(export-c "adm_apple_proc_available_memory" on-available () -> u64)
+(export-c "adm_c_call" on-call ((s c-ptr) (op i64) (eh i64) (p c-ptr) (n i64) (rc c-ptr)) -> i32)
+(export-c "adm_c_exec_at" on-exec-at ((rc c-ptr) (s c-ptr) (eh i64) (req c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i32)
+(export-c "adm_c_seal_rpc" on-seal-rpc ((s c-ptr) (f c-ptr) (a c-ptr) (rc c-ptr)) -> i32)
+(export-c "adm_c_shell_fini" on-shell-fini ((s c-ptr)) -> void)
+(export-c "adm_s_retry_free" on-retry-free ((h c-ptr)) -> void)
+(export-c "adm_store_detect_class" on-detect ((st c-ptr)) -> i64)
+(export-c "adm_store_free_space" on-space ((st c-ptr)) -> u64)
+(export-c "adm_store_random_bytes" on-random ((p c-ptr) (n i64)) -> i64)
+(export-c "adm_store_boot_id" on-boot ((st c-ptr) (out c-ptr) (cap i64)) -> i64)
+(export-c "adm_store_handle_read_file" on-read-file ((st c-ptr) (nm c-ptr) (off i64) (buf c-ptr) (n i64) (got c-ptr)) -> i32)
+(export-c "adm_store_create_edition" on-create-ed ((st c-ptr) (nm c-ptr) (mode i64) (cls i64) (b i64) (cf c-ptr) (out c-ptr) (cap i64)) -> i32)
+(export-c "adm_c_rb_open" on-rb-open ((st c-ptr) (nm c-ptr) (o c-ptr)) -> i32)
+(export-c "adm_c_read_retry" on-read-retry ((fd i32) (p c-ptr) (n i64) (off i64)) -> i64)
+(export-c "bridge_close" on-close-fd ((fd i64)) -> i32)
+(export-c "bridge_join" on-join ((tid c-ptr) (out c-ptr)) -> i32)
+(export-c "bridge_mu_destroy" on-mu-destroy ((m c-ptr)) -> i32)
+
+;; The seal library's entries. A sealed segment answers forty bytes, a manifest its whole room, a log header the length
+;; the wipe state scripts, and a key ring is 9. Opens and closes keep the balance a creation has to bring back to zero.
+(def- on-kr-open ((_a int) (_b i64) (_c int) (_d i64) (e i64) (_f int) (_g i64)) -> i64 !ffi
+  (sw! 2 (fx+ (sw 2) 1)) (noted (cat "kr-open:" (str e)) 9))
+(def- on-kr-close ((h i64)) -> i64 !ffi
+  (sw! 2 (fx- (sw 2) 1)) (note (cat "kr-close:" (str h))) (if (fx= (num 25) 99) -1 (num 25)))
+(def- on-man-seal ((h i64) (_a int) (b i64) (c int) (d i64)) -> i64 !ffi
+  (note (cat "man-seal:" (str h) "." (str b))) (ffi-write-u8 c 0 9) d)
+(def- on-seg-seal ((h i64) (a i64) (_b int) (c i64) (d int) (_e i64)) -> i64 !ffi
+  (note (cat "seg-seal:" (str h) "." (str a) "." (str c))) (ffi-write-u8 d 0 9) 40)
+(def- on-log-hdr ((h i64) (a i64) (b i64) (_c int) (_d int) (_e i64)) -> i64 !ffi
+  (note (cat "log-hdr:" (str h) "." (str a) "." (str b))) (if (fx= (sw 4) 0) 100 (sw 4)))
+(def- on-seg-open ((h i64) (a i64) (_b int) (c i64) (_d int) (e i64)) -> i64 !ffi
+  (note (cat "seg-open:" (str h) "." (str a) "." (str c) "." (str e))) 5)
+(def- on-sync-seal ((h i64) (a i64) (_b int) (c i64) (_d int) (_e i64)) -> i64 !ffi
+  (note (cat "sync-seal:" (str h) "." (str a) "." (str c))) 5)
+(def- on-detach () -> i64 !ffi (noted "detach" 0))
+(def- on-shutdown () -> i64 !ffi (note "shutdown") (num 29))
+
 ;; ---- Fixtures ----
 
 ;; Store v in the 8-, 4- or 1-byte member at offset o of p.
@@ -205,7 +390,7 @@
 (def- in-store ((h int) (o i64)) -> int !ffi (ffi-ptr-add h (fx+ 8 o)))
 
 ;; Zero the words from i on, but not the log and the quarantine.
-(def- clear-words ((i i64)) -> i64 !ffi (if (fx> i 22) 0 (progn (if (fx= i 4) 0 (w! i 0)) (clear-words (fx+ i 1)))))
+(def- clear-words ((i i64)) -> i64 !ffi (if (fx> i 31) 0 (progn (if (fx= i 4) 0 (w! i 0)) (clear-words (fx+ i 1)))))
 
 ;; A live handle with engine handle eh in slot k of shell s: owner tag 71, edition enc.ed in store 88 and a normal mode.
 (def- handle ((s int) (k i64) (eh i64)) -> int !ffi
@@ -221,7 +406,7 @@
 ;; shell has one caller thread, this one. The blocks stay allocated until the program ends.
 (def- setup ((direct i64)) -> int !ffi
   (let ((s (c-calloc 1 2048)))
-    (clear-words 1)
+    (clear-words 1) (c-memset (ffi-ptr-add (w 0) 4096) 0 4096)
     (p1! s (off "AdmShell" "use_r1_direct") 1) (p1! s (off "AdmShell" "direct_caller_mode") direct)
     (p8! s (off "AdmShell" "owner_tid") (c-self))
     (ffi-write-ptr s (off "AdmShell" "ops.last_error") (ffi-callback on-last-error () -> c-ptr))
@@ -230,7 +415,24 @@
                    (ffi-callback on-load ((eh i64) (nm c-ptr) (n i64) (tok i64) (dst c-ptr) (cap i64)) -> i64))
     (ffi-write-ptr s (off "AdmShell" "r1_ckpt_attach_ext")
                    (ffi-callback on-ckpt ((eh i64) (nm c-ptr) (n i64) (tok i64) (dst c-ptr) (cap i64)) -> i64))
-    (w! 3 s) (w! 9 17) (w! 11 21)
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.keyring_open")
+                   (ffi-callback on-kr-open ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f c-ptr) (g i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.keyring_close") (ffi-callback on-kr-close ((h i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.manifest_seal")
+                   (ffi-callback on-man-seal ((h i64) (a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.segment_seal")
+                   (ffi-callback on-seg-seal ((h i64) (a i64) (b c-ptr) (c i64) (d c-ptr) (e i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.log_header_seal")
+                   (ffi-callback on-log-hdr ((h i64) (a i64) (b i64) (c c-ptr) (d c-ptr) (e i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.segment_open")
+                   (ffi-callback on-seg-open ((h i64) (a i64) (b c-ptr) (c i64) (d c-ptr) (e i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.sync_seal")
+                   (ffi-callback on-sync-seal ((h i64) (a i64) (b c-ptr) (c i64) (d c-ptr) (e i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "ops.thread_detach") (ffi-callback on-detach () -> i32))
+    (ffi-write-ptr s (off "AdmShell" "ops.lib_shutdown") (ffi-callback on-shutdown () -> i32))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.thread_detach") (ffi-callback on-detach () -> i32))
+    (ffi-write-ptr s (off "AdmShell" "seal_ops.lib_shutdown") (ffi-callback on-shutdown () -> i32))
+    (w! 3 s) (w! 9 17) (w! 11 21) (w! 23 100000000) (w! 31 7)
     (let ((h (handle s 3 6))) (w! 2 h) h)))
 
 ;; Set the loss callback of h with context ctx.
@@ -464,6 +666,193 @@
          (fx= (c-poison h) -14) (fx= (state h) 3)
          (did (progn (c-drain-all s) 0) 0 "+adm -adm "))))
 
+;; ---- Checks for admission and what followed it ----
+
+;; Admission asks the system only for a reservation the budget allows, and a release never goes below zero. The shell
+;; queries go through its store, mapping needs the direct transport and only the low byte of a bool, and a cancel reaches
+;; the checkpoint state.
+(def- check-admission () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)) (out (c-calloc 1 64)))
+    (p8! s (off "AdmShell" "process_mem_budget") 1000) (p4! s (off "AdmShell" "max_open_slots") 2)
+    (and (did (c-admit s 1 400 400 1) 0 "+adm avail -adm ")
+         (did (c-rbytes s) 400 "+adm -adm ") (did (c-rslots s) 1 "+adm -adm ")
+         (did (c-admit s 1 700 700 1) -11 "+adm -adm ")
+         (progn (w! 23 100) (did (c-admit s 0 100 200 1) -11 "+adm avail -adm "))
+         (did (progn (c-release s 5 9999) 0) 0 "+adm -adm ") (did (c-rbytes s) 0 "+adm -adm ")
+         (did (c-detect s out) 0 "detect:77 ") (fx= (ffi-read-i32 out 0) 2)
+         (did (c-space s out) 0 "space:77 ") (= (ffi-read-u64 out 0) 123456)
+         (did (c-boot-id s out 32 (ffi-ptr-add out 32)) 0 "boot:77.32 ") (fx= (ffi-read-i32 out 32) 1)
+         (fx= (c-detect 0 out) -1) (fx= (c-space s 0) -1) (fx= (c-boot-id s out 0 out) -1) (= (c-rbytes 0) 0)
+         (fx= (c-set-mmap s 257) 0) (fx= (c-mmap-on s) 1) (fx= (c-set-mmap s 256) 0) (fx= (c-mmap-on s) 0)
+         (progn (p1! s (off "AdmShell" "use_r1_direct") 0) (c-set-mmap s 1) (fx= (c-mmap-on s) 0))
+         (fx= (c-set-mmap 0 1) -1) (fx= (c-mmap-on 0) 0)
+         (progn (p4! h (off "AdmDbHandle" "mapped_seg_count") 3) (c-cancel h) (c-cancel 0) t)
+         (fx= (c-mapped-count h) 3) (fx= (c-mapped-count 0) 0)
+         (= (ffi-read-u64 h (off "AdmDbHandle" "ckpt_state")) 1))))
+
+;; Scratch grows without letting realloc move sealed plaintext, and one request takes a fused reply, a hinted read or a
+;; serve-loop read. A reply that doesn't parse keeps status 999 and no body.
+(def- check-send () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (r (c-calloc 1 64)) (req (c-calloc 1 64)))
+    (and (fx= (c-scratch h 100) 0)
+         (let ((p (ffi-read-ptr h (off "AdmDbHandle" "scratch_buf"))))
+           (and (fx= (c-scratch h 50) 0) (= (ffi-read-ptr h (off "AdmDbHandle" "scratch_buf")) p)
+                (progn (p1! h (off "AdmDbHandle" "scratch_sensitive") 1) (fx= (c-scratch h 200) 0))
+                (not (= (ffi-read-ptr h (off "AdmDbHandle" "scratch_buf")) p))
+                (= (ffi-read-u64 h (off "AdmDbHandle" "scratch_cap")) 200)))
+         (did (c-send h req 21 0 r) 0 "exec:6.21.8192 ")
+         (= (ffi-read-u64 r 8) 21) (= (ffi-read-u64 r 16) 0)
+         (= (ffi-read-u64 r 24) (+ (ffi-read-u64 r 0) 16)) (= (ffi-read-u64 r 32) 1)
+         (progn (w! 24 2) (did (c-send h req 21 0 r) 0 "exec:6.21.8192 call:3.6.21 "))
+         (progn (w! 24 0) (p1! (w 3) (off "AdmShell" "use_r1_direct") 0)
+                (did (c-send h req 21 0 r) 0 "call:2.6.21 call:3.6.21 "))
+         (progn (w! 24 1) (p1! (w 3) (off "AdmShell" "use_r1_direct") 1) (did (c-send h req 21 0 r) -2 "exec:6.21.8192 "))
+         (= (ffi-read-u64 r 16) 999) (= (ffi-read-u64 r 24) 0)
+         (progn (p8! h (off "AdmDbHandle" "pending_pump_resp") (c-calloc 1 16))
+                (p8! h (off "AdmDbHandle" "pending_pump_len") 16) (c-clear h)
+                (and (= (ffi-read-u64 h (off "AdmDbHandle" "pending_pump_resp")) 0)
+                     (= (ffi-read-u64 h (off "AdmDbHandle" "pending_pump_len")) 0))))))
+
+;; Every seal record goes to the owning thread and through the reply leaf. A key ring that wouldn't close stays, with its
+;; salts wiped; a trapped library's key rings aren't closed at all. A short sealed read is damage only when exactness was
+;; asked for, and a salt source that gives zeros runs out of tries.
+(def- check-seal () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)) (a (c-calloc 1 128)) (out (c-calloc 1 64)))
+    (p1! s (off "AdmShell" "has_seal_ops") 1) (p1! h (off "AdmDbHandle" "sealed") 1)
+    (p8! h (off "AdmDbHandle" "seal_kr") 9) (p1! h (off "AdmDbHandle" "active_log_salt") 7)
+    (p8! a 0 9) (p8! a 8 1) (p8! a 24 out) (p8! a 32 10) (p8! a 40 out) (p8! a 48 100) (p8! a 56 8)
+    (and (did (c-seal 0 0) -1 "") (did (c-seal s 0) -1 "") (did (c-seal 0 a) -1 "")
+         (did (c-seal s a) 0 "seal-rpc sync-seal:9.1.10 ") (= (ffi-read-u64 a 64) 5)
+         (progn (p8! a 56 99) (did (c-seal s a) -6 "seal-rpc "))
+         (progn (w! 6 13) (p8! a 64 44) (did (c-seal s a) -13 "seal-rpc "))
+         (= (ffi-read-u64 a 64) 44)
+         (progn (w! 6 0) (w! 25 99) (did (c-seal-close h) -17 "seal-rpc kr-close:9 "))
+         (= (ffi-read-u64 h (off "AdmDbHandle" "seal_kr")) 9) (fx= (ffi-read-u8 h (off "AdmDbHandle" "sealed")) 1)
+         (fx= (ffi-read-u8 h (off "AdmDbHandle" "active_log_salt")) 0)
+         (progn (w! 25 0) (p1! s (off "AdmShell" "seal_trapped") 1) (did (progn (c-cleanup s) 0) 0 "+adm -adm "))
+         (= (ffi-read-u64 h (off "AdmDbHandle" "seal_kr")) 0) (fx= (ffi-read-u8 h (off "AdmDbHandle" "sealed")) 0)
+         (did (c-open-seg s (ffi-ptr-add h 8) 9 2 "seg" 40 1 out (ffi-ptr-add out 8)) 0
+              "read-file:seg.40 seal-rpc seg-open:9.2.47.40 ")
+         (= (ffi-read-u64 out 8) 5) (not (= (ffi-read-u64 out 0) 0))
+         (progn (w! 30 10) (did (c-open-seg s (ffi-ptr-add h 8) 9 2 "seg" 40 1 out (ffi-ptr-add out 8)) -6 "read-file:seg.40 "))
+         (did (c-open-seg s (ffi-ptr-add h 8) 9 2 "seg" 40 256 out (ffi-ptr-add out 8)) 0
+              "read-file:seg.40 seal-rpc seg-open:9.2.17.10 ")
+         (fx= (c-open-seg s (ffi-ptr-add h 8) 9 7 "seg" 40 1 out (ffi-ptr-add out 8)) -6)
+         (progn (w! 26 1) (fx= (c-salt out) -16))
+         (progn (w! 26 2) (take-log) (did (c-salt out) -16 "random:24 ")))))
+
+;; A shell with a live handle won't go. A running worker gets shutdown under q_mu and a join either way, then the seal
+;; library and the engine detach in that order, and a failed shutdown is an I/O error.
+(def- check-destroy () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)))
+    (and (did (c-destroy-shell s) -5 "+adm -adm ") (fx= (c-destroy-shell 0) -1)
+         (progn
+           (ffi-write-ptr s (fx+ (off "AdmShell" "live_dbs") 24) 0)
+           (p1! s (off "AdmShell" "thread_started") 1) (p1! s (off "AdmShell" "thread_running") 1)
+           (p8! s (off "AdmShell" "db_thread") 123) (p1! s (off "AdmShell" "seal_lib_inited") 1)
+           (p1! s (off "AdmShell" "lib_inited") 1)
+           (did (c-destroy-shell s) 0 "+adm -adm +q -q call:0.0.0 join:123 shutdown detach shutdown fini "))
+         (let* ((h2 (setup 0)) (s2 (w 3)))
+           (ffi-write-ptr s2 (fx+ (off "AdmShell" "live_dbs") 24) 0)
+           (p1! s2 (off "AdmShell" "thread_started") 1) (p1! s2 (off "AdmShell" "thread_running") 1)
+           (p1! s2 (off "AdmShell" "trapped") 1) (p8! s2 (off "AdmShell" "db_thread") 9)
+           (p1! s2 (off "AdmShell" "lib_inited") 1) (w! 29 1)
+           (did (c-destroy-shell s2) -16 "+adm -adm +q -q join:9 detach shutdown fini ")))))
+
+;; Creation refuses before it reserves, gives the reservation back when the temporary handle won't open or its reply isn't
+;; a creation, and closes that handle either way. Readback opens no link, reads the header before any chunk, and closes
+;; its descriptor; a read that gives short pieces still has to end exactly.
+(def- check-create-readback () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
+    (p8! s (off "AdmShell" "process_mem_budget") 100000000) (p4! s (off "AdmShell" "max_open_slots") 8)
+    (p8! s (off "AdmShell" "default_heap_budget") 8388608) (p8! s (off "AdmShell" "runtime_overhead_bytes") 2097152)
+    (p8! s (off "AdmShell" "bootstrap_allowance_bytes") 262144) (p8! s (off "AdmShell" "r1_exec_into") 1)
+    (and (fx= (c-create s "db" 1 0 req 21 out 32 (ffi-ptr-add out 32)) -12)
+         (fx= (c-create-sealed s "db" 1 0 0 req 21 out 32 (ffi-ptr-add out 32)) -1)
+         (progn (p1! s (off "AdmShell" "thread_started") 1)
+                (fx= (c-create-sealed s "db" 1 0 req req 21 out 32 (ffi-ptr-add out 32)) -17))
+         (progn (w! 31 0) (did (c-create s "db" 1 0 req 21 out 32 (ffi-ptr-add out 32)) -16
+                                "+adm avail -adm call:1.0.0 +adm -adm "))
+         (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)
+         (progn (w! 31 7) (did (c-create s "db" 1 0 req 21 out 32 (ffi-ptr-add out 32)) -2
+                                "+adm avail -adm call:1.0.0 exec:7.21.4096 call:4.7.0 +adm -adm "))
+         (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)
+         (progn (w! 28 1) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg "))
+         (progn (w! 28 2) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg close-fd:9 "))
+         (progn (w! 28 0) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg read:9.80.0 close-fd:9 "))
+         (fx= (c-readback 0 "seg" 3 1 184 0) -6)
+         (progn (w! 27 3) (did (c-read-all 9 out 9) 1 "read:9.9.-1 read:9.6.-1 read:9.3.-1 read:9.1.-1 "))
+         (progn (w! 27 0) (fx= (c-read-all 9 out 10) 0)))))
+
+;; A sealed handle on shell w 3 with key ring 9, whose salt and sealed logs hold key material a wipe has to remove.
+(def- sealed! ((h int)) -> i64 !ffi
+  (p1! (w 3) (off "AdmShell" "has_seal_ops") 1) (p1! h (off "AdmDbHandle" "sealed") 1)
+  (p8! h (off "AdmDbHandle" "seal_kr") 9) (c-memset (ffi-ptr-add h (off "AdmDbHandle" "active_log_salt")) 7 24)
+  (c-memset (ffi-ptr-add h (off "AdmDbHandle" "seal_logs")) 8 768) (p4! h (off "AdmDbHandle" "seal_log_count") 3))
+
+;; Sealing a manifest or a segment wipes its salt and its whole request before the request goes back, which the free
+;; hook sees for itself, and an allocation failure still wipes the salt. Closing a key ring, on the handle or over
+;; every live handle, wipes the log salt and all 768 bytes of sealed logs.
+(def- check-wipes () -> bool (!io !ffi)
+  (and (let* ((h (setup 0)) (man (c-calloc 1 65536)) (pairs (c-calloc 1 32)) (out (c-calloc 1 64)))
+         (sealed! h) (c-memset man 65 65536) (c-memset pairs 66 32) (sw! 0 1)
+         (and (did (c-seal-manifest h man pairs 1 out) 0
+                   "random:24 seal-rpc man-seal:9.65596 wipe:24.1 wipe:65596.1 free:65596.clean ")
+              (not (= (ffi-read-u64 out 0) 0))
+              (progn (sw! 1 1) (did (c-seal-manifest h man pairs 1 out) -11 "random:24 wipe:24.1 "))))
+       (let* ((h (setup 0)) (raw (c-calloc 1 16)) (out (c-calloc 1 64)))
+         (sealed! h) (c-memset raw 67 10) (sw! 0 1)
+         (and (did (c-seal-segment h 2 "seg" raw 10 out) 0
+                   "random:24 seal-rpc seg-seal:9.2.45 wipe:24.1 wipe:45.1 free:45.clean ")
+              (= (ffi-read-u64 out 8) 40)
+              (progn (sw! 1 1) (did (c-seal-segment h 2 "seg" raw 10 out) -11 "random:24 wipe:24.1 "))))
+       (let ((h (setup 0)))
+         (sealed! h) (sw! 0 1)
+         (and (did (c-seal-close h) 0 "seal-rpc kr-close:9 wipe:24.1 wipe:768.1 ")
+              (not (nonzero-p (ffi-ptr-add h (off "AdmDbHandle" "active_log_salt")) 0 24))
+              (not (nonzero-p (ffi-ptr-add h (off "AdmDbHandle" "seal_logs")) 0 768))
+              (fx= (ffi-read-i32 h (off "AdmDbHandle" "seal_log_count")) 0)))
+       (let ((h (setup 0)))
+         (sealed! h) (sw! 0 1)
+         (and (did (progn (c-cleanup (w 3)) 0) 0 "+adm kr-close:9 wipe:24.1 wipe:768.1 -adm ")
+              (not (nonzero-p (ffi-ptr-add h (off "AdmDbHandle" "active_log_salt")) 0 24))
+              (not (nonzero-p (ffi-ptr-add h (off "AdmDbHandle" "seal_logs")) 0 768))
+              (fx= (ffi-read-i32 h (off "AdmDbHandle" "seal_log_count")) 0)))))
+
+;; A shell ready to create a sealed database from the engine's creation reply, whose log header claims hdr bytes.
+(def- creating ((direct i64) (hdr i64)) -> int !ffi
+  (let ((h (setup direct)))
+    (let ((sh (w 3)))
+      (p8! sh (off "AdmShell" "process_mem_budget") 100000000) (p4! sh (off "AdmShell" "max_open_slots") 8)
+      (p8! sh (off "AdmShell" "default_heap_budget") 8388608) (p8! sh (off "AdmShell" "runtime_overhead_bytes") 2097152)
+      (p8! sh (off "AdmShell" "bootstrap_allowance_bytes") 262144) (p8! sh (off "AdmShell" "r1_exec_into") 1)
+      (p1! sh (off "AdmShell" "thread_started") 1) (p1! sh (off "AdmShell" "has_seal_ops") 1))
+    (sw! 0 1) (sw! 3 1) (sw! 4 hdr)
+    h))
+
+;; A key configuration the real check accepts: two 32-byte keys and no successor.
+(def- key-cfg () -> int !ffi
+  (let ((c (c-calloc 1 64))) (p8! c 0 c) (p8! c 8 32) (p8! c 16 c) (p8! c 24 32) c))
+
+;; Sealed creation closes the key ring it opened whatever happens, wipes the log salt and its pair before the block
+;; that held them goes back, and publishes nothing unless the sealed log header is exactly a hundred bytes. Another
+;; thread creating in a direct shell is refused before anything is reserved.
+(def- check-sealed-creation () -> bool (!io !ffi)
+  (let ((up-to-seal "+adm avail -adm call:1.0.0 exec:7.21.4096 call:3.7.65622 call:4.7.0 seal-rpc kr-open:0 random:24 random:24 seal-rpc seg-seal:9.1.54 wipe:24.1 wipe:54.1 free:54.clean seal-rpc log-hdr:9.1.5 "))
+    (and (let* ((h (creating 0 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
+           (and (did (c-create-sealed s "db" 1 0 (key-cfg) req 21 0 0 out) 0
+                     (cat up-to-seal
+                          "random:24 seal-rpc man-seal:9.65596 wipe:24.1 wipe:65596.1 free:65596.clean wipe:32.1 wipe:24.1 "
+                          "seal-rpc kr-close:9 create-ed:db.1.40.100.65536 free:263278.dirty free:65536.dirty free:196.clean +adm -adm "))
+                (fx= (sw 2) 0) (= (ffi-read-u64 out 0) 65622) (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)))
+         (let* ((h (creating 0 99)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
+           (and (did (c-create-sealed s "db" 1 0 (key-cfg) req 21 0 0 out) -6
+                     (cat up-to-seal "wipe:24.1 seal-rpc kr-close:9 free:263278.dirty free:196.dirty +adm -adm "))
+                (fx= (sw 2) 0) (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)))
+         (let* ((h (creating 1 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
+           (p8! s (off "AdmShell" "owner_tid") 1) (p8! out 0 77)
+           (and (did (c-create s "db" 1 0 req 21 0 0 out) -5 "") (= (ffi-read-u64 out 0) 0))))))
+
 ;; The members ms of struct sn with their offsets in the ABI table, which adm_abi_check.aln compares with adm_core.c.
 (def- member-pairs (sn ms) (if (null ms) nil (cons (list 'cons (car (cdr (car ms))) (list 'off sn (car (car ms)))) (member-pairs sn (cdr ms)))))
 (defmacro members (sn &rest ms) (cons 'list (member-pairs sn ms)))
@@ -484,14 +873,21 @@
            (members "AdmShell"
              ("ops.last_error" "last_error") ("use_r1_direct" "use_r1_direct") ("direct_caller_mode" "direct_caller_mode")
              ("owner_tid" "owner_tid") ("r1_load_ext" "r1_load_ext") ("r1_ckpt_attach_ext" "r1_ckpt_attach_ext") ("r1_close" "r1_close")
-             ("live_dbs" "live_dbs") ("trapped" "trapped") ("adm_mu" "adm_mu") ("adm_cv" "adm_cv")))
+             ("live_dbs" "live_dbs") ("trapped" "trapped") ("adm_mu" "adm_mu") ("adm_cv" "adm_cv")
+             ("has_seal_ops" "has_seal_ops") ("seal_trapped" "seal_trapped") ("seal_ops.keyring_close" "kr_close")
+             ("seal_ops.segment_open" "seg_open") ("seal_ops.log_unseal" "log_unseal") ("mmap_enabled" "mmap_enabled")
+             ("process_mem_budget" "process_mem_budget") ("reserved_bytes" "reserved_bytes")
+             ("max_open_slots" "max_open_slots") ("thread_started" "thread_started")))
          (same-offsets-p hdr "db_OFF_"
            (members "AdmDbHandle"
              ("shell" "shell") ("store_h" "store_h") ("engine_handle" "engine_handle") ("state" "state") ("dur_lost_cb" "dur_lost_cb")
              ("dur_lost_ctx" "dur_lost_ctx") ("dur_cb_inflight" "dur_cb_inflight") ("dur_cb_tid" "dur_cb_tid")
              ("db_incarnation_tag" "db_incarnation_tag") ("mapped_segs" "mapped_segs") ("mapped_seg_cap" "mapped_seg_cap")
              ("mapped_seg_count" "mapped_seg_count") ("lazy_adapt_base" "lazy_adapt_base") ("lazy_adapt_len" "lazy_adapt_len")
-             ("lazy_adapt_reads" "lazy_adapt_reads") ("op_mu" "op_mu")))
+             ("lazy_adapt_reads" "lazy_adapt_reads") ("op_mu" "op_mu") ("scratch_buf" "scratch_buf")
+             ("pending_pump_resp" "pending_pump_resp") ("scratch_cap" "scratch_cap") ("sealed" "sealed")
+             ("seal_kr" "seal_kr") ("active_log_salt" "active_log_salt") ("seal_logs" "seal_logs")
+             ("vec_heap_sids" "vec_heap_sids") ("ckpt_state" "ckpt_state")))
          (same-offsets-p hdr "store_OFF_"
            (list (cons "enc_name" (abi-off "AdmStoreHandle" "enc_name")) (cons "ed_id" (abi-off "AdmStoreHandle" "ed_id"))
                  (cons "dur_mode" (abi-off "AdmStoreHandle" "dur_mode")) (cons "ed_fd" (abi-off "AdmStoreHandle" "ed_fd"))
@@ -513,11 +909,18 @@
         ((not (check-drain-direct)) 12)
         ((not (check-drain-close)) 13)
         ((not (check-drain-poison)) 14)
+        ((not (check-admission)) 15)
+        ((not (check-send)) 16)
+        ((not (check-seal)) 17)
+        ((not (check-destroy)) 18)
+        ((not (check-create-readback)) 19)
+        ((not (check-wipes)) 20)
+        ((not (check-sealed-creation)) 21)
         (t 0)))
 
 ;; Entry point: the argument is the module's emitted header. Prints the verdict that the runner pins.
 (def main () -> i64 (!io !fs-ro !ffi)
-  (w! 0 (c-calloc 1 4100))
+  (w! 0 (c-calloc 1 8192))
   (w! 4 (c-calloc 1 16640))
   (let ((n (first-failure (nth 1 (sys-argv)))))
     (print (cat "bridge " (str n)))

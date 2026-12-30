@@ -48,7 +48,7 @@
 
   ;; Write the leaf declarations of adm_core_api_s.h, adm_core_open_vec_s.h and adm_core_vec_s.h alone to out. Their public
   ;; functions have record and byte pointers where adm_core.h names C types, so none can be read together with it; the C ABI
-  ;; drivers call those functions instead. adm_core.c calls only adm_s_retry_free: the modules call the others, or tests do.
+  ;; drivers call those functions instead. adm_core.c calls none of them now: the modules call them, or tests do.
   (def- write-op-leaves ((api str) (ov str) (vec-hdr str) (out str)) -> i64 (!io !fs !fs-ro)
     (let ((as (leaf-lines (s/split-lines (read-file api)))) (os (leaf-lines (s/split-lines (read-file ov))))
           (vs (leaf-lines (s/split-lines (read-file vec-hdr)))))
@@ -64,10 +64,11 @@
       (let* ((p (car parts)) (i (string-find p "\"" 0)) (e (string-find p "\")" (fx+ i 1))))
         (c-imports (cdr parts) (cons (sub p (fx+ i 1) e) acc)))))
 
-  ;; What the operation modules may take from libc. Everything else that they import has to be an adm_ function.
+  ;; What the operation modules may take from libc. Everything else that they import has to be an adm_ function, the
+  ;; core's interrupted-read helper included.
   (def- api-libc () -> (list str)
     (list "malloc" "calloc" "realloc" "free" "memcpy" "memset" "strlen" "strnlen" "madvise" "close" "pthread_self" "pthread_mutex_lock"
-          "pthread_mutex_unlock" "pthread_cond_wait" "pthread_cond_broadcast" "munmap" "getpagesize"))
+          "pthread_mutex_unlock" "pthread_mutex_destroy" "pthread_join" "pthread_cond_wait" "pthread_cond_broadcast" "munmap" "getpagesize"))
 
   ;; True iff every name of xs starts with adm_ or is one of api-libc.
   (def- api-imports-ok-p ((xs (list str))) -> bool
@@ -92,6 +93,57 @@
                                  (sh/path-join root "ext/db_mobile/core/adm_codec_s.als")
                                  "--out-obj" (sh/path-join wd "adm_codec_s_hdr.o")) "")))
       (if (fx= (at rc 0) 0) 0 (progn (print-err (cat "[FAIL] adm_codec_s --emit-header: " (at rc 2))) 1))))
+
+  ;; The defined global names in nm's just-symbols output, without its blank lines.
+  (def- defined-names ((ls (list str))) -> (list str)
+    (cond ((null ls) nil)
+          ((equal (s/trim (car ls)) "") (defined-names (cdr ls)))
+          (t (cons (s/trim (car ls)) (defined-names (cdr ls))))))
+
+  ;; The names of xs that no static archive may export, because they don't carry the core's namespace.
+  (def- unprefixed ((xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+          ((or (s/starts-with (car xs) "adm_") (s/starts-with (car xs) "alien_")) (unprefixed (cdr xs)))
+          (t (cons (car xs) (unprefixed (cdr xs))))))
+
+  ;; Hidden visibility doesn't hide anything from a static archive: every defined global of adm_core.o and the four
+  ;; adm_core_*_s.o has to start with adm_ or alien_, or a consumer that defines a plain name of its own collides with
+  ;; the core at link time. The archive of adm_core.o and the bridge therefore also links whole against a consumer
+  ;; that defines read_retry and admit_release, the two plain names the core and the bridge used to export.
+  (def- run-archive-symbol-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))) (nm (sh/sys-which "nm")) (ar (sh/sys-which "ar")))
+      (if (or (not (equal os-name "Linux")) (null nm) (null ar))
+        (progn (print "[SKIP] static archive symbol check: Linux nm or ar unavailable") 0)
+        (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (core (sh/path-join wd "archive_adm_core.o"))
+               (mods (list (sh/path-join wd "adm_core_api_s.o") (sh/path-join wd "adm_core_open_vec_s.o")
+                           (sh/path-join wd "adm_core_vec_s.o") (sh/path-join wd "adm_core_bridge_s.o")))
+               (consumer (sh/path-join wd "archive_consumer.aln")) (consumer-o (sh/path-join wd "archive_consumer.o"))
+               (archive (sh/path-join wd "libaliendb_mobile_check.a")) (linked (sh/path-join wd "archive_linked.o")))
+          (write-file consumer
+            (cat "(def read_retry ((fd i32)) -> i64 (return fd))\n"
+                 "(def admit_release ((n i64)) -> i64 (return n))\n"))
+          (run-steps
+            (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir wd (list "-O2") nil)
+                                          (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core)) "")
+                     "static archive adm_core.o compile" 1 0)
+            (let* ((r (sh/exec-cmd (append (list nm "-g" "--defined-only" "--format=just-symbols" core) mods) ""))
+                   (names (defined-names (s/split-lines (at r 1)))) (bad (unprefixed names)))
+              (cond ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] static archive nm: " (at r 2))) 1))
+                    ((null names) (progn (print-err "[FAIL] static archive nm: no defined globals at all") 1))
+                    ((not (null bad))
+                     (progn (print-err (cat "[FAIL] static archive symbols without adm_/alien_: " (string-join bad " "))) 1))
+                    (t 0)))
+            (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" (native/host-alien-target)
+                                        "-O2" "--verify-ir" "--file" consumer "--out-obj" consumer-o) "")
+                     "static archive consumer compile" 1 0)
+            (try-cmd (sh/exec-cmd (list ar "rcs" archive core (sh/path-join wd "adm_core_bridge_s.o")) "")
+                     "static archive ar" 1 0)
+            (let ((r (sh/exec-cmd (list cc "-r" "-nostdlib" consumer-o "-Wl,--whole-archive" archive
+                                        "-Wl,--no-whole-archive" "-o" linked) "")))
+              (if (fx= (at r 0) 0)
+                (progn (print "[PASS] static archive symbols: adm_core.o + adm_core_*_s.o export adm_/alien_ only, and a consumer defining read_retry/admit_release links whole")
+                       0)
+                (progn (print-err (cat "[FAIL] static archive consumer link: " (at r 1) (at r 2))) 1))))))))
 
   ;; Compile and audit adm_{core,store,store_posix}_leaf_s.aln across all 7 native ELF64 + Apple Mach-O64 targets.
   (def run-leaf-s-6target-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -123,7 +175,8 @@
                 (write-op-leaves ahdr ohdr vhdr alhdr)
                 (run-leaf-s-unit-check root wd cc (list hdr shdr phdr cshdr alhdr) codec-hdr)
                 (cs/run-core-s-diff-check root wd cc cshdr)
-                (run-leaf-s-so-vis-check root wd cc))))
+                (run-leaf-s-so-vis-check root wd cc)
+                (run-archive-symbol-check root wd cc))))
       (if (fx= r 0)
         (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s 7-target ELF64+Mach-O64"
                             " (--verify-ir, no UND beside the declared imports, 0 x18/x28, strict C99+C11 header compatibility)"))

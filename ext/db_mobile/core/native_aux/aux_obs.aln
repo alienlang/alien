@@ -147,7 +147,7 @@
   ;; A verified ADMR reply split into its status and the body between header and CRC.
   (struct AdmrReply (status i64) (body str))
 
-  ;; Verify ADMR v1 framing the way `parse_admr_header` does: 21 bytes to 4 MiB, the magic,
+  ;; Verify ADMR v1 framing the way the core does: 21 bytes to 4 MiB, the magic,
   ;; version 1, a total that matches the span, and the trailing CRC32C. The body and the
   ;; status range stay unchecked here, because each caller rejects them in its own way.
   (def aux-parse-admr-header ((resp str)) -> (? AdmrReply)

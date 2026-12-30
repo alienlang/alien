@@ -8,7 +8,7 @@
   (import c_core_runner.c_core_suite_build :only (probe-san c11-cmd try-cmd host-objs))
   (export run-check)
 
-  ;; Compile assembly without debug strings so the shared rewriter can reject every residual wipe call.
+  ;; Compile the core and write its member table. The wipe the driver watches lives in the bridge module now.
   (def- build-executor ((root str) (wd str) (cc str) (flags (list str))) -> bool (!io !fs !fs-ro !exec)
     (let* ((base (sh/path-join wd "persist_wipe_core"))
            (src (sh/path-join root "ext/db_mobile/core/adm_core.c"))
@@ -17,21 +17,15 @@
            (oc (co/find-objcopy)))
       (if (null oc)
         nil
-        (try-cmd (sh/exec-cmd (append cmd (list "-S" src "-o" (cat base ".s"))) "")
-                 "persist wipe assembly" nil
-          (let ((asm (wb/redirect-all (read-file (cat base ".s"))
-                                      (list (cons "adm_seal_wipe_bytes" "persist_wipe_spy")))))
-            (and asm
-                 (progn (write-file (cat base ".s") asm) t)
-                 (try-cmd (sh/exec-cmd (list cc "-c" (cat base ".s") "-o" (cat base ".o")) "")
-                          "persist wipe assemble" nil t)
-                 (try-cmd (sh/exec-cmd (append cmd (list "-g" "-c" src "-o" (cat base ".layout.o"))) "")
-                          "persist wipe layout compile" nil t)
-                 (wb/write-layout (cat base ".layout.o") (cat base ".txt"))
-                 (progn (write-file (cat base ".txt")
-                                    (cat (read-file (cat base ".txt"))
-                                         (leaf-members (s/split-lines (read-file (sh/path-join wd "adm_core_api_s.h"))))))
-                        t)))))))
+        (and (try-cmd (sh/exec-cmd (append cmd (list "-c" src "-o" (cat base ".o"))) "")
+                      "persist wipe core compile" nil t)
+             (try-cmd (sh/exec-cmd (append cmd (list "-g" "-c" src "-o" (cat base ".layout.o"))) "")
+                      "persist wipe layout compile" nil t)
+             (wb/write-layout (cat base ".layout.o") (cat base ".txt"))
+             (progn (write-file (cat base ".txt")
+                                (cat (read-file (cat base ".txt"))
+                                     (leaf-members (s/split-lines (read-file (sh/path-join wd "adm_core_api_s.h"))))))
+                    t)))))
 
   ;; Table lines "db.member offset" of the handle's working storage, which only adm_core_api_s.aln names, from its header.
   (def- leaf-members ((ls (list str))) -> str
@@ -41,9 +35,9 @@
         (cat (if (and (fx= (len w) 3) (s/starts-with (cadr w) "db_OFF_")) (cat "db." (sub (cadr w) 7 (len (cadr w))) " " (nth 2 w) "\n") "")
              (leaf-members (cdr ls))))))
 
-  ;; Why this host can't run the check, or "". The rewriter reads ELF assembly and the member table comes from readelf.
+  ;; Why this host can't run the check, or "". The copies are ELF objects and the member table comes from readelf.
   (def- missing ((tgt str)) -> str (!fs-ro !exec)
-    (cond ((not (s/ends-with tgt "-linux")) "Linux ELF assembly unavailable")
+    (cond ((not (s/ends-with tgt "-linux")) "Linux ELF objects unavailable")
           ((null (co/find-objcopy)) "objcopy or llvm-objcopy not found")
           ((null (sh/sys-which "readelf")) "readelf not found")
           (t "")))
@@ -62,17 +56,21 @@
         (progn (print (s/rstrip-nl (at rr 1))) 0)
         (progn (print-err (cat "[FAIL] persist wipe run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))
 
-  ;; The shard's objects with two swapped for copies that the driver watches: the core leaf, whose heap drop wipes and frees
-  ;; the checkpoint plaintext, and the operation module, which allocates it.
+  ;; The shard's objects with three swapped for copies that the driver watches: the core leaf, whose heap drop wipes and
+  ;; frees the checkpoint plaintext, the operation module, which allocates it, and the bridge, which wipes moved scratch.
   (def- spied-objs ((wd str) (oc str)) -> (? (list str)) (!io !exec)
-    (let ((leaf (sh/path-join wd "persist_leaf.o")) (api (sh/path-join wd "persist_api.o")))
+    (let ((leaf (sh/path-join wd "persist_leaf.o")) (api (sh/path-join wd "persist_api.o")) (bridge (sh/path-join wd "persist_bridge.o")))
       (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "free=persist_free_spy"
                                   (sh/path-join wd "adm_core_leaf_s.o") leaf) "")
                "persist wipe leaf copy" nil
         (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "malloc=persist_malloc_spy"
                                     (sh/path-join wd "adm_core_api_s.o") api) "")
                  "persist wipe module copy" nil
-          (swap (swap (host-objs wd) (sh/path-join wd "adm_core_leaf_s.o") leaf) (sh/path-join wd "adm_core_api_s.o") api)))))
+          (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "adm_seal_wipe_bytes=persist_wipe_spy"
+                                      (sh/path-join wd "adm_core_bridge_s.o") bridge) "")
+                   "persist wipe bridge copy" nil
+            (swap (swap (swap (host-objs wd) (sh/path-join wd "adm_core_leaf_s.o") leaf)
+                        (sh/path-join wd "adm_core_api_s.o") api) (sh/path-join wd "adm_core_bridge_s.o") bridge))))))
 
   ;; xs with old replaced by new.
   (def- swap ((xs (list str)) (old str) (new str)) -> (list str)

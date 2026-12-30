@@ -60,14 +60,19 @@
   ;; engine, which is built for x86-64 Linux only. adm_abi_check.aln compiles these rows against adm_core.c itself.
   (def- private-rows () -> (list any)
     '(("AdmShell" (84928 nil nil) ("store" (1736 nil nil) (83192 nil nil)) ("store.mu" (3920 nil nil) (40 nil nil))
-       ("ops" (0 nil nil) 48) ("ops.last_error" (24 nil nil) 8) ("has_seal_ops" (49 nil nil) 1)
-       ("use_r1_direct" (52 nil nil) 1) ("direct_caller_mode" (53 nil nil) 1) ("seal_ops.segment_open" (144 nil nil) 8)
-       ("seal_ops.log_unseal" (184 nil nil) 8) ("cached_profile_level" (208 nil nil) 4) ("mmap_enabled" (212 nil nil) 1) ("owner_tid" (216 nil nil) 8)
+       ("ops" (0 nil nil) 48) ("ops.thread_detach" (8 nil nil) 8) ("ops.lib_shutdown" (16 nil nil) 8) ("ops.last_error" (24 nil nil) 8)
+       ("lib_inited" (48 nil nil) 1) ("has_seal_ops" (49 nil nil) 1) ("seal_lib_inited" (50 nil nil) 1) ("seal_trapped" (51 nil nil) 1)
+       ("use_r1_direct" (52 nil nil) 1) ("direct_caller_mode" (53 nil nil) 1) ("seal_ops.thread_detach" (64 nil nil) 8) ("seal_ops.lib_shutdown" (72 nil nil) 8)
+       ("seal_ops.keyring_open" (104 nil nil) 8) ("seal_ops.keyring_close" (112 nil nil) 8) ("seal_ops.manifest_seal" (120 nil nil) 8)
+       ("seal_ops.segment_seal" (136 nil nil) 8) ("seal_ops.segment_open" (144 nil nil) 8) ("seal_ops.log_header_seal" (152 nil nil) 8)
+       ("seal_ops.log_unseal" (184 nil nil) 8) ("seal_ops.sync_seal" (192 nil nil) 8) ("cached_profile_level" (208 nil nil) 4) ("mmap_enabled" (212 nil nil) 1) ("owner_tid" (216 nil nil) 8)
        ("r1_get_pk" (256 nil nil) 8) ("r1_range_pk" (264 nil nil) 8) ("r1_exec_into" (248 nil nil) 8)
        ("r1_load_ext" (272 nil nil) 8) ("r1_ckpt_attach_ext" (280 nil nil) 8) ("r1_vec_bind_inc" (288 nil nil) 8)
        ("r1_vec_reopen_ext" (296 nil nil) 8) ("r1_vec_reopen_heap" (304 nil nil) 8) ("r1_vec_rebuild" (312 nil nil) 8)
        ("r1_vec_drop" (320 nil nil) 8) ("r1_vec_export" (328 nil nil) 8) ("r1_close" (336 nil nil) 8)
-       ("process_mem_budget" (408 nil nil) 8) ("runtime_overhead_bytes" (416 nil nil) 8) ("destroy_allowance_bytes" (432 nil nil) 8) ("live_dbs" (464 nil nil) 512)
+       ("process_mem_budget" (408 nil nil) 8) ("runtime_overhead_bytes" (416 nil nil) 8) ("bootstrap_allowance_bytes" (424 nil nil) 8)
+       ("destroy_allowance_bytes" (432 nil nil) 8) ("default_heap_budget" (440 nil nil) 8) ("reserved_bytes" (448 nil nil) 8)
+       ("max_open_slots" (456 nil nil) 4) ("reserved_slots" (460 nil nil) 4) ("live_dbs" (464 nil nil) 512) ("db_thread" (976 nil nil) 8)
        ("thread_started" (984 nil nil) 1) ("thread_running" (985 nil nil) 1) ("trapped" (987 nil nil) 1)
        ("adm_mu" (1408 nil nil) (40 nil nil)) ("q_mu" (1480 nil nil) (40 nil nil)) ("adm_cv" (1552 nil nil) 48))
       ("AdmDbHandle" (8608 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("engine_handle" (4744 nil nil) 8)
@@ -76,7 +81,8 @@
        ("dur_cb_inflight" (4784 nil nil) 4) ("dur_cb_tid" (4792 nil nil) 8) ("dur_mode" (4800 nil nil) 4)
        ("active_log_seq" (4808 nil nil) 8) ("appended_lsn" (4816 nil nil) 8) ("flushed_lsn" (4824 nil nil) 8)
        ("tail" (4832 nil nil) 8) ("next_ckpt_id" (4840 nil nil) 8) ("active_log_name" (4848 nil nil) 64)
-       ("has_more_obsolete" (4912 nil nil) 1) ("retry_obs.cnt" (4928 nil nil) 4) ("pending_pump_resp" (4960 nil nil) 8)
+       ("has_more_obsolete" (4912 nil nil) 1) ("retry_obs.cnt" (4928 nil nil) 4) ("scratch_buf" (4952 nil nil) 8)
+       ("pending_pump_resp" (4960 nil nil) 8) ("scratch_cap" (4968 nil nil) 8)
        ("pending_pump_len" (4976 nil nil) 8) ("sealed" (4984 nil nil) 1) ("scratch_sensitive" (4985 nil nil) 1) ("seal_kr" (4992 nil nil) 8)
        ("manifest_gen" (5000 nil nil) 8) ("active_log_offset" (5008 nil nil) 8) ("active_log_salt" (5016 nil nil) 24)
        ("seal_logs" (5040 nil nil) 768) ("seal_log_count" (5808 nil nil) 4) ("mmap_active" (5812 nil nil) 1)
@@ -206,7 +212,7 @@
       ("adm_db_read_response" i32 ((ptr "AdmDbHandle") (ptr u8) size (ptr size)))
       ("malloc" (ptr void) (size)) ("free" void ((ptr void)))))
 
-  ;; The same of adm_core.c: the engine calls of a shell that a suite replaces, the static functions that objcopy makes global,
+  ;; The same of adm_core.c: the engine calls of a shell that a suite replaces, the bridge leaves that it declares,
   ;; and the calls of the core that a suite redirects to its own exports. A function with a plain int, a uint8_t or an off_t
   ;; has no row, because the check cannot change such a type into a different one of the same size; its suite declares it.
   (def- private-fns () -> (list any)
@@ -214,8 +220,7 @@
       ("AdmShell.r1_ckpt_attach_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
       ("AdmShell.seal_ops.segment_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
       ("AdmShell.seal_ops.log_unseal" i64 (i64 (ptr const void) i64 (ptr void) i64))
-      ("adm_s_map_status" i64 (i64 i64))
-      ("seal_open_segment_from_file" i32
+      ("adm_c_seal_open_segment_from_file" i32
        ((ptr "AdmShell") (ptr "AdmStoreHandle") i64 i64 (ptr const char) u64 bool (ptr (ptr u8)) (ptr size)))
       ("AdmShell.r1_exec_into" i64 (i64 (ptr void) i64 (ptr void) i64))
       ("AdmShell.r1_vec_reopen_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
@@ -231,8 +236,7 @@
       ("adm_hc_encode_vec_meta" u64
        ((ptr u8) u64 u64 i64 i64 u64 u32 (ptr const char)))
       ("adm_s_vec_bind_check" i64
-       ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))
-      ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))))
+       ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))))
 
   ;; The private Apple hooks. adm_store_posix_s.als defines all four and adm_core.c declares the one that it calls.
   (def- memory-hook () -> (list any) '(("adm_apple_proc_available_memory" u64 ())))
@@ -252,11 +256,13 @@
       ("adm_s_vec_heap_op" i64 ((ptr u8) i64 i64 i64 i64 (ptr u64)))
       ("adm_s_parse_open_select_logs" i64 ((ptr const u8) i64 i64 (ptr i64)))
       ("adm_s_log_name_eq" i64 ((ptr const u8) i64 i64))
-      ("adm_s_path_next_comp" i64 ((ptr const u8) i64 i64 (ptr i64)))))
+      ("adm_s_path_next_comp" i64 ((ptr const u8) i64 i64 (ptr i64)))
+      ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))))
   (def- store-leaf-fns () -> (list any)
     '(("adm_s_ed_fast_slot_plan" i64 (i64 (ptr const i64) (ptr i64)))
       ("adm_s_ed_classify_state" i64 ((ptr const i64)))
-      ("adm_s_store_log_update" i64 (i64 (ptr u8) i64 i64 (ptr const i64) (ptr i64)))))
+      ("adm_s_store_log_update" i64 (i64 (ptr u8) i64 i64 (ptr const i64) (ptr i64)))
+      ("adm_s_map_status" i64 (i64 i64))))
 
   ;; The row of xs named n.
   (def- row ((n any) (xs (list any))) -> any
@@ -329,7 +335,7 @@
 
   ;; The signature of function f as (parameters -> result), its parameters with names, or as types only.
   (def- fn-sig ((f any) (named any)) -> (list any)
-    (let* ((r (row f (append (fn-rows) (append (private-fns) (core-leaf-fns))))) (ts (ffi-types (nth 2 r))))
+    (let* ((r (row f (append (fn-rows) (append (private-fns) (append (core-leaf-fns) (store-leaf-fns)))))) (ts (ffi-types (nth 2 r))))
       (list (if named (ffi-params ts '(a b c d e f g h i)) ts) '-> (ffi-type (nth 1 r)))))
 
   ;; (abi-callback "function" f): the C function pointer of the Alien function f, with that signature.

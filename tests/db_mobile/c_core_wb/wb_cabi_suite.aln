@@ -18,7 +18,7 @@
           ((out c-ptr) (cap u64) (inc u64) (sid i64) (tid i64) (mx u64) (fl u32) (imp c-ptr)) -> u64)
 (extern-c adrs-step "adm_hc_verify_adrs_step"
           ((m i32) (p0 c-ptr) (n u64) (p1 c-ptr) (a0 u64) (a1 u32) (a2 u32) (first u32) (io c-ptr)) -> i32)
-(extern-c c-readback "verify_unsealed_ckpt_readback"
+(extern-c c-readback "adm_c_verify_unsealed_ckpt_readback"
           ((h c-ptr) (nm c-ptr) (kind i32) (fmt u32) (n u64) (crc u32)) -> i32)
 
 ;; Row segment steps and names. end is the first byte of a page without access, so a read or a write at it ends the driver.

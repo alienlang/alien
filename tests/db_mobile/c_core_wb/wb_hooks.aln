@@ -10,8 +10,8 @@
 (extern-c c-close "close" ((fd i32)) -> i32)
 (extern-c c-exec "adm_exec_into_r1" ((h i64) (rq c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
 (extern-c c-unlink-staged "adm_store_vec_unlink_staged" ((h c-ptr) (nm c-ptr)) -> void)
-(extern-c c-reserve "admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
-(extern-c c-release "admit_release" ((sh c-ptr) (slots u32) (n u64)) -> void)
+(extern-c c-reserve "adm_c_admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
+(extern-c c-release "adm_c_admit_release" ((sh c-ptr) (slots u32) (n u64)) -> void)
 
 ;; free: note whether the watched block is all zeros.
 (def wb-free ((p int)) -> i64 !ffi

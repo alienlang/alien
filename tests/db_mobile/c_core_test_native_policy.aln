@@ -68,7 +68,7 @@
                    "alien_ext_bytes_revoke=adm_np_revoke" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
                    "alien_ext_bytes_register=adm_np_register")))
       ((equal tag "vector")
-       (cons (list "read_exact_fd" "read_retry" "g_vec_pending_bind")
+       (cons (list "adm_c_read_retry" "g_vec_pending_bind")
              (list "read=adm_np_read" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
                    "alien_ext_bytes_register=adm_np_register")))
       ((equal tag "edges") (cons nil nil))
@@ -219,8 +219,12 @@
                      "    return name && adm_s_vec_bind_check")
                "return name && adm_s_vec_bind_check" "36")
           (vec "off < 0 ? read(fd, buf, n)" "off <= 4 ? read(fd, buf, n)" "49")
-          (vec "&& errno == EINTR);" "&& errno == EAGAIN);" "50")
-          (vec "if (r <= 0) return false;" "if (r <= 0) return true;" "51")))
+          (vec "&& errno == EINTR);" "&& errno == EAGAIN);" "50")))
+
+  ;; The exact read over that dispatch, in adm_core_bridge_s.aln: a short file is no success.
+  (def- vector-bridge-mutants () -> (list (vec str))
+    (list (vec (cat "(let ((r i64 (c-read-retry fd p (- n d) o)))\n          (if (<= r 0) (return 0))")
+               (cat "(let ((r i64 (c-read-retry fd p (- n d) o)))\n          (if (<= r 0) (return 1))") "51")))
 
   ;; The binding lasts for the one call of the mapping callback, and a receipt is checked against its own vector.
   (def- vector-module-mutants () -> (list (vec str))
@@ -299,10 +303,11 @@
           (vec "(call-leaf adm_s_host_put (ptr-addr pend) 0) (call-leaf adm_s_host_put (+ (ptr-addr pend) 16) 0)"
                "" "101")))
 
-  ;; The transport check of adm_core.c. What the pump does with a reply that does not fit is a leaf's work now, so its two
-  ;; faults sit with the leaf mutants above.
-  (def- edges-adapter-mutants () -> (list (vec str))
-    (list (vec "(shell->use_r1_direct && enabled)" "enabled" "99")))
+  ;; The transport check of adm_core_bridge_s.aln. What the pump does with a reply that does not fit is a leaf's work now,
+  ;; so its two faults sit with the leaf mutants above.
+  (def- edges-bridge-mutants () -> (list (vec str))
+    (list (vec "(if (and (!= (field-get shell use_r1_direct s) 0) (!= (bit-and enabled 255) 0)) 1 0)"
+               "(if (!= (bit-and enabled 255) 0) 1 0)" "99")))
 
   ;; The owner check of adm_db_manifest_generation in adm_core_api_s.aln: gone, and applied to every shell.
   (def- edges-api-mutants () -> (list (vec str))
@@ -318,9 +323,9 @@
         ((equal tag "revoke")
          (run-policy-probe root wd cc tag core (revoke-leaf-mutants) (revoke-adapter-mutants) nil nil nil nil (revoke-bridge-mutants)))
         ((equal tag "vector")
-         (let ((rc (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil nil nil (vector-module-mutants) nil)))
+         (let ((rc (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil nil nil (vector-module-mutants) (vector-bridge-mutants))))
            (if (fx= rc 0)
-             (run-policy-probe root wd cc "edges" core (edges-leaf-mutants) (edges-adapter-mutants) nil (edges-api-mutants) nil nil nil)
+             (run-policy-probe root wd cc "edges" core (edges-leaf-mutants) nil nil (edges-api-mutants) nil nil (edges-bridge-mutants))
              rc)))
         ((equal tag "select")
          (run-policy-probe root wd cc tag core

@@ -211,16 +211,19 @@
             (run-adapter-decl-check root wd cc (append hdrs (list codec-hdr)))
             (objs/check-adapter-cache root wd)
             (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_narrow.c")
-              "int64_t adm_s_bytes_any_nonzero(const uint8_t *buf_base, int64_t buf_len);"
-              "int32_t adm_s_bytes_any_nonzero(const uint8_t *buf_base, int64_t buf_len);"
-              "narrowed adm_s_bytes_any_nonzero return")
+              "int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);"
+              "int32_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);"
+              "narrowed adm_s_core_policy return")
             (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_core_s.c")
               "int64_t adm_s_rpc_plan(int64_t op, int64_t phase, int64_t seal, int64_t down, int64_t trap, int64_t owner);"
               "int32_t adm_s_rpc_plan(int64_t op, int64_t phase, int64_t seal, int64_t down, int64_t trap, int64_t owner);"
               "narrowed adm_s_rpc_plan return (adm_core_s.h)")
-            (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_open_vec_s.c")
-              "void adm_s_retry_free(uint8_t *h);" "int64_t adm_s_retry_free(uint8_t *h);"
-              "widened adm_s_retry_free return (adm_core_open_vec_s.h)")
+            ;; Each mutant narrows a declaration adm_core.c itself still carries, one per pre-included header
+            ;; it calls into, so no mutant passes by inventing a prototype the caller never had.
+            (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_store_leaf_s.c")
+              "int64_t adm_s_exit_trap(int64_t native, int64_t rc, int64_t err, int64_t shut, int64_t reply);"
+              "int32_t adm_s_exit_trap(int64_t native, int64_t rc, int64_t err, int64_t shut, int64_t reply);"
+              "narrowed adm_s_exit_trap return (adm_store_leaf_s.h)")
             (c11-link-run (append (c11-cmd cc core-dir wd (list "-O2") nil) (append inputs (list "-lpthread" "-lm" "-o" drv-exe)))
                           nil (list drv-exe wd) "adm_leaf_s unit build" "adm_leaf_s unit run"
                           "[PASS] adm_{core,store}_leaf_s unit" ""))))))

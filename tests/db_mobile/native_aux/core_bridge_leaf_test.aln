@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/native_aux/core_bridge_leaf_test.aln -- The mapping registry, quarantine and trap drain of
+;;; tests/db_mobile/native_aux/core_bridge_leaf_test.aln -- The mapping registry, quarantine, trap drain, admission, shell,
+;; seal, creation and readback of
 ;;; adm_core_bridge_s.aln, against the exact call sequences in core_bridge_leaf_driver.aln and one planted fault at a time.
 ;;; leaf_mutants.aln builds and runs them.
 
@@ -48,7 +49,7 @@
         (vec "(call-leaf revoke h 0 tok 1 0 0)" "0" "8")
         (vec "(if (= (field-get db dur_cb_inflight h) 0) (c-broadcast" "(if (!= (field-get db dur_cb_inflight h) 0) (c-broadcast" "9")
         (vec "(if (!= (field-get db dur_cb_inflight h) 0) (field-put!" "(if (= (field-get db dur_cb_inflight h) 9) (field-put!" "9")
-        (vec "(while (< i 64)" "(while (< i 63)" "10")
+        (vec "(while (< i 64)\n      (set! mine" "(while (< i 63)\n      (set! mine" "10")
         (vec "(!= st 5)) (return 0)))" "(!= st 1)) (return 0)))" "10")
         (vec "(call-leaf set-state h 2)" "" "10")
         (vec "(call-leaf set-state h 3)" "(call-leaf set-state h 4)" "10")
@@ -68,12 +69,46 @@
         ;; The read of the callback and its context after adm_mu is free, where a waiting close has already cleared them.
         (vec "(call-leaf unlock-shell s)\n      (if (= tell 0) (return 0))"
              "(call-leaf unlock-shell s)\n      (if (= tell 0) (return 0))\n      (set! cb (field-get db dur_lost_cb h))\n      (set! ctx (field-get db dur_lost_ctx h))"
-             "13")))
+             "13")
+        (vec "(u> jetsam (c-available))" "(u> jetsam 999999999)" "15")
+        (vec "(if (u>= (field-get shell reserved_bytes s) n) (- (field-get shell reserved_bytes s) n) 0)"
+             "(if (u>= (field-get shell reserved_bytes s) n) (- (field-get shell reserved_bytes s) n) 1)" "15")
+        (vec "(c-detect (c-store-of (ptr-addr s)))" "(c-detect 0)" "15")
+        (vec "(set! code 999) (set! st -2)" "(set! st -2)" "16")
+        (vec "(if (!= fused 0) st (load-u64 got 0))" "st" "16")
+        (vec "((= kind 8) (return (call-fn-ptr (field-get shell sync_seal s)"
+             "((= kind 88) (return (call-fn-ptr (field-get shell sync_seal s)" "17")
+        (vec "(and (!= (bit-and exact 255) 0)" "(and (= (bit-and exact 255) 0)" "17")
+        (vec "(if (= (field-get shell seal_trapped s) 0) (call-fn-ptr (field-get shell kr_close s)"
+             "(progn (call-fn-ptr (field-get shell kr_close s)" "17")
+        (vec "(c-join (field-get shell db_thread s) 0)" "" "18")
+        (vec "(if (!= any 0) (return -5))" "" "18")
+        (vec "(c-call (ptr-addr s) 4 tmp 0 0 rc)" "" "19")
+        (vec "(put-u64! meta 0 res)\n    (c-close fd)" "(put-u64! meta 0 res)" "19")
+        ;; Key material: each salt, request and salt-pair wipe on its own, plus the key ring, exact header and
+        ;; owner thread a sealed creation needs. The free hook also sees the unwiped request come back dirty.
+        (vec "        (c-wipe salt 24)\n        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "20")
+        (vec "        (c-wipe salt 24)\n        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "        (c-wipe salt 24)\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "20")
+        (vec "        (c-wipe salt 24)\n        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst rc))))))" "        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst rc))))))" "20")
+        (vec "        (c-wipe salt 24)\n        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst rc))))))" "        (c-wipe salt 24)\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst rc))))))" "20")
+        (vec "(if (= req 0) (progn (c-wipe salt 24) (return (values 0 -11))))\n        (set! dst out)\n        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)\n          (cond" "(if (= req 0) (progn (return (values 0 -11))))\n        (set! dst out)\n        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)\n          (cond" "20")
+        (vec "(if (= req 0) (progn (c-wipe salt 24) (return (values 0 -11))))\n        (set! dst out)\n        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)\n          (let-mv ((nm (ptr u8 mut)) (j i64)) (call-leaf at-byte fname)" "(if (= req 0) (progn (return (values 0 -11))))\n        (set! dst out)\n        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)\n          (let-mv ((nm (ptr u8 mut)) (j i64)) (call-leaf at-byte fname)" "20")
+        (vec "(call-leaf wipe-at (+ (ptr-addr h) (offsetof db active_log_salt)) 24)" "" "17")
+        (vec "(call-leaf wipe-at (+ (ptr-addr h) (offsetof db seal_logs)) 768)" "" "20")
+        (vec "(call-leaf wipe-at (+ a (offsetof db active_log_salt)) 24)" "" "20")
+        (vec "(call-leaf wipe-at (+ a (offsetof db seal_logs)) 768)" "" "20")
+        (vec "(call-leaf wipe-at (+ x 48) 32)" "" "21")
+        (vec "(call-leaf wipe-at (+ x 24) 24)" "" "21")
+        (vec "(let ((cst i64 (call-leaf kr-close s kr)))" "(let ((cst i64 0))" "21")
+        (vec "(if (and (= st 0) (!= rc 100)) (set! st -6))" "" "21")
+        (vec "(call-leaf p64 out 0)\n  (if (= (call-leaf owner-p s) 0) (return -5))" "(call-leaf p64 out 0)" "21")))
 
 ;; Entry point; the runner reads the printed result. The hooks are the calls of the module that the driver takes over.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (lm/run-suite
     (lm/make-suite "core_bridge_leaf" (list "adm_core_bridge_s.aln") "core_bridge_leaf_driver.aln" "bridge"
                    (list "munmap=bridge_munmap" "getpagesize=bridge_page_size" "pthread_mutex_lock=bridge_lock"
-                         "pthread_mutex_unlock=bridge_unlock" "pthread_cond_broadcast=bridge_broadcast")
+                         "pthread_mutex_unlock=bridge_unlock" "pthread_cond_broadcast=bridge_broadcast"
+                         "close=bridge_close" "pthread_join=bridge_join" "pthread_mutex_destroy=bridge_mu_destroy"
+                         "malloc=bridge_malloc" "free=bridge_free" "adm_seal_wipe_bytes=bridge_wipe")
                    (mutants))))

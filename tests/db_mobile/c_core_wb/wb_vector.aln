@@ -14,7 +14,7 @@
   (extern-c c-mutex "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
   (extern-c c-mutex-end "pthread_mutex_destroy" ((m c-ptr)) -> i32)
   (extern-c c-reserved "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
-  (extern-c c-admit "admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
+  (extern-c c-admit "adm_c_admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
   (extern-c c-reopen "adm_db_vec_reopen_file"
             ((db c-ptr) (sid i64) (tid i64) (path c-str) (mx u64) (fl u32) (olive c-ptr) (oshards c-ptr)) -> i32)
   (extern-c c-rebuild "adm_db_vec_rebuild" ((db c-ptr) (sid i64) (oshards c-ptr) (olive c-ptr)) -> i32)

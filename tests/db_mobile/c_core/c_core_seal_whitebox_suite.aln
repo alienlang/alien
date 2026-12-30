@@ -1,5 +1,5 @@
 ;;; tests/db_mobile/c_core/c_core_seal_whitebox_suite.aln -- Pure-Alien white-box regression suite for ADME v1
-;;; seal_open_segment_from_file & WAL chunking in adm_core.c (unit framing/wipe/OOM + E2E checkpoint/open/WAL).
+;;; adm_c_seal_open_segment_from_file in adm_core_bridge_s.aln & WAL chunking (unit framing/wipe/OOM + E2E checkpoint/open/WAL).
 
 (import adm_test_ffi :as tf)
 (import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size))
@@ -17,8 +17,8 @@
 (extern-c c-self "pthread_self" () -> u64)
 (extern-c c-mu-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
 
-;; A static function of adm_core.c, whose symbol seal_sdk_e2e_suite.aln makes global for this program.
-(abi-extern c-seal-open "seal_open_segment_from_file")
+;; A hidden leaf of adm_core_bridge_s.aln.
+(abi-extern c-seal-open "adm_c_seal_open_segment_from_file")
 (abi-extern c-st-size "adm_store_handle_file_size")
 (abi-extern c-st-read "adm_store_handle_read_file")
 
@@ -98,7 +98,7 @@
           ((and (fx> rc 0) (<= rc cap)) (tf/mem-set dst 66 rc)))
     rc))
 
-;; One seal_open_segment_from_file call for seg-1-0.adms, on a shell without an engine that this thread owns and an
+;; One adm_c_seal_open_segment_from_file call for seg-1-0.adms, on a shell without an engine that this thread owns and an
 ;; empty store handle, with a mock seal engine returning rc. The plaintext is freed; its length goes to opl.
 (def- unit-open ((kind i64) (fsz i64) (exact bool) (rc i64) (dirty bool) (opl int)) -> i64 !ffi
   (hk-name! 128 "seg-1-0.adms") (hk-put 72 0) (hk-put 112 rc) (hk-put 120 (if dirty 1 0))
@@ -141,7 +141,7 @@
   (let ((rc (unit-open 2 (at n 5) (fx= (at n 6) 1) (at n 7) (fx= (at n 8) 1) opl)))
     (tf/chk-ok chk (if (fx= want 99) (not (fx= rc 0)) (fx= rc want)) lbl)))
 
-;; Part A: unit tests for seal_open_segment_from_file framing, exact_len, wipes, OOM, and 64.25 MiB cap.
+;; Part A: unit tests for adm_c_seal_open_segment_from_file framing, exact_len, wipes, OOM, and 64.25 MiB cap.
 (def- run-unit-seal-open-tests ((chk int)) -> i64 (!io !ffi)
   (let ((opl (tf/xalloc 8)))
     (unit-case t 0 0 0 0)

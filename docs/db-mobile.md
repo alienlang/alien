@@ -245,8 +245,8 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
    The host shell's database operations are not part of that engine: they are Typed Alien-S modules in
    [`ext/db_mobile/core/adm_s/`](../ext/db_mobile/core/adm_s/) that work over the C core's mutexes and are linked with
    `adm_core.c`: `adm_core_api_s.aln` (operations), `adm_core_open_vec_s.aln` (recovery), `adm_core_vec_s.aln` (host
-   vectors) and `adm_core_bridge_s.aln` (mapped segments and trap drain). On POSIX the storage layer is the Typed
-   Alien-S adapter [`adm_store_posix_s.als`](../ext/db_mobile/core/adm_store_posix_s.als). The C left in
+   vectors) and `adm_core_bridge_s.aln` (mapped segments, trap drain, memory admission, sealing, database creation,
+   checkpoint readback and shell destruction). On POSIX the storage layer is the Typed Alien-S adapter [`adm_store_posix_s.als`](../ext/db_mobile/core/adm_store_posix_s.als). The C left in
    `ext/db_mobile/core/` is one source file, `adm_core.c`, and the headers `adm_core.h`, `adm_store.h` and
    `adm_types.h`.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C,

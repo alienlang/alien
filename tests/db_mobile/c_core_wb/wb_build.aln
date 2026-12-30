@@ -1,9 +1,9 @@
 ;;; tests/db_mobile/c_core_wb/wb_build.aln -- Builds the drivers of this directory for c_core_suite.aln without any C source of
 ;;; their own. The abi_* drivers and the leaf units link the C ABI as it is.
 ;;;
-;;; For the white-box drivers adm_core.c is compiled as it ships, to assembly. There the named calls go to wb_hooks.aln, and the static functions that a
-;;; driver calls become global. The drivers find struct members by name in a table of offsets from the compiler's debug data, and
-;;; the members of the vop record of adm_core_vec_s.aln from its header. The calls of that module and of the open module go to
+;;; For the white-box drivers adm_core.c is compiled as it ships, to assembly. There the named calls go to wb_hooks.aln.
+;;; The drivers find struct members by name in a table of offsets from the compiler's debug data, and the members of the
+;;; vop record of adm_core_vec_s.aln from its header. The calls of that module, of the open module and of the bridge go to
 ;;; the hooks too.
 
 (module c_core_wb.wb_build
@@ -132,9 +132,7 @@
 
   ;; ---- adm_core.c with redirected calls. ----
 
-  ;; Static functions that the drivers call.
-  (def- statics () -> (list str)
-    (list "verify_unsealed_ckpt_readback" "admit_reserve" "admit_release"))
+  ;; Admission and readback are hidden leaves of adm_core_bridge_s.aln now, so no static function needs exposing.
 
   ;; Redirected calls of each variant. "vector" has no address space for a vector file, and neither has "plain", which is built
   ;; without ADM_HAS_SEAL; "db" watches wipes.
@@ -153,6 +151,13 @@
   ;; objs with the module of wd replaced by its copy.
   (def- swap-module ((objs (list str)) (old str) (new str)) -> (list str)
     (if (null objs) nil (cons (if (equal (car objs) old) new (car objs)) (swap-module (cdr objs) old new))))
+
+  ;; A copy of the bridge module whose free goes to the hooks, because the wipe driver watches the blocks that handle and
+  ;; scratch code there releases. Its allocator stays real: the module hooks fail sizes for a vector open.
+  (def- hook-bridge ((wd str) (out str)) -> bool (!io !fs-ro !exec)
+    (done-p (run-tool "wb bridge"
+                      (list (or (co/find-objcopy) "objcopy") "--redefine-sym=free=wb_free"
+                            (sh/path-join wd "adm_core_bridge_s.o") out))))
 
   ;; Table lines of the vop record from the lines of the module's header.
   (def- vop-lines ((ls (list str))) -> str
@@ -271,9 +276,6 @@
            nil)
           (t (redirect-all next (cdr rs)))))))
 
-  ;; Directives that make the statics global. An undefined one fails the link of its driver.
-  (def- globals ((xs (list str))) -> str (if (null xs) "" (cat "\t.globl\t" (car xs) "\n" (globals (cdr xs)))))
-
   ;; Assembly of adm_core.c with or without the seal engine.
   (def- core-path ((wd str) (sealed bool)) -> str (sh/path-join wd (if sealed "wb_core.s" "wb_core_unsealed.s")))
 
@@ -332,7 +334,7 @@
       (and (or (redirect-syntax-ok-p) (progn (print-err "[FAIL] wb_core: assembly redirect syntax checks") nil))
            (core-asm root wd cc san (sealed-p variant))
            (let ((asm (redirect-all (read-file (core-path wd (sealed-p variant))) rs)))
-             (if (null asm) nil (progn (write-file (cat base ".s") (cat asm (globals (statics)))) t)))
+             (if (null asm) nil (progn (write-file (cat base ".s") asm) t)))
            (done-p (run-tool "wb_core assemble" (list cc "-c" (cat base ".s") "-o" (cat base ".o"))))
            (object-redirects-ok-p (cat base ".o") rs)
            (core-layout root wd cc san (sealed-p variant) (layout-path wd variant)))))
@@ -347,7 +349,7 @@
   (def run-driver ((root str) (wd str) (cc str) (tgt str) (nm str) (variant str) (objs (list str)) (args (list str)) (tag str)) -> i64
       (!io !fs !fs-ro !exec)
     (let* ((flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")) (pr (sp/probe-sanitizer-flags flags nil))
-           (ov (sh/path-join wd (cat "wb_open_" variant ".o"))) (vo (sh/path-join wd (cat "wb_vec_" variant ".o"))) (ok (eq (car pr) 'ok)) (san (if ok flags nil)) (use-cc (if ok (cdr pr) cc)) (exe (sh/path-join wd (cat nm "_" variant))))
+           (ov (sh/path-join wd (cat "wb_open_" variant ".o"))) (vo (sh/path-join wd (cat "wb_vec_" variant ".o"))) (bo (sh/path-join wd (cat "wb_bridge_" variant ".o"))) (ok (eq (car pr) 'ok)) (san (if ok flags nil)) (use-cc (if ok (cdr pr) cc)) (exe (sh/path-join wd (cat nm "_" variant))))
       (if ok nil (print (cat "[SKIP] " nm " (" variant ") sanitizers: ASan/UBSan unavailable")))
       (if (not (and (compile-words root wd tgt)
                     (compile-typed root wd tgt "wb_hooks" (list "--lib" "--lib-prefix" "wbh_"))
@@ -355,6 +357,7 @@
                     (build-core root wd use-cc san variant)
                     (hook-module wd "adm_core_open_vec_s.o" ov)
                     (hook-module wd "adm_core_vec_s.o" vo)
+                    (hook-bridge wd bo)
                     (done-p (run-tool (cat nm " link")
                                       (append (list use-cc "-std=c11" "-O1" "-g" (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd))
                                               (append san
@@ -364,8 +367,9 @@
                                                                     (sh/path-join wd "adm_test_state.o")
                                                                     (sh/path-join wd "profile_full_native.o"))
                                                               (append (if (sealed-p variant) (list (sh/path-join wd "profile_seal_native.o")) nil)
-                                                                      (append (swap-module (swap-module objs (sh/path-join wd "adm_core_open_vec_s.o") ov)
+                                                                      (append (swap-module (swap-module (swap-module objs (sh/path-join wd "adm_core_open_vec_s.o") ov)
                                                                                            (sh/path-join wd "adm_core_vec_s.o") vo)
+                                                                                           (sh/path-join wd "adm_core_bridge_s.o") bo)
                                                                               (list "-pthread" "-lm" "-o" exe))))))))))
         1
         (report nm tag (sh/exec-env (if ok (san-env) nil) (cons exe (cons (layout-path wd variant) args)) nil)))))

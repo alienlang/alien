@@ -2,8 +2,10 @@
 ;;; Compiled like adm_core_api_s.aln, but with -Os because no read or write comes here, for the POSIX C core on x86-64/AArch64
 ;;; Linux, Android and Apple Mach-O64. It owns whole functions of
 ;;; ext/db_mobile/core/adm_core.c: the bridge to the engine's external byte ranges, the table of mapped segments and vector
-;;; imports, the process-wide quarantine of editions whose unmap failed, and the trap drain. Every leaf stays hidden. The
-;;; adm_c_* leaves have callers in adm_core.c, adm_core_api_s.aln, adm_core_open_vec_s.aln or adm_core_vec_s.aln.
+;;; imports, the process-wide quarantine of editions whose unmap failed, and the trap drain. Memory admission, handle scratch,
+;;; engine replies, the shell queries and destruction, sealed segments, database creation and checkpoint readback live here too.
+;;; The public functions of adm_core.h among them have default visibility; every other leaf stays hidden. The adm_c_* leaves have
+;;; callers in adm_core.c, adm_core_api_s.aln, adm_core_open_vec_s.aln or adm_core_vec_s.aln.
 ;;;
 ;;; Rules that hold everywhere below:
 ;;; - A mapping goes away before the file behind it, and before the edition's lock.
@@ -27,23 +29,45 @@
 ;; One row of that ledger (AdmLogLedger).
 (struct-layout ledger (active u8) (log_seq i64) (end_offset i64) (appended_lsn i64) (flushed_lsn i64))
 
-;; The fields of AdmShell up to its first condition. The gaps hold other function pointers, the queued RPC and the budgets.
+;; The fields of AdmShell up to its first condition. The gaps hold other function pointers and the queued RPC. The engine and
+;; seal tables keep the order of AdmEngineOps and AdmSealOps, and an entry that this module never calls is a plain word.
 (struct-layout shell
-  (ops_head (array i64 3)) (last_error (c-fn () -> i64)) (ops_tail (array i64 2)) (lib_flags (array u8 4)) (use_r1_direct u8)
-  (direct_caller_mode u8) (seal_ops (array i64 19)) (cached_profile_level i32) (mmap_enabled u8) (owner_tid i64)
-  (r1_head (array i64 6))
+  (lib_init i64) (thread_detach (c-fn () -> i32)) (lib_shutdown (c-fn () -> i32)) (last_error (c-fn () -> i64))
+  (ops_tail (array i64 2)) (lib_inited u8) (has_seal_ops u8) (seal_lib_inited u8) (seal_trapped u8) (use_r1_direct u8)
+  (direct_caller_mode u8) (seal_init i64) (seal_detach (c-fn () -> i32)) (seal_shutdown (c-fn () -> i32)) (seal_head (array i64 3))
+  (kr_open (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64))
+  (kr_close (c-fn ((h i64)) -> i64)) (man_seal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i64))
+  (man_open (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (seg_seal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (seg_open (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (log_hdr_seal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (log_hdr_open (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i64))
+  (log_frame_seal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i64)) (log_frame_open i64)
+  (log_unseal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i64))
+  (sync_seal (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (sync_open (c-fn ((h i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64))
+  (cached_profile_level i32) (mmap_enabled u8) (owner_tid i64) (r1_head (array i64 3)) (r1_exec_into i64) (r1_pk (array i64 2))
   (r1_load_ext (c-fn ((h i64) (nm i64) (n i64) (tok i64) (dst i64) (cap i64)) -> i64))
   (r1_ckpt_attach_ext (c-fn ((h i64) (nm i64) (n i64) (tok i64) (dst i64) (cap i64)) -> i64))
-  (r1_vec (array i64 6)) (r1_close (c-fn ((h i64)) -> i64)) (q (array i64 8)) (budgets (array i64 7))
+  (r1_vec (array i64 6)) (r1_close (c-fn ((h i64)) -> i64)) (q (array i64 8)) (process_mem_budget i64)
+  (runtime_overhead_bytes i64) (bootstrap_allowance_bytes i64) (destroy_allowance_bytes i64) (default_heap_budget i64)
+  (reserved_bytes i64) (max_open_slots u32) (reserved_slots u32)
   (live_dbs (array i64 64)) (db_thread i64) (thread_started u8) (thread_running u8) (shutdown_requested u8) (trapped u8)
   (queue (array u8 420)) (adm_mu (array i64 9)) (q_mu (array i64 9)) (adm_cv (array i64 6)))
 
-;; The fields of AdmDbHandle that the registry and the drain use.
+;; AdmDbHandle, up to the working storage of the operation modules.
 (struct-layout db
   (shell (ptr shell mut)) (store_h store) (engine_handle i64) (reserved_bytes i64) (slot_reserved u8) (state i32)
   (dur_lost_cb (c-fn ((ctx i64) (from u64) (to u64)) -> void)) (dur_lost_ctx i64) (dur_cb_inflight u32) (dur_cb_tid i64)
-  (dur_mode i32) (head (array i64 127)) (db_incarnation_tag i64) (vec_import_seq i64) (mapped_segs i64) (mapped_seg_cap u32)
-  (mapped_seg_count u32) (mid (array i64 10)) (lazy_adapt_base i64) (lazy_adapt_len i64) (lazy_adapt_reads u32)
+  (dur_mode i32) (active_log_seq i64) (appended_lsn i64) (flushed_lsn i64) (tail i64) (next_ckpt_id i64)
+  (active_log_name (array u8 64)) (has_more_obsolete u8) (obs_items i64) (obs_cnt u32) (obs_cap u32) (obs_ht i64)
+  (obs_ht_cap i64) (scratch_buf i64) (pending_pump_resp i64) (scratch_cap i64) (pending_pump_len i64) (sealed u8)
+  (scratch_sensitive u8) (seal_kr i64) (manifest_gen i64) (active_log_offset i64) (active_log_salt (array u8 24))
+  (seal_logs (array u8 768)) (seal_log_count u32) (mmap_active u8) (vec_api_supported u8) (mmap_override i32)
+  (db_incarnation_tag i64) (vec_import_seq i64) (mapped_segs i64) (mapped_seg_cap u32)
+  (mapped_seg_count u32) (vec_heap_sids i64) (vec_heap_count u32) (vec_heap_cap u32) (vec_heap_retained_bytes i64)
+  (vec_heap_extra_reserved i64) (ckpt_state i64) (mid (array i64 5)) (lazy_adapt_base i64) (lazy_adapt_len i64)
+  (lazy_adapt_reads u32)
   (work (array i64 326)) (op_mu (array i64 5)))
 
 ;; A row of the table at mapped_segs (AdmMappedSegEntry). map_kind 0 is a segment of the manifest and 1 an import whose file is
@@ -54,6 +78,10 @@
 ;; The quarantine that adm_c_quarantine points at: 64 rows of AdmQuarEntry, a flag for a full table, and the lock.
 (struct-layout quarantine (rows (array u8 16576)) (overflow u8) (mu (array i64 5)))
 
+;; One seal operation (SealArgBufOp): kind 0 to 9 are the buffer operations, 10 opens a key ring and 11 closes one. The
+;; operation modules keep one in their working storage, so the layout is the one they already write.
+(struct-layout seal_arg (h i64) (i0 i64) (i1 i64) (in i64) (in_len i64) (dst i64) (cap i64) (kind i64) (rc i64))
+
 ;; One mapping request, which lives on the caller's stack until the engine's thread has answered.
 (struct-layout map_req
   (h i64) (nm i64) (want i64) (kind i64) (ckpt i64) (tok i64) (status i64) (base i64) (n i64) (res i64) (random i64)
@@ -63,8 +91,12 @@
 ;; Section 2: C library, core and leaf imports
 ;; ---------------------------------------------------------------------------
 
+(extern-c c-malloc ((n i64)) -> i64 "malloc")
 (extern-c c-realloc ((p i64) (n i64)) -> i64 "realloc")
+(extern-c c-free ((p i64)) -> void "free")
+(extern-c c-close ((fd i64)) -> i32 "close")
 (extern-c c-memcpy ((d i64) (s i64) (n i64)) -> i64 "memcpy")
+(extern-c c-memset ((d i64) (v i64) (n i64)) -> i64 "memset")
 (extern-c c-strlen ((s i64)) -> i64 "strlen")
 (extern-c c-munmap ((p i64) (n i64)) -> i32 "munmap")
 (extern-c c-page-size () -> i32 "getpagesize")
@@ -72,11 +104,25 @@
 (extern-c c-lock ((m i64)) -> i32 "pthread_mutex_lock")
 (extern-c c-unlock ((m i64)) -> i32 "pthread_mutex_unlock")
 (extern-c c-broadcast ((cv i64)) -> i32 "pthread_cond_broadcast")
+(extern-c c-mu-destroy ((m i64)) -> i32 "pthread_mutex_destroy")
+(extern-c c-join ((tid i64) (out i64)) -> i32 "pthread_join")
 
 (extern-c c-callback ((s i64) (f (c-fn ((s i64) (a i64)) -> i64)) (a c-ptr) (rc (ptr i64 mut))) -> i32 "adm_c_callback")
 (extern-c c-ext-bytes ((op i64) (a i64) (b i64) (c i64) (res i64)) -> i64 "adm_c_ext_bytes")
 (extern-c c-quarantine () -> i64 "adm_c_quarantine")
 (extern-c c-teardown ((h i64) (how i64)) -> i32 "adm_c_teardown")
+(extern-c c-call ((sh i64) (op i64) (eh i64) (p i64) (n i64) (rc (ptr u8 mut))) -> i32 "adm_c_call")
+(extern-c c-exec-at ((rc (ptr u8 mut)) (sh i64) (eh i64) (req i64) (n i64) (dst i64) (cap i64)) -> i32 "adm_c_exec_at")
+(extern-c c-seal-rpc ((s i64) (f (c-fn ((s i64) (a i64)) -> i64)) (a c-ptr) (rc (ptr i64 mut))) -> i32 "adm_c_seal_rpc")
+(extern-c c-shell-fini ((s i64)) -> void "adm_c_shell_fini")
+(extern-c c-rb-open ((st i64) (nm i64) (o (ptr i64 mut))) -> i32 "adm_c_rb_open")
+(extern-c c-read-retry ((fd i32) (p (ptr u8 mut)) (n i64) (off i64)) -> i64 "adm_c_read_retry")
+(extern-c c-available () -> i64 "adm_apple_proc_available_memory")
+(extern-c c-wipe ((p (ptr u8 mut)) (n i64)) -> void "adm_seal_wipe_bytes")
+(extern-c c-crc ((p i64) (n i64)) -> i64 "adm_crc32c")
+(extern-c c-crc-update ((c i64) (p (ptr u8)) (n i64)) -> i64 "adm_crc32c_update")
+(extern-c c-raw-name ((nm i64)) -> i64 "adm_raw_name_valid")
+(extern-c c-slot-header ((p i64) (n i64) (o (ptr u8 mut))) -> i64 "adm_admn_slot_header")
 
 (extern-c c-store-of ((s i64)) -> i64 "adm_shell_store")
 (extern-c c-quar-mark ((rows i64) (overflow i64) (enc i64) (ed i64)) -> void "adm_store_quar_mark")
@@ -87,6 +133,13 @@
 (extern-c c-take-map ((h i64) (nm i64) (want i64) (kind i64) (base i64) (n i64) (random i64)) -> i32
           "adm_store_handle_take_premmap")
 (extern-c c-flush-log ((h i64) (seq i64) (out (ptr i64 mut))) -> i32 "adm_store_handle_flush_log")
+(extern-c c-detect ((st i64)) -> i64 "adm_store_detect_class")
+(extern-c c-free-space ((st i64)) -> i64 "adm_store_free_space")
+(extern-c c-random ((p (ptr u8 mut)) (n i64)) -> i64 "adm_store_random_bytes")
+(extern-c c-boot ((st i64) (out i64) (cap i64)) -> i64 "adm_store_boot_id")
+(extern-c c-read-file ((st i64) (nm i64) (off i64) (buf i64) (n i64) (got (ptr i64 mut))) -> i32 "adm_store_handle_read_file")
+(extern-c c-create-ed ((st i64) (nm i64) (mode i64) (cls i64) (b i64) (cf (ptr u8)) (out i64) (cap i64)) -> i32
+          "adm_store_create_edition")
 
 (extern-c c-revoke-plan ((rpc i64) (rc i64) (strict i64)) -> i64 "adm_s_revoke_plan")
 (extern-c c-next-staged ((segs i64) (n i64) (from i64)) -> i64 "adm_s_next_staged")
@@ -97,6 +150,27 @@
 (extern-c c-op-plan ((mode i64) (p i64) (n i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_op_plan")
 (extern-c c-lifecycle ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_lifecycle_plan")
 (extern-c c-classify ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_classify_abi_reply")
+(extern-c c-admit-check ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 "adm_s_admit_check")
+(extern-c c-exec-plan ((phase i64) (rc i64) (cap i64) (scratch i64)) -> i64 "adm_s_exec_plan")
+(extern-c c-reply-hdr ((p i64) (n i64) (crc i64) (st (ptr u8 mut))) -> i64 "adm_s_admr_verify_hdr")
+(extern-c c-map-status ((kind i64) (c i64)) -> i64 "adm_s_map_status")
+(extern-c c-policy ((mode i64) (v (ptr i64)) (o (ptr i64 mut))) -> i64 "adm_s_core_policy")
+(extern-c c-key-cfg ((v i64)) -> i64 "adm_s_seal_key_cfg_check")
+(extern-c c-parse-create ((p i64) (n i64) (o (ptr i64 mut))) -> i64 "adm_s_parse_create_resp")
+(extern-c c-seg-meta ((mode i64) (p i64) (n i64) (nm i64) (nmn i64) (o i64)) -> i64 "adm_s_admn_seg_meta_and_seal")
+(extern-c c-seal-reply ((kind i64) (rc i64) (cap i64)) -> i64 "adm_s_seal_reply")
+(extern-c c-nonzero ((p (ptr u8)) (n i64)) -> i64 "adm_s_bytes_any_nonzero")
+(extern-c c-seal-plan ((mode i64) (v (ptr i64)) (o (ptr i64 mut))) -> i64 "adm_s_seal_io_plan")
+(extern-c c-pack-req ((d (ptr u8 mut)) (cap i64) (mode i64) (v (ptr i64)) (s (ptr u8)) (n i64)) -> i64 "adm_s_seal_pack_req")
+(extern-c c-pack-seg ((d (ptr u8 mut)) (cap i64) (salt (ptr u8)) (sn i64) (nm (ptr u8)) (n i64)) -> i64 "adm_s_seal_pack_seg_hdr")
+(extern-c c-table-op ((tab i64) (n i64) (v i64) (mode i64)) -> i64 "adm_s_ptr_table_op")
+(extern-c c-ckpt-state ((st i64) (n i64) (mode i64)) -> i64 "adm_s_ckpt_state_op")
+(extern-c c-retry-free ((h i64)) -> void "adm_s_retry_free")
+(extern-c c-rb-walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut)) (ft (ptr u8)) (flen i64) (tl (ptr u8)) (tn i64)) -> i64
+          "adm_s_ckpt_rb_walk")
+(extern-c c-adrs-step ((m i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64) (io (ptr u8 mut))) -> i64 "adm_s_adrs_verify_step")
+(extern-c c-adms-hdr ((p (ptr u8)) (n i64) (k i64) (f i64) (l i64) (o (ptr u8 mut))) -> i64 "adm_s_validate_adms_hdr")
+(extern-c c-adms-footer ((p (ptr u8)) (n i64) (nb i64)) -> i64 "adm_s_validate_adms_v2_footer")
 
 ;; ---------------------------------------------------------------------------
 ;; Section 3: Memory and handle access
@@ -122,6 +196,28 @@
 (def- g8 ((a i64)) -> i64
   (if (= a 0) (return 0))
   (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (return (ptr-load-u8 p i))))
+
+;; Store v in the 64-bit word at a, and its low 32 bits there.
+(def- p64 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (ptr-put-i64! p i v))
+  (return 0))
+(def- p32 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 a) (ptr-put-u32! p i (bit-and v 4294967295)))
+  (return 0))
+
+;; The signed 32-bit word at a. A C int in a record that the modules write as a word keeps only these bits.
+(def- g32 ((a i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 a) (return (sar (shl (ptr-load-u32 p i) 32) 32))))
+
+;; Wipe the n bytes at address a with volatile stores. A null address does nothing, as the codec leaf has it.
+(def- wipe-at ((a i64) (n i64)) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (c-wipe p n))
+  (return 0))
+
+;; 1 unless the shell belongs to one thread and this is another.
+(def- owner-p ((s (ptr shell mut))) -> i64
+  (if (= (field-get shell direct_caller_mode s) 0) (return 1))
+  (return (if (= (c-self) (field-get shell owner_tid s)) 1 0)))
 
 ;; Address of the store handle inside a database handle.
 (def- store-at ((h (ptr db mut))) -> i64 (return (+ (ptr-addr h) (offsetof db store_h))))
@@ -510,3 +606,677 @@
       (call-leaf drain-db (call-leaf db-of (call-leaf live-at s (ctz mine))))
       (set! mine (bit-and mine (- mine 1)))))
   (return))
+
+;; ---------------------------------------------------------------------------
+;; Section 9: Admission, handle scratch and engine replies
+;; ---------------------------------------------------------------------------
+
+;; Reserve slots and bytes of the shell's budget, under adm_mu. With check set, the bytes must also fit in what the system
+;; says this process may still take, and that question is asked only for a reservation the budget itself allows.
+(def adm_c_admit_reserve ((s (ptr shell mut)) (slots u32) (n i64) (jetsam i64) (check i64)) -> i32
+  (call-leaf lock-shell s)
+  (let ((ok i64 (if (!= (c-admit-check (field-get shell reserved_slots s) slots (field-get shell max_open_slots s)
+                                        (field-get shell reserved_bytes s) n (field-get shell process_mem_budget s)) 0) 1 0)))
+    (if (and (!= ok 0) (!= (bit-and check 255) 0) (u> jetsam (c-available))) (set! ok 0))
+    (if (!= ok 0)
+      (progn
+        (field-put! shell reserved_slots s (bit-and (+ (field-get shell reserved_slots s) slots) 4294967295))
+        (field-put! shell reserved_bytes s (+ (field-get shell reserved_bytes s) n))))
+    (call-leaf unlock-shell s)
+    (return (if (!= ok 0) 0 -11))))
+
+;; Give a reservation back. Neither count goes below zero, whatever the caller thinks it holds.
+(def- release ((s (ptr shell mut)) (slots u32) (n i64)) -> i64
+  (call-leaf lock-shell s)
+  (field-put! shell reserved_slots s
+              (if (>= (field-get shell reserved_slots s) slots) (- (field-get shell reserved_slots s) slots) 0))
+  (field-put! shell reserved_bytes s (if (u>= (field-get shell reserved_bytes s) n) (- (field-get shell reserved_bytes s) n) 0))
+  (call-leaf unlock-shell s)
+  (return 0))
+(def adm_c_admit_release ((s (ptr shell mut)) (slots u32) (n i64)) -> void (call-leaf release s slots n) (return))
+
+;; The same two for the operation modules, whose slot counts are words: reserve without and with the system check.
+(def adm_c_reserve ((s (ptr shell mut)) (slots i64) (n i64)) -> i32
+  (return (call-leaf adm_c_admit_reserve s (bit-and slots 4294967295) n 0 0)))
+(def adm_c_admit ((s (ptr shell mut)) (slots i64) (n i64) (jetsam i64)) -> i32
+  (return (call-leaf adm_c_admit_reserve s (bit-and slots 4294967295) n jetsam 1)))
+(def adm_c_release ((s (ptr shell mut)) (slots i64) (n i64)) -> void
+  (call-leaf adm_c_admit_release s (bit-and slots 4294967295) n)
+  (return))
+
+;; Forget the reply a write had no room for. Sealed plaintext is wiped over its whole length before it goes.
+(def adm_c_clear_pending ((h (ptr db mut))) -> void
+  (if (!= (field-get db scratch_sensitive h) 0)
+    (call-leaf wipe-at (field-get db pending_pump_resp h) (field-get db pending_pump_len h)))
+  (c-free (field-get db pending_pump_resp h))
+  (field-put! db pending_pump_resp h 0)
+  (field-put! db pending_pump_len h 0)
+  (return))
+
+;; Free a whole handle, for a failed open and for the final close. Its sensitivity outlives the key ring, so the scratch
+;; buffer is still wiped here.
+(def adm_c_free_handle ((h (ptr db mut))) -> void
+  (c-mu-destroy (+ (ptr-addr h) (offsetof db op_mu)))
+  (if (!= (field-get db scratch_sensitive h) 0)
+    (call-leaf wipe-at (field-get db scratch_buf h) (field-get db scratch_cap h)))
+  (c-free (field-get db scratch_buf h))
+  (call-leaf adm_c_clear_pending h)
+  (c-free (field-get db mapped_segs h))
+  (c-free (field-get db vec_heap_sids h))
+  (c-retry-free (ptr-addr h))
+  (c-free (ptr-addr h))
+  (return))
+
+;; Make the handle's scratch buffer hold need bytes. A sealed handle never lets realloc move its plaintext: the new buffer
+;; comes first, and only then is the old one wiped and freed, so a failure leaves the old one as it was.
+(def adm_c_scratch ((h (ptr db mut)) (need i64)) -> i32
+  (if (u>= (field-get db scratch_cap h) need) (return 0))
+  (let ((next i64 (if (!= (field-get db scratch_sensitive h) 0) (c-malloc need) (c-realloc (field-get db scratch_buf h) need))))
+    (if (= next 0) (return -11))
+    (if (!= (field-get db scratch_sensitive h) 0)
+      (progn (call-leaf wipe-at (field-get db scratch_buf h) (field-get db scratch_cap h)) (c-free (field-get db scratch_buf h))))
+    (field-put! db scratch_buf h next)
+    (field-put! db scratch_cap h need)
+    (return 0)))
+
+;; Room for an engine reply of need bytes: the handle's scratch buffer, or an owned block that may grow in place when there
+;; is no handle. Returns the buffer, or 0.
+(def- engine-buf ((h i64) (owned i64) (need i64)) -> i64
+  (if (= h 0) (return (c-realloc owned need)))
+  (let ((d (ptr db mut) (call-leaf db-of h)))
+    (return (if (= (call-leaf adm_c_scratch d need) 0) (field-get db scratch_buf d) 0))))
+
+;; One EXEC for the n-byte request at req: the reply's buffer and its length, or 0 and the status that ended the exchange.
+;; Only a fused short reply or a serve-loop hint needs a separate READ. h is a handle or 0, and a reply without a handle
+;; belongs to the caller.
+(def- engine-exec ((s (ptr shell mut)) (h i64) (eh i64) (req i64) (n i64)) -> (values i64 i64)
+  (local-buf got 8)
+  (let ((buf i64 0) (fused i64 (if (and (!= (field-get shell use_r1_direct s) 0)
+                                         (or (!= h 0) (!= (field-get shell r1_exec_into s) 0))) 1 0))
+        (cap i64 0) (st i64 0) (sh i64 (ptr-addr s)))
+    (cond
+      ((!= fused 0)
+        (set! cap (c-exec-plan 0 n 0 (if (!= h 0) 1 0)))
+        (set! buf (call-leaf engine-buf h 0 cap))
+        (if (= buf 0) (return (values 0 -11)))
+        (if (!= h 0) (set! cap (field-get db scratch_cap (call-leaf db-of h))))
+        (set! st (c-exec-at got sh eh req n buf cap)))
+      (t (set! st (c-call sh 2 eh req n got))))
+    (if (= st 0) (set! st (c-exec-plan (if (!= fused 0) 2 1) (load-u64 got 0) cap (if (!= h 0) 1 0))))
+    (if (> st 0)
+      (progn
+        (set! cap (if (!= fused 0) st (load-u64 got 0)))
+        (let ((next i64 (call-leaf engine-buf h buf st)))
+          (cond
+            ((= next 0) (set! st -11))
+            (t
+              (set! buf next)
+              (set! st (c-call sh 3 eh buf cap got))
+              (if (= st 0) (set! st (c-exec-plan 3 (load-u64 got 0) cap 0))))))))
+    (if (!= st 0)
+      (progn (if (= h 0) (c-free buf)) (return (values 0 st))))
+    (return (values buf (load-u64 got 0)))))
+
+;; Status of the reply at p, or -1 for one outside 21 bytes to 4 MiB or one the leaf refuses. Its body starts 16 bytes in
+;; and runs to the last four.
+(def- reply-status ((p i64) (n i64)) -> i64
+  (local-buf st 8)
+  (if (or (= p 0) (u< n 21) (u> n 4194304)) (return -1))
+  (if (= (c-reply-hdr p n (c-crc p (- n 4)) st) 0) (return -1))
+  (return (bit-and (load-u64 st 0) 4294967295)))
+
+;; Send the n-byte request at req for a handle and fill r with {buffer, length, status, body, body length}. With own set the
+;; reply is an owned block instead of the handle's scratch buffer. The status starts at 999, which a reply that doesn't
+;; parse leaves there.
+(def adm_c_send ((h (ptr db mut)) (req i64) (n i64) (own i64) (r i64)) -> i32
+  (let-mv ((buf i64) (len i64))
+    (call-leaf engine-exec (field-get db shell h) (if (!= own 0) 0 (ptr-addr h)) (field-get db engine_handle h) req n)
+    (let ((st i64 (if (= buf 0) len 0)) (code i64 999) (body i64 0) (bn i64 0))
+      (if (= buf 0) (set! len 0))
+      (if (= st 0)
+        (progn
+          (set! code (call-leaf reply-status buf len))
+          (cond ((< code 0) (progn (set! code 999) (set! st -2)))
+                (t (progn (set! body (+ buf 16)) (set! bn (- len 20)))))))
+      (call-leaf p64 r buf) (call-leaf p64 (+ r 8) len) (call-leaf p64 (+ r 16) code)
+      (call-leaf p64 (+ r 24) body) (call-leaf p64 (+ r 32) bn)
+      (return st))))
+
+;; ---------------------------------------------------------------------------
+;; Section 10: The shell
+;; ---------------------------------------------------------------------------
+
+;; Shut down and join the worker only after all live handles are gone. The thread stays attached while another direct shell
+;; has open handles, and adm_core.c keeps the tail: its conditions have no portable size, and its count of shells says what
+;; the unload of the library may end.
+(def adm_shell_destroy ((s (ptr shell mut))) -> i32
+  (attrs (visibility default))
+  (local-buf rc 8)
+  (if (ptr-null? s) (return -1))
+  (if (= (call-leaf owner-p s) 0) (return -5))
+  (call-leaf lock-shell s)
+  (let ((any i64 (c-table-op (+ (ptr-addr s) (offsetof shell live_dbs)) 512 0 0)) (err i64 0))
+    (call-leaf unlock-shell s)
+    (if (!= any 0) (return -5))
+    (if (and (!= (field-get shell thread_started s) 0) (= (field-get shell direct_caller_mode s) 0))
+      (progn
+        (c-lock (+ (ptr-addr s) (offsetof shell q_mu)))
+        (let ((can i64 (if (and (!= (field-get shell thread_running s) 0) (= (field-get shell trapped s) 0)) 1 0)))
+          (c-unlock (+ (ptr-addr s) (offsetof shell q_mu)))
+          (if (!= can 0) (set! err (c-call (ptr-addr s) 0 0 0 0 rc))))
+        (c-join (field-get shell db_thread s) 0)))
+    (if (!= (field-get shell seal_lib_inited s) 0)
+      (progn
+        (if (and (!= (field-get shell direct_caller_mode s) 0) (not (ptr-null? (field-get shell seal_detach s))))
+          (call-fn-ptr (field-get shell seal_detach s)))
+        (if (and (not (ptr-null? (field-get shell seal_shutdown s)))
+                 (!= (call-fn-ptr (field-get shell seal_shutdown s)) 0)) (set! err -16))))
+    (if (!= (field-get shell lib_inited s) 0)
+      (progn
+        (if (not (ptr-null? (field-get shell thread_detach s))) (call-fn-ptr (field-get shell thread_detach s)))
+        (if (and (not (ptr-null? (field-get shell lib_shutdown s)))
+                 (!= (call-fn-ptr (field-get shell lib_shutdown s)) 0)) (set! err -16))))
+    (c-shell-fini (ptr-addr s))
+    (return err)))
+
+;; What the store of a shell says about itself. The store's own offset follows the conditions, whose size isn't portable, so
+;; adm_shell_store stays in adm_core.c and these ask it.
+(def adm_shell_detect_class ((s (ptr shell mut)) (out i64)) -> i32
+  (attrs (visibility default))
+  (if (or (ptr-null? s) (= out 0)) (return -1))
+  (call-leaf p32 out (c-detect (c-store-of (ptr-addr s))))
+  (return 0))
+(def adm_shell_free_space ((s (ptr shell mut)) (out i64)) -> i32
+  (attrs (visibility default))
+  (if (or (ptr-null? s) (= out 0)) (return -1))
+  (call-leaf p64 out (c-free-space (c-store-of (ptr-addr s))))
+  (return 0))
+(def adm_shell_random_bytes ((out i64) (n i64)) -> i32
+  (attrs (visibility default))
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte out) (return (c-random p n))))
+(def adm_shell_boot_id ((s (ptr shell mut)) (out i64) (cap i64) (known i64)) -> i32
+  (attrs (visibility default))
+  (if (or (ptr-null? s) (= out 0) (= cap 0) (= known 0)) (return -1))
+  (call-leaf p32 known (if (!= (bit-and (c-boot (c-store-of (ptr-addr s)) out cap) 255) 0) 1 0))
+  (return 0))
+
+;; What admission holds for a shell, under adm_mu, or 0 for no shell.
+(def- shell-reserved ((s (ptr shell mut)) (bytes i64)) -> i64
+  (if (ptr-null? s) (return 0))
+  (call-leaf lock-shell s)
+  (let ((v i64 (if (!= bytes 0) (field-get shell reserved_bytes s) (field-get shell reserved_slots s))))
+    (call-leaf unlock-shell s)
+    (return v)))
+(def adm_shell_reserved_bytes ((s (ptr shell mut))) -> u64
+  (attrs (visibility default))
+  (return (call-leaf shell-reserved s 1)))
+(def adm_shell_reserved_slots ((s (ptr shell mut))) -> u32
+  (attrs (visibility default))
+  (return (bit-and (call-leaf shell-reserved s 0) 4294967295)))
+
+;; Whether opens map segments. Only a shell that calls the engine directly may, whatever the caller asks for, and readers
+;; without a lock see the change through the release and acquire order of the one byte.
+(def adm_shell_set_mmap_enabled ((s (ptr shell mut)) (enabled i64)) -> i32
+  (attrs (visibility default))
+  (if (ptr-null? s) (return -1))
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ (ptr-addr s) (offsetof shell mmap_enabled)))
+    (atomic-store-u8! p i
+                      (if (and (!= (field-get shell use_r1_direct s) 0) (!= (bit-and enabled 255) 0)) 1 0) :release))
+  (return 0))
+(def adm_shell_mmap_enabled ((s (ptr shell mut))) -> i64
+  (attrs (visibility default))
+  (if (ptr-null? s) (return 0))
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ (ptr-addr s) (offsetof shell mmap_enabled)))
+    (return (if (!= (bit-and (atomic-load-u8 p i :acquire) 255) 0) 1 0))))
+
+;; Ask a running checkpoint to stop, and say how many segments the engine maps for a handle.
+(def adm_db_request_ckpt_cancel ((h (ptr db mut))) -> void
+  (attrs (visibility default))
+  (if (not (ptr-null? h)) (c-ckpt-state (+ (ptr-addr h) (offsetof db ckpt_state)) 8 4))
+  (return))
+(def adm_db_mapped_segment_count ((h (ptr db mut))) -> u32
+  (attrs (visibility default))
+  (if (ptr-null? h) (return 0))
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db mapped_seg_count)))
+    (return (atomic-load-acq-u32 p i))))
+
+;; ---------------------------------------------------------------------------
+;; Section 11: Sealed segments
+;; ---------------------------------------------------------------------------
+
+;; On the thread that owns the seal library: the one operation that the record at a names. Its kind is a C int, so only the
+;; low 32 bits count, and a kind that names nothing is out of range.
+(def- seal-cb ((sh i64) (a i64)) -> i64
+  (let* ((s (ptr shell mut) (call-leaf shell-of sh)) (h i64 (call-leaf g64 a)) (i0 i64 (call-leaf g64 (+ a 8)))
+         (i1 i64 (call-leaf g64 (+ a 16))) (in i64 (call-leaf g64 (+ a 24))) (n i64 (call-leaf g64 (+ a 32)))
+         (dst i64 (call-leaf g64 (+ a 40))) (cap i64 (call-leaf g64 (+ a 48))) (kind i64 (call-leaf g32 (+ a 56))))
+    (cond
+      ((= kind 0) (return (call-fn-ptr (field-get shell man_seal s) h in n dst cap)))
+      ((= kind 1) (return (call-fn-ptr (field-get shell man_open s) h i0 in n dst cap)))
+      ((= kind 2) (return (call-fn-ptr (field-get shell seg_seal s) h i0 in n dst cap)))
+      ((= kind 3) (return (call-fn-ptr (field-get shell seg_open s) h i0 in n dst cap)))
+      ((= kind 4) (return (call-fn-ptr (field-get shell log_hdr_seal s) h i0 i1 in dst cap)))
+      ((= kind 5) (return (call-fn-ptr (field-get shell log_hdr_open s) h in n dst cap)))
+      ((= kind 6) (return (call-fn-ptr (field-get shell log_frame_seal s) h in n dst cap)))
+      ((= kind 7) (return (call-fn-ptr (field-get shell log_unseal s) h in n dst cap)))
+      ((= kind 8) (return (call-fn-ptr (field-get shell sync_seal s) h i0 in n dst cap)))
+      ((= kind 9) (return (call-fn-ptr (field-get shell sync_open s) h i0 in n dst cap)))
+      ((= kind 10) (return (call-fn-ptr (field-get shell kr_open s) in n dst cap i0 h i1)))
+      ((= kind 11) (return (call-fn-ptr (field-get shell kr_close s) h)))
+      (t (return -4)))))
+
+;; Run the seal record at a on the owning thread: the status, and what the operation returned. The RPC keeps adm_core.c's
+;; seal transport, because a seal trap and a serve loop both need its own command. The reply word starts at old, which an
+;; RPC that never ran leaves as it was, and only a reply that arrived goes through the reply leaf.
+(def- seal-call ((s i64) (a (ptr seal_arg mut) :borrowed) (kind i64) (cap i64) (old i64)) -> i64
+  (local-buf rc 8)
+  (put-u64! rc 0 old)
+  (let ((st i64 (if (= s 0) -1 (c-seal-rpc s (leaf-addr seal-cb) (ptr-cast a c-ptr) rc))) (got i64 0))
+    (set! got (load-u64 rc 0))
+    (field-put! seal_arg rc a got)
+    (if (= st 0) (set! st (c-seal-reply kind got cap)))
+    (return st)))
+
+;; The seal record at an address that an operation module owns.
+(def- seal-arg-of ((a c-ptr)) -> (ptr seal_arg mut) (return (ptr-cast a (ptr seal_arg mut))))
+
+;; The same for a record that an operation module keeps in its working storage. Its last word gets the reply. No shell or no
+;; record is a bad argument, checked before the record is read at all.
+(def adm_c_seal ((s i64) (a i64)) -> i32
+  (if (or (= s 0) (= a 0)) (return -1))
+  (return (call-leaf seal-call s (call-leaf seal-arg-of (call-leaf as-arg a)) (call-leaf g32 (+ a 56))
+                     (call-leaf g64 (+ a 48)) (call-leaf g64 (+ a 64)))))
+
+;; One seal operation of this module, whose record lives on this stack until the owning thread has answered.
+(def- seal-op ((s i64) (kind i64) (h i64) (i0 i64) (i1 i64) (in i64) (n i64) (dst i64) (cap i64)) -> (values i64 i64)
+  (alloca-fixed q seal_arg
+    (field-put! seal_arg h q h) (field-put! seal_arg i0 q i0) (field-put! seal_arg i1 q i1)
+    (field-put! seal_arg in q in) (field-put! seal_arg in_len q n) (field-put! seal_arg dst q dst)
+    (field-put! seal_arg cap q cap) (field-put! seal_arg kind q kind)
+    (let ((st i64 (call-leaf seal-call s q kind cap 0))) (return (values st (field-get seal_arg rc q))))))
+
+;; Open the key ring that the eight words at cfg configure, or close the one at kr. A failed open gives no key ring.
+(def- kr-open ((s i64) (cfg i64)) -> (values i64 i64)
+  (let-mv ((st i64) (rc i64))
+    (call-leaf seal-op s 10 (call-leaf g64 (+ cfg 40)) (call-leaf g64 (+ cfg 32)) (call-leaf g64 (+ cfg 48))
+               (call-leaf g64 cfg) (call-leaf g64 (+ cfg 8)) (call-leaf g64 (+ cfg 16)) (call-leaf g64 (+ cfg 24)))
+    (return (values st (if (= st 0) rc 0)))))
+(def- kr-close ((s i64) (kr i64)) -> i64
+  (let-mv ((st i64) (rc i64)) (call-leaf seal-op s 11 kr 0 0 0 0 0 0) (return st)))
+
+;; Close a handle's key ring and wipe what sealing kept in it. A key ring goes only when its close worked, or when nobody
+;; can say what the seal library did with it; the salts go either way.
+(def adm_c_seal_close ((h (ptr db mut))) -> i32
+  (if (ptr-null? h) (return 0))
+  (let ((err i64 0) (s (ptr shell mut) (field-get db shell h)))
+    (if (and (!= (field-get db sealed h) 0) (> (field-get db seal_kr h) 0) (not (ptr-null? s))
+             (!= (field-get shell has_seal_ops s) 0) (not (ptr-null? (field-get shell kr_close s))))
+      (set! err (call-leaf kr-close (ptr-addr s) (field-get db seal_kr h))))
+    (if (or (= err 0) (= err -14) (= err -13)) (field-put! db seal_kr h 0))
+    (if (= (field-get db seal_kr h) 0) (field-put! db sealed h 0))
+    (field-put! db active_log_offset h 0)
+    (call-leaf wipe-at (+ (ptr-addr h) (offsetof db active_log_salt)) 24)
+    (call-leaf wipe-at (+ (ptr-addr h) (offsetof db seal_logs)) 768)
+    (field-put! db seal_log_count h 0)
+    (return err)))
+
+;; On the worker, before it detaches: close every live key ring, unless the seal library trapped, and wipe the salts under
+;; adm_mu either way.
+(def adm_c_cleanup_keyrings ((s (ptr shell mut))) -> void
+  (if (or (ptr-null? s) (= (field-get shell has_seal_ops s) 0) (ptr-null? (field-get shell kr_close s))) (return))
+  (call-leaf lock-shell s)
+  (let ((i i64 0))
+    (while (< i 64)
+      (let ((a i64 (call-leaf live-at s i)))
+        (if (!= a 0)
+          (let ((h (ptr db mut) (call-leaf db-of a)))
+            (if (and (!= (field-get db sealed h) 0) (> (field-get db seal_kr h) 0))
+              (progn
+                (if (= (field-get shell seal_trapped s) 0) (call-fn-ptr (field-get shell kr_close s) (field-get db seal_kr h)))
+                (field-put! db seal_kr h 0) (field-put! db sealed h 0) (field-put! db active_log_offset h 0)
+                (field-put! db seal_log_count h 0)
+                (call-leaf wipe-at (+ a (offsetof db active_log_salt)) 24)
+                (call-leaf wipe-at (+ a (offsetof db seal_logs)) 768))))))
+      (set! i (+ i 1))))
+  (call-leaf unlock-shell s)
+  (return))
+
+;; A salt that isn't all zeros, in 24 bytes at p. Eight tries are far more than a working source needs.
+(def- salt-ptr ((p (ptr u8 mut) :borrowed)) -> i64
+  (let ((tries i64 0))
+    (while (< tries 8)
+      (let ((st i64 (c-random p 24)))
+        (if (!= st 0) (return st))
+        (if (!= (c-nonzero p 24) 0) (return 0)))
+      (set! tries (+ tries 1)))
+    (return -16)))
+(def adm_c_salt ((out i64)) -> i32
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte out) (return (call-leaf salt-ptr p))))
+
+;; The request and answer blocks of one seal operation, or 0 and 0 when either one has no memory.
+(def- alloc-pair ((rlen i64) (dcap i64)) -> (values i64 i64)
+  (let* ((req i64 (c-malloc rlen)) (dst i64 (if (!= req 0) (c-malloc dcap) 0)))
+    (if (and (!= req 0) (!= dst 0)) (return (values req dst)))
+    (c-free req) (c-free dst)
+    (return (values 0 0))))
+
+;; Seal one manifest slot with cnt log salt pairs: the sealed slot and 0, or 0 and the status. The salt and the whole
+;; request are wiped whatever happens, and a request the leaf won't pack never reaches the seal library.
+(def- seal-manifest ((s i64) (kr i64) (man i64) (pairs i64) (cnt i64)) -> (values i64 i64)
+  (local-buf v 24) (local-buf o 24)
+  (put-u64! v 0 cnt)
+  (if (!= (c-seal-plan 0 v o) 0) (return (values 0 -1)))
+  (alloca-fixed salt (array u8 24)
+    (let ((st i64 (call-leaf salt-ptr salt)) (dst i64 0) (rc i64 0))
+      (if (!= st 0) (return (values 0 st)))
+      (let-mv ((req i64) (out i64)) (call-leaf alloc-pair (load-u64 o 0) (load-u64 o 8))
+        (if (= req 0) (progn (c-wipe salt 24) (return (values 0 -11))))
+        (set! dst out)
+        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)
+          (cond
+            ((!= (c-pack-req p (load-u64 o 0) 2 v salt 24) 28) (set! st -1))
+            (t
+              (if (> (load-u64 o 16) 0) (c-memcpy (+ req 28) pairs (load-u64 o 16)))
+              (c-memcpy (+ (+ req 28) (load-u64 o 16)) man 65536)
+              (let-mv ((a i64) (b i64)) (call-leaf seal-op s 0 kr 0 0 req (load-u64 o 0) dst (load-u64 o 8))
+                (set! st a) (set! rc b)))))
+        (c-wipe salt 24)
+        (call-leaf wipe-at req (load-u64 o 0))
+        (c-free req)
+        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))
+        (return (values dst 0))))))
+(def adm_c_seal_manifest ((h (ptr db mut)) (man i64) (pairs i64) (cnt i64) (out i64)) -> i32
+  (let-mv ((dst i64) (st i64))
+    (call-leaf seal-manifest (ptr-addr (field-get db shell h)) (field-get db seal_kr h) man pairs (bit-and cnt 4294967295))
+    (if (= st 0) (call-leaf p64 out dst))
+    (return st)))
+
+;; Seal one segment under the name at fname: the sealed bytes and their length, or 0 and the status.
+(def- seal-segment ((s i64) (kr i64) (kind i64) (fname i64) (raw i64) (n i64)) -> (values i64 i64)
+  (local-buf v 24) (local-buf o 24)
+  (put-u64! v 0 kind) (put-u64! v 8 n) (put-u64! v 16 (c-strlen fname))
+  (if (!= (c-seal-plan 1 v o) 0) (return (values 0 -1)))
+  (alloca-fixed salt (array u8 24)
+    (let ((st i64 (call-leaf salt-ptr salt)) (dst i64 0) (rc i64 0))
+      (if (!= st 0) (return (values 0 st)))
+      (let-mv ((req i64) (out i64)) (call-leaf alloc-pair (load-u64 o 0) (load-u64 o 8))
+        (if (= req 0) (progn (c-wipe salt 24) (return (values 0 -11))))
+        (set! dst out)
+        (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)
+          (let-mv ((nm (ptr u8 mut)) (j i64)) (call-leaf at-byte fname)
+            (c-pack-seg p (load-u64 o 0) salt 24 nm (load-u64 v 16))))
+        (if (!= n 0) (c-memcpy (+ req (load-u64 o 16)) raw n))
+        (let-mv ((a i64) (b i64)) (call-leaf seal-op s 2 kr kind 0 req (load-u64 o 0) dst (load-u64 o 8))
+          (set! st a) (set! rc b))
+        (c-wipe salt 24)
+        (call-leaf wipe-at req (load-u64 o 0))
+        (c-free req)
+        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))
+        (return (values dst rc))))))
+(def adm_c_seal_segment ((h (ptr db mut)) (kind i64) (nm i64) (p i64) (n i64) (out i64)) -> i32
+  (let-mv ((dst i64) (len i64))
+    (call-leaf seal-segment (ptr-addr (field-get db shell h)) (field-get db seal_kr h) kind nm p n)
+    (if (= dst 0) (return len))
+    (call-leaf p64 out dst) (call-leaf p64 (+ out 8) len)
+    (return 0)))
+
+;; Open the sealed segment fname of fsz bytes in an edition. The request holds exactly the framed name and the bytes that
+;; the store read, never an uninitialized tail, and a failed open wipes the whole answer block. With exact set, a short
+;; read is damage.
+(def adm_c_seal_open_segment_from_file ((s i64) (st_h i64) (kr i64) (kind i64) (fname i64) (fsz i64) (exact i64)
+                                  (out i64) (out_len i64)) -> i32
+  (local-buf got 8)
+  (if (or (< kind 1) (> kind 6) (u> fsz 67371192)) (return -6))
+  (let* ((flen i64 (c-strlen fname)) (cap i64 (+ (+ 4 flen) (if (!= fsz 0) fsz 1))) (req i64 (c-malloc cap)) (st i64 0))
+    (if (= req 0) (return -11))
+    (set! st (c-read-file st_h fname 0 (+ (+ req 4) flen) fsz got))
+    (if (or (!= st 0) (and (!= (bit-and exact 255) 0) (!= (load-u64 got 0) fsz)))
+      (progn (c-free req) (return (if (!= st 0) st -6))))
+    (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte req)
+      (let-mv ((nm (ptr u8 mut)) (j i64)) (call-leaf at-byte fname)
+        (c-pack-seg p cap (null-ptr) 0 nm flen)))
+    (let* ((room i64 (if (!= (load-u64 got 0) 0) (load-u64 got 0) 1024)) (dst i64 (c-malloc room)) (rc i64 0))
+      (if (= dst 0) (progn (c-free req) (return -11)))
+      (let-mv ((a i64) (b i64)) (call-leaf seal-op s 3 kr kind 0 req (+ (+ 4 flen) (load-u64 got 0)) dst room)
+        (set! st a) (set! rc b))
+      (c-free req)
+      (if (!= st 0) (progn (call-leaf wipe-at dst room) (c-free dst) (return st)))
+      (call-leaf p64 out dst)
+      (call-leaf p64 out_len rc)
+      (return 0))))
+(def adm_c_open_segment ((h (ptr db mut)) (kind i64) (nm i64) (n i64) (out i64) (len i64)) -> i32
+  (return (call-leaf adm_c_seal_open_segment_from_file (ptr-addr (field-get db shell h)) (call-leaf store-at h)
+                     (field-get db seal_kr h) kind nm n 1 out len)))
+(def adm_c_load_segment ((h (ptr db mut)) (kind i64) (nm i64) (n i64) (out i64) (len i64)) -> i32
+  (return (call-leaf adm_c_seal_open_segment_from_file (ptr-addr (field-get db shell h)) (call-leaf store-at h)
+                     (field-get db seal_kr h) kind nm n 0 out len)))
+
+;; ---------------------------------------------------------------------------
+;; Section 12: Database creation
+;; ---------------------------------------------------------------------------
+
+;; The little-endian word at a, which need not be aligned.
+(def- le64 ((a i64)) -> i64
+  (let ((v i64 0) (i i64 7))
+    (while (>= i 0)
+      (set! v (bit-or (shl v 8) (call-leaf g8 (+ a i))))
+      (set! i (- i 1)))
+    (return v)))
+
+;; Seal the three files of a new database under a key ring of their own, which closes again whatever happens. Returns one
+;; block and the status: words {genesis, its length, manifest}, then the log salt, its pair and the sealed log header at
+;; 80. A stack buffer can't travel in the seal record or the file table, so this block is the one allocation the C didn't
+;; need, and no memory for it is the capacity status every other block here gives. The salt and pair are wiped here; the
+;; caller frees the block and the sealed files in it, finished or not.
+(def- seal-create ((s i64) (cfg i64) (gen i64) (gen-n i64) (log i64) (log-n i64) (man i64)) -> (values i64 i64)
+  (let-mv ((st i64) (kr i64)) (call-leaf kr-open s cfg)
+    (if (!= st 0) (return (values 0 st)))
+    (let ((x i64 (c-malloc 196)) (rc i64 0))
+      (if (= x 0) (progn (call-leaf kr-close s kr) (return (values 0 -11))))
+      (call-leaf p64 x 0) (call-leaf p64 (+ x 8) 0) (call-leaf p64 (+ x 16) 0)
+      ;; "genesis.adms" and its zero, at 180.
+      (call-leaf p64 (+ x 180) 3347134892410299751) (call-leaf p64 (+ x 188) 1936548961)
+      (set! st (call-leaf adm_c_salt (+ x 24)))
+      (if (= st 0)
+        (let ((kind i64 (c-seg-meta 2 gen gen-n 0 0 0)))
+          (if (= kind 0) (set! kind 1))
+          (let-mv ((dst i64) (len i64)) (call-leaf seal-segment s kr kind (+ x 180) gen gen-n)
+            (cond ((= dst 0) (set! st len))
+                  (t (progn (call-leaf p64 x dst) (call-leaf p64 (+ x 8) len)))))))
+      (if (= st 0)
+        (progn
+          (let-mv ((a i64) (b i64))
+            (call-leaf seal-op s 4 kr 1 (if (u>= log-n 36) (call-leaf le64 (+ log 24)) 1) (+ x 24) 24 (+ x 80) 100)
+            (set! st a) (set! rc b))
+          (if (and (= st 0) (!= rc 100)) (set! st -6))))
+      (if (= st 0)
+        (progn
+          (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ x 48))
+            (let-mv ((q (ptr u8 mut)) (j i64)) (call-leaf at-byte (+ x 24))
+              (set! rc (c-pack-req p 32 3 (null-ptr) q 24))))
+          (cond
+            ((= rc 32)
+              (let-mv ((dst i64) (a i64)) (call-leaf seal-manifest s kr man (+ x 48) 1)
+                (set! st a) (call-leaf p64 (+ x 16) dst)))
+            (t (set! st -6)))
+          (call-leaf wipe-at (+ x 48) 32)))
+      (call-leaf wipe-at (+ x 24) 24)
+      (let ((cst i64 (call-leaf kr-close s kr)))
+        (if (and (= st 0) (!= cst 0)) (set! st cst)))
+      (return (values x st)))))
+
+;; Use a temporary engine handle to validate creation before publishing the edition. The engine sees the request first, and
+;; only its own genesis, log header and manifest reach storage, sealed first when the caller gave keys.
+(def- create-impl ((s (ptr shell mut)) (nm i64) (dur i64) (heap i64) (cfg i64) (req i64) (n i64) (resp i64)
+                   (cap i64) (out i64)) -> i64
+  (local-buf v 40) (local-buf cfv 48) (local-buf shdr 24) (local-buf cf 48) (local-buf rc 8)
+  (put-u64! v 0 2) (put-u64! v 8 dur) (put-u64! v 16 n) (put-u64! v 24 (if (!= resp 0) 1 0)) (put-u64! v 32 cap)
+  (if (or (ptr-null? s) (= nm 0) (= (c-raw-name nm) 0) (= req 0) (= out 0) (!= (c-op-plan 5 0 0 v (null-ptr)) 0))
+    (return -1))
+  (call-leaf p64 out 0)
+  (if (= (call-leaf owner-p s) 0) (return -5))
+  (if (= (field-get shell thread_started s) 0) (return -12))
+  (if (and (!= cfg 0) (= (field-get shell has_seal_ops s) 0)) (return -17))
+  (if (and (!= cfg 0) (!= (c-key-cfg cfg) 0)) (return -1))
+  (put-u64! v 0 heap) (put-u64! v 8 (field-get shell default_heap_budget s))
+  (put-u64! v 16 (field-get shell runtime_overhead_bytes s)) (put-u64! v 24 (field-get shell bootstrap_allowance_bytes s))
+  (if (= (c-policy 1 v rc) 0) (return -11))
+  (let* ((charge i64 (load-u64 rc 0)) (st i64 (call-leaf adm_c_admit_reserve s 1 charge charge 1)) (tmp i64 0)
+         (x i64 0) (admr i64 0) (len i64 0))
+    (if (!= st 0) (return st))
+    (set! st (c-call (ptr-addr s) 1 0 0 0 rc))
+    (set! tmp (load-u64 rc 0))
+    (if (or (!= st 0) (< tmp 1))
+      (progn (call-leaf release s 1 charge) (return (if (!= st 0) st (c-map-status 2 tmp)))))
+    (let-mv ((buf i64) (got i64)) (call-leaf engine-exec s 0 tmp req n)
+      (set! admr buf) (set! len got) (if (= buf 0) (set! st got)))
+    (c-call (ptr-addr s) 4 tmp 0 0 rc)
+    (if (!= st 0) (progn (call-leaf release s 1 charge) (return st)))
+    (let ((code i64 (call-leaf reply-status admr len)))
+      (cond
+        ((< code 0) (set! st -2))
+        ((!= code 0)
+          (if (and (!= resp 0) (u<= len cap)) (progn (c-memcpy resp admr len) (call-leaf p64 out len)))
+          (set! st (c-map-status 0 code)))
+        ((or (= (c-parse-create (+ admr 16) (- len 20) cfv) 0)
+             (!= (c-slot-header (+ (+ admr 16) (load-u64 cfv 32)) (load-u64 cfv 40) shdr) 0)
+             (< (load-u64 shdr 16) 1) (!= (load-u8 shdr 8) (bit-and dur 255)))
+          (set! st -2))
+        (t
+          (progn
+            (put-u64! cf 0 (+ (+ admr 16) (load-u64 cfv 0))) (put-u64! cf 8 (load-u64 cfv 8))
+            (put-u64! cf 16 (+ (+ admr 16) (load-u64 cfv 16))) (put-u64! cf 24 (load-u64 cfv 24))
+            (put-u64! cf 32 (+ (+ admr 16) (load-u64 cfv 32))) (put-u64! cf 40 (load-u64 cfv 40))))))
+    (if (and (= st 0) (!= cfg 0))
+      (progn
+        (let-mv ((a i64) (b i64))
+          (call-leaf seal-create (ptr-addr s) cfg (load-u64 cf 0) (load-u64 cf 8) (load-u64 cf 16) (load-u64 cf 24)
+                     (load-u64 cf 32))
+          (set! x a) (set! st b))
+        (if (= st 0)
+          (progn
+            (put-u64! cf 0 (call-leaf g64 x)) (put-u64! cf 8 (call-leaf g64 (+ x 8)))
+            (put-u64! cf 16 (+ x 80)) (put-u64! cf 24 100)
+            (put-u64! cf 32 (call-leaf g64 (+ x 16))) (put-u64! cf 40 65536)))))
+    (if (= st 0)
+      (progn
+        (set! st (c-create-ed (c-store-of (ptr-addr s)) nm (load-u8 shdr 8) (load-u8 shdr 9) (load-u64 shdr 16) cf 0 0))
+        (if (= st 0)
+          (progn
+            (call-leaf p64 out len)
+            (if (!= resp 0)
+              (if (u> len cap) (set! st -11) (c-memcpy resp admr len)))))))
+    (if (!= x 0) (progn (c-free (call-leaf g64 x)) (c-free (call-leaf g64 (+ x 16)))))
+    (c-free x) (c-free admr)
+    (put-u64! rc 0 st)
+    (call-leaf release s 1 charge)
+    (return (load-u64 rc 0))))
+(def adm_db_create ((s (ptr shell mut)) (nm i64) (dur i32) (heap u64) (req i64) (n i64) (resp i64) (cap i64)
+                    (out i64)) -> i32
+  (attrs (visibility default))
+  (return (call-leaf create-impl s nm dur heap 0 req n resp cap out)))
+(def adm_db_create_sealed ((s (ptr shell mut)) (nm i64) (dur i32) (heap u64) (cfg i64) (req i64) (n i64) (resp i64)
+                           (cap i64) (out i64)) -> i32
+  (attrs (visibility default))
+  (if (= cfg 0) (return -1))
+  (return (call-leaf create-impl s nm dur heap cfg req n resp cap out)))
+
+;; ---------------------------------------------------------------------------
+;; Section 13: Checkpoint readback
+;; ---------------------------------------------------------------------------
+
+;; Read exactly n bytes into a stack buffer, and the same at an address the caller owns. A negative offset uses the
+;; descriptor's own position, and adm_c_read_retry in adm_core.c owns the interrupted read, whose errno has no portable name.
+(def- exact-slice ((fd i32) (p (slice u8 mut) :borrowed) (n i64) (off i64)) -> i64
+  (let ((d i64 0) (o i64 off))
+    (while (!= d n)
+      (slice-sub s p d (- n d))
+      (let ((r i64 (c-read-retry fd s (- n d) o)))
+        (if (<= r 0) (return 0))
+        (set! d (+ d r))
+        (if (>= o 0) (set! o (+ o r)))))
+    (return 1)))
+(def adm_c_read_exact_fd ((fd i32) (buf i64) (n i64) (off i64)) -> i32
+  (let ((d i64 0) (o i64 off))
+    (while (!= d n)
+      (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ buf d))
+        (let ((r i64 (c-read-retry fd p (- n d) o)))
+          (if (<= r 0) (return 0))
+          (set! d (+ d r))
+          (if (>= o 0) (set! o (+ o r))))))
+    (return 1)))
+(def adm_c_read_all ((fd i64) (p i64) (n i64)) -> i32
+  (local-buf extra 8)
+  (return (if (and (!= (call-leaf adm_c_read_exact_fd fd p n -1) 0) (= (c-read-retry fd extra 1 -1) 0)) 1 0)))
+
+;; The checksum of n bytes of a stack slot from a on.
+(def- crc-slice ((x i64) (p (slice u8 mut) :borrowed) (a i64) (n i64)) -> i64
+  (slice-sub s p a n)
+  (return (c-crc-update x s n)))
+
+;; The store handle at an address.
+(def- store-ptr ((a c-ptr)) -> (ptr store mut) (return (ptr-cast a (ptr store mut))))
+
+;; Unsealed checkpoint readback over a fresh descriptor that follows no link. adm_core.c opens and stats it, because the
+;; flags and struct stat differ on every target, and the Typed Alien-S walker owns everything after that: the stat
+;; preflight, the ADMS header and checksum plan, the ADRS walk and the trailing probe for extra bytes. Each request it
+;; makes runs here over four slots, {header, a 64 KiB chunk, footer, tail}, and the chunk arrives only when a request
+;; first wants it, after the stat and header have held. The walker state is one small block of its own, because an ADRS
+;; step writes the six words of it that the walker names and a stack buffer can't travel there.
+(def adm_c_verify_unsealed_ckpt_readback ((st_h i64) (nm i64) (kind i32) (fmt u32) (n i64) (crc u32)) -> i32
+  (local-buf hdr 80) (local-buf footer 4116) (local-buf tail 4) (local-buf meta 16) (local-buf extra 8)
+  (if (or (= st_h 0) (< (field-get store ed_fd (call-leaf store-ptr (call-leaf as-arg st_h))) 0) (= nm 0)) (return -6))
+  (let ((fd i64 (c-rb-open st_h nm meta)) (ws i64 0) (chunk i64 0) (rc i64 1) (k i64 -1) (res i64 -6))
+    (if (< fd 0) (return -6))
+    (set! ws (c-malloc 512))
+    (if (= ws 0) (progn (c-close fd) (return -11)))
+    (c-memset ws 0 512)
+    (call-leaf p64 (+ ws 264) kind) (call-leaf p64 (+ ws 272) fmt) (call-leaf p64 (+ ws 280) n)
+    (call-leaf p64 (+ ws 288) crc) (call-leaf p64 (+ ws 296) (load-u64 meta 0)) (call-leaf p64 (+ ws 304) (load-u64 meta 8))
+    (let ((rq i64 (+ ws 384)))
+      (let-mv ((w (ptr i64 mut)) (i i64)) (call-leaf at-word ws)
+        (let-mv ((q (ptr i64 mut)) (j i64)) (call-leaf at-word rq)
+          (set! k (c-rb-walk w rc q footer 4116 tail 4))))
+      (while (= k 1)
+        (if (and (or (= (call-leaf g64 rq) 4) (= (call-leaf g64 (+ rq 8)) 1)) (= chunk 0))
+          (progn (set! chunk (c-malloc 65536)) (if (= chunk 0) (set! res -11))))
+        (if (= res -11) (set! k -2))
+        (if (= k 1)
+          (progn
+            (let ((op i64 (call-leaf g64 rq)) (slot i64 (call-leaf g64 (+ rq 8))) (a i64 (call-leaf g64 (+ rq 16)))
+                  (m i64 (call-leaf g64 (+ rq 24))) (x i64 (call-leaf g64 (+ rq 32))) (y i64 (call-leaf g64 (+ rq 40))))
+              (cond
+                ((= op 5) (set! rc (if (= (c-read-retry fd extra 1 a) 0) 1 0)))
+                ((or (u> slot 3) (and (= slot 1) (= chunk 0))) (set! rc -1))
+                ((= op 4)
+                  (let-mv ((io (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ ws (* (call-leaf g64 (+ rq 48)) 8)))
+                    (set! rc (if (and (!= (call-leaf adm_c_read_exact_fd fd chunk (+ x y) m) 0)
+                                      (= (c-adrs-step a chunk x (+ chunk x) y io) 1)) 1 0))))
+                ((= op 0)
+                  (cond ((= slot 0) (set! rc (call-leaf exact-slice fd hdr m a)))
+                        ((= slot 1) (set! rc (call-leaf adm_c_read_exact_fd fd chunk m a)))
+                        ((= slot 2) (set! rc (call-leaf exact-slice fd footer m a)))
+                        (t (set! rc (call-leaf exact-slice fd tail m a)))))
+                ((= op 1)
+                  (cond
+                    ((= slot 1)
+                      (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ chunk a))
+                        (set! rc (c-crc-update x p m))))
+                    ((= slot 0) (set! rc (call-leaf crc-slice x hdr a m)))
+                    ((= slot 2) (set! rc (call-leaf crc-slice x footer a m)))
+                    (t (set! rc (call-leaf crc-slice x tail a m)))))
+                ((= op 2)
+                  (let-mv ((pay (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ ws 312))
+                    (set! rc (c-adms-hdr hdr 80 x y (call-leaf g64 (+ rq 48)) pay))))
+                (t (set! rc (c-adms-footer footer m x)))))
+            (let-mv ((w (ptr i64 mut)) (i i64)) (call-leaf at-word ws)
+              (let-mv ((q (ptr i64 mut)) (j i64)) (call-leaf at-word rq)
+                (set! k (c-rb-walk w rc q footer 4116 tail 4))))))))
+    (if (= k 0) (set! res 0))
+    (c-free chunk) (c-free ws)
+    (put-u64! meta 0 res)
+    (c-close fd)
+    (return (load-u64 meta 0))))
+(def adm_c_readback ((h (ptr db mut)) (nm i64) (kind i64) (fmt i64) (n i64) (crc i64)) -> i32
+  (return (call-leaf adm_c_verify_unsealed_ckpt_readback (call-leaf store-at h) nm kind (bit-and fmt 4294967295) n
+                     (bit-and crc 4294967295))))
