@@ -1,0 +1,750 @@
+;;; Print classic netstring and TNetstring validator, cursor, chain and encoder rows.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes and tails in observe.
+;;; Explicit-span rows put completing or hostile bytes in the buffer just past the span. The
+;;; encoders run into destinations filled with 170 and with 85, so each written byte differs
+;;; from at least one fill, and result buffers start poisoned with 77.
+(import tnetstring_checked :as l)
+(import observe :as o)
+
+;; Fill the first n slots with 77, from index i on.
+(def- poison-from ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (poison-from (i64-vec-set v i 77) (fx+ i 1) n)))
+
+;; Poison the result slots of a fresh buffer, keeping any allocated-depth slot past them.
+(def- poison ((v !i64-vec) (n i64)) -> !i64-vec (poison-from v 0 n))
+
+;; Show a classic validation on an exact span and buffer.
+(def- c-text ((b &u8-vec) (s i64) (e i64) (ml i64) (mp i64) (m !i64-vec)) -> str
+  (o/ints (l/netstring-validate-range b s e ml mp m)))
+
+;; Print one placed classic frame with explicit budgets and the span check.
+(def- cb ((name str) (src str) (ml i64) (mp i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (c-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml mp
+                                 (poison (l/tnetstring-meta-new) 10))))))
+
+;; Print one placed classic frame whose budgets do not bind.
+(def- cv ((name str) (src str)) -> nil !io (cb name src 10000 10000))
+
+;; Print one placed classic sequence with explicit budgets and the span check.
+(def- sb ((name str) (src str) (ml i64) (mp i64) (mf i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (o/ints (l/netstring-seq-validate-range (o/vec-of (cat pre src tail)) 3
+                                   (fx+ 3 (len src)) ml mp mf (poison (l/tnetstring-meta-new) 10)))))))
+
+;; Print one placed classic sequence whose budgets do not bind.
+(def- sv ((name str) (src str)) -> nil !io (sb name src 10000 10000 64))
+
+;; Print one placed classic cursor step with a payload cap and the span check.
+(def- nb ((name str) (src str) (pos i64) (mp i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (o/ints (l/netstring-next-range (o/vec-of (cat pre src tail)) (fx+ 3 pos)
+                                   (fx+ 3 (len src)) mp (poison (l/tnetstring-scan-new) 4)))))))
+
+;; Print one placed classic cursor step whose cap does not bind.
+(def- nv ((name str) (src str) (pos i64)) -> nil !io (nb name src pos 10000))
+
+;; Show a TNetstring validation, with the allocated-depth slot past the result.
+(def- t-text ((b &u8-vec) (s i64) (e i64) (ml i64) (d i64) (items i64) (f i64) (w !i64-vec)) -> str
+  (o/head-ints (l/tnetstring-validate-range b s e ml d items f w) 11))
+
+;; Print one placed TNetstring with explicit budgets, a depth-64 buffer and the span check.
+(def- tb ((name str) (src str) (ml i64) (d i64) (items i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (t-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml d items f
+                                 (poison (l/tnetstring-work-new 64) 10))))))
+
+;; Print one placed TNetstring whose budgets do not bind, under the given flags.
+(def- tv ((name str) (src str) (f i64)) -> nil !io (tb name src 10000 16 10000 f))
+
+;; Print one placed TNetstring in a work buffer allocated for alloc frames.
+(def- talloc ((name str) (src str) (alloc i64) (d i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (t-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 10000 d 10000 0
+                                 (poison (l/tnetstring-work-new alloc) 10))))))
+
+;; Print one placed TNetstring in a buffer whose key tail is sized for alloc-items.
+(def- titems ((name str) (src str) (alloc-items i64) (ml i64) (d i64) (items i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (t-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml d items f
+                                 (poison (l/tnetstring-work-new-items 64 alloc-items) 10))))))
+
+;; Show one TNetstring item, with the allocated-depth slot past the result.
+(def- i-text ((b &u8-vec) (pos i64) (e i64) (d i64) (w !i64-vec)) -> str
+  (o/head-ints (l/tnetstring-next-item-range b pos e d w) 11))
+
+;; Print one placed item-cursor step at a depth, with the span check.
+(def- ib ((name str) (src str) (pos i64) (d i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (i-text (o/vec-of (cat pre src tail)) (fx+ 3 pos) (fx+ 3 (len src)) d
+                                 (poison (l/tnetstring-item-new 64) 10))))))
+
+;; Print one placed item-cursor step whose depth does not bind.
+(def- iv ((name str) (src str) (pos i64)) -> nil !io (ib name src pos 16))
+
+;; Print one placed item in a buffer allocated for alloc frames.
+(def- ialloc ((name str) (src str) (alloc i64) (d i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (i-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) d
+                                 (poison (l/tnetstring-item-new alloc) 10))))))
+
+;; Print one placed classic frame into a record of n slots, filled with 77 first.
+(def- cshort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (c-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 10000 10000
+                                 (i64-vec-make n 77))))))
+
+;; Print one placed classic cursor step into a record of n slots.
+(def- nshort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (o/ints (l/netstring-next-range (o/vec-of (cat pre src tail)) 3
+                                   (fx+ 3 (len src)) 10000 (i64-vec-make n 77)))))))
+
+;; Print one placed TNetstring into a work buffer of n slots.
+(def- tshort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (t-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 10000 16 10000 0
+                                 (i64-vec-make n 77))))))
+
+;; Print one placed item into a buffer of n slots.
+(def- ishort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (i-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 16
+                                 (i64-vec-make n 77))))))
+
+;; Print one explicit classic span of an exact buffer, so edges can meet either end.
+(def- cspan ((name str) (buf str) (s i64) (e i64) (ml i64) (mp i64)) -> nil !io
+  (o/row name (cat (c-text (o/vec-of buf) s e ml mp (poison (l/tnetstring-meta-new) 10))
+                   " len=" (str (len buf)))))
+
+;; Print one explicit sequence span of an exact buffer.
+(def- sspan ((name str) (buf str) (s i64) (e i64) (ml i64) (mp i64) (mf i64)) -> nil !io
+  (o/row name (cat (o/ints (l/netstring-seq-validate-range (o/vec-of buf) s e ml mp mf
+                             (poison (l/tnetstring-meta-new) 10))) " len=" (str (len buf)))))
+
+;; Print one explicit classic cursor span of an exact buffer.
+(def- nspan ((name str) (buf str) (pos i64) (e i64) (mp i64)) -> nil !io
+  (o/row name (cat (o/ints (l/netstring-next-range (o/vec-of buf) pos e mp
+                             (poison (l/tnetstring-scan-new) 4))) " len=" (str (len buf)))))
+
+;; Print one explicit TNetstring span of an exact buffer.
+(def- tspan ((name str) (buf str) (s i64) (e i64) (ml i64) (d i64) (items i64) (f i64)) -> nil !io
+  (o/row name (cat (t-text (o/vec-of buf) s e ml d items f (poison (l/tnetstring-work-new 64) 10))
+                   " len=" (str (len buf)))))
+
+;; Print one explicit item-cursor span of an exact buffer.
+(def- ispan ((name str) (buf str) (pos i64) (e i64) (d i64)) -> nil !io
+  (o/row name (cat (i-text (o/vec-of buf) pos e d (poison (l/tnetstring-item-new 64) 10))
+                   " len=" (str (len buf)))))
+
+;; Collect classic cursor records newest first, stopping at the first error and
+;; with a step bound a stuck cursor would hit.
+(def- classic-from ((b &u8-vec) (pos i64) (e i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (l/netstring-next-range b pos e 10000 (poison (l/tnetstring-scan-new) 4)))
+           (acc2 (cons (o/ints m) acc)))
+      (if (fx= (i64-vec-ref m 3) 0) (classic-from b (i64-vec-ref m 2) e (fx- left 1) acc2) acc2))))
+
+;; Print a count and each classic cursor record through the first error.
+(def- cchain ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (let ((out (reverse (classic-from (o/vec-of (cat pre src tail)) 3
+                                               (fx+ 3 (len src)) 12 nil))))
+                           (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Collect item records newest first, stopping at the first error and with a step bound.
+(def- items-from ((b &u8-vec) (pos i64) (e i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (l/tnetstring-next-item-range b pos e 16 (poison (l/tnetstring-item-new 64) 10)))
+           (acc2 (cons (o/head-ints m 11) acc)))
+      (if (fx= (i64-vec-ref m 5) 0) (items-from b (i64-vec-ref m 4) e (fx- left 1) acc2) acc2))))
+
+;; Print a count and each item record through the first error.
+(def- tchain ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (let ((out (reverse (items-from (o/vec-of (cat pre src tail)) 3
+                                               (fx+ 3 (len src)) 12 nil))))
+                           (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Wrap src in n more lists, counting each payload as it grows.
+(def- nested ((n i64) (src str)) -> str
+  (if (fx<= n 0) src (nested (fx- n 1) (cat (str (len src)) ":" src "]"))))
+
+;; Append null-valued entries with decimal keys i up to n.
+(def- dict-entries ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((k (str i)))
+      (dict-entries (fx+ i 1) n (cat acc (str (len k)) ":" k "," "0:~")))))
+
+;; A dict of n distinct decimal keys, each with a null value.
+(def- big-dict ((n i64)) -> str
+  (let ((p (dict-entries 0 n ""))) (cat (str (len p)) ":" p "}")))
+
+;; Append entries j up to n, where position pos repeats key src and the rest stay in order.
+(def- repeat-entries ((j i64) (n i64) (src i64) (pos i64) (acc str)) -> str
+  (if (fx> j n) acc
+    (let* ((i (cond ((fx< j pos) j) ((fx= j pos) src) (t (fx- j 1)))) (k (cat "k" (str (fx+ 1000 i)))))
+      (repeat-entries (fx+ j 1) n src pos (cat acc (str (len k)) ":" k "," "0:~")))))
+
+;; A dict of n ordered keys plus one repeat of key src at position pos.
+(def- repeat-dict ((n i64) (src i64) (pos i64)) -> str
+  (let ((q (repeat-entries 0 n src pos ""))) (cat (str (len q)) ":" q "}")))
+
+;; Validate a strict two-key dict and then a strict one-key dict on the same
+;; buffer, so the key pairs the first call left in the tail must stay unread.
+(def- reuse-row () -> nil !io
+  (let* ((a "14:1:a,0:~1:b,0:~}") (b "7:1:a,0:~}")
+         ((w !i64-vec) (l/tnetstring-validate-range (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a))
+                         10000 16 10000 1 (poison (l/tnetstring-work-new 64) 10)))
+         (first (o/head-ints w 11)))
+    (o/row "tn-d-reuse" (cat first "|" (t-text (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b))
+                                        10000 16 10000 1 w)))))
+
+;; Show an encoder destination at both fills, with the wire size first.
+(def- ecl ((name str) (src str) (sp i64) (plen i64) (wp i64) (n i64)) -> nil !io
+  (let ((b (o/vec-of src)))
+    (o/row name (cat "size=" (str (l/tnetstring-netstring-wire-size plen))
+                     " dst-a=" (o/hex (l/netstring-encode-into (u8-vec-make n 170) wp b sp plen) 0 n)
+                     " dst-b=" (o/hex (l/netstring-encode-into (u8-vec-make n 85) wp b sp plen) 0 n)))))
+
+;; Show the TNetstring bytes encoder at both fills.
+(def- eby ((name str) (src str) (sp i64) (plen i64) (wp i64) (n i64)) -> nil !io
+  (let ((b (o/vec-of src)))
+    (o/row name (cat "size=" (str (l/tnetstring-netstring-wire-size plen))
+                     " dst-a=" (o/hex (l/tnetstring-encode-bytes-into (u8-vec-make n 170) wp b sp plen) 0 n)
+                     " dst-b=" (o/hex (l/tnetstring-encode-bytes-into (u8-vec-make n 85) wp b sp plen) 0 n)))))
+
+;; Show the integer encoder at both fills.
+(def- ei ((name str) (v int) (wp i64) (n i64)) -> nil !io
+  (o/row name (cat "dst-a=" (o/hex (l/tnetstring-encode-i64-into (u8-vec-make n 170) wp v) 0 n)
+                   " dst-b=" (o/hex (l/tnetstring-encode-i64-into (u8-vec-make n 85) wp v) 0 n))))
+
+;; Show the boolean encoder at both fills.
+(def- ebool ((name str) (b bool) (wp i64) (n i64)) -> nil !io
+  (o/row name (cat "dst-a=" (o/hex (l/tnetstring-encode-bool-into (u8-vec-make n 170) wp b) 0 n)
+                   " dst-b=" (o/hex (l/tnetstring-encode-bool-into (u8-vec-make n 85) wp b) 0 n))))
+
+;; Show the null encoder at both fills.
+(def- enull ((name str) (wp i64) (n i64)) -> nil !io
+  (o/row name (cat "dst-a=" (o/hex (l/tnetstring-encode-null-into (u8-vec-make n 170) wp) 0 n)
+                   " dst-b=" (o/hex (l/tnetstring-encode-null-into (u8-vec-make n 85) wp) 0 n))))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strs-from (cdr xs) (cons (str (car xs)) acc))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil))))))
+
+;; Print a fresh buffer's length and its result slots.
+(def- crow ((name str) (v !i64-vec)) -> nil !io
+  (o/row name (cat (str (i64-vec-len v)) "/" (o/head-ints v 11))))
+
+;; Fill a vector from a list of slot values.
+(def- ivec-from ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold slot values in a vector of their count.
+(def- ivec ((xs (list i64))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Print every metadata accessor, so forged and short records answer too.
+(def- arow ((name str) (m !i64-vec)) -> nil !io
+  (nrow name (list (l/tnetstring-meta-rc m) (l/tnetstring-meta-err-offset m)
+                   (l/tnetstring-meta-consumed m) (l/tnetstring-meta-items m)
+                   (l/tnetstring-meta-deepest m) (l/tnetstring-meta-root-start m)
+                   (l/tnetstring-meta-root-end m) (l/tnetstring-meta-root-tag m)
+                   (l/tnetstring-meta-dicts m) (l/tnetstring-meta-lists m))))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- errrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (l/tnetstring-err-msg rc))))
+
+;; Tags, flags, fresh buffers, sizes, and wire sizes.
+(def- ctor-rows () -> nil !io
+  (nrow "tn-consts" (list (l/tnetstring-tag-bytes) (l/tnetstring-tag-int) (l/tnetstring-tag-float) (l/tnetstring-tag-bool) (l/tnetstring-tag-null) (l/tnetstring-tag-list) (l/tnetstring-tag-dict) (l/tnetstring-flag-strict-no-duplicate-keys) (l/tnetstring-flag-allow-trailing-bytes)))
+  (crow "tn-meta-new" (l/tnetstring-meta-new))
+  (crow "tn-work-new-0" (l/tnetstring-work-new 0))
+  (crow "tn-work-new-64" (l/tnetstring-work-new 64))
+  (crow "tn-work-new-65" (l/tnetstring-work-new 65))
+  (crow "tn-item-new-16" (l/tnetstring-item-new 16))
+  (crow "tn-work-items-1025" (l/tnetstring-work-new-items 0 1025))
+  (crow "tn-item-items-bad" (l/tnetstring-item-new-items 0 16777217))
+  (nrow "tn-work-len" (list (l/tnetstring-work-len -1) (l/tnetstring-work-len 0) (l/tnetstring-work-len 1) (l/tnetstring-work-len 15) (l/tnetstring-work-len 16) (l/tnetstring-work-len 63) (l/tnetstring-work-len 64) (l/tnetstring-work-len 65) (l/tnetstring-work-len 1152921504606846975) (l/tnetstring-work-len -1152921504606846976)))
+  (nrow "tn-item-len" (list (l/tnetstring-item-len -1) (l/tnetstring-item-len 0) (l/tnetstring-item-len 1) (l/tnetstring-item-len 15) (l/tnetstring-item-len 16) (l/tnetstring-item-len 63) (l/tnetstring-item-len 64) (l/tnetstring-item-len 65)))
+  (nrow "tn-work-len-items" (list (l/tnetstring-work-len-items 0 0) (l/tnetstring-work-len-items 0 1) (l/tnetstring-work-len-items 0 1024) (l/tnetstring-work-len-items 0 1025) (l/tnetstring-work-len-items 0 2048) (l/tnetstring-work-len-items 0 2049) (l/tnetstring-work-len-items 16 3000) (l/tnetstring-work-len-items 64 8388608)))
+  (nrow "tn-work-len-items-cap" (list (l/tnetstring-work-len-items 0 8388609) (l/tnetstring-work-len-items 0 16777216) (l/tnetstring-work-len-items 0 16777217) (l/tnetstring-work-len-items 0 -1) (l/tnetstring-work-len-items -1 10) (l/tnetstring-work-len-items 65 10) (l/tnetstring-work-len-items 64 8388607)))
+  (nrow "tn-item-len-items" (list (l/tnetstring-item-len-items 0 0) (l/tnetstring-item-len-items 0 1025) (l/tnetstring-item-len-items 64 8388608) (l/tnetstring-item-len-items 0 8388609) (l/tnetstring-item-len-items 65 0)))
+  (nrow "tn-wire-size" (list (l/tnetstring-netstring-wire-size -1) (l/tnetstring-netstring-wire-size 0) (l/tnetstring-netstring-wire-size 1) (l/tnetstring-netstring-wire-size 8) (l/tnetstring-netstring-wire-size 9) (l/tnetstring-netstring-wire-size 10) (l/tnetstring-netstring-wire-size 99) (l/tnetstring-netstring-wire-size 100) (l/tnetstring-netstring-wire-size 999) (l/tnetstring-netstring-wire-size 1000) (l/tnetstring-netstring-wire-size 999999999) (l/tnetstring-netstring-wire-size 1000000000) (l/tnetstring-netstring-wire-size 1152921504606846953) (l/tnetstring-netstring-wire-size 1152921504606846954) (l/tnetstring-netstring-wire-size 1152921504606846955) (l/tnetstring-netstring-wire-size 1152921504606846975))))
+
+;; Classic frames: canonical lengths, binary payloads, and exact faults.
+(def- classic-rows () -> nil !io
+  (cv "tn-c-empty-payload" "0:,")
+  (cv "tn-c-abc" "3:abc,")
+  (cv "tn-c-binary" (o/unhex "383a00ff3a2c0a0daa552c"))
+  (cv "tn-c-tags-in-payload" "7:]}#^!~,,")
+  (cv "tn-c-10" "10:1234567890,")
+  (cv "tn-c-empty" "")
+  (cv "tn-c-colon" ":,")
+  (cv "tn-c-plus" "+1:a,")
+  (cv "tn-c-minus" "-1:a,")
+  (cv "tn-c-leading-zero" "00:,")
+  (cv "tn-c-leading-zero-one" "01:a,")
+  (cv "tn-c-zero-letter" "0x,")
+  (cv "tn-c-zero-only" "0")
+  (cv "tn-c-digit-only" "1")
+  (cv "tn-c-digits-only" "12")
+  (cv "tn-c-letter-mid-prefix" "1x:a,")
+  (cv "tn-c-len-overflow" "1152921504606846976:a,")
+  (cv "tn-c-len-overflow-nine" "1152921504606846979:a,")
+  (cv "tn-c-len-overflow-early" "9999999999999999999:a,")
+  (cb "tn-c-len-max-truncated" "1152921504606846975:a," 10000 1152921504606846975)
+  (cv "tn-c-no-payload" "3:")
+  (cv "tn-c-short-one" "3:a")
+  (cv "tn-c-short-two" "3:ab")
+  (cv "tn-c-tag-missing" "3:abc")
+  (cv "tn-c-empty-tag-missing" "0:")
+  (cv "tn-c-bad-term" "3:abc;")
+  (cv "tn-c-nul-term" (o/unhex "333a61626300"))
+  (cv "tn-c-trailing-junk" "3:abc,x")
+  (cv "tn-c-trailing-frame" "3:abc,0:,"))
+
+;; Classic budgets, sequences, and their statistics.
+(def- classic-budget-rows () -> nil !io
+  (cb "tn-c-maxlen-exact" "3:abc," 6 10000)
+  (cb "tn-c-maxlen-one-less" "3:abc," 5 10000)
+  (cb "tn-c-maxlen-beats-syntax" "xxx" 2 10000)
+  (cb "tn-c-payload-exact" "3:abc," 10000 3)
+  (cb "tn-c-payload-one-less" "3:abc," 10000 2)
+  (cb "tn-c-payload-zero-ok" "0:," 10000 0)
+  (cb "tn-c-payload-zero" "1:a," 10000 0)
+  (cb "tn-c-payload-beats-truncation" "5:ab" 10000 4)
+  (cb "tn-c-payload-beats-term" "5:abcde;" 10000 4)
+  (cb "tn-c-payload-huge" "1152921504606846975:a," 10000 100)
+  (sv "tn-s-two" "3:abc,0:,")
+  (sv "tn-s-three" "1:a,4:bcde,2:fg,")
+  (sv "tn-s-first-empty" "0:,5:abcde,2:xy,")
+  (sv "tn-s-binary" (o/unhex "323a00ff2c313a7a2c333a2c3a2c2c"))
+  (sv "tn-s-empty" "")
+  (sv "tn-s-second-tag-missing" "1:a,3:abc")
+  (sv "tn-s-second-bad-term" "1:a,3:abc;")
+  (sb "tn-s-frames-exact" "1:a,1:b,1:c," 10000 10000 3)
+  (sb "tn-s-frames-one-less" "1:a,1:b,1:c," 10000 10000 2)
+  (sb "tn-s-frames-zero" "1:a," 10000 10000 0)
+  (sb "tn-s-frames-zero-empty" "" 10000 10000 0)
+  (sb "tn-s-frames-beats-syntax" "1:a,x" 10000 10000 1)
+  (sb "tn-s-maxlen-exact" "1:a,1:b," 8 10000 64)
+  (sb "tn-s-maxlen-beats-syntax" "1:a,xxx" 4 10000 64)
+  (sb "tn-s-payload-second" "1:a,5:bcdef," 10000 4 64))
+
+;; The classic cursor alone and in chains through the end.
+(def- cursor-rows () -> nil !io
+  (nv "tn-n-first" "3:abc,1:d," 0)
+  (nv "tn-n-second" "3:abc,1:d," 6)
+  (nv "tn-n-at-end" "3:abc," 6)
+  (nv "tn-n-empty" "" 0)
+  (nv "tn-n-leading" "01:a," 0)
+  (nv "tn-n-letter" "1x:a," 0)
+  (nv "tn-n-truncated" "3:abc" 0)
+  (nv "tn-n-bad-term" "3:abc;" 0)
+  (nb "tn-n-payload-cap" "3:abc," 0 2)
+  (cchain "tn-n-chain" "1:a,0:,3:abc,2:xy,")
+  (cchain "tn-n-chain-empty" "")
+  (cchain "tn-n-chain-bad" "1:a,1:b,2:z;"))
+
+;; Typed bytes, nulls, booleans, and unknown tags.
+(def- scalar-rows () -> nil !io
+  (tv "tn-t-bytes" "3:abc," 0)
+  (tv "tn-t-bytes-binary" (o/unhex "31303a00ff3a2c5d7d235e217e2c") 0)
+  (tv "tn-t-null" "0:~" 0)
+  (tv "tn-t-null-payload" "1:a~" 0)
+  (tv "tn-t-true" "4:true!" 0)
+  (tv "tn-t-false" "5:false!" 0)
+  (tv "tn-t-bool-empty" "0:!" 0)
+  (tv "tn-t-bool-t" "1:t!" 0)
+  (tv "tn-t-bool-tr" "2:tr!" 0)
+  (tv "tn-t-bool-tru" "3:tru!" 0)
+  (tv "tn-t-bool-f" "1:f!" 0)
+  (tv "tn-t-bool-fa" "2:fa!" 0)
+  (tv "tn-t-bool-fal" "3:fal!" 0)
+  (tv "tn-t-bool-fals" "4:fals!" 0)
+  (tv "tn-t-bool-true-extra" "5:truex!" 0)
+  (tv "tn-t-bool-false-extra" "6:falsex!" 0)
+  (tv "tn-t-bool-xrue" "4:xrue!" 0)
+  (tv "tn-t-bool-txue" "4:txue!" 0)
+  (tv "tn-t-bool-trxe" "4:trxe!" 0)
+  (tv "tn-t-bool-trux" "4:trux!" 0)
+  (tv "tn-t-bool-xalse" "5:xalse!" 0)
+  (tv "tn-t-bool-fxlse" "5:fxlse!" 0)
+  (tv "tn-t-bool-faxse" "5:faxse!" 0)
+  (tv "tn-t-bool-falxe" "5:falxe!" 0)
+  (tv "tn-t-bool-falsx" "5:falsx!" 0)
+  (tv "tn-t-bool-upper-true" "4:True!" 0)
+  (tv "tn-t-unknown-semi" "3:abc;" 0)
+  (tv "tn-t-unknown-high" (o/unhex "333a616263ff") 0)
+  (tv "tn-t-unknown-empty" "0:;" 0)
+  (tv "tn-t-empty" "" 0)
+  (tv "tn-t-leading" "01:a," 0)
+  (tv "tn-t-zero-letter" "0x," 0)
+  (tv "tn-t-overflow-len" "1152921504606846976:a," 0)
+  (tv "tn-t-huge-truncated" "1152921504606846975:a," 0)
+  (tv "tn-t-tag-missing" "3:abc" 0)
+  (tv "tn-t-trailing" "3:abc,x" 0)
+  (tv "tn-t-trailing-allowed" "3:abc,x" 2)
+  (tb "tn-t-maxlen-exact" "3:abc," 6 16 10000 0)
+  (tb "tn-t-maxlen-one-less" "3:abc," 5 16 10000 0)
+  (tb "tn-t-maxlen-beats-syntax" "xxx" 2 16 10000 0)
+  (tb "tn-t-items-zero" "3:abc," 10000 16 0 0))
+
+;; Integers at the signed 64-bit boundaries and every malformed shape.
+(def- int-rows () -> nil !io
+  (tv "tn-i-zero" "1:0#" 0)
+  (tv "tn-i-one" "1:1#" 0)
+  (tv "tn-i-neg-one" "2:-1#" 0)
+  (tv "tn-i-max" "19:9223372036854775807#" 0)
+  (tv "tn-i-min" "20:-9223372036854775808#" 0)
+  (tv "tn-i-below-max" "19:9223372036854775806#" 0)
+  (tv "tn-i-above-min" "20:-9223372036854775807#" 0)
+  (tv "tn-i-empty" "0:#" 0)
+  (tv "tn-i-minus" "1:-#" 0)
+  (tv "tn-i-neg-zero" "2:-0#" 0)
+  (tv "tn-i-double-zero" "2:00#" 0)
+  (tv "tn-i-leading" "2:01#" 0)
+  (tv "tn-i-plus" "2:+1#" 0)
+  (tv "tn-i-neg-letter" "2:-a#" 0)
+  (tv "tn-i-over-max" "19:9223372036854775808#" 0)
+  (tv "tn-i-under-min" "20:-9223372036854775809#" 0)
+  (tv "tn-i-max-extra-digit" "20:92233720368547758070#" 0)
+  (tv "tn-i-nines" "19:9999999999999999999#" 0)
+  (tv "tn-i-over-early" "19:9223372036854775810#" 0)
+  (tv "tn-i-letter-at-limit" "19:922337203685477580x#" 0)
+  (tv "tn-i-over-then-letter" "20:9223372036854775808x#" 0))
+
+;; Strict decimal floats, with no NaN, Inf, leading zeros, or bare dots.
+(def- float-rows () -> nil !io
+  (tv "tn-f-zero" "1:0^" 0)
+  (tv "tn-f-one" "1:1^" 0)
+  (tv "tn-f-zero-dot" "3:0.0^" 0)
+  (tv "tn-f-half" "3:0.5^" 0)
+  (tv "tn-f-pi" "7:3.14159^" 0)
+  (tv "tn-f-exp" "3:1e5^" 0)
+  (tv "tn-f-exp-plus" "4:1e+5^" 0)
+  (tv "tn-f-exp-minus" "4:1e-5^" 0)
+  (tv "tn-f-frac-exp" "7:1.5e-10^" 0)
+  (tv "tn-f-exp-zeros" "5:1e007^" 0)
+  (tv "tn-f-long" "23:123456789.987654321e123^" 0)
+  (tv "tn-f-long-neg" "13:-123.456E+789^" 0)
+  (tv "tn-f-huge-exp" "11:9e999999999^" 0)
+  (tv "tn-f-empty" "0:^" 0)
+  (tv "tn-f-minus" "1:-^" 0)
+  (tv "tn-f-bare-dot" "2:.5^" 0)
+  (tv "tn-f-trailing-dot" "2:1.^" 0)
+  (tv "tn-f-dot-letter" "3:1.x^" 0)
+  (tv "tn-f-dot-exp" "4:1.e5^" 0)
+  (tv "tn-f-dot-exp-upper" "4:1.E5^" 0)
+  (tv "tn-f-zero-dot-exp" "4:0.e5^" 0)
+  (tv "tn-f-neg-bare-dot" "3:-.5^" 0)
+  (tv "tn-f-neg-trailing-dot" "3:-1.^" 0)
+  (tv "tn-f-double-zero" "4:00.5^" 0)
+  (tv "tn-f-leading" "2:01^" 0)
+  (tv "tn-f-neg-leading" "3:-01^" 0)
+  (tv "tn-f-nan" "3:NaN^" 0)
+  (tv "tn-f-inf" "3:Inf^" 0)
+  (tv "tn-f-neg-inf" "4:-Inf^" 0)
+  (tv "tn-f-exp-empty" "2:1e^" 0)
+  (tv "tn-f-exp-plus-empty" "3:1e+^" 0)
+  (tv "tn-f-exp-sign-letter" "4:1e+x^" 0)
+  (tv "tn-f-exp-letter" "3:1ex^" 0)
+  (tv "tn-f-frac-exp-empty" "4:1.5e^" 0)
+  (tv "tn-f-exp-trailing" "4:1e5a^" 0)
+  (tv "tn-f-double-dot" "4:1..5^" 0)
+  (tv "tn-f-double-minus" "3:--1^" 0))
+
+;; Lists, dicts, strict fill, keys, and parity.
+(def- container-rows () -> nil !io
+  (tv "tn-k-empty-list" "0:]" 0)
+  (tv "tn-k-empty-dict" "0:}" 0)
+  (tv "tn-k-list-scalars" "25:1:a,2:42#3:1.5^4:true!0:~]" 0)
+  (tv "tn-k-dict" "18:1:a,1:1#1:b,3:two,}" 0)
+  (tv "tn-k-dict-binary-key" (o/unhex "31313a343a00ff3a2c2c313a762c7d") 0)
+  (tv "tn-k-dict-container-values" "35:1:l,8:1:1#1:2#]1:d,12:1:x,5:false!}}" 0)
+  (tv "tn-k-deep-mixed" "26:22:1:a,14:10:1:b,3:0:~]}]}]" 0)
+  (tv "tn-k-child-malformed" "9:1:a,2:1a#]" 0)
+  (tv "tn-k-child-unknown" "8:1:a,1:b;]" 0)
+  (tv "tn-k-fill-prefix-digit" "1:1]" 0)
+  (tv "tn-k-fill-prefix-zero" "1:0]" 0)
+  (tv "tn-k-fill-prefix-digits" "2:12]" 0)
+  (tv "tn-k-fill-after-colon" "2:1:]" 0)
+  (tv "tn-k-fill-tag-at-limit" "3:1:a]" 0)
+  (tv "tn-k-fill-payload-past" "3:2:a]" 0)
+  (tv "tn-k-fill-dict-prefix" "1:1}" 0)
+  (tv "tn-k-fill-dict-tag" "3:1:a}" 0)
+  (tv "tn-k-fill-after-item" "5:1:a,1]" 0)
+  (tv "tn-k-fill-junk-after" "5:1:a,x]" 0)
+  (tv "tn-k-nested-fill" "6:3:1:a]]" 0)
+  (tv "tn-k-child-zero-letter" "3:0x,]" 0)
+  (tv "tn-k-fill-dict-payload" "3:2:a}" 0)
+  (tv "tn-k-dict-odd-one" "4:1:a,}" 0)
+  (tv "tn-k-dict-odd-three" "11:1:a,0:~1:b,}" 0)
+  (tv "tn-k-key-int" "7:1:1#0:~}" 0)
+  (tv "tn-k-key-list" "6:0:]0:~}" 0)
+  (tv "tn-k-key-null" "6:0:~0:~}" 0)
+  (tv "tn-k-key-bool" "10:4:true!0:~}" 0)
+  (tv "tn-k-key-float" "9:3:1.5^0:~}" 0)
+  (tv "tn-k-key-dict" "6:0:}0:~}" 0)
+  (tv "tn-k-key-unknown" "7:1:a;0:~}" 0)
+  (tv "tn-k-second-key-int" "14:1:a,0:~1:2#0:~}" 0))
+
+;; Duplicate keys: the earliest repeat beats every later failure.
+(def- duplicate-rows () -> nil !io
+  (tv "tn-d-allowed" "14:1:a,0:~1:a,0:~}" 0)
+  (tv "tn-d-strict" "14:1:a,0:~1:a,0:~}" 1)
+  (tv "tn-d-earliest-a" "28:1:a,0:~1:b,0:~1:a,0:~1:b,0:~}" 1)
+  (tv "tn-d-earliest-b" "28:1:b,0:~1:a,0:~1:b,0:~1:a,0:~}" 1)
+  (tv "tn-d-empty-key" "12:0:,0:~0:,0:~}" 1)
+  (tv "tn-d-binary-key" (o/unhex "31363a323a00ff2c303a7e323a00ff2c303a7e7d") 1)
+  (tv "tn-d-siblings-ok" "20:7:1:a,0:~}7:1:a,0:~}]" 1)
+  (tv "tn-d-nested-same-ok" "14:1:a,7:1:a,0:~}}" 1)
+  (tv "tn-d-nested" "22:1:a,14:1:a,0:~1:a,0:~}}" 1)
+  (tv "tn-d-ancestor-earlier" "29:1:a,0:~1:a,14:1:a,0:~1:a,0:~}}" 1)
+  (tv "tn-d-beats-malformed" "16:1:a,0:~1:a,2:1a#}" 1)
+  (tv "tn-d-beats-parity" "11:1:a,0:~1:a,}" 1)
+  (tv "tn-d-beats-fill" "12:1:a,0:~1:a,1}" 1)
+  (tb "tn-d-beats-items" "15:1:a,0:~1:a,1:v,}" 10000 16 4 1)
+  (tb "tn-d-beats-depth" "17:1:a,0:~1:a,3:0:~]}" 10000 1 10000 1)
+  (tv "tn-d-beats-key-kind" "21:1:a,0:~1:a,0:~1:1#0:~}" 1)
+  (tv "tn-d-nested-beats-malformed" "20:16:1:a,0:~1:a,2:1a#}]" 1)
+  (tv "tn-d-nested-beats-parity" "15:11:1:a,0:~1:a,}]" 1)
+  (tv "tn-d-nested-beats-fill" "16:12:1:a,0:~1:a,1}]" 1)
+  (tb "tn-d-nested-beats-items" "19:15:1:a,0:~1:a,1:v,}]" 10000 16 5 1)
+  (tb "tn-d-nested-beats-depth" "21:17:1:a,0:~1:a,3:0:~]}]" 10000 2 10000 1)
+  (tv "tn-d-nested-beats-key-kind" "25:21:1:a,0:~1:a,0:~1:1#0:~}]" 1)
+  (tv "tn-d-many-late" "77:1:a,0:~1:b,0:~1:c,0:~1:d,0:~1:e,0:~1:f,0:~1:g,0:~1:h,0:~1:i,0:~1:j,0:~1:a,0:~}" 1)
+  (tv "tn-d-many-earliest" "88:2:k0,0:~2:k1,0:~2:k2,0:~2:k3,0:~2:k4,0:~2:k5,0:~2:k6,0:~2:k7,0:~2:k3,0:~2:k1,0:~2:k9,0:~}" 1)
+  (tv "tn-d-many-distinct" "150:1:0,0:~1:1,0:~1:2,0:~1:3,0:~1:4,0:~1:5,0:~1:6,0:~1:7,0:~1:8,0:~1:9,0:~2:10,0:~2:11,0:~2:12,0:~2:13,0:~2:14,0:~2:15,0:~2:16,0:~2:17,0:~2:18,0:~2:19,0:~}" 1)
+  (tb "tn-d-repeat-6" (repeat-dict 5 1 2) 100000 16 10000 1)
+  (tb "tn-d-repeat-11" (repeat-dict 10 1 2) 100000 16 10000 1)
+  (tb "tn-d-repeat-21a" (repeat-dict 20 5 6) 100000 16 10000 1)
+  (tb "tn-d-repeat-21b" (repeat-dict 20 13 14) 100000 16 10000 1)
+  (tb "tn-d-repeat-65" (repeat-dict 64 29 30) 100000 16 10000 1)
+  (tb "tn-d-repeat-101" (repeat-dict 100 61 62) 100000 16 10000 1)
+  (tv "tn-d-dict-beats-malformed" "24:1:r,16:1:a,0:~1:a,2:1a#}}" 1)
+  (tv "tn-d-dict-beats-parity" "19:1:r,11:1:a,0:~1:a,}}" 1)
+  (tv "tn-d-dict-beats-fill" "20:1:r,12:1:a,0:~1:a,1}}" 1)
+  (tb "tn-d-dict-beats-items" "23:1:r,15:1:a,0:~1:a,1:v,}}" 10000 16 6 1)
+  (tb "tn-d-dict-beats-depth" "25:1:r,17:1:a,0:~1:a,3:0:~]}}" 10000 2 10000 1)
+  (tv "tn-d-dict-beats-key-kind" "29:1:r,21:1:a,0:~1:a,0:~1:1#0:~}}" 1)
+  (tv "tn-d-beats-fill-payload" "15:1:a,0:~1:a,5:ab}" 1)
+  (tv "tn-d-beats-fill-tag" "14:1:a,0:~1:a,1:b}" 1)
+  (tv "tn-d-nested-beats-fill-payload" "23:1:r,15:1:a,0:~1:a,5:ab}}" 1)
+  (tv "tn-d-beats-unknown" "15:1:a,0:~1:a,1:x;}" 1)
+  (tv "tn-d-nested-beats-unknown" "23:1:r,15:1:a,0:~1:a,1:x;}}" 1)
+  (tb "tn-d-beats-key-tail" (repeat-dict 1024 0 1) 100000 16 10000 1)
+  (tb "tn-b-items-before-depth-dict" "3:0:}]" 10000 1 1 0)
+  (tb "tn-b-items-before-depth-dict-value" "7:1:a,0:}}" 10000 1 2 0)
+  (tv "tn-d-trailing-strict" "14:1:a,0:~1:a,0:~}x" 3)
+  (tv "tn-d-trailing-allowed" "14:1:a,0:~1:a,0:~}x" 2)
+  (tv "tn-d-same-length-distinct" "40:2:bb,0:~2:aa,0:~2:cc,0:~2:ab,0:~2:ba,0:~}" 1)
+  (reuse-row))
+
+;; Depth, item, flag, and buffer budgets, including the key tail.
+(def- budget-rows () -> nil !io
+  (tb "tn-b-depth0-scalar" "3:abc," 10000 0 10000 0)
+  (tb "tn-b-depth0-list" "0:]" 10000 0 10000 0)
+  (tb "tn-b-depth1-list" "4:1:a,]" 10000 1 10000 0)
+  (tb "tn-b-depth1-nested" "7:4:1:a,]]" 10000 1 10000 0)
+  (tb "tn-b-depth16-one-less" (nested 16 "0:~") 10000 15 10000 0)
+  (tb "tn-b-depth64" (nested 64 "0:~") 10000 64 10000 0)
+  (tb "tn-b-nested65" (nested 65 "0:~") 10000 64 10000 0)
+  (tb "tn-b-items-exact" "12:1:a,1:b,1:c,]" 10000 16 4 0)
+  (tb "tn-b-items-one-less" "12:1:a,1:b,1:c,]" 10000 16 3 0)
+  (tb "tn-b-items-zero-list" "0:]" 10000 16 0 0)
+  (tb "tn-b-items-before-depth" "7:4:1:a,]]" 10000 1 1 0)
+  (tb "tn-b-keys-1024" (big-dict 1024) 100000 16 10000 1)
+  (tb "tn-b-keys-1025-full" (big-dict 1025) 100000 16 10000 1)
+  (titems "tn-b-keys-1025-sized" (big-dict 1025) 3000 100000 16 3000 1)
+  (tv "tn-b-flags-neg" "3:abc," -1)
+  (tv "tn-b-flags-four" "3:abc," 4)
+  (tb "tn-b-depth-65" "3:abc," 10000 65 10000 0)
+  (tb "tn-b-depth-neg" "3:abc," 10000 -1 10000 0)
+  (talloc "tn-b-alloc-low" "3:abc," 16 17)
+  (tshort "tn-b-work-10" "3:abc," 10)
+  (tshort "tn-b-work-11" "3:abc," 11)
+  (cshort "tn-b-meta-9" "3:abc," 9)
+  (nshort "tn-b-scan-3" "3:abc," 3))
+
+;; The single-item cursor, its container parity, and chains.
+(def- item-rows () -> nil !io
+  (iv "tn-p-bytes" "3:abc,0:~" 0)
+  (iv "tn-p-second" "3:abc,0:~" 6)
+  (iv "tn-p-float" "5:1.5e3^" 0)
+  (iv "tn-p-null" "0:~" 0)
+  (iv "tn-p-empty-list" "0:]" 0)
+  (iv "tn-p-list" "21:1:a,4:1:1#]7:1:k,0:~}]junk" 0)
+  (iv "tn-p-dict" "17:1:a,3:0:~]1:b,0:}}" 0)
+  (iv "tn-p-dup-allowed" "14:1:a,0:~1:a,0:~}" 0)
+  (iv "tn-p-at-end" "3:abc," 6)
+  (iv "tn-p-truncated" "3:abc" 0)
+  (iv "tn-p-unknown" "3:abc;" 0)
+  (iv "tn-p-bad-int" "19:9223372036854775808#" 0)
+  (iv "tn-p-dict-odd" "4:1:a,}" 0)
+  (iv "tn-p-key-int" "7:1:1#0:~}" 0)
+  (iv "tn-p-fill" "1:1]" 0)
+  (ib "tn-p-depth0-scalar" "3:abc," 0 0)
+  (ib "tn-p-depth0-list" "0:]" 0 0)
+  (ib "tn-p-depth1-nested" "3:0:]]" 0 1)
+  (ib "tn-p-depth64" (nested 64 "0:~") 0 64)
+  (tchain "tn-p-chain" "1:a,1:1#0:~4:1:x,]12:1:k,5:false!}")
+  (tchain "tn-p-chain-bad" "1:a,2:1a#0:~")
+  (tchain "tn-p-chain-truncated" "1:a,4:xy")
+  (ialloc "tn-p-alloc-low" "3:abc," 16 17)
+  (ishort "tn-p-item-10" "3:abc," 10))
+
+;; Explicit spans: the completing or hostile byte sits just past the end.
+(def- span-rows () -> nil !io
+  (cspan "tn-x-c-comma-past" "XYZ3:abc," 3 8 10000 10000)
+  (cspan "tn-x-c-comma-in" "XYZ3:abc," 3 9 10000 10000)
+  (cspan "tn-x-c-colon-past" "XYZ3:abc," 3 4 10000 10000)
+  (cspan "tn-x-c-hostile-past" "XYZ3x:abc," 3 4 10000 10000)
+  (cspan "tn-x-c-zero-colon-past" "XYZ0:," 3 4 10000 10000)
+  (cspan "tn-x-c-zero-digit-past" "XYZ00:," 3 4 10000 10000)
+  (cspan "tn-x-c-zero-hostile-past" "XYZ0x" 3 4 10000 10000)
+  (cspan "tn-x-c-empty-before-frame" "XYZ0:," 3 3 10000 10000)
+  (cspan "tn-x-c-buffer-end" "XYZ3:abc" 3 8 10000 10000)
+  (cspan "tn-x-c-middle" "1:z,3:abc,1:y," 4 10 10000 10000)
+  (cspan "tn-x-c-trailing-excluded" "XYZ3:abc,?" 3 9 10000 10000)
+  (cspan "tn-x-c-trailing-included" "XYZ3:abc,?" 3 10 10000 10000)
+  (sspan "tn-x-s-comma-past" "XYZ1:a,3:abc," 3 12 10000 10000 64)
+  (nspan "tn-x-n-comma-past" "XYZ3:abc," 3 8 10000)
+  (tspan "tn-x-t-comma-past" "XYZ3:abc," 3 8 10000 16 10000 0)
+  (tspan "tn-x-t-int-tag-past" "XYZ2:42#" 3 7 10000 16 10000 0)
+  (tspan "tn-x-t-null-tag-past" "XYZ0:~" 3 5 10000 16 10000 0)
+  (tspan "tn-x-t-list-tag-past" "XYZ4:1:a,]" 3 9 10000 16 10000 0)
+  (tspan "tn-x-t-list-tag-in" "XYZ4:1:a,]" 3 10 10000 16 10000 0)
+  (tspan "tn-x-t-dict-tag-past" "XYZ4:1:a,}" 3 9 10000 16 10000 0)
+  (tspan "tn-x-t-colon-past" "XYZ3:abc," 3 4 10000 16 10000 0)
+  (tspan "tn-x-t-hostile-past" "XYZ3x:abc," 3 4 10000 16 10000 0)
+  (tspan "tn-x-t-zero-digit-past" "XYZ00:," 3 4 10000 16 10000 0)
+  (tspan "tn-x-t-empty-before" "XYZ0:~" 3 3 10000 16 10000 0)
+  (tspan "tn-x-t-buffer-end" "XYZ3:abc" 3 8 10000 16 10000 0)
+  (tspan "tn-x-t-middle" "1:z,2:42#1:y," 4 9 10000 16 10000 0)
+  (tspan "tn-x-t-trailing-excluded" "XYZ3:abc,?" 3 9 10000 16 10000 0)
+  (tspan "tn-x-t-trailing-included" "XYZ3:abc,?" 3 10 10000 16 10000 0)
+  (ispan "tn-x-p-tag-past" "XYZ3:abc," 3 8 16)
+  (ispan "tn-x-p-list-tag-past" "XYZ4:1:a,]" 3 9 16)
+  (ispan "tn-x-p-hostile-past" "XYZ3x:abc," 3 4 16)
+  (cspan "tn-x-c-neg-start" "3:abc," -1 6 10000 10000)
+  (cspan "tn-x-c-end-past-buffer" "3:abc," 0 7 10000 10000)
+  (cspan "tn-x-c-maxlen-neg" "3:abc," 0 6 -1 10000)
+  (sspan "tn-x-s-frames-neg" "3:abc," 0 6 10000 10000 -1)
+  (nspan "tn-x-n-neg-pos" "3:abc," -1 6 10000)
+  (nspan "tn-x-n-payload-neg" "3:abc," 0 6 -1)
+  (tspan "tn-x-t-end-past" "3:abc," 0 7 10000 16 10000 0)
+  (tspan "tn-x-t-items-neg" "3:abc," 0 6 10000 16 -1 0)
+  (ispan "tn-x-p-neg-pos" "3:abc," -1 6 16)
+  (ispan "tn-x-p-depth-65" "3:abc," 0 6 65))
+
+;; Canonical encoders at exact room, one byte less, and bad spans.
+(def- encode-rows () -> nil !io
+  (ecl "tn-e-classic-empty" "" 0 0 0 8)
+  (ecl "tn-e-classic-abc" "abc" 0 3 0 10)
+  (ecl "tn-e-classic-binary" (o/unhex "00ffaa552c3a") 0 6 0 12)
+  (ecl "tn-e-classic-9" "123456789" 0 9 0 14)
+  (ecl "tn-e-classic-10" "1234567890" 0 10 0 16)
+  (ecl "tn-e-classic-offset-exact" "abc" 0 3 4 10)
+  (ecl "tn-e-classic-one-less" "abc" 0 3 4 9)
+  (ecl "tn-e-classic-window" "XXabcYY" 2 3 1 10)
+  (ecl "tn-e-classic-src-past" "abc" 3 1 0 10)
+  (ecl "tn-e-classic-src-one-past" "abc" 0 4 0 12)
+  (ecl "tn-e-classic-plen-huge" "abc" 0 1152921504606846955 0 10)
+  (ecl "tn-e-classic-sp-neg" "abc" -1 2 0 10)
+  (ecl "tn-e-classic-wp-neg" "abc" 0 3 -1 10)
+  (eby "tn-e-bytes-abc" "abc" 0 3 2 8)
+  (eby "tn-e-bytes-src-past" "abc" 0 4 0 12)
+  (eby "tn-e-bytes-binary" (o/unhex "aa5500ff") 0 4 0 7)
+  (ecl "tn-e-classic-99" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 99 2 105)
+  (ecl "tn-e-classic-100" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 0 100 0 105)
+  (eby "tn-e-bytes-10" "1234567890" 0 10 3 18)
+  (eby "tn-e-bytes-100" "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" 0 100 1 106)
+  (eby "tn-e-bytes-one-less" "abcd" 0 4 0 6)
+  (ei "tn-e-int-zero" 0 0 8)
+  (ei "tn-e-int-one" 1 0 8)
+  (ei "tn-e-int-neg-one" -1 0 8)
+  (ei "tn-e-int-nine-digits" 100000000 0 14)
+  (ei "tn-e-int-ten-digits" 1000000000 0 16)
+  (ei "tn-e-int-neg-nine-digits" -100000000 0 16)
+  (ei "tn-e-int-max" 9223372036854775807 0 24)
+  (ei "tn-e-int-min" -9223372036854775808 0 24)
+  (ei "tn-e-int-over-max" 9223372036854775808 0 24)
+  (ei "tn-e-int-under-min" -9223372036854775809 0 24)
+  (ei "tn-e-int-offset-exact" 42 4 9)
+  (ei "tn-e-int-one-less" 42 4 8)
+  (ei "tn-e-int-wp-neg" 42 -1 10)
+  (ei "tn-e-int-neg-offset-exact" -42 4 10)
+  (ei "tn-e-int-neg-one-less" -42 4 9)
+  (ei "tn-e-int-min-offset" -9223372036854775808 2 26)
+  (ecl "tn-e-classic-10-one-less" "1234567890" 0 10 0 13)
+  (ecl "tn-e-classic-100-one-less" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 0 100 0 104)
+  (eby "tn-e-bytes-10-one-less" "1234567890" 0 10 3 16)
+  (ei "tn-e-int-ten-one-less" 1000000000 0 13)
+  (ei "tn-e-int-min-one-less" -9223372036854775808 0 23)
+  (ebool "tn-e-true" t 0 10)
+  (ebool "tn-e-false" nil 0 10)
+  (ebool "tn-e-true-exact" t 3 10)
+  (ebool "tn-e-true-one-less" t 3 9)
+  (ebool "tn-e-false-exact" nil 0 8)
+  (ebool "tn-e-false-offset" nil 3 11)
+  (ebool "tn-e-false-one-less" nil 0 7)
+  (enull "tn-e-null-exact" 5 8)
+  (enull "tn-e-null-one-less" 5 7))
+
+;; Metadata accessors and diagnostic messages.
+(def- meta-rows () -> nil !io
+  (arow "tn-a-normal" (ivec (list 6 1 0 5 8 44 0 0 0 -1)))
+  (arow "tn-a-error" (ivec (list -1 -1 -1 -1 -1 -1 -1 -1 -17 12)))
+  (arow "tn-a-short9" (ivec (list 1 2 3 4 5 6 7 8 0)))
+  (arow "tn-a-extremes" (ivec (list 1152921504606846975 -5 0 0 0 0 0 0 -1 1152921504606846975)))
+  (arow "tn-a-rc-positive" (ivec (list 0 0 0 0 0 0 0 0 1 3)))
+  (arow "tn-a-rc-past" (ivec (list 0 0 0 0 0 0 0 0 -18 3)))
+  (arow "tn-a-off-neg-two" (ivec (list 0 0 0 0 0 0 0 0 0 -2)))
+  (errrow "tn-err0" 0)
+  (errrow "tn-err-1" -1)
+  (errrow "tn-err-2" -2)
+  (errrow "tn-err-3" -3)
+  (errrow "tn-err-4" -4)
+  (errrow "tn-err-5" -5)
+  (errrow "tn-err-6" -6)
+  (errrow "tn-err-7" -7)
+  (errrow "tn-err-8" -8)
+  (errrow "tn-err-9" -9)
+  (errrow "tn-err-10" -10)
+  (errrow "tn-err-11" -11)
+  (errrow "tn-err-12" -12)
+  (errrow "tn-err-13" -13)
+  (errrow "tn-err-14" -14)
+  (errrow "tn-err-15" -15)
+  (errrow "tn-err-16" -16)
+  (errrow "tn-err-17" -17)
+  (errrow "tn-err1" 1)
+  (errrow "tn-err-18" -18)
+  (errrow "tn-err-max" 1152921504606846975)
+  (errrow "tn-err-min" -1152921504606846976))
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (classic-rows)
+    (classic-budget-rows)
+    (cursor-rows)
+    (scalar-rows)
+    (int-rows)
+    (float-rows)
+    (container-rows)
+    (duplicate-rows)
+    (budget-rows)
+    (item-rows)
+    (span-rows)
+    (encode-rows)
+    (meta-rows)
+    (print "complete")
+    0))

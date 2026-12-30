@@ -219,6 +219,7 @@
     "win64_ml_mobile_bpe_parity_test.aln"
     "win64_rrule_checked_parity_test.aln"
     "win64_cors_checked_cache_control_checked_parity_test.aln"
+    "win64_tnetstring_checked_parity_test.aln"
     "win64_nmea_modbus_checked_parity_test.aln"
     "win64_cache_proxy_status_parity_test.aln"
     "win64_ical_iban_checked_parity_test.aln"
