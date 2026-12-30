@@ -896,7 +896,32 @@
 
 ;; Run one test command in repo-dir with env-pairs and judge it with check-exec-result.
 (def run-check-with (repo-dir desc argv env-pairs marker exact-p tally) (!io !exec)
-  (check-exec-result desc (sh/exec-in-dir repo-dir env-pairs argv "") marker exact-p tally))
+  (check-exec-result desc (exec-build repo-dir env-pairs argv "") marker exact-p tally))
+
+;; The output file of a compiler call, or "" when argv names none.
+(def- output-of ((argv (list str))) -> str
+  (cond ((or (null argv) (null (cdr argv))) "")
+        ((member (car argv) (list "--bin" "--out" "--out-elf" "--out-obj" "--out-bin" "--lean-out" "--render-out" "-o")) (cadr argv))
+        (t (output-of (cdr argv)))))
+
+;; Makes the output file of a compiler call prove that this call wrote it: the file of an earlier build is removed first,
+;; exit 0 without a new file becomes exit 1, and a failed call leaves no file. A section may build one name twice, and
+;; without this a compiler that writes nothing would pass on the first binary. Other commands, and calls with --run, which
+;; mode-exec makes in a directory of their own, stay as they are.
+(def- fresh-build ((argv (list str))) -> (list str)
+  (let ((out (if (member "--run" argv) "" (output-of argv))))
+    (if (equal out "") argv
+      (append (list "/bin/sh" "-c"
+                (cat "o=$1; shift; rm -f -- \"$o\" || exit 125; \"$@\"; r=$?; "
+                     "[ $r != 0 ] || [ -f \"$o\" ] || { echo \"the build wrote no output: $o\" >&2; r=1; }; "
+                     "[ $r = 0 ] || rm -f -- \"$o\"; exit $r")
+                "fresh-build" out)
+              argv))))
+
+;; sh/exec-in-dir and sh/exec-timeout for a compiler call (see fresh-build). A new builder has to use one of them: nothing reads
+;; the source for one that doesn't. The exception is a check that wants a refusal, because it needs the compiler's own exit code.
+(def- exec-build (repo-dir env-pairs argv input) !exec (sh/exec-in-dir repo-dir env-pairs (fresh-build argv) input))
+(def- exec-build-timeout ((secs i64) env-pairs argv input) !exec (sh/exec-timeout secs env-pairs (fresh-build argv) input))
 
 ;; Scans from pos to the next ASCII space/tab or end of line ln.
 (def- line-token-end ((ln str) (pos i64) (n i64)) -> i64
@@ -938,7 +963,7 @@
 ;; Runs one test command requiring exit 0, clean stdout/stderr (no [SKIP-SUITE], alien_last_error, or fail lines),
 ;; and marker matched on stdout only (whole line when whole-line is true, else whole line or whitespace-delimited token).
 (def- run-strict-check-impl (repo-dir desc argv env-pairs marker whole-line tally) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
+  (let* ((res (exec-build repo-dir env-pairs argv ""))
          (rc (at res 0))
          (stdout (at res 1))
          (stderr (at res 2))
@@ -1018,7 +1043,7 @@
 (def- run-tool ((repo-dir str) (alien str) (tmp-dir str) (name str) (args (list str))) (!fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir (cat "tool_" name)))
          (b (if (sh/file-p bin) (vec 0 "" "")
-              (sh/exec-in-dir repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) ""))))
+              (exec-build repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) ""))))
     (cond ((not (fx= (at b 0) 0)) b)
           ((not (sh/file-p bin)) (vec 1 "" (cat name ": the build exited 0 without a binary")))
           (t (sh/exec-in-dir repo-dir nil (cons bin args) "")))))
@@ -1360,6 +1385,8 @@
                   (cons res (cons (fx+ n 1)
                                   (cons (list (car flags) fn bin (vec 0 (or built "") "")) entries))))
                  ((not (null built)) (cons res next))
+                 ;; Exit 0, no binary and no word of one: nothing was built, and no later mode may pass on this run.
+                 ((fx= (at res 0) 0) (cons (vec 1 (at res 1) (cat (at res 2) "the build wrote no binary: " bin)) next))
                  (t (cons res (cons (fx+ n 1) (cons (list (car flags) fn nil res) entries)))))))))))))
 
 ;; Run the remaining modes of one row in their original order, threading the shared-binary cache (nil when the
@@ -1408,12 +1435,12 @@
   (let* ((t1 (run-modes repo-dir alien label file extra marker
                         (if (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1") nil (list 'o1 'o1gc)) tally))
          (bin (sh/path-join tmp-dir (cat (sh/basename file) "_o2opt")))
-         (raw (sh/exec-in-dir repo-dir nil
+         (raw (exec-build repo-dir nil
                 (append (list alien "-O2") (append extra (append opt-flags
                                                                  (list "--lib-dir" "lib" "--file" file "--bin" bin)))) ""))
          (res (checked-opt-build-result repo-dir alien tmp-dir raw opt-flags)))
     (if (or (not (fx= (at res 0) 0)) (not (sh/file-p bin)))
-      (let* ((out (cat (at res 1) (at res 2)))
+      (let* ((_rm (sh/rm-rf bin)) (out (cat (at res 1) (at res 2)))
              (t2 (progn (print (cat "[FAIL] " label " -O2: build with " (str opt-flags) " exited "
                                     (str (at res 0))))
                         (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
@@ -1483,7 +1510,7 @@
             (bin (sh/path-join dir (cat (sh/basename file) (car flags))))
             (res (if (sh/file-p bin)
                    (vec 0 "" "")
-                   (sh/exec-in-dir repo-dir nil
+                   (exec-build repo-dir nil
                      (append (list alien (car flags)) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin))) "")))
             (built (and (fx= (at res 0) 0) (sh/file-p bin)))
             (gc (if (null (cdr flags)) "" "65536")))
@@ -1548,7 +1575,7 @@
       (let* ((wout (sh/path-join tmp-dir (cat name "_strict_w2.wasm")))
              (bargv (append (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
                             (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout))))
-             (bres (sh/exec-in-dir repo-dir nil bargv ""))
+             (bres (exec-build repo-dir nil bargv ""))
              (brc (at bres 0))
              (bout (cat (at bres 1) (at bres 2))))
         (if (or (not (fx= brc 0)) (not (sh/file-p wout)))
@@ -1623,7 +1650,8 @@
 (def- run-wasm32-compact-exact-line (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
   (run-wasm32-compact-impl repo-dir alien tmp-dir name file extra-flags marker t tally))
 
-;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle.
+;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle. It
+;; calls the compiler without exec-build, whose exit 1 for a missing output would look like a refusal.
 (def run-reject-check (repo-dir alien tmp-dir name desc src err-needle tally) (!io !fs !exec)
   (let* ((path (sh/path-join tmp-dir name))
          (_w (write-file path src))
@@ -3958,7 +3986,7 @@
 ;; that the compiler inlines make it more than twice as large.
 (def- base64-scan-size ((repo-dir str) (alien str) (tmp-dir str) (suite str) (target str)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir (cat suite "-size-" target)))
-         (r (sh/exec-in-dir repo-dir nil (list alien "-O1" "-g" "--target" target "--lib-dir" "lib" "--file" (cat "tests/crypto/" suite ".aln") "--bin" bin) "")))
+         (r (exec-build repo-dir nil (list alien "-O1" "-g" "--target" target "--lib-dir" "lib" "--file" (cat "tests/crypto/" suite ".aln") "--bin" bin) "")))
     (if (fx= (at r 0) 0)
       (let* ((v (run-tool repo-dir alien tmp-dir "elf_code" (list "size" bin "base64_ct/ct-scan"))) (n (s/rstrip-nl (at v 1))))
         (if (and (fx= (at v 0) 0) (s/digits-p n)) (or (s/parse-uint n) 0) (progn (print (cat n (s/rstrip-nl (at v 2)))) 0)))
@@ -4770,7 +4798,7 @@
     (t
      (let* ((opt (car opts))
             (bin (sh/path-join dir (cat (sh/basename file) opt)))
-            (r (sh/exec-in-dir repo-dir nil
+            (r (exec-build repo-dir nil
                  (append (list alien opt) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin))) ""))
             (res (if (and (fx= (at r 0) 0) (not (sh/file-p bin))) (vec 1 (at r 1) (cat (at r 2) "the build wrote no binary")) r)))
        (shared-builds repo-dir alien label file extra dir (cdr opts) rows
@@ -4879,7 +4907,7 @@
 ;; Runs the Python unicodedata cross-check once: a [SKIP] (no supported python3) is passed through uncounted.
 (def run-unicode-python ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/text/unicode_python_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (out (cat (at res 1) (at res 2))))
     (cond
       ((and (fx= (at res 0) 0) (s/contains out "UNICODE_PYTHON_SKIP")) (progn (print-skips (skip-lines out)) tally))
@@ -5035,7 +5063,7 @@
   (let* ((desc (cat "audio_rt/" name " --strict-types --caps none -O2"))
          (argv (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "tests/audio_rt"
                      "--file" (cat "tests/audio_rt/" name) "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (rc (at res 0))
          (out (at res 1))
          (err (at res 2))
@@ -5142,7 +5170,7 @@
                        (append (if wopt nil (list "--require-one-wasm-rt"))
                                (list "--part" part (sh/path-join tmp-dir (cat "media-" part)) alien))))
          (_ (write-media-step (cat "media " part ": starting the media runner")))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (out (at res 1))
          (lines (s/split-lines (s/rstrip-nl out)))
          (last (if (null lines) "" (s/trim (nth (fx- (length lines) 1) lines)))))
@@ -5226,7 +5254,7 @@
 ;; Generates the oracle corpus once with Python's sqlite3, then checks it in every mode; [SKIP] lines pass through.
 (def run-sqlite-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "sqlite_oracle_gen")) (dir (sh/path-join tmp-dir "sqlite_corpus"))
-         (built (sh/exec-in-dir repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/data/sqlite_oracle_test.aln"
+         (built (exec-build repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/data/sqlite_oracle_test.aln"
                                                    "--bin" bin) "")))
     (if (not (sh/file-p bin))
       (progn (print "[FAIL] sqlite oracle generator build") (print (s/rstrip-nl (cat (at built 1) (at built 2))))
@@ -5661,7 +5689,7 @@
 
 ;; Build a shadow-library trial and execute the exact production test main.
 (def- punycode-trial ((alien str) (root str) (test str) (bin str)) -> (tuple i64 str str) (!fs-ro !exec)
-  (let ((b (sh/exec-timeout 60 nil
+  (let ((b (exec-build-timeout 60 nil
              (list alien "-O2" "--strict-types" "--check-contracts" "--caps" "none" "--lib-dir" root "--file" test "--bin" bin) "")))
     (if (not (fx= (at b 0) 0)) (vec -2 (at b 1) (at b 2))
       (sh/exec-timeout 30 nil (list bin "--call" "main") ""))))
@@ -5719,7 +5747,7 @@
 (def- run-punycode-alloc-level ((repo str) (alien str) (tmp str) (level str) (tally (pair i64 i64)))
     -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp (cat "punycode-alloc" level)))
-         (b (sh/exec-timeout 60 nil (list alien level "--strict-types" "--check-contracts" "--caps" "none" "--lib-dir"
+         (b (exec-build-timeout 60 nil (list alien level "--strict-types" "--check-contracts" "--caps" "none" "--lib-dir"
               (sh/path-join repo "lib") "--file" (sh/path-join repo "tests/stdlib/checked/net/punycode_checked_test.aln") "--bin" bin) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print (cat "[FAIL] punycode allocation build " level ": " (at b 1) (at b 2))) (cons (car tally) (fx+ (cdr tally) 1)))
@@ -7093,7 +7121,7 @@
 (def- run-duration-gc-one (repo-dir alien tmp-dir tally opt out-name) (!io !fs-ro !exec !try)
   (let* ((file "tests/stdlib/checked/data/duration_checked_test.aln")
          (bin (sh/path-join tmp-dir out-name))
-         (res (sh/exec-in-dir repo-dir nil
+         (res (exec-build repo-dir nil
                 (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin) "")))
     (if (or (not (fx= (at res 0) 0)) (not (sh/file-p bin)))
       (let* ((out (cat (at res 1) (at res 2))))
@@ -7462,7 +7490,7 @@
   (if (fx= n 0) best
     (let* ((t0 (sys-time-ns))
            (cmd (if (equal args "") (list bin "--call" fn) (list bin "--call" fn "--args" args)))
-           (r (sh/exec-timeout 2 nil cmd "")) (ns (fx- (sys-time-ns) t0)))
+           (r (exec-build-timeout 2 nil cmd "")) (ns (fx- (sys-time-ns) t0)))
       (if (not (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))) -1
         (checked-timed-ns bin fn args want (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
 ;; Interleaved small and large best-of-N pairs; never all smalls then all larges.
@@ -8491,7 +8519,7 @@
 ;; is absent).
 (def run-linalg-fft-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/math/linalg_fft_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (out (cat (at res 1) (at res 2)))
          (desc "linalg_fft_oracle live NumPy FFT + dense linalg differential -O2"))
     (if (and (fx= (at res 0) 0) (s/contains out "LINALG_FFT_ORACLE_SKIP") (not (s/contains out "LINALG_FFT_ORACLE_OK")))
@@ -8508,7 +8536,7 @@
 
 ;; Compiles a transcript binary without using a JIT status line as part of the digest.
 (def- transcript-build ((repo-dir str) (alien str) (flags (list str)) (file str) (bin str)) -> bool !exec
-  (let ((r (sh/exec-in-dir repo-dir nil (append (cons alien flags)
+  (let ((r (exec-build repo-dir nil (append (cons alien flags)
              (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin)) "")))
     (fx= (at r 0) 0)))
 
@@ -8587,7 +8615,7 @@
   (let* ((src (oracle-suite-file repo-dir suite (oracle-suite-dirs)))
          (r (if (null src)
               (vec 1 "" "")
-              (sh/exec-in-dir repo-dir nil (append (cons alien flags)
+              (exec-build repo-dir nil (append (cons alien flags)
                 (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" src "--bin" bin)) ""))))
     (fx= (at r 0) 0)))
 
@@ -8722,7 +8750,7 @@
 ;; Generates the audio oracle corpus once with the reference tools, then checks it in every mode; [SKIP] lines pass through.
 (def run-audio-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "audio_oracle_gen")) (dir (sh/path-join tmp-dir "audio_corpus"))
-         (built (sh/exec-in-dir repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/media/audio_oracle_test.aln"
+         (built (exec-build repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/media/audio_oracle_test.aln"
                                                    "--bin" bin) "")))
     (if (not (sh/file-p bin))
       (progn (print "[FAIL] audio oracle generator build") (print (s/rstrip-nl (cat (at built 1) (at built 2))))
@@ -8977,7 +9005,7 @@
 
 ;; Trimmed stdout of one digest run, or "" when it failed.
 (def- digest-of ((repo-dir str) (argv (list str))) -> str (!exec)
-  (let ((res (sh/exec-in-dir repo-dir nil argv "")))
+  (let ((res (exec-build repo-dir nil argv "")))
     (if (fx= (at res 0) 0) (s/trim (at res 1)) "")))
 
 ;; Requires every build of tests/stdlib/math/scicomp_oracle_test.aln (-O1, -O2, each with a 64 KiB GC heap, and AArch64 -O2
@@ -8987,10 +9015,10 @@
          (b1 (sh/path-join tmp-dir "scicomp_digest_o1"))
          (b2 (sh/path-join tmp-dir "scicomp_digest_o2"))
          (ba (sh/path-join tmp-dir "scicomp_digest_a64"))
-         (_c1 (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--bin" b1) ""))
-         (_c2 (sh/exec-in-dir repo-dir nil (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" b2) ""))
+         (_c1 (exec-build repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--bin" b1) ""))
+         (_c2 (exec-build repo-dir nil (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" b2) ""))
          (qemu (sh/find-qemu-aarch64))
-         (_c3 (if (null qemu) nil (sh/exec-in-dir repo-dir nil (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" ba) "")))
+         (_c3 (if (null qemu) nil (exec-build repo-dir nil (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" ba) "")))
          (d1 (digest-of repo-dir (list b1 "--call" "digest")))
          (ds (list (digest-of repo-dir (list b2 "--call" "digest"))
                    (digest-of repo-dir (list b1 "--gc-size" "65536" "--call" "digest"))
@@ -9017,7 +9045,7 @@
 ;; Runs the live SciPy differential oracle once at -O2 ([SKIP] uncounted when Python + NumPy + SciPy is absent).
 (def- run-scicomp-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/math/scicomp_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (out (cat (at res 1) (at res 2))))
     (cond
       ((and (fx= (at res 0) 0) (s/contains out "SCICOMP_ORACLE_SKIP")) (progn (print-skips (skip-lines out)) tally))
@@ -9031,7 +9059,7 @@
 ;; Runs the live NumPy/SciPy differential oracle for vision at -O2 ([SKIP] uncounted if python3/numpy absent).
 (def- run-vision-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/media/vision_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (res (exec-build repo-dir nil argv ""))
          (out (cat (at res 1) (at res 2)))
          (_sk (print-skips (skip-lines out))))
     (cond
@@ -9322,7 +9350,7 @@
          (tmpb (cat bin "-tmp"))
          (stamp (cat bin ".ok"))
          (_pre (sh/exec-cmd (list "rm" "-f" tmpb bin stamp) ""))
-         (res (sh/exec-in-dir repo-dir nil
+         (res (exec-build repo-dir nil
                 (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
                       "tests/stdlib/data/graph_comm_test.aln" "--bin" tmpb) ""))
          (built (and (fx= (at res 0) 0) (sh/file-p tmpb)))
@@ -9649,6 +9677,8 @@
       "JSON_MEM_OK" (mem 100663296 536870912 0)
       (o1gc o2gc))
     (rt run-startup-faults)
+    (r run-line-check "no build passes on the binary of an earlier one"
+      ("build/alien-run" "--lib-dir" "lib" "tests/tooling/pkg_run/stale_build_test.aln") nil "STALE_BUILD_OK")
     (r run-alone-test)
     (ra run-modes "best_within repeats a timed check only over its limit" "tests/core/best_within_test.aln" ("--caps" "io,fs,fs-ro,exec,try")
       "BEST_WITHIN_OK" (o1 o2 o2gc))
@@ -12142,7 +12172,7 @@
 ;; --call m10-time-bound under a strict 5,000 ms wall-clock ceiling (catches H1/H3/H7/M10 asymptotic regressions).
 (def- run-cas-time-bound ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "decimal_rational_m10"))
-         (b (sh/exec-in-dir repo-dir nil
+         (b (exec-build repo-dir nil
               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
                     "--file" "tests/stdlib/math/decimal_rational_test.aln" "--bin" bin) "")))
     (if (not (fx= (at b 0) 0))
@@ -12174,7 +12204,7 @@
     ((null (car cands)) (sanitizer-cc (cdr cands) dir))
     (t (let* ((bin (sh/path-join dir "san_probe")) (src (sh/path-join dir "san_probe.c"))
               (built (and (write-file src "int main(void) { return 0; }\n")
-                          (fx= (at (sh/exec-cmd (list (car cands) "-fsanitize=address,undefined" "-o" bin src) "") 0) 0)
+                          (fx= (at (exec-build "." nil (list (car cands) "-fsanitize=address,undefined" "-o" bin src) "") 0) 0)
                           (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
          (if built (car cands) (sanitizer-cc (cdr cands) dir))))))
 
@@ -12248,7 +12278,7 @@
                (_w (write-file wsrc
                      (cat (s/replace-all (read-file (sh/path-join repo-dir file)) "(def main () -> str" "(def wasm-test-main () -> str")
                           "\n(def main () -> i64 !io (let ((r (wasm-test-main))) (if " chk " (progn (print r) 0) (error r))))\n")))
-               (bres (sh/exec-in-dir repo-dir nil
+               (bres (exec-build repo-dir nil
                        (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
                              "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" wout) ""))
                (brc (at bres 0)) (bout (at bres 1)) (berr (at bres 2))

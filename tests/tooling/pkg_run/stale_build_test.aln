@@ -1,0 +1,152 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/pkg_run/stale_build_test.aln -- No builder of run_pkg_test.aln may pass on the binary of an earlier build.
+;;;
+;;; Usage, from the checkout root: build/alien-run --lib-dir lib tests/tooling/pkg_run/stale_build_test.aln
+;;; A copy of the runner calls each of its builders three times in one directory, with a planted compiler that writes a
+;;; small script instead of a program. First it works, and the checks must pass. Then it exits 0 without writing anything,
+;;; and after another good build it writes its output but exits 1. Both times every check must fail.
+;;; The checks that want a refusal get the same compiler, which prints the diagnostic they look for each time. Only its exit
+;;; 1 may pass. Exit 0 is an accepted input, with or without an output file. The rows come from the source of the runner.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replaces the only occurrence of from in src, or raises: a copy without the planted part must not pass.
+(def- swap ((src str) (from str) (to str)) -> str
+  (let ((i (s/index-of src from)))
+    (if (or (fx< i 0) (fx>= (s/index-of (sub src (fx+ i 1) (len src)) from) 0))
+      (error (cat "stale_build_test: not exactly one occurrence of " from))
+      (cat (sub src 0 i) to (sub src (fx+ i (len from)) (len src))))))
+
+;; The planted compiler. The file mode beside it says what it does. For Wasm it copies program.wasm. A call that only asks for a
+;; JSON report gets a good one in every mode, and a --json build prints it too, so the build itself decides the group rows: a
+;; discovery that failed first would hide a binary that no build had removed. A program of it prints every marker used below,
+;; the two results of the varint probe and a line of heap figures.
+(def- compiler () -> str
+  "#!/bin/sh
+m=$(cat \"${0%/*}/mode\"); o=; p=; run=; json=; check=
+j='{\"opt_notes\":{\"targets\":[\"x\"],\"target_status\":[{\"function\":\"x\",\"status\":\"active\"}]}}'
+[ ! -f \"${0%/*}/say\" ] || cat \"${0%/*}/say\" >&2
+for a in \"$@\"; do case $p in --bin|--out|--out-elf|--out-obj|--out-bin|--lean-out|--render-out|-o) o=$a;; --run) run=1;; esac; case $a in --json) json=1;; --check-only) check=1;; esac; p=$a; done
+if [ -n \"$json\" ] && [ -n \"$check\" ]; then echo \"$j\"; exit 0; fi
+if [ \"$m\" = quiet ]; then [ -z \"$run\" ] || printf 'STALE_MARK\\nALL_TESTS_PASSED\\n'; [ -z \"$json\" ] || echo \"$j\"; exit 0; fi
+[ -n \"$o\" ] || o=\"${0%/*}/program\"
+case \" $* \" in *wasm32*) cp \"${0%/*}/program.wasm\" \"$o\"; echo 'opt-notes: 0 fallback(s)'; [ \"$m\" = good ]; exit;; esac
+cat > \"$o\" <<'P'
+#!/bin/sh
+case \" $* \" in *' --gc-stats '*) echo 'GC_COLLECTIONS=1 PEAK_LIVE=8 ALLOC_BYTES=8 MINOR=1 MAJOR=0 WEAK_SWEPT=0 TRUE_PEAK_LIVE=8 PEAK_LOS=0 ARENA_PEAK=0' >&2;; esac
+case \" $* \" in *' gc-probe-0 '*) echo 10000;; *' gc-probe-8000 '*) echo 18000;; *) printf 'STALE_MARK\\nALL_TESTS_PASSED\\nWEBP_ALLOC_CASE_OK\\n'; cat \"$0.marks\" 2>/dev/null || :;; esac
+P
+cp \"${0%/*}/marks\" \"$o.marks\"
+chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 fallback(s)'; fi
+[ \"$m\" = good ] || exit 1
+[ -z \"$run\" ] || exec \"$o\" --call main
+")
+
+;; The forms in x that start with the symbols of heads.
+(def- forms-of (x (heads (list sym))) -> (list any)
+  (cond ((not (pairp x)) nil)
+        ((starts-p x heads) (list x))
+        (t (append (forms-of (car x) heads) (forms-of (cdr x) heads)))))
+(def- starts-p (x (heads (list sym))) -> bool (or (null heads) (and (pairp x) (eq (car x) (car heads)) (starts-p (cdr x) (cdr heads)))))
+
+;; Name, description, source and diagnostic of each table row that wants a refusal.
+(def- reject-rows (src) -> (list any) (rows-of (forms-of src '(rat run-reject-check))))
+(def- rows-of ((xs (list any))) -> (list any) (if (null xs) nil (cons (cddr (car xs)) (rows-of (cdr xs)))))
+
+;; The diagnostics that the calls of run-crypto-strict-reject look for, one per line.
+(def- crypto-needles (src) -> str (string-join (needles-of (forms-of src '(run-crypto-strict-reject repo-dir))) "\n"))
+(def- needles-of ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (nth 7 (car xs))) (needles-of (cdr xs)))))
+
+;; What the copy of the runner gets: each builder by name, called in the three modes, and the refusal checks.
+(def- planted (src) -> str
+  (cat "(def- stale-rejects () '" (format-sexp (reject-rows src)) ")
+(def- stale-reject-run (mode row alien tmp) (!io !fs !fs-ro !exec !try)
+  (progn (write-file (sh/path-join tmp \"mode\") mode)
+    (if (null (cdr row)) (run-crypto-strict-apply-rejects \".\" alien tmp (cons 0 0))
+      (run-reject-check \".\" alien tmp (nth 0 row) (nth 1 row) (nth 2 row) (nth 3 row) (cons 0 0)))))
+(def- stale-reject-all (rows say alien tmp) (!io !fs !fs-ro !exec !try)
+  (if (null rows) 0
+    (let* ((row (car rows)) (_ (write-file (sh/path-join tmp \"say\") (if (null (cdr row)) say (nth 3 row))))
+           (a (stale-reject-run \"good\" row alien tmp)) (b (stale-reject-run \"quiet\" row alien tmp)) (c (stale-reject-run \"broken\" row alien tmp)))
+      (progn (print (string-join (list \"REJECT\" (car row) (str (car a)) (str (cdr a)) (str (car b)) (str (cdr b)) (str (car c)) (str (cdr c))) \" \"))
+             (stale-reject-all (cdr rows) say alien tmp)))))
+(def- stale-names () (list \"shared-rows\" \"shared-rows-o2opt\" \"modes-o2opt\" \"modes\" \"varint-exact\" \"peak-live-cases\" \"a64-file\" \"a64-cases\" \"wasm-strict\" \"wasm-marker\" \"out-elf\" \"out\" \"out-bin\" \"lean-out\" \"render-out\" \"cc-o\" \"html5-group\" \"gif-group\" \"jsonschema-group\" \"object\"))
+(def- stale-one (name alien tmp t0) (!io !fs !fs-ro !exec !try)
+  (let ((file \"tests/stdlib/checked/data/varint_checked_test.aln\") (row (list (list 'call \"shared\" (list 'o2 'o2gc) \"main\" nil \"STALE_MARK\"))))
+    (cond
+      ((equal name \"shared-rows\") (run-shared-rows \".\" alien tmp \"shared\" file nil row t0))
+      ((equal name \"shared-rows-o2opt\") (run-shared-rows-o2opt \".\" alien tmp \"shared\" file nil (list \"--opt-notes\") row t0))
+      ((equal name \"modes-o2opt\") (run-modes-o2opt \".\" alien tmp \"o2opt\" file nil (list \"--opt-notes\") \"STALE_MARK\" t0))
+      ((equal name \"modes\") (run-modes \".\" alien \"modes\" file nil \"STALE_MARK\" (list 'o1 'o1gc 'o2 'o2gc) t0))
+      ((equal name \"varint-exact\") (run-varint-gc-exact tmp \"-O2\" (run-checked-zero-alloc \".\" alien tmp \"varint_checked\" file t0)))
+      ((equal name \"peak-live-cases\") (run-peak-live-cases \".\" alien tmp \"peak\" file nil (list \"main\") \"STALE_MARK\" (mem-limits 100 100 0) (list 'o2) t0))
+      ((equal name \"a64-file\") (run-a64-file \".\" alien tmp nil \"[SKIP] no qemu\" \"one_a64\" \"a64 build\" nil file \"a64 run\" \"main\" \"STALE_MARK\" t0))
+      ((equal name \"a64-cases\") (run-a64-cases \".\" alien tmp \"two\" file (list \"main\" \"other\") \"STALE_MARK\" t0))
+      ((equal name \"wasm-strict\") (run-wasm32-compact-strict \".\" alien tmp \"ws\" file nil \"STALE_MARK\" t0))
+      ((equal name \"wasm-marker\") (run-wasm32-compact-marker \".\" alien tmp \"wm\" file nil \"STALE_MARK\" t0))
+      ((equal name \"out-elf\") (run-marker-check \".\" \"--out-elf\" (list alien \"--file\" file \"--out-elf\" (sh/path-join tmp \"x.out-elf\")) nil nil t0))
+      ((equal name \"out\") (run-marker-check \".\" \"--out\" (list alien \"--file\" file \"--out\" (sh/path-join tmp \"x.out\")) nil nil t0))
+      ((equal name \"out-bin\") (run-marker-check \".\" \"--out-bin\" (list alien \"--file\" file \"--out-bin\" (sh/path-join tmp \"x.out-bin\")) nil nil t0))
+      ((equal name \"lean-out\") (run-marker-check \".\" \"lean-out\" (list alien \"--file\" file \"--lean-out\" (sh/path-join tmp \"x.lean-out\")) nil nil t0))
+      ((equal name \"render-out\") (run-marker-check \".\" \"render-out\" (list alien \"--file\" file \"--render-out\" (sh/path-join tmp \"x.render-out\")) nil nil t0))
+      ((equal name \"cc-o\") (run-marker-check \".\" \"cc-o\" (list alien \"--file\" file \"-o\" (sh/path-join tmp \"x.cc-o\")) nil nil t0))
+      ((equal name \"html5-group\") (run-html5-group-w8m \".\" alien tmp (run-html5-group-a \".\" alien tmp t0)))
+      ((equal name \"gif-group\") (run-gif-group-alloc \".\" alien tmp (run-gif-group-a \".\" alien tmp t0)))
+      ((equal name \"jsonschema-group\") (run-jsonschema-group-regress \".\" alien tmp (run-jsonschema-group-jmespath \".\" alien tmp (run-jsonschema-group-w8f \".\" alien tmp (run-jsonschema-group-main \".\" alien tmp t0)))))
+      ((equal name \"object\") (run-marker-check \".\" \"object\" (list alien \"--file\" file \"--out-obj\" (sh/path-join tmp \"x.o\")) nil nil t0))
+      (t (error name)))))
+(def- stale-run (mode name alien tmp) (!io !fs !fs-ro !exec !try) (progn (write-file (sh/path-join tmp \"mode\") mode) (stale-one name alien tmp (cons 0 0))))
+(def- stale-all (names alien tmp) (!io !fs !fs-ro !exec !try)
+  (if (null names) 0
+    (let* ((n (car names)) (a (stale-run \"good\" n alien tmp)) (b (stale-run \"quiet\" n alien tmp))
+           (c (progn (stale-run \"good\" n alien tmp) (stale-run \"broken\" n alien tmp))))
+      (progn (print (string-join (list \"STALE\" n (str (car a)) (str (cdr a)) (str (car b)) (str (cdr b)) (str (car c)) (str (cdr c))) \" \"))
+             (stale-all (cdr names) alien tmp)))))
+(def- run-selected ("))
+
+;; The strings in x that pin a digest, one per line. The planted program prints them, so that the rows of the html5 group
+;; can pass with it.
+(def- digest-lines (x) -> str
+  (cond ((stringp x) (if (s/contains x "DIGEST=") (cat x "\n") ""))
+        ((pairp x) (cat (digest-lines (car x)) (digest-lines (cdr x))))
+        (t "")))
+
+;; Judges one line of the copy: name, then passed and failed for the good, the quiet and the broken compiler. The builders
+;; named modes let the CLI build and run in one call. Its exit code doesn't tell a failed build from a failed test, so when
+;; that call has failed, the next mode still runs this build's file, and only a failure is required. A refusal check is the
+;; other way round: it must fail with the first two and pass with the last.
+(def- judge ((line str)) -> i64 !io
+  (let* ((w (s/split-char line " ")) (name (nth 1 w)) (v (lambda ((i i64)) -> i64 (or (s/parse-uint (nth i w)) -1)))
+         (ok (if (equal (car w) "REJECT")
+               (and (fx= (len w) 8) (fx= (v 2) 0) (fx> (v 3) 0) (fx= (v 4) 0) (fx> (v 5) 0) (fx> (v 6) 0) (fx= (v 7) 0))
+               (and (fx= (len w) 8) (fx> (v 2) 0) (fx= (v 3) 0)
+                  (fx= (v 4) 0) (fx> (v 5) 0) (or (s/starts-with name "modes") (fx= (v 6) 0)) (fx> (v 7) 0)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") line)) (if ok 0 1)))
+(def- judge-all ((lines (list str)) (fails i64)) -> i64 !io (if (null lines) fails (judge-all (cdr lines) (fx+ fails (judge (car lines))))))
+
+;; Runs the copy and judges every builder; a builder that the copy doesn't report counts as a failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "stale_build"
+    (lambda ((dir str)) -> i64
+      (let* ((alien (sh/path-join dir "alien")) (qemu (sh/path-join dir "qemu-aarch64")) (copy (sh/path-join dir "runner.aln"))
+             (text (read-file "tests/run_pkg_test.aln")) (forms (parse-lisp text)) (rejects (len (reject-rows forms)))
+             (src (swap (swap text "(def- run-selected (" (planted forms))
+                        "(listing (progn (print (string-join secs \"\\n\")) 0))"
+                        (cat "(listing (progn (stale-all (stale-names) \"" alien "\" \"" dir "\") (stale-reject-all (cons (list \"crypto-strict\") (stale-rejects)) "
+                             (format-sexp (crypto-needles forms)) " \"" alien "\" \"" dir "\")))")))
+             (tiny (sh/path-join dir "tiny.aln"))
+             (w (progn (write-file tiny "(def main () -> i64 !io (progn (print \"STALE_MARK\") (print \"ALL_TESTS_PASSED\") 0))\n")
+                       (sh/exec-cmd (list "build/alien" "-O1" "--target" "wasm32-wasip1" "--wasm-compact" "--lib-dir" "lib" "--file" tiny "--out-obj" (sh/path-join dir "program.wasm")) "")))
+             (_ (write-file (sh/path-join dir "marks") (digest-lines (car (parse-lisp (read-file "tests/stdlib/formats/markup/html5_group_engine.aln"))))))
+             (_ (and (fx= (at w 0) 0) (write-file alien (compiler)) (write-file qemu "#!/bin/sh\nexec \"$@\"\n") (write-file copy src) (sh/chmod "0755" alien) (sh/chmod "0755" qemu)))
+             (r (sh/exec-timeout 200 (list (cons "PATH" (cat dir ":" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "ALIEN_PKG_FAST" nil))
+                  (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--list-sections" "semver") ""))
+             (lines (keep-if (lambda ((l str)) -> bool (or (s/starts-with l "STALE ") (s/starts-with l "REJECT "))) (s/split-lines (at r 1)) nil))
+             (fails (judge-all lines 0)) (want (fx+ 21 rejects)))
+        (if (and (fx= (at r 0) 0) (fx= fails 0) (fx> rejects 0) (fx= (len lines) want)) (progn (print "STALE_BUILD_OK") 0)
+          (progn (print-err (cat "stale_build_test: " (str fails) " failed, " (str (len lines)) " of " (str want) " checks reported, rc " (str (at r 0)) "\n" (at r 2))) 1))))))
+
+;; The members of xs that keep holds for, in order.
+(def- keep-if ((keep (fn (str) bool)) (xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((keep (car xs)) (keep-if keep (cdr xs) (cons (car xs) acc))) (t (keep-if keep (cdr xs) acc))))

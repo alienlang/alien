@@ -88,11 +88,13 @@
     (progn (print (cat "[FAIL] gif shared build gif_webp " opt " rc=" (str rc)))
            (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
 
-  ;; Run tests/tooling/pkg_run/<name>.aln with args (mirrors run-tool).
+  ;; Run tests/tooling/pkg_run/<name>.aln with args (mirrors run-tool). A failed build leaves no
+  ;; binary, so a later call can't take the file of that build for its cache.
   (def- group-run-tool ((repo-dir str) (alien str) (tmp-dir str) (name str) (args (list str))) (!fs-ro !exec)
     (let* ((bin (sh/path-join tmp-dir (cat "tool_" name)))
            (b (if (sh/file-p bin) (vec 0 "" "")
-                (sh/exec-in-dir repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) ""))))
+                (sh/exec-in-dir repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) "")))
+           (_left (if (fx= (at b 0) 0) nil (group-rm bin))))
       (cond ((not (fx= (at b 0) 0)) b)
             ((not (sh/file-p bin)) (vec 1 "" (cat name ": the build exited 0 without a binary")))
             (t (sh/exec-in-dir repo-dir nil (cons bin args) "")))))
@@ -132,7 +134,8 @@
       (append (list "--opt-notes" "--json" "--fail-on-opt-fallback") (append disc
         (if (group-fold-x86-p) (list "--target" "x86-64-linux") nil)))))
 
-  ;; Build gif_webp_test directly at opt, writing its status file; return (ok . output).
+  ;; Build gif_webp_test directly at opt, writing its status file; return (ok . output). The binary of
+  ;; an earlier build is removed first, and that removal must succeed, and a failed build leaves none.
   (def- group-build-direct ((repo str) (alien str) (root str) (opt str) (extra (list any)) (o2opt bool))
     -> (pair bool str) (!io !fs !exec)
     (let* ((bin (sh/path-join root (cat "gif_webp" opt)))
@@ -143,7 +146,7 @@
            (res (if o2opt (group-checked-opt repo alien root raw extra) raw))
            (rc (at res 0))
            (out (cat (at res 1) (at res 2)))
-           (ok (and (fx= rc 0) (sh/file-p bin))))
+           (ok (and (fx= (at _rm 0) 0) (fx= rc 0) (sh/file-p bin))))
       (progn (group-write-status root opt ok rc out)
              (if (not ok) (group-print-build-fail opt rc out) nil)
              (cons ok out))))
