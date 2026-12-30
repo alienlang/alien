@@ -378,6 +378,12 @@
   (def- leaf-rows () -> (list Row)
     (list (FnTypes (list "ampk_zero_f32") "void (*)(float *, size_t)")))
 
+  ;; The binary16 decoder of the same leaf, as its Alien-S definition spells it. Alien-S has no u16
+  ;; parameter, so the leaf takes a uint32_t where the C header declares a uint16_t, and its masks
+  ;; drop anything a caller left above the encoding. fn-rows pins the header side of that pair.
+  (def- scalar-leaf-rows () -> (list Row)
+    (cons (FnTypes (list "ampk_f16_to_f32") "float (*)(uint32_t)") (leaf-rows)))
+
   ;; Exact types of the header functions that ampk_open_host_s.als names for calls as plain words, and of the public ones
   ;; that ampk_open_api_s.als defines with plain words. Nothing else would notice a change. adapter-rows has the other two
   ;; public ones.
@@ -769,7 +775,7 @@
 
   ;; The same for the scalar leaf and the header that build_scalar.aln writes from its definition.
   (def leaf-probe-text ((abi str)) -> str
-    (cat "#include \"" abi "\"\n" (bytes-concat (render (leaf-rows) "c" nil nil))))
+    (cat "#include \"" abi "\"\n" (bytes-concat (render (scalar-leaf-rows) "c" nil nil))))
 
   ;; The source text of a probe. records is the text of shader-records.
   (def probe-text ((p Probe) (records str) (negate bool)) -> str !fs-ro

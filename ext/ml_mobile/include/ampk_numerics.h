@@ -38,17 +38,8 @@ static inline uint32_t ampk_f32_bits(float f) { uint32_t u; AMPK_MEMCPY(&u, &f, 
 static inline float ampk_bits_f32(uint32_t u) { float f; AMPK_MEMCPY(&f, &u, 4); return f; }
 static inline uint16_t ampk_load_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
 static inline uint32_t ampk_load_u32(const uint8_t *p) { return (uint32_t)ampk_load_u16(p) | ((uint32_t)ampk_load_u16(p + 2) << 16); }
-static inline void ampk_q4_k_decode_sc_m(const uint8_t *scales, unsigned i, int32_t *sc, int32_t *m) {
-    if (i < 4u) { *sc = (int32_t)(scales[i] & 63u); *m = (int32_t)(scales[i + 4u] & 63u); }
-    else { *sc = (int32_t)((scales[i + 4u] & 15u) | ((scales[i - 4u] >> 6) << 4)); *m = (int32_t)((scales[i + 4u] >> 4) | ((scales[i] >> 6) << 4)); }
-}
-static inline float ampk_f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, ax = (uint32_t)(h & 0x7FFFu);
-    if (__builtin_expect((ax - 0x0400u) < 0x7800u, 1)) return ampk_bits_f32(sign | ((ax + 0x1C000u) << 13));
-    if (ax == 0u) return ampk_bits_f32(sign);
-    if (ax >= 0x7C00u) return ampk_bits_f32(sign | 0x7F800000u | ((ax & 0x3FFu) << 13));
-    uint32_t s = (uint32_t)__builtin_clz(ax) - 21u, m = ax << s;
-    return ampk_bits_f32(sign | ((113u - s) << 23) | ((m & 0x3FFu) << 13));
-}
-static inline float ampk_fmax(float a, float b) { if (a > b) return a; if (b > a) return b; return a == 0.0f ? 0.0f : a; }
+/* Leaves of ampk_scalar_s.als and ampk_ops_speech_s.als, the second of which only the speech
+ * worker calls. The loads and bit casts above stay inline, being one instruction each. */
+AMPK_INTERNAL float ampk_f16_to_f32(uint16_t h);
+AMPK_INTERNAL float ampk_fmax(float a, float b);
 #endif /* AMPK_NUMERICS_H */

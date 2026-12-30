@@ -252,7 +252,7 @@
 
   ;; A direct .als source has an empty quoted definition name.
   ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "rows", "vision",
-  ;; "speech"). "rows" adds the text row operators to "scalar".
+  ;; "speech"). "rows" adds the text row operators and the speech leaf, which holds ampk_fmax, to "scalar".
   (def- e10-specs-for ((prof str)) -> (list (list str))
     (let ((cpu (list "ext/ml_mobile/runtime/ampk_cpu_s.als" "" "cpu-tiers.o"))
           (sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
@@ -264,7 +264,7 @@
           (fa (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "ampk_ops_full_attn_s.o")))
       (cond
         ((equal prof "scalar") (list sc ma cpu))
-        ((equal prof "rows") (list sc ma cpu tx))
+        ((equal prof "rows") (list sc ma sp cpu tx))
         ((equal prof "text") (list sc ma sm cpu tx))
         ((equal prof "vision") (list sc ma sm vi cpu tx fa))
         ((equal prof "speech") (list sc ma sm sp cpu tx fa))
