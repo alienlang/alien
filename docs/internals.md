@@ -362,6 +362,15 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
   unique annotations on `lambda`/`bind`), parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`,
   `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*` annotations so compiler modules
   ([`src/`](../src/)) can adopt them while remaining cold-bootstrappable.
+- **Stage-0 on Windows, in two shapes**: Cygwin and MSYS2's POSIX environment keep `fork()` workers but
+  have no `waitid()`, so `S0_NO_WAITID` (`__CYGWIN__` or `__MSYS__`) reaps a worker by polling
+  `waitpid(WNOHANG)`, with SIGINT and SIGTERM blocked while it reaps and clears the process id and open
+  between polls. Its four-worker heap test runs below a process that leads the test's group, reports the
+  verdict through a pipe, and then kills that group while the group number is still its own. Native
+  MinGW-w64 (`_WIN32`) has no `fork()` at all, so the POSIX process code stays out of that build, `pmap`
+  and `pmap-vec` compute every item serially with the same values and the same first error in item order,
+  `--bootstrap` refuses because it builds a Linux x86-64 ELF Stage-1 and then runs that ELF twice, and the
+  worker heap test reports an explicit skip. The runner and `--self-test` run the same VM in both shapes.
 
 ### Typechecker & Frontend Pipeline
 
@@ -518,7 +527,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
   ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)) lowers each `impl` member to its
   `__xat_impl_<trait>_<type>_<method>` global and binds the bare method name to a synthesized forwarder that
   dispatches on the runtime type of its first argument
-  ([`s0_impl_emit_dispatcher`](../tools/bootstrap/stage0_vm.c#L10022)), which is enough to run the compiler's
+  ([`s0_impl_emit_dispatcher`](../tools/bootstrap/stage0_vm.c#L9884)), which is enough to run the compiler's
   own sources under the VM. Every compiler-produced binary, including Stage-1, uses full static
   monomorphization instead, so no dispatch forwarder survives into compiled code or into the verified Lean 4
   model.

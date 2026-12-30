@@ -1,13 +1,10 @@
-/*
- * tools/bootstrap/stage0_vm.c -- Fast, self-contained C11 Stage-0 Lisp bytecode VM
- * and cold bootstrapper for Alien (Linux x86-64, and macOS Apple Silicon).
- *
- * Used ONLY once on a fresh machine when no native `build/alien-compiler`
- * exists yet (`make bootstrap`). Compiles build/xa_compiler_all.aln -> Stage-1
- * standalone zero-libc ELF64, then runs Stage-1 -> Stage-2 == Stage-3 natively.
- * After Stage-1 is built, neither C nor Python is ever invoked again. On a macOS
- * arm64 host the Makefile instead evaluates xa-compile-air-obj-opts in runner mode
- * to emit the Stage-1 Mach-O compiler object, which Apple clang links.
+/* tools/bootstrap/stage0_vm.c -- Fast, self-contained C11 Stage-0 Lisp bytecode VM and cold bootstrapper for Alien.
+ * Used ONLY once on a fresh machine when no native `build/alien-compiler` exists yet (`make bootstrap`): it compiles
+ * build/xa_compiler_all.aln -> Stage-1 standalone zero-libc ELF64, then runs Stage-1 -> Stage-2 == Stage-3 natively,
+ * and after Stage-1 neither C nor Python is ever invoked again. On macOS arm64 the Makefile instead evaluates
+ * xa-compile-air-obj-opts in runner mode to emit the Stage-1 Mach-O object, which Apple clang links. Windows has no
+ * fork() and cannot run the Linux ELF that --bootstrap builds, so a MinGW build keeps pmap serial and refuses
+ * --bootstrap, while the runner and --self-test run the same VM on Windows x64.
  *
  * Build: cc -O3 -std=c11 -Wall -Wextra -o stage0_vm tools/bootstrap/stage0_vm.c -lm
  * Usage:
@@ -34,7 +31,6 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -47,15 +43,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <malloc.h>
+#else
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 /* Cygwin and MSYS2 have no waitid(), so there a finished child can not be looked at before it is reaped. */
 #if defined(__CYGWIN__) || defined(__MSYS__)
 #define S0_NO_WAITID 1
+#endif
+#endif
+
+/* Pair slabs recover their slab by masking an address, so they need a whole 1 MiB window. MinGW has no
+   aligned_alloc, and _aligned_malloc memory must not go to free(). */
+#ifdef _WIN32
+static void *s0_aligned_alloc(size_t a, size_t n) { return _aligned_malloc(n, a); }
+static void s0_aligned_free(void *p) { _aligned_free(p); }
+#else
+static void *s0_aligned_alloc(size_t a, size_t n) { return aligned_alloc(a, n); }
+static void s0_aligned_free(void *p) { free(p); }
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+/* MinGW's own stdio knows %zu; only the format checker would judge it by the Windows dialect and reject it. */
+#if defined(__MINGW32__) && !defined(__clang__)
+#define S0_PRINTF gnu_printf
+#else
+#define S0_PRINTF printf
 #endif
 
 /* Slab slots are allocations from ASan's perspective too. Keep free payloads
@@ -76,9 +97,7 @@
 #define S0_UNPOISON(p, n) ((void)0)
 #endif
 
-/* =========================================================================
- * 1. Minimal SHA-256 (FIPS 180-4) for Stage-2 == Stage-3 digest reporting
- * ========================================================================= */
+/* 1. Minimal SHA-256 (FIPS 180-4) for Stage-2 == Stage-3 digest reporting */
 
 typedef struct { uint32_t h[8]; uint64_t total_len; uint8_t buf[64]; size_t buf_len; } Sha256Ctx;
 
@@ -143,9 +162,7 @@ static void sha256_final_hex(Sha256Ctx *ctx, char out_hex[65]) {
     out_hex[64] = '\0';
 }
 
-/* =========================================================================
- * 2. Tagged Values, Heap Objects, Slabs, and VM State
- * ========================================================================= */
+/* 2. Tagged Values, Heap Objects, Slabs, and VM State */
 
 typedef uint64_t Val;
 
@@ -184,10 +201,7 @@ static inline uint32_t sym_id(Val v)        { return (uint32_t)(v >> 3); }
 static inline Val make_builtin(uint16_t id) { return ((uint64_t)id << 3) | TAG_BUILTIN; }
 static inline uint16_t builtin_id(Val v)    { return (uint16_t)(v >> 3); }
 
-typedef struct Pair {
-    Val car;
-    Val cdr;
-} Pair;
+typedef struct Pair { Val car; Val cdr; } Pair;
 
 static inline Val make_pair_val(Pair *p) { return ((Val)(uintptr_t)p) | TAG_PAIR; }
 static inline Pair *as_pair(Val v)       { return (Pair *)(uintptr_t)(v - TAG_PAIR); }
@@ -199,53 +213,30 @@ static inline Pair *as_pair(Val v)       { return (Pair *)(uintptr_t)(v - TAG_PA
 #define PAIR_SLAB_CAP (64u * PAIR_SLAB_WORDS)
 
 typedef struct {
-    uint32_t used;
-    uint8_t has_young;
-    uint8_t in_worker;
-    uint64_t allocated[PAIR_SLAB_WORDS];
-    uint64_t old[PAIR_SLAB_WORDS];
-    uint64_t marked[PAIR_SLAB_WORDS];
+    uint32_t used; uint8_t has_young; uint8_t in_worker;
+    uint64_t allocated[PAIR_SLAB_WORDS]; uint64_t old[PAIR_SLAB_WORDS]; uint64_t marked[PAIR_SLAB_WORDS];
     Pair pairs[PAIR_SLAB_CAP];
 } PairSlab;
 
 _Static_assert(sizeof(PairSlab) <= PAIR_SLAB_BYTES, "pair slab must fit its address window");
 
-static inline PairSlab *pair_slab(Pair *p) {
-    return (PairSlab *)((uintptr_t)p & ~(uintptr_t)(PAIR_SLAB_BYTES - 1u));
-}
+static inline PairSlab *pair_slab(Pair *p) { return (PairSlab *)((uintptr_t)p & ~(uintptr_t)(PAIR_SLAB_BYTES - 1u)); }
 
 typedef enum {
-    OBJ_STR = 1,
-    OBJ_BIGINT,
-    OBJ_F64,
-    OBJ_VEC,
-    OBJ_I64VEC,
-    OBJ_VTREE,
-    OBJ_HLEAF,
-    OBJ_HBRANCH,
-    OBJ_MAP,
-    OBJ_CLO,
-    OBJ_FUTURE,
-    OBJ_MV
+    OBJ_STR = 1, OBJ_BIGINT, OBJ_F64, OBJ_VEC, OBJ_I64VEC, OBJ_VTREE,
+    OBJ_HLEAF, OBJ_HBRANCH, OBJ_MAP, OBJ_CLO, OBJ_FUTURE, OBJ_MV
 } ObjKind;
 
 typedef struct ObjHdr {
-    struct ObjHdr *next;
-    uint8_t kind;
-    uint8_t marked;
-    uint8_t old;
-    uint8_t remembered;
-    uint32_t aux;
-    size_t alloc_bytes;
+    struct ObjHdr *next; uint8_t kind; uint8_t marked; uint8_t old; uint8_t remembered;
+    uint32_t aux; size_t alloc_bytes;
 } ObjHdr;
 
 #define OBJ_POOL_STEP 16u
 #define OBJ_POOL_MAX 320u
 #define OBJ_POOL_PAGE (32u * 1024u)
 
-typedef struct ObjPage {
-    _Alignas(max_align_t) struct ObjPage *next;
-} ObjPage;
+typedef struct ObjPage { _Alignas(max_align_t) struct ObjPage *next; } ObjPage;
 
 _Static_assert(OBJ_POOL_STEP % _Alignof(ObjHdr) == 0, "object pool slots must be aligned");
 
@@ -258,46 +249,15 @@ static inline bool is_int_val(Val v) { return is_fix(v) || is_obj_kind(v, OBJ_BI
 static inline bool is_fixnum_val(Val v) { return is_fix(v); }
 static inline bool is_num_val(Val v) { return is_fix(v) || is_obj_kind(v, OBJ_BIGINT) || is_obj_kind(v, OBJ_F64); }
 
-typedef struct {
-    ObjHdr h;
-    size_t len;
-    uint64_t hash;
-    uint8_t has_hash;
-    char data[];
-} ObjStr;
-
-typedef struct {
-    ObjHdr h;
-    int8_t sign; /* +1 or -1; 0 never stored as BigInt */
-    uint32_t nlimbs;
-    uint32_t limbs[]; /* little-endian base 2^32 */
-} ObjBigInt;
-
-typedef struct {
-    ObjHdr h;
-    double d;
-} ObjF64;
-
-typedef struct {
-    ObjHdr h;
-    size_t len;
-    Val elems[];
-} ObjVec;
-
-typedef struct {
-    ObjHdr h;
-    uint32_t count;
-    Val slots[];
-} ObjVTree;
+typedef struct { ObjHdr h; size_t len; uint64_t hash; uint8_t has_hash; char data[]; } ObjStr;
+typedef struct { ObjHdr h; int8_t sign; /* +1 or -1; 0 never stored as BigInt */
+    uint32_t nlimbs; uint32_t limbs[]; /* little-endian base 2^32 */ } ObjBigInt;
+typedef struct { ObjHdr h; double d; } ObjF64;
+typedef struct { ObjHdr h; size_t len; Val elems[]; } ObjVec;
+typedef struct { ObjHdr h; uint32_t count; Val slots[]; } ObjVTree;
 _Static_assert(sizeof(ObjVTree) + 32u * sizeof(Val) <= OBJ_POOL_MAX, "ObjVTree(32) must fit object pool");
-
-typedef struct {
-    ObjHdr h;
-    size_t len;
-    Val root;
-    uint8_t shift;
-    Val elems[]; /* flat when len <= 32 (root == VAL_NIL); 32-way OBJ_VTREE when len > 32 */
-} ObjI64Vec;
+typedef struct { ObjHdr h; size_t len; Val root; uint8_t shift;
+    Val elems[]; /* flat when len <= 32 (root == VAL_NIL); 32-way OBJ_VTREE when len > 32 */ } ObjI64Vec;
 
 static inline Val i64v_get(const ObjI64Vec *iv, size_t idx) {
     if (is_nil(iv->root)) return iv->elems[idx];
@@ -364,61 +324,17 @@ static int i64v_cmp(const ObjI64Vec *vx, const ObjI64Vec *vy) {
     return 0;
 }
 
-typedef struct {
-    ObjHdr h;
-    uint64_t hash;
-    uint32_t count;
-    Val kv[]; /* 2 * count: key, val */
-} ObjHLeaf;
-
-typedef struct {
-    ObjHdr h;
-    uint32_t bitmap;
-    Val children[]; /* popcount(bitmap) */
-} ObjHBranch;
-
-typedef struct {
-    ObjHdr h;
-    Val root; /* VAL_NIL or OBJ_HLEAF / OBJ_HBRANCH */
-    size_t len;
-    uint64_t hash;
-    uint8_t has_hash;
-} ObjMap;
-
+typedef struct { ObjHdr h; uint64_t hash; uint32_t count; Val kv[]; /* 2 * count: key, val */ } ObjHLeaf;
+typedef struct { ObjHdr h; uint32_t bitmap; Val children[]; /* popcount(bitmap) */ } ObjHBranch;
+typedef struct { ObjHdr h; Val root; /* VAL_NIL or OBJ_HLEAF / OBJ_HBRANCH */
+    size_t len; uint64_t hash; uint8_t has_hash; } ObjMap;
 typedef struct Proto Proto;
-
-typedef struct {
-    ObjHdr h;
-    Proto *proto;
-    uint32_t nupvals;
-    Val upvals[];
-} ObjClo;
-
-typedef struct {
-    ObjHdr h;
-    uint8_t state; /* 0=pending, 1=done, 2=err */
-    Val clo;
-    Val val;
-    Val err_str;
-} ObjFuture;
-
-typedef struct {
-    ObjHdr h;
-    uint32_t count;
-    Val vals[];
-} ObjMV;
-
-typedef struct {
-    uint8_t is_local;
-    uint32_t index; /* local slot (< 65536) or enclosing upvalue index (can exceed 65535) */
-} UpvalDesc;
-
-typedef struct {
-    int64_t min_key;
-    uint32_t span;
-    uint32_t default_pc;
-    uint32_t *targets;
-} JumpTable;
+typedef struct { ObjHdr h; Proto *proto; uint32_t nupvals; Val upvals[]; } ObjClo;
+typedef struct { ObjHdr h; uint8_t state; /* 0=pending, 1=done, 2=err */ Val clo; Val val; Val err_str; } ObjFuture;
+typedef struct { ObjHdr h; uint32_t count; Val vals[]; } ObjMV;
+typedef struct { uint8_t is_local;
+    uint32_t index; /* local slot (< 65536) or enclosing upvalue index (can exceed 65535) */ } UpvalDesc;
+typedef struct { int64_t min_key; uint32_t span; uint32_t default_pc; uint32_t *targets; } JumpTable;
 
 struct Proto {
     char *name;
@@ -432,29 +348,11 @@ struct Proto {
     JumpTable *jtables; uint32_t njtables, jtable_cap;
 };
 
-typedef struct {
-    char *name;
-    size_t len;
-    uint64_t hash;
-    Val name_str; /* lazily cached immutable ObjStr for (str sym) / (symbol-to-string sym) */
-} SymEntry;
-
-typedef struct {
-    ObjClo *clo; /* NULL for top-level script frame */
-    Proto *proto;
-    uint32_t pc;
-    uint8_t unwrap_ret;
-    size_t fp;
-    size_t fn_slot;
-} Frame;
-
-typedef struct {
-    size_t frame_top;
-    size_t sp;
-    size_t root_top;
-    uint32_t end_pc;
-    size_t c_depth;
-} CatchEntry;
+typedef struct { char *name; size_t len; uint64_t hash;
+    Val name_str; /* lazily cached immutable ObjStr for (str sym) / (symbol-to-string sym) */ } SymEntry;
+typedef struct { ObjClo *clo; /* NULL for top-level script frame */ Proto *proto; uint32_t pc;
+    uint8_t unwrap_ret; size_t fp; size_t fn_slot; } Frame;
+typedef struct { size_t frame_top; size_t sp; size_t root_top; uint32_t end_pc; size_t c_depth; } CatchEntry;
 
 #define JMP_ERROR  1
 #define JMP_RETURN 2
@@ -467,10 +365,7 @@ typedef struct {
 /* Max live (non-tail) call frames in plain evaluation; native raises "Stack overflow". */
 #define S0_MAX_EVAL_DEPTH 100000u
 
-typedef struct CompCleanup {
-    struct CompCleanup *prev;
-    void *ptr;
-} CompCleanup;
+typedef struct CompCleanup { struct CompCleanup *prev; void *ptr; } CompCleanup;
 
 struct S0ParentCtx;
 typedef struct TrapFrame {
@@ -504,16 +399,11 @@ typedef struct {
    `__xat_impl_<trait>_<type>_<method>` function, kept so the bare method name can be given a type-dispatching
    forwarder covering every impl seen so far. `dispatched` marks the entries that forwarder already serves. */
 typedef struct {
-    uint32_t trait_sym;
-    uint32_t type_sym;
-    uint32_t method_sym;
-    uint32_t fn_sym;
-    uint16_t nparams;
-    uint8_t dispatched;
+    uint32_t trait_sym; uint32_t type_sym; uint32_t method_sym; uint32_t fn_sym;
+    uint16_t nparams; uint8_t dispatched;
     /* Wave-T15: number of target positions (1 for a Wave-T9C impl) and the type name of each position, up to
        S0_MAX_TUPLE; `type_sym` holds the interned tuple key of a multi-position impl (its owner identity). */
-    uint8_t ntys;
-    uint32_t tys[8];
+    uint8_t ntys; uint32_t tys[8];
 } S0Impl;
 
 #define S0_MAX_TUPLE 8
@@ -521,26 +411,9 @@ typedef struct {
 /* Wave-T15: one declared trait, recorded when its declaration is validated, so a multi-parameter impl's
    forwarder knows which argument positions determine which trait parameter. `pos_tp[k]` is the index of the
    trait parameter method parameter k is declared with (bare), or -1. */
-typedef struct {
-    uint32_t method_sym;
-    uint8_t nparams;
-    int8_t pos_tp[64];
-} S0TraitMethod;
-
-typedef struct {
-    uint32_t trait_sym;
-    uint8_t ntps;
-    uint32_t tps[8];
-    S0TraitMethod *methods;
-    size_t nmethods;
-} S0Trait;
-
-typedef struct {
-    uint32_t sym_id;
-    Val clo;
-    uint16_t nfix;
-    bool has_rest;
-} MacroEntry;
+typedef struct { uint32_t method_sym; uint8_t nparams; int8_t pos_tp[64]; } S0TraitMethod;
+typedef struct { uint32_t trait_sym; uint8_t ntps; uint32_t tps[8]; S0TraitMethod *methods; size_t nmethods; } S0Trait;
+typedef struct { uint32_t sym_id; Val clo; uint16_t nfix; bool has_rest; } MacroEntry;
 
 typedef struct VM {
     /* Symbol table & globals */
@@ -615,9 +488,7 @@ typedef struct VM {
     char **cli_argv;
 } VM;
 
-/* =========================================================================
- * 3. Utility & Error / Trap Helpers
- * ========================================================================= */
+/* 3. Utility & Error / Trap Helpers */
 
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
@@ -662,7 +533,7 @@ static inline void vm_cleanup_unwind(VM *vm, CompCleanup *target) {
     }
 }
 
-static void vm_errorf(VM *vm, const char *fmt, ...) __attribute__((noreturn, format(printf, 2, 3)));
+static void vm_errorf(VM *vm, const char *fmt, ...) __attribute__((noreturn, format(S0_PRINTF, 2, 3)));
 static void vm_errorf(VM *vm, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -739,9 +610,7 @@ static inline void frames_ensure(VM *vm, size_t extra) {
     }
 }
 
-/* =========================================================================
- * 4. Heap Allocation & Exact Safe-Point Generational Mark-Sweep GC
- * ========================================================================= */
+/* 4. Heap Allocation & Exact Safe-Point Generational Mark-Sweep GC */
 
 /* Bound floating garbage in the old generation by both size and age. */
 #define S0_NURSERY_LIMIT ((size_t)64u << 20)
@@ -753,7 +622,7 @@ static inline void frames_ensure(VM *vm, size_t extra) {
 #define S0_WORKER_MAJOR_MIN ((size_t)64u << 20)
 
 static PairSlab *new_pair_slab(VM *vm) {
-    PairSlab *s = aligned_alloc(PAIR_SLAB_BYTES, PAIR_SLAB_BYTES);
+    PairSlab *s = s0_aligned_alloc(PAIR_SLAB_BYTES, PAIR_SLAB_BYTES);
     if (!s) {
         fprintf(stderr, "stage0_vm: out of memory (pair slab)\n");
         exit(1);
@@ -1120,9 +989,7 @@ static void gc_enter_worker(VM *vm) {
     vm->major_limit = S0_WORKER_MAJOR_MIN;
 }
 
-/* =========================================================================
- * 5. Hashing & Symbol Interning
- * ========================================================================= */
+/* 5. Hashing & Symbol Interning */
 
 static inline uint64_t mix64(uint64_t x) {
     x ^= x >> 30;
@@ -1205,9 +1072,7 @@ static uint32_t intern_sym(VM *vm, const char *s) {
     return intern_sym_n(vm, s, strlen(s));
 }
 
-/* =========================================================================
- * 6. Constructors: Strings, Vectors, I64Vec, F64
- * ========================================================================= */
+/* 6. Constructors: Strings, Vectors, I64Vec, F64 */
 
 static Val make_str_n(VM *vm, const char *data, size_t len) {
     if (len == 0 && vm->empty_str != VAL_UNDEF) return vm->empty_str;
@@ -1354,10 +1219,7 @@ static Val i64v_set_val(VM *vm, Val iv_val, size_t idx, Val val) {
     niv->len = iv->len; niv->root = child; niv->shift = iv->shift; vm->root_top = rs; return make_obj_val(niv);
 }
 
-/* =========================================================================
- * 7. Arbitrary-Precision Integers (Canonical Fixnum + Base-2^32 BigInt)
- *    & 61-bit Wrapping Fixnum Ops
- * ========================================================================= */
+/* 7. Arbitrary-Precision Integers (Canonical Fixnum + Base-2^32 BigInt) & 61-bit Wrapping Fixnum Ops */
 
 static inline int64_t to_fx61_i64(int64_t n) {
     uint64_t m = ((uint64_t)n) & FX_MASK;
@@ -1766,9 +1628,7 @@ static Val int_to_str_val(VM *vm, Val v) {
     return s;
 }
 
-/* =========================================================================
- * 8. Structural Equality, Structural Hash & Persistent 32-way HAMT
- * ========================================================================= */
+/* 8. Structural Equality, Structural Hash & Persistent 32-way HAMT */
 
 static bool lisp_equal(VM *vm, Val a, Val b);
 static uint64_t lisp_hash(VM *vm, Val v);
@@ -2585,9 +2445,7 @@ static Val map_del_val(VM *vm, Val mval, ObjMap *m, Val key) {
 
 static Val map_keys_list(VM *vm, ObjMap *m);
 
-/* =========================================================================
- * 9. String Builder & Deterministic Iterative S-Expression Formatter
- * ========================================================================= */
+/* 9. String Builder & Deterministic Iterative S-Expression Formatter */
 
 typedef struct {
     char *data;
@@ -3218,9 +3076,7 @@ static Val format_program_val(VM *vm, Val forms) {
     return res;
 }
 
-/* =========================================================================
- * 10. Fast Single-Pass Iterative S-Expression Reader
- * ========================================================================= */
+/* 10. Fast Single-Pass Iterative S-Expression Reader */
 
 static bool is_f64_literal_atom(const char *s, size_t len) {
     if (len == 0) return false;
@@ -3558,9 +3414,7 @@ static Val parse_lisp(VM *vm, const char *src, size_t len) {
     return forms;
 }
 
-/* =========================================================================
- * 11. Builtin IDs, Bytecode Definitions & AST -> Bytecode Compiler
- * ========================================================================= */
+/* 11. Builtin IDs, Bytecode Definitions & AST -> Bytecode Compiler */
 
 typedef enum {
     B_CONS = 0, B_CAR, B_CDR, B_CADR, B_CDDR, B_CAAR, B_CDAR, B_LIST,
@@ -3915,7 +3769,7 @@ static bool comp_has_lex_binding(const Compiler *c, uint32_t sym) {
     return false;
 }
 
-static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) __attribute__((format(S0_PRINTF, 3, 4)));
 static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) {
     char msg[512];
     va_list ap;
@@ -5723,9 +5577,7 @@ static void compile_expr_inner(Compiler *c, Val expr, uint8_t ctx) {
     }
 }
 
-/* =========================================================================
- * 12. Builtin Implementations
- * ========================================================================= */
+/* 12. Builtin Implementations */
 
 static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc);
 static Val vm_eval_top(VM *vm, Val form);
@@ -6670,15 +6522,15 @@ static void s0_msg_bytes(char *dst, size_t cap, const char *src, size_t n) {
     dst[o] = '\0';
 }
 
-/* =========================================================================
- * 12b. COW fork()-Parallel pmap / pmap-vec & Iterative Binary Val Codec
- * ========================================================================= */
+/* 12b. COW fork()-Parallel pmap / pmap-vec & Iterative Binary Val Codec */
 
+#ifndef _WIN32
 static volatile sig_atomic_t g_stage_active = 0;
 static volatile pid_t g_child_pid = 0;
 static volatile pid_t g_pmap_pids[64];
 static volatile sig_atomic_t g_pmap_npids = 0;
 static void bootstrap_signal_handler(int sig);
+#endif
 
 enum {
     S0V_NIL = 0, S0V_FIX, S0V_SYM_ID, S0V_SYM_NEW, S0V_BUILTIN,
@@ -7030,6 +6882,10 @@ static bool s0_fn_quick_pure(const VM *vm, Val fn) {
     return true;
 }
 static int s0_effective_jobs(const VM *vm) {
+#ifdef _WIN32
+    /* Windows has no copy-on-write fork() to share the heap, so every jobs setting means one worker. */
+    (void)vm; return 1;
+#else
     int j = vm->pmap_jobs;
     if (j > 0) return j > S0_MAX_JOBS ? S0_MAX_JOBS : j;
     if (j < 0) {
@@ -7060,6 +6916,7 @@ static int s0_effective_jobs(const VM *vm) {
     }
 #endif
     return j < 1 ? 1 : j;
+#endif
 }
 
 static bool s0_can_pmap_parallel(const VM *vm, Val fn, size_t n) {
@@ -7491,6 +7348,7 @@ fail:
     return false;
 }
 
+#ifndef _WIN32
 static bool s0_write_all_fd(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
     while (n > 0) {
@@ -7797,6 +7655,14 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
     free(slot_state);
     return true;
 }
+#else
+/* Windows has no fork(), waitid(), waitpid(), poll(), or shared mmap() for copy-on-write workers, and no child
+   process for WaitForSingleObject. Returning false takes the path the pmap and pmap-vec callers already use when
+   a fork fails, so they compute every item serially, with the same values and first error in item order. */
+static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec *ov) {
+    (void)vm; (void)fn; (void)elems; (void)n; (void)ov; return false;
+}
+#endif
 
 static Val s0_pack_free_f64v(VM *vm, double *va, size_t n, bool is_s) {
     CompCleanup cc; vm_cleanup_push(vm, &cc, va);
@@ -8603,9 +8469,7 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     vm_errorf(vm, "Unknown builtin %u", (unsigned)bid);
 }
 
-/* =========================================================================
- * 13. Bytecode Execution Engine (Flat Stack, Fast Inline Builtins, TCO)
- * ========================================================================= */
+/* 13. Bytecode Execution Engine (Flat Stack, Fast Inline Builtins, TCO) */
 
 static Val pack_rest_args(VM *vm, const Proto *pr, const Val *args, uint32_t argc) {
     uint32_t fixed = (uint32_t)pr->arity - 1u;
@@ -9637,9 +9501,7 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
     return vm_run(vm, target);
 }
 
-/* =========================================================================
- * 13b. Wave-T9C traits, impls & constrained generic headers
- * ========================================================================= */
+/* 13b. Traits, impls & constrained generic headers */
 
 static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms);
 
@@ -10471,9 +10333,7 @@ static Val vm_eval_top(VM *vm, Val form) {
     return res;
 }
 
-/* =========================================================================
- * 14. VM Initialization & Builtin Registration
- * ========================================================================= */
+/* 14. VM Initialization & Builtin Registration */
 
 static void reg_builtin(VM *vm, const char *name, BuiltinId bid) {
     uint32_t sid = intern_sym(vm, name);
@@ -10616,7 +10476,7 @@ static void vm_destroy(VM *vm) {
     free(vm->builtin_names); free(vm->macros); free(vm->impls);
     for (size_t i = 0; i < vm->ntraits; i++) free(vm->traits[i].methods);
     free(vm->traits); free(vm->expand_lex);
-    for (size_t i = 0; i < vm->npair_slabs; i++) free(vm->pair_slabs[i]);
+    for (size_t i = 0; i < vm->npair_slabs; i++) s0_aligned_free(vm->pair_slabs[i]);
     free(vm->pair_slabs); free(vm->remembered);
     free(vm->dirty_roots); free(vm->dirty_slabs); free(vm->deser_objs);
     ObjHdr *lists[] = { vm->young_objs, vm->old_objs };
@@ -10637,9 +10497,7 @@ static void vm_destroy(VM *vm) {
     free(vm->catches);
 }
 
-/* =========================================================================
- * 14b. Pure defmacro Registry & Hygienic Lexical Expander
- * ========================================================================= */
+/* 14b. Pure defmacro Registry & Hygienic Lexical Expander */
 
 static inline void s0_lex_push(VM *vm, uint32_t sym) {
     if (vm->expand_lex_top == vm->expand_lex_cap) {
@@ -11532,15 +11390,15 @@ static Val vm_run_source(VM *vm, const char *src, size_t len, Val *out_forms) {
     return last;
 }
 
-/* =========================================================================
- * 15. Cold Stage-0 -> Stage-1 -> Stage-2 == Stage-3 Bootstrapper
- * ========================================================================= */
+/* 15. Cold Stage-0 -> Stage-1 -> Stage-2 == Stage-3 Bootstrapper */
 
+#ifndef _WIN32
 static double now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
+#endif
 
 static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
     if (!is_pair(packed)) vm_errorf(vm, "Packed ELF must be a pair (tot_b . chunks)");
@@ -11637,18 +11495,21 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
 }
 
 static bool write_all_file(const char *path, const uint8_t *data, size_t len, mode_t mode) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, mode);
     if (fd < 0) { fprintf(stderr, "Failed to create %s: %s\n", path, strerror(errno)); return false; }
     for (size_t off = 0; off < len; ) {
         ssize_t w = write(fd, data + off, len - off);
         if (w < 0) { if (errno == EINTR) continue; fprintf(stderr, "Write failed on %s: %s\n", path, strerror(errno)); close(fd); return false; }
         off += (size_t)w;
     }
+#ifndef _WIN32
     if (fchmod(fd, mode) != 0) { fprintf(stderr, "chmod failed on %s: %s\n", path, strerror(errno)); close(fd); return false; }
+#endif
     if (close(fd) != 0) { fprintf(stderr, "close failed on %s: %s\n", path, strerror(errno)); return false; }
     return true;
 }
 
+#ifndef _WIN32
 static int run_child_exec(char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0) { fprintf(stderr, "fork failed: %s\n", strerror(errno)); return -1; }
@@ -11663,6 +11524,7 @@ static int run_child_exec(char *const argv[]) {
     if (WIFSIGNALED(status)) { fprintf(stderr, "%s terminated by signal %d\n", argv[0], WTERMSIG(status)); return 128 + WTERMSIG(status); }
     return 1;
 }
+#endif
 
 static bool compare_and_hash_files(const char *p2, const char *p3, size_t *out_size, char out_sha[65]) {
     FILE *f2 = fopen(p2, "rb"), *f3 = fopen(p3, "rb");
@@ -11680,6 +11542,7 @@ static bool compare_and_hash_files(const char *p2, const char *p3, size_t *out_s
     sha256_final_hex(&sha, out_sha); *out_size = total; return true;
 }
 
+#ifndef _WIN32
 static int ensure_parent_dir(const char *out_bin, char *dir_out, size_t dir_cap) {
     const char *slash = strrchr(out_bin, '/');
     if (!slash) { snprintf(dir_out, dir_cap, "."); return 0; }
@@ -11880,10 +11743,19 @@ cleanup:
     g_stage_active = 0;
     return rc;
 }
+#else
+/* --bootstrap builds a Linux x86-64 ELF Stage-1 and runs it twice, so Windows cannot finish it however a child
+   gets started. Refusing up front saves the heavy compile and says where the cold bootstrap does work. */
+static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stress,
+                        const char *entry_name, bool verify_stage1, int pmap_jobs) {
+    (void)src_path; (void)out_bin; (void)gc_stress; (void)entry_name; (void)verify_stage1; (void)pmap_jobs;
+    fprintf(stderr, "stage0_vm: --bootstrap builds and runs a Linux x86-64 ELF Stage-1, so it cannot run on Windows; "
+                    "run the cold bootstrap on Linux x86-64 or in WSL 2. The runner and --self-test modes work here.\n");
+    return 1;
+}
+#endif
 
-/* =========================================================================
- * 16. Built-in Self-Test Suite (--self-test)
- * ========================================================================= */
+/* 16. Built-in Self-Test Suite (--self-test) */
 
 /* Keep the mutated VM in the caller's scope, outside the C11 setjmp frame. */
 static __attribute__((noinline)) bool s0_selftest_source_raises(VM *vm, const char *src) {
@@ -12374,6 +12246,7 @@ enum { S0_ST_WORKERS = 4, S0_ST_ITEMS = 8, S0_ST_SECONDS = 60, S0_ST_PASS = 0, S
 #define S0_ST_PEAK_MAX (S0_ST_LIMIT + S0_ST_VEC_BYTES + 2u * S0_ST_MIB)
 #define S0_ST_WORKER_NEED (S0_ST_PEAK_MAX + 16u * S0_ST_MIB)
 
+#ifndef _WIN32
 static void s0_st_time_limit(int sig) {
     static const char msg[] = S0_ST_WORKER "time limit reached, killing the test and its workers\n";
     (void)sig;
@@ -12581,6 +12454,14 @@ static int s0_selftest_worker_heap(void) {
     sigaction(SIGCHLD, &old_chld, NULL);
     return rc;
 }
+#else
+/* Real forked workers and their heaps are what this test proves, so Windows cannot pass it serially. The
+   worker-limit rule above still runs there. */
+static int s0_selftest_worker_heap(void) {
+    printf("[SKIP] stage0_vm four-worker heap test: Windows has no fork(), so pmap runs serially there\n");
+    fflush(stdout); return S0_ST_SKIP;
+}
+#endif
 
 /* Self-test helper: a lambda (or def) with 65536 parameters (including fixed + &rest) must fail to
    compile with "Too many parameters" instead of wrapping the 16-bit arity to 0. */
@@ -12660,6 +12541,26 @@ static bool s0_selftest_program(bool gc_stress, const char *path, const char *wa
     bool ok = is_sym(res) && strcmp(vm.syms[sym_id(res)].name, want) == 0;
     vm_destroy(&vm);
     return ok;
+}
+
+/* Stage-1 vs Stage-2 comparison: equal files pass, one differing byte fails. Windows has no /tmp, so its
+   scratch files go to the directory TEMP names there. */
+static bool s0_selftest_cmp_files(void) {
+    const char *tmp = "/tmp";
+#ifdef _WIN32
+    tmp = getenv("TEMP");
+    if (!tmp || tmp[0] == '\0') tmp = getenv("TMP");
+    if (!tmp || tmp[0] == '\0') tmp = ".";
+#endif
+    char pa[PATH_MAX], pb[PATH_MAX];
+    if ((size_t)snprintf(pa, sizeof(pa), "%s/.s0vm_cmp_a.%ld", tmp, (long)getpid()) >= sizeof(pa) ||
+        (size_t)snprintf(pb, sizeof(pb), "%s/.s0vm_cmp_b.%ld", tmp, (long)getpid()) >= sizeof(pb)) return false;
+    static const uint8_t da[] = { 1, 2, 3, 4, 5 }, db[] = { 1, 2, 3, 4, 6 };
+    size_t sz = 0; char hex[65];
+    bool ok = write_all_file(pa, da, sizeof(da), 0600) && write_all_file(pb, db, sizeof(db), 0600) &&
+              compare_and_hash_files(pa, pa, &sz, hex) && sz == sizeof(da) &&
+              !compare_and_hash_files(pa, pb, &sz, hex);
+    unlink(pa); unlink(pb); return ok;
 }
 
 static int run_self_test(bool gc_stress) {
@@ -13115,24 +13016,7 @@ static int run_self_test(bool gc_stress) {
             if (!s0_selftest_source_raises(&bvm, "'|abc")) ok4 = false;
             vm_destroy(&bvm);
         }
-        /* Stage-1 vs Stage-2 comparison helper: equal files pass, a one-byte difference fails */
-        {
-            char pa[64], pb[64];
-            snprintf(pa, sizeof(pa), "/tmp/.s0vm_cmp_a.%ld", (long)getpid());
-            snprintf(pb, sizeof(pb), "/tmp/.s0vm_cmp_b.%ld", (long)getpid());
-            static const uint8_t da[] = { 1, 2, 3, 4, 5 };
-            static const uint8_t db[] = { 1, 2, 3, 4, 6 };
-            size_t sz = 0;
-            char hex[65];
-            if (write_all_file(pa, da, sizeof(da), 0600) && write_all_file(pb, db, sizeof(db), 0600)) {
-                if (!compare_and_hash_files(pa, pa, &sz, hex) || sz != sizeof(da)) ok4 = false;
-                if (compare_and_hash_files(pa, pb, &sz, hex)) ok4 = false;
-            } else {
-                ok4 = false;
-            }
-            unlink(pa);
-            unlink(pb);
-        }
+        if (!s0_selftest_cmp_files()) ok4 = false;
         if (!ok4) {
             fprintf(stderr, "[stage0_vm --self-test] depth/reader/literal/fx block FAILED\n");
             ok3 = false;
@@ -13366,9 +13250,7 @@ static int run_self_test(bool gc_stress) {
     return (ok && ok2 && ok3 && smoke_ok) ? 0 : 1;
 }
 
-/* =========================================================================
- * 17. Main CLI Entry Point
- * ========================================================================= */
+/* 17. Main CLI Entry Point */
 
 static int s0_parse_jobs_arg(const char *val) {
     if (!val || val[0] == '\0') return -2;
@@ -13406,7 +13288,11 @@ static int s0_parse_cli_opt(int argc, char **argv, int *idx, bool allow_gc,
     return 0;
 }
 
-int main(int argc, char **argv) {
+static int s0_main(int argc, char **argv) {
+#ifdef _WIN32
+    /* Output gets compared byte for byte, so the C runtime must not expand a newline into CR LF. */
+    _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); _setmode(_fileno(stderr), _O_BINARY);
+#endif
     bool gc_stress = false, saw_bootstrap_entry = false, saw_verify_stage1 = false, verify_stage1 = false;
     int pmap_jobs = -1; /* -1 = runner default (serial unless ALIEN_STAGE0_JOBS), 0 = auto, >0 = explicit */
     const char *env_v1 = getenv("ALIEN_VERIFY_STAGE1");
@@ -13481,3 +13367,23 @@ int main(int argc, char **argv) {
     vm_destroy(&vm);
     return 0;
 }
+
+#ifdef _WIN32
+/* windows.h only joins here, below the VM, so its macros cannot rewrite the code above. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef struct { int argc; char **argv; int rc; } S0MainArgs;
+static DWORD WINAPI s0_main_thread(void *arg) { S0MainArgs *a = arg; a->rc = s0_main(a->argc, a->argv); return 0; }
+/* The depth caps assume the 8 MiB stack Linux and macOS give the main thread, while a Windows image reserves
+   2 MiB. The work therefore runs on a thread with a large reservation, committed only as pages get touched. */
+int main(int argc, char **argv) {
+    S0MainArgs a = { argc, argv, 1 };
+    HANDLE th = CreateThread(NULL, (size_t)64u << 20, s0_main_thread, &a, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!th) {
+        fprintf(stderr, "stage0_vm: cannot start the main thread (error %lu)\n", (unsigned long)GetLastError()); return 1;
+    }
+    WaitForSingleObject(th, INFINITE); CloseHandle(th); return a.rc;
+}
+#else
+int main(int argc, char **argv) { return s0_main(argc, argv); }
+#endif
