@@ -1021,7 +1021,61 @@
       (xav-pol-neg-bsx-nz-prespill-cases) (xav-pol-neg-fx-flag-slot-cases)
       (xav-pol-neg-fxret-adr-cases) (xav-pol-neg-cs-jtbl-nilm-cases)
       (xav-pol-neg-t2-rsp-cases) (xav-pol-neg-pflags-cases)
-      (xav-pol-neg-fxpar-cases) (xav-pol-neg-str6-cases) (xav-pol-neg-pkvec-cases))))
+      (xav-pol-neg-fxpar-cases) (xav-pol-neg-str6-cases) (xav-pol-neg-pkvec-cases)
+      (xav-pol-neg-t2-mv-scrub-cases))))
+
+;; Build a Tier-2 x86-64 `raw-mv` dump exercising the `52f064ddb1` overflow scratch scrub `(150 232..256 0)`.
+(def- xav-t2-mv-scrub-dump ((body list)) -> list
+  (list 'xa-air-mir-dump-v2 "m4b" nil
+    '(air-module "m"
+       (func "callee" ((a val)) -> (val val val val val)
+         (block entry () (ret a a a a a)))
+       (func "caller" ((a val)) -> (val val) (attrs closed-world raw-mv)
+         (block entry () (ret a a))))
+    (list
+      (xav-nhr-t2-mir-fn "xfn_callee" 0 0 0
+        '(pro0 (12 4 8) (1 0 7) (1 2 7) (1 1 7) (1 8 7) (71 232 7) (4 11 5) (71 216 11) (14 11 5 16) (71 224 11) epi)
+        "callee" '(val) '(val val val val val) 'legacy)
+      (xav-nhr-t2-mir-fn "xfn_caller" 0 16 t body "caller" '(val) '(val val) '(raw-mv)))))
+
+;; Negative regressions for x86-64 `raw-mv` overflow scratch scrub: skipped zeroing, non-zero slot write,
+;; split label across scrub (corrupted tail-merge), call-free scrub, unaligned offset, copied `gs:[0]` base,
+;; and a full 4-clear scrub immediately followed by a forbidden `mv-count` write (pins the exact 4-store limit).
+(def- xav-pol-neg-t2-mv-scrub-cases () -> list
+  (let ((t2e "xfn_caller@7: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)")
+        (t2e5 "xfn_caller@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)")
+        (t2e11 "xfn_caller@11: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)")
+        (gs0e "xfn_caller@7: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"))
+    (list
+      (list "t2-neg-x64-raw-mv-scrub-skip-256" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 224 0) ret7))
+        t2e)
+      (list "t2-neg-x64-raw-mv-scrub-nonzero-256" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 256 8) (150 224 0) ret7))
+        t2e)
+      (list "t2-neg-x64-raw-mv-scrub-split-lbl" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (0 99) (150 248 0) (150 256 0) (150 224 0) ret7))
+        t2e)
+      (list "t2-neg-x64-raw-mv-scrub-no-call" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 256 0) (150 224 0) ret7))
+        t2e5)
+      (list "t2-neg-x64-raw-mv-scrub-unaligned-260" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 260 0) (150 224 0) ret7))
+        "xfn_caller@10: forbidden direct gs: write to private thread-context slot gs:[260]")
+      (list "t2-neg-x64-raw-mv-scrub-gs0-copy" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 11 0) (3 11 232 7) (150 224 0) ret7))
+        gs0e)
+      (list "t2-neg-x64-raw-mv-scrub-4clear-plus-forbidden-216" nil
+        (xav-t2-mv-scrub-dump '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 256 0) (150 216 0) (150 224 0) ret7))
+        t2e11))))
+
+;; Positive regression for `yaml.aln` `xfn_lam_68` pattern: `raw-mv` caller receives `gs:[232]` and scrubs all four
+;; overflow scratch slots `(150 232..256 0)` before clearing `gs:[224]`.
+(def- xav-pol-pos-t2-mv-scrub-cases () -> list
+  (list
+    (list "t2-pos-x64-raw-mv-clear-mv-extra" nil
+      (xav-t2-mv-scrub-dump
+        '(pro0 (12 4 16) (9 "xfn_callee") (70 6 232) (150 232 0) (150 240 0) (150 248 0) (150 256 0) (150 224 0) ret7)))))
 
 ;; Negative controls for x86-64 Tier-2 `raw-mv` must-def `[rsp+disp]` and `push`/`pop` offset/slot tracking.
 (def- xav-pol-neg-t2-rsp-cases () -> list
@@ -1285,7 +1339,8 @@
     (xav-pol-pos-t2-rmv-ctrl-cases) (xav-pol-pos-t2-rsp-cases)
     (xav-pol-pos-pflags-cases) (xav-pol-pos-fxpar-cases)
     (xav-pol-pos-str6-cases)
-    (xav-pol-pos-pkvec-cases)))
+    (xav-pol-pos-pkvec-cases)
+    (xav-pol-pos-t2-mv-scrub-cases)))
 
 ;; Positive control for x86-64 Tier-2 `raw-mv` must-def `push`/`pop` of defined registers and `[rsp+disp]` slot round-trip.
 (def- xav-pol-pos-t2-rsp-cases () -> list
