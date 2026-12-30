@@ -1,0 +1,884 @@
+#!/usr/bin/env alien-run
+;;; Routing, admission, framing and state tests for dist_nccl_dispatch.
+;;; Family suites prove GPU semantics; this suite proves every routed verb
+;;; reaches its owner with that owner's exact refusal, valid host-side
+;;; requests succeed with their state threaded back, and bad input fails
+;;; closed in the daemon's own order.
+;;; Direct run: build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln
+;;;   --lib-dir ext/ml/rt_aln/dist --lib-dir ext/ml/rt_aln/submods
+;;;   --lib-dir ext/ml/rt_aln/submods_gpu_dispatch
+;;;   --lib-dir ext/ml/rt_aln/dist_shm_dma_xfer --lib-dir ext/ml/rt_aln/dist_shm_dma
+;;;   --lib-dir ext/ml/rt_aln/dist_shm_bin --lib-dir ext/ml/kernels
+;;;   --lib-dir ext/ml/kernels/emit_core_mods
+;;;   tests/ml/rt_aln/submods/dist_nccl_dispatch_test.aln
+
+(import dist_nccl_dispatch :as dd)
+(import dist_nccl_core :as nccl)
+(import dist_nccl_4d_p2p :as p2p)
+(import dist_shm_dma_xfer_types :as xt)
+(import dist_shm_bin_state :as binst)
+(import dist_io_wire_fmt :as mlb1)
+
+;; Every check names itself, because mutant proofs rely on the explicit name.
+(def- check ((name str) (expected any) (actual any)) -> int
+  (if (equal expected actual) 1
+    (error (cat "DIST_DISPATCH_ASSERT " name " expected " (format-sexp expected)
+             " got " (format-sexp actual)))))
+
+;; Boolean check with the same explicit naming.
+(def- check-true ((name str) (actual any)) -> int (check name t (and actual t)))
+
+;; One byte as a string, for framing bytes and binary payloads.
+(def- one-byte ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;;; ---- mocks ----
+
+;; Point-to-point runtime. Calls count proves a valid group really launched.
+(struct MockP2p (poisoned bool) (calls int))
+(def- p2p-next ((d MockP2p)) -> MockP2p
+  (make-MockP2p (mockp2p-poisoned d) (+ (mockp2p-calls d) 1)))
+(impl (p2p/P2pDriver MockP2p !pure)
+  (def p2p-poisoned-p ((d MockP2p)) -> bool (mockp2p-poisoned d))
+  (def p2p-cuda-p ((d MockP2p)) -> bool t)
+  (def p2p-capturing-p ((d MockP2p)) -> bool nil)
+  (def p2p-mock-p ((d MockP2p)) -> bool t)
+  (def p2p-can-wait-p ((d MockP2p)) -> bool t)
+  (def p2p-group ((d MockP2p) (pg int)) -> (? p2p/P2pGroup)
+    (if (= pg 0) (p2p/make-p2pgroup 0 2 777 t nil) nil))
+  (def p2p-event ((d MockP2p) (eid int)) -> int (+ 9000 eid))
+  (def p2p-poison! ((d MockP2p) (group-open bool)) -> MockP2p
+    (make-MockP2p t (+ (mockp2p-calls d) 1)))
+  (def p2p-streams! ((d MockP2p)) -> (pair any MockP2p) (cons nil (p2p-next d)))
+  (def p2p-symbols! ((d MockP2p)) -> (pair bool MockP2p) (cons t (p2p-next d)))
+  (def p2p-slot! ((d MockP2p) (handle int)) -> (pair (? p2p/P2pSlot) MockP2p)
+    (cons (cond ((= handle 100) (p2p/make-p2pslot 0 4 4096 t))
+            ((= handle 101) (p2p/make-p2pslot 0 4 8192 t))
+            ((= handle 102) (p2p/make-p2pslot 6 4 12288 t))
+            (t nil))
+      (p2p-next d)))
+  (def p2p-lane! ((d MockP2p) (pg int)) -> (pair any MockP2p)
+    (cons (cons 'ok 8001) (p2p-next d)))
+  (def p2p-wait-event! ((d MockP2p) (stream int) (event int)) -> (pair int MockP2p)
+    (cons 0 (p2p-next d)))
+  (def p2p-lane-advance! ((d MockP2p) (pg int)) -> MockP2p (p2p-next d))
+  (def p2p-lane-mark! ((d MockP2p) (pg int) (stream int)) -> MockP2p (p2p-next d))
+  (def p2p-group-start! ((d MockP2p)) -> (pair int MockP2p) (cons 0 (p2p-next d)))
+  (def p2p-send! ((d MockP2p) (addr int) (count int) (dtype int) (peer int) (comm int) (stream int))
+    -> (pair int MockP2p) (cons 0 (p2p-next d)))
+  (def p2p-recv! ((d MockP2p) (addr int) (count int) (dtype int) (peer int) (comm int) (stream int))
+    -> (pair int MockP2p) (cons 0 (p2p-next d)))
+  (def p2p-group-end! ((d MockP2p)) -> (pair int MockP2p) (cons 0 (p2p-next d)))
+  (def p2p-abort! ((d MockP2p) (pg int)) -> MockP2p (p2p-next d))
+  (def p2p-lane-done! ((d MockP2p) (stream int)) -> MockP2p (p2p-next d))
+  (def p2p-record-event! ((d MockP2p) (event int) (stream int)) -> (pair int MockP2p)
+    (cons 0 (p2p-next d)))
+  (def p2p-event-recorded! ((d MockP2p) (eid int)) -> MockP2p (p2p-next d)))
+
+;; DMA driver that never invents a live handle. Id 900 reports a live
+;; capture, which is how a routed request comes back with a raw status.
+(struct MockDma (id int))
+(impl (xt/XferDriver MockDma !pure)
+  (def cuda-op ((driver MockDma) (cookie any) (op xt/CudaOp)) -> xt/Reply
+    (match op ((xt/CaptureState _) (xt/make-Reply 0 (if (= (mockdma-id driver) 900) 1 0) "" cookie))
+      (_ (let ((n (+ (if (integerp cookie) cookie 0) 1)))
+           (xt/make-Reply 0 (* n 1048576) "" n)))))
+  (def os-op ((driver MockDma) (cookie any) (op xt/OsOp)) -> xt/Reply
+    (xt/make-Reply 2 0 "" cookie))
+  (def net-op ((driver MockDma) (cookie any) (op xt/NetOp)) -> xt/Reply
+    (xt/make-Reply 0 0 "" cookie))
+  (def host-op ((driver MockDma) (cookie any) (op xt/HostOp)) -> xt/Reply
+    (xt/make-Reply 0 1000000 "" cookie)))
+
+;; Handles of parsed bulk entries, in frame order.
+(def- bulk-handles ((xs (list mlb1/BulkEntry)) (acc vec)) -> vec
+  (if (null xs) acc (bulk-handles (cdr xs) (vec-push acc (mlb1/bulkentry-handle (car xs))))))
+
+;; The bulk driver C has: it refuses a frame outside the inline size
+;; bounds, then runs the real MLB1 parser, so a fixture can't succeed
+;; here on bytes the ring would refuse.
+(def- mock-bulk ((cookie map) (frame str)) -> binst/Reply
+  (if (or (fx< (len frame) 8) (fx> (len frame) 262144))
+    (binst/make-Reply -100 "ERR 0 0 ERR_INVALID_ARG binary bulk frame size\n" cookie)
+    (let ((parsed (mlb1/mlb1-parse frame)))
+      (if (mlb1/ok-p parsed) (binst/make-Reply 0 (bulk-handles (cdr parsed) (vec)) cookie)
+        (binst/make-Reply -100
+          (cat "ERR 0 0 " (mlb1/rterr-code (cdr parsed)) " " (mlb1/rterr-msg (cdr parsed)) "\n")
+          cookie)))))
+
+;; Binary driver. The download carries NUL and 0xFF bytes, because text
+;; formatting would stop at the first NUL and lose the rest.
+(struct MockBin (id int))
+(impl (binst/ShmBinDriver MockBin !pure)
+  (def capture-state ((driver MockBin) (cookie map)) -> binst/Reply
+    (binst/make-Reply 0 0 cookie))
+  (def shm-call ((driver MockBin) (cookie map) (tag sym) (args vec)) -> binst/Reply
+    (if (eq tag 'bulk-into) (mock-bulk cookie (at args 0))
+      (binst/make-Reply 0
+        (cond ((eq tag 'tensor-alloc) 12345)
+          ((eq tag 'tensor-download) (cat "a" (one-byte 0) "b" (one-byte 255) (one-byte 0) "z"))
+          (t nil))
+        cookie))))
+
+;; NCCL driver function. Host-side verbs need no device call.
+(def- nccl-driver ((area sym) (op sym) (args any) (rt map)) -> any (cons nil rt))
+
+;; SHM state function with optional poison, in-process and live-group shapes.
+;; Its drain only finishes inside C's 25000 ms bound, so a router that
+;; forgets the clamp reports a drain still running.
+(def- shm-state ((poisoned bool) (inproc bool) (live bool)) -> (fn (sym (list any)) any)
+  (lambda ((op sym) (args (list any))) -> any
+    (cond
+      ((eq op 'rt-session)
+       (map 'id 1 'is-cuda t 'loaded t 'mock t 'poisoned poisoned 'inproc inproc
+         'dir-fd 7 'session-dir "/tmp/p3" 'capturing-gid 0))
+      ((eq op 'rt-group-get)
+       (if live (map 'active t 'owner 1 'w 2 'close-gen 0 'is-nccl t 'pg-id (car args)
+                  'rank 0 'graph-req 0 'fx-graph-ok 0 'timeout 5000) nil))
+      ((eq op 'rt-driver!)
+       (cons 'ok (cond ((eq (car args) 'shm-ring-create) (map 'base 4096 'fd 9))
+                   ((eq (car args) 'nccl-launch-wait-ms) 60000)
+                   ((eq (car args) 'dg-drain-wait)
+                    (if (<= (get (cadr args) 'wait-ms) 25000) 1 0))
+                   (t 0))))
+      ((eq op 'rt-substate-get)
+       (if live (map 'dma (map) 'cap (map) 'os (map) 'parked nil 'graphs (map) 'marks (map)
+                  'req (map) 'ts-req (map) 'pending nil 'cap-gen 0 'os-gcolls (map)
+                  'ring (map 'active nil)
+                  'os-global (map 'tried t 'enabled nil 'env-mask 7 'env-bytes 65536
+                               'ts-env-bytes 0 'marks-env nil)
+                  'dg (map 'tried t 'env nil 'marks t))
+         nil))
+      (t nil))))
+
+;; Clean SHM boundary used by most calls.
+(def- clean-shm () -> (fn (sym (list any)) any) (shm-state nil nil nil))
+
+;; One session bundle with an active binary ring. The NCCL snapshot starts
+;; initialized, as a live daemon session's would, so a refusal that hands
+;; the session back unchanged really is unchanged rather than newly seeded.
+(def- base-session () -> (dd/DistSession MockP2p MockDma MockBin)
+  (let* ((opened (binst/open-session (binst/new-registry) 7 (map) 0 nil))
+         (bin (binst/step-state (binst/shm-init! (make-MockBin 1) (binst/step-value opened) 65536)))
+         (sess (xt/make-Sess 1 t 0 8001 (xt/make-Env nil nil t t) (map) (map))))
+    (dd/make-distsession (nccl/dist-nccl-init-state (map)) (make-MockP2p nil 0) (make-MockDma 1) (xt/new-rt nil sess)
+      (make-MockBin 1) bin)))
+
+;; Dispatch through the clean boundaries.
+(def- call ((s (dd/DistSession MockP2p MockDma MockBin)) (verb str) (args (list str)))
+  -> (dd/DistReply MockP2p MockDma MockBin)
+  (dd/dist-dispatch-verb! nccl-driver (clean-shm) s verb args))
+
+;; Dispatch with a chosen SHM boundary.
+(def- call-shm ((st (fn (sym (list any)) any)) (s (dd/DistSession MockP2p MockDma MockBin))
+                (verb str) (args (list str))) -> (dd/DistReply MockP2p MockDma MockBin)
+  (dd/dist-dispatch-verb! nccl-driver st s verb args))
+
+;; Compact outcome for exact comparisons.
+(def- out ((r (dd/DistReply MockP2p MockDma MockBin))) -> (list any)
+  (list (dd/distreply-owner r) (dd/distreply-ok r) (dd/distreply-code r) (dd/distreply-payload r)))
+
+;;; ---- inventory ----
+
+;; Expected owner, code and exact refusal text for the malformed form of
+;; every verb, written independently of the production lists. Pinning the
+;; words matters: a router that drops a family error still refuses, just
+;; with somebody else's diagnostic.
+(def- expected-rows () -> (list (list any))
+  '(
+    ("DIST_INIT" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_DESTROY" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_BARRIER" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_ALLREDUCE" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_ALLREDUCE_SLICE" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_ALLREDUCE_MULTI" nccl "ERR_PARSE" "DIST_ALLREDUCE_MULTI expects pg seq op n in_csv [out_csv]")
+    ("DIST_ALLGATHER" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_REDUCESCATTER" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_BROADCAST" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_ALL_TO_ALL" nccl "ERR_PARSE" "bad DIST_* args")
+    ("DIST_ALL_TO_ALL_V" nccl "ERR_PARSE" "bad DIST_ALL_TO_ALL_V args")
+    ("DIST_ALLTOALLV_QUANT" nccl "ERR_PARSE" "bad DIST_ALLTOALLV_QUANT args")
+    ("DIST_SEND" nccl "ERR_PARSE" "DIST_SEND invalid argument count or format")
+    ("DIST_RECV" nccl "ERR_PARSE" "DIST_RECV invalid argument count or format")
+    ("DIST_SENDRECV" nccl "ERR_PARSE" "DIST_SENDRECV invalid argument count or format")
+    ("DIST_ALLTOALL" nccl "ERR_PARSE" "DIST_ALLTOALL invalid argument count or format")
+    ("DIST_SPLIT" nccl "ERR_PARSE" "DIST_SPLIT invalid argument count or format")
+    ("DIST_PG_INFO" nccl "ERR_PARSE" "DIST_PG_INFO invalid argument count or format")
+    ("DIST_FAULT" nccl "ERR_PARSE" "DIST_FAULT invalid argument count or format")
+    ("DIST_P2P_AR_INIT" nccl "ERR_PARSE" "DIST_P2P_AR_INIT invalid argument count or format")
+    ("DIST_P2P_AR_INFO" nccl "ERR_PARSE" "DIST_P2P_AR_INFO invalid argument count or format")
+    ("DIST_P2P_AR_FREE" nccl "ERR_PARSE" "DIST_P2P_AR_FREE invalid argument count or format")
+    ("DIST_P2P_ALLREDUCE" nccl "ERR_PARSE" "DIST_P2P_ALLREDUCE invalid argument count or format")
+    ("DIST_COMM_STREAM_INIT" nccl "ERR_PARSE" "DIST_COMM_STREAM_INIT invalid argument count or format")
+    ("DIST_ALLREDUCE_ASYNC" nccl "ERR_PARSE" "DIST_ALLREDUCE_ASYNC invalid argument count or format")
+    ("DIST_ALLTOALL_ASYNC" nccl "ERR_PARSE" "DIST_ALLTOALL_ASYNC invalid argument count or format")
+    ("DIST_COMM_WAIT" nccl "ERR_PARSE" "DIST_COMM_WAIT invalid argument count or format")
+    ("DIST_COMM_SYNC" nccl "ERR_PARSE" "DIST_COMM_SYNC invalid argument count or format")
+    ("DIST_HOSTRED" nccl "ERR_PARSE" "DIST_HOSTRED expects pg bytes|-1")
+    ("NCCL_P2P_ASYNC" p2p "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")
+    ("DIST_TS_CAP" shm "ERR_PARSE" "DIST_TS_CAP expects cap in 0..32")
+    ("DIST_TWOSHOT" shm "ERR_PARSE" "DIST_TWOSHOT expects pg bytes|-1")
+    ("DIST_ONESHOT" shm "ERR_PARSE" "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]")
+    ("SHM_INIT" shm "ERR_PARSE" "SHM_INIT expects optional cap_bytes")
+    ("SHM_DETACH" shm "ERR_PARSE" "SHM_DETACH takes no args")
+    ("DIST_GRAPH_DRAIN" control "ERR_PARSE" "DIST_GRAPH_DRAIN expects [wait_ms]")
+    ("DIST_GRAPH_MARKS" control "ERR_PARSE" "DIST_GRAPH_MARKS expects pg stride (1..65536)")
+    ("DIST_GRAPH_ENABLE" control "ERR_PARSE" "DIST_GRAPH_ENABLE expects pg 0|1")
+    ("SHM_ENTER" control "ERR_PARSE" "SHM_ENTER takes no args")
+    ("SHM_DMA_AG_ASYNC" dma "ERR_PARSE" "SHM_DMA_AG_ASYNC expects pg in_h out_h wait_eid done_eid")
+    ("SHM_DMA_RS_ASYNC" dma "ERR_PARSE" "SHM_DMA_RS_ASYNC expects pg in_h out_h wait_eid done_eid")
+    ("SHM_DMA_AR_ASYNC" dma "ERR_PARSE" "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]")
+    ("SHM_DMA_SYNC" dma "ERR_PARSE" "SHM_DMA_SYNC expects pg_id")
+    ("SHM_CP_PREPARE" dma "ERR_PARSE" "SHM_CP_PREPARE expects pg kv_bytes dkv_bytes")
+    ("SHM_CP_KV_PUT" dma "ERR_PARSE" "SHM_CP_KV_PUT expects pg slot wait_eid done_eid n h0 ...")
+    ("SHM_CP_KV_GET" dma "ERR_PARSE" "SHM_CP_KV_GET expects pg src slot wait_eid done_eid n h0 ...")
+    ("SHM_CP_KV_DONE" dma "ERR_PARSE" "SHM_CP_KV_DONE expects pg slot")
+    ("SHM_CP_DKV_START" dma "ERR_PARSE" "SHM_CP_DKV_START expects pg n_steps unit_elems")
+    ("SHM_CP_DKV_PUT" dma "ERR_PARSE" "SHM_CP_DKV_PUT expects pg dst step wait_eid done_eid n h0 ...")
+    ("SHM_CP_DKV_GET" dma "ERR_PARSE" "SHM_CP_DKV_GET expects pg wait_eid done_eid n h0 ...")))
+
+;; Malformed arguments per verb. Empty works except where empty is valid.
+(def- bad-args ((verb str)) -> (list str)
+  (cond ((equal verb "SHM_INIT") '("x"))
+    ((equal verb "DIST_GRAPH_DRAIN") '("-1"))
+    ((or (equal verb "SHM_DETACH") (equal verb "SHM_ENTER")) '("1"))
+    (t nil)))
+
+;; Every verb reaches its owner, registers to it, keeps its exact refusal,
+;; and hands the whole session back untouched. Checking only a couple of
+;; DMA verbs wouldn't notice a snapshot that one other verb quietly moved.
+(def- test-rows ((s (dd/DistSession MockP2p MockDma MockBin)) (rows (list (list any)))) -> int
+  (if (null rows) 0
+    (let* ((row (car rows)) (verb (nth 0 row)) (r (call s verb (bad-args verb))))
+      (+ (check (cat "owner-" verb) (nth 1 row) (dd/dist-verb-owner verb))
+        (check (cat "registered-" verb) (nth 1 row) (get (dd/dist-register-verbs (map)) verb))
+        (check (cat "route-refusal-" verb) (list (nth 1 row) nil (nth 2 row) (nth 3 row)) (out r))
+        (check (cat "route-shape-" verb) '(nil 0 nil 0)
+          (list (dd/distreply-wait r) (dd/distreply-status r) (dd/distreply-wire r)
+            (dd/distreply-req r)))
+        (check (cat "route-refusal-session-" verb) s (dd/distreply-session r))
+        (test-rows s (cdr rows))))))
+
+;; The DW stream bindings the native daemon doesn't admit. Some open files
+;; directly for in-process callers, so none may appear on this socket.
+(def- dw-names () -> (list str)
+  '("DW_STREAM_SOURCE_FILE_OPEN" "DW_STREAM_SOURCE_FD_OPEN" "DW_STREAM_SOURCE_MEM_OPEN"
+    "DW_STREAM_CREATE" "DW_STREAM_START" "DW_STREAM_ACQUIRE_GPU_BATCH"
+    "DW_STREAM_RELEASE_GPU_BATCH" "DW_STREAM_DESTROY" "DW_STREAM_DENSE_REF"
+    "DW_STREAM_HASH_REF" "DW_STREAM_UHM_REF" "DW_OPEN" "DW_NEXT_BATCH" "DW_CLOSE"))
+
+;; Every DW name stays unknown, by owner and by dispatch alike.
+(def- test-dw-unknown ((s (dd/DistSession MockP2p MockDma MockBin)) (xs (list str))) -> int
+  (if (null xs) 0
+    (let ((r (call s (car xs) nil)))
+      (+ (check (cat "dw-owner-" (car xs)) nil (dd/dist-verb-owner (car xs)))
+        (check (cat "dw-unknown-" (car xs)) '(unknown nil "ERR_PARSE" "unknown verb") (out r))
+        (check (cat "dw-rollback-" (car xs)) s (dd/distreply-session r))
+        (test-dw-unknown s (cdr xs))))))
+
+;; Inventory counts, registration and names that must stay with other lanes.
+(def- test-inventory ((s (dd/DistSession MockP2p MockDma MockBin))) -> int !try
+  (let* ((dup (xa-try (lambda () -> any (dd/dist-register-verbs (map "SHM_CP_KV_PUT" 'other)))))
+         (dup-first (xa-try (lambda () -> any (dd/dist-register-verbs (map "DIST_INIT" 'other))))))
+    (+ (check "text-count" 50 (len (dd/dist-text-verb-names)))
+      (check "binary-names" '("SHM_BIN_UPLOAD" "SHM_BIN_DOWNLOAD" "SHM_BIN_BULK_INTO")
+        (dd/dist-binary-frame-names))
+      (check "registered-count" 50 (len (dd/dist-register-verbs (map))))
+      (check "duplicate-verb-refused" '(err "duplicate distributed verb: SHM_CP_KV_PUT")
+        (list (at dup 0) (at dup 1)))
+      (check "duplicate-first-verb-refused" '(err "duplicate distributed verb: DIST_INIT")
+        (list (at dup-first 0) (at dup-first 1)))
+      (check "registered-keeps-other-names" 51
+        (len (dd/dist-register-verbs (map "PING" 'core))))
+      (check "prefix-extension-unknown" nil (dd/dist-verb-owner "DIST_ALLREDUCE_X"))
+      (check "cuda-stream-not-ours" nil (dd/dist-verb-owner "STREAM_CREATE"))
+      (check "cgraph-not-ours" nil (dd/dist-verb-owner "CGRAPH_BEGIN"))
+      (check "stream-nccl-not-ours" nil (dd/dist-verb-owner "NCCL_ALLREDUCE_ASYNC"))
+      (check "fsdp-not-ours" nil (dd/dist-verb-owner "FSDP_P2P_AG_ASYNC"))
+      (check "dw-gpu-not-ours" nil (dd/dist-verb-owner "DW_GPU_ENGINE_CREATE"))
+      (check "train-not-ours" nil (dd/dist-verb-owner "TRAIN_ENGINE_CREATE"))
+      (check "binary-not-text" nil (dd/dist-verb-owner "SHM_BIN_UPLOAD"))
+      (check "shutdown-not-ours" nil (dd/dist-verb-owner "SHUTDOWN"))
+      (test-rows s (expected-rows)) (test-dw-unknown s (dw-names)))))
+
+;;; ---- valid host-side requests ----
+
+;; SHM boundary that also asserts the mark stride the engine writes. The
+;; mock's substate is static, so the reply text alone can't prove the value
+;; arrived, and a dropped or swapped knob has to fail here by name.
+(def- expecting-marks ((st (fn (sym (list any)) any)) (stride int))
+  -> (fn (sym (list any)) any)
+  (lambda ((op sym) (args (list any))) -> any
+    (progn
+      (if (and (eq op 'rt-substate-put!) (get (get (car args) 'marks) 0))
+        (check "graph-marks-stride-written" stride
+          (get (get (get (car args) 'marks) 0) 'stride))
+        0)
+      (st op args))))
+
+;; SHM boundary that asserts the graph request the engine sets, for the
+;; same reason: enable and marks mustn't be able to trade places quietly.
+(def- expecting-enable ((st (fn (sym (list any)) any)) (req int))
+  -> (fn (sym (list any)) any)
+  (lambda ((op sym) (args (list any))) -> any
+    (progn
+      (if (and (eq op 'rt-driver!) (eq (car args) 'set-graph-req))
+        (check "graph-enable-req-written" (list 0 req)
+          (list (get (cadr args) 'pg) (get (cadr args) 'req)))
+        0)
+      (st op args))))
+
+;; SHM boundary that asserts the exact wait the drain handler receives.
+;; A finished drain can't tell a clamped 25000 from a constant, so the
+;; values themselves have to be pinned where they cross the boundary.
+(def- expecting-drain ((st (fn (sym (list any)) any)) (wait int))
+  -> (fn (sym (list any)) any)
+  (lambda ((op sym) (args (list any))) -> any
+    (progn
+      (if (and (eq op 'rt-driver!) (eq (car args) 'dg-drain-wait))
+        (check "graph-drain-wait-ms" wait (get (cadr args) 'wait-ms))
+        0)
+      (st op args))))
+
+;; Successful requests from every family, with the exact state threaded back.
+(def- test-valid ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((fault (call s "DIST_FAULT" '("graph_skip:3")))
+         (p2p-r (call s "NCCL_P2P_ASYNC" '("0" "1" "2" "2" "s" "1" "100" "r" "1" "101")))
+         (cap (call s "DIST_TS_CAP" '("32")))
+         (init (call s "SHM_INIT" '("1")))
+         (sync (call s "SHM_DMA_SYNC" '("0")))
+         (live (shm-state nil nil t))
+         (drain (call-shm (expecting-drain live 25000) s "DIST_GRAPH_DRAIN" '("999999")))
+         (drain-edge (call-shm (expecting-drain live 25000) s "DIST_GRAPH_DRAIN" '("25001")))
+         (drain-exact (call-shm (expecting-drain live 25000) s "DIST_GRAPH_DRAIN" '("25000")))
+         (drain-small (call-shm (expecting-drain live 7) s "DIST_GRAPH_DRAIN" '("7")))
+         (drain-none (call-shm (expecting-drain live 0) s "DIST_GRAPH_DRAIN" nil))
+         (marks (call-shm (expecting-marks live 65536) s "DIST_GRAPH_MARKS" '("0" "65536")))
+         (enable (call-shm (expecting-enable live 1) s "DIST_GRAPH_ENABLE" '("0" "1")))
+         (disable (call-shm (expecting-enable live -1) s "DIST_GRAPH_ENABLE" '("0" "0")))
+         (enter (call-shm live s "SHM_ENTER" nil)))
+    (+ (check "valid-dist-fault" '(nccl t "" "armed=graph_skip:3") (out fault))
+      (check "valid-dist-fault-state" '(5 . 3)
+        (get (or (get (dd/distsession-nccl (dd/distreply-session fault)) ':dist) (map)) ':fault))
+      (check "valid-dist-other-snapshots-kept"
+        (list (dd/distsession-p2p s) (dd/distsession-dma s) (dd/distsession-bin s))
+        (list (dd/distsession-p2p (dd/distreply-session fault))
+          (dd/distsession-dma (dd/distreply-session fault))
+          (dd/distsession-bin (dd/distreply-session fault))))
+      (check "valid-nccl-p2p" '(p2p t "" "") (out p2p-r))
+      (check "valid-nccl-p2p-calls" 15
+        (mockp2p-calls (dd/distsession-p2p (dd/distreply-session p2p-r))))
+      (check "valid-nccl-p2p-keeps-dist" (dd/distsession-nccl s)
+        (dd/distsession-nccl (dd/distreply-session p2p-r)))
+      (check "valid-ts-cap-max" '(shm t "" "32") (out cap))
+      (check "valid-ts-cap-session" s (dd/distreply-session cap))
+      (check "valid-shm-init-clamp" '(shm t "" "SHM /tmp/p3/rpc.shm 131136") (out init))
+      (check "valid-dma-sync" '(dma t "" "") (out sync))
+      (check "valid-dma-sync-session" s (dd/distreply-session sync))
+      (check "graph-drain-clamp" '(control t "" "draining=0") (out drain))
+      (check "graph-drain-clamp-edge" '(control t "" "draining=0") (out drain-edge))
+      (check "graph-drain-exact-bound" '(control t "" "draining=0") (out drain-exact))
+      (check "graph-drain-small-wait" '(control t "" "draining=0") (out drain-small))
+      (check "graph-drain-no-arg" '(control t "" "draining=0") (out drain-none))
+      (check "valid-graph-marks" '(control t "" "mark_stride=1") (out marks))
+      (check "valid-graph-enable" '(control t "" "graph_req=1 graph_ok=0") (out enable))
+      (check "valid-graph-disable" '(control t "" "graph_req=0 graph_ok=0") (out disable))
+      (check "valid-shm-enter" '(control t "" "SHM_READY") (out enter))
+      (check "ring-cap-default" 4194304 (dd/dist-shm-ring-cap 0))
+      (check "ring-cap-min" 65536 (dd/dist-shm-ring-cap 1))
+      (check "ring-cap-align" 131136 (dd/dist-shm-ring-cap 131073))
+      (check "ring-cap-max" 33554432 (dd/dist-shm-ring-cap 999999999))
+      (check "ring-cap-negative-is-max" 33554432 (dd/dist-shm-ring-cap -1)))))
+
+;;; ---- admission ----
+
+;; Every SHM_* text verb, which an in-process session refuses as a class.
+(def- shm-names () -> (list str)
+  '("SHM_INIT" "SHM_DETACH" "SHM_ENTER" "SHM_DMA_AG_ASYNC" "SHM_DMA_RS_ASYNC"
+    "SHM_DMA_AR_ASYNC" "SHM_DMA_SYNC" "SHM_CP_PREPARE" "SHM_CP_KV_PUT"
+    "SHM_CP_KV_GET" "SHM_CP_KV_DONE" "SHM_CP_DKV_START" "SHM_CP_DKV_PUT"
+    "SHM_CP_DKV_GET"))
+
+;; One in-process refusal per SHM verb, with the session untouched.
+(def- test-inproc ((s (dd/DistSession MockP2p MockDma MockBin)) (xs (list str))) -> int
+  (if (null xs) 0
+    (let ((r (call-shm (shm-state nil t t) s (car xs) '("0"))))
+      (+ (check (cat "inproc-refuses-" (car xs))
+           '("ERR_UNSUPPORTED" "SHM transport verbs are not available in-process")
+           (list (dd/distreply-code r) (dd/distreply-payload r)))
+        (check (cat "inproc-rollback-" (car xs)) s (dd/distreply-session r))
+        (test-inproc s (cdr xs))))))
+
+;; Admission order: in-process before poison and caps, poison before caps
+;; and argument parsing, and SHUTDOWN left unknown for its real owner.
+(def- test-admission ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((poisoned (shm-state t nil t)) (inproc (shm-state nil t t))
+         (both (shm-state t t t))
+         (dma-sync (call-shm inproc s "SHM_DMA_SYNC" '("0")))
+         (bad (call-shm poisoned s "DIST_TS_CAP" '("33"))))
+    (+ (test-inproc s (shm-names))
+      (check "inproc-dma-sync-owner" 'dma (dd/distreply-owner dma-sync))
+      (check "inproc-unknown-shm" "ERR_UNSUPPORTED"
+        (dd/distreply-code (call-shm inproc s "SHM_NOPE" nil)))
+      (check "inproc-binary-name-shm" "ERR_UNSUPPORTED"
+        (dd/distreply-code (call-shm inproc s "SHM_BIN_UPLOAD" nil)))
+      (check "inproc-before-poison" "ERR_UNSUPPORTED"
+        (dd/distreply-code (call-shm both s "SHM_DMA_SYNC" '("0"))))
+      (check "inproc-before-bad-args" "ERR_UNSUPPORTED"
+        (dd/distreply-code (call-shm inproc s "SHM_ENTER" '("1" "2"))))
+      (check "inproc-dist-still-runs" '(shm t "" "3")
+        (out (call-shm inproc s "DIST_TS_CAP" '("3"))))
+      (check "poisoned-bad-args" '(shm nil "ERR_SESSION_POISONED" "session is poisoned")
+        (out bad))
+      (check "poisoned-rollback" s (dd/distreply-session bad))
+      (check "poisoned-nccl" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DIST_INIT" nil)))
+      (check "poisoned-p2p" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "NCCL_P2P_ASYNC" nil)))
+      (check "poisoned-dma" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "SHM_DMA_SYNC" '("0"))))
+      (check "poisoned-drain" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DIST_GRAPH_DRAIN" nil)))
+      (check "poisoned-graph" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DIST_GRAPH_MARKS" '("0" "1"))))
+      (check "poisoned-enter" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "SHM_ENTER" nil)))
+      (check "poisoned-unknown" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DIST_NOPE" nil)))
+      (check "poisoned-dw" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DW_OPEN" nil)))
+      (check "poisoned-malformed-verb" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "dist_init" nil)))
+      (check "poisoned-shutdown-stays-unknown" '(unknown nil "ERR_PARSE" "unknown verb")
+        (out (call-shm poisoned s "SHUTDOWN" nil))))))
+
+;;; ---- boundaries and gates ----
+
+;; Rank, dtype, arity, overflow and poison checks from the owning families.
+(def- test-boundaries ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((poisoned (shm-state t nil t)) (inproc (shm-state nil t t)))
+    (+ (check "p2p-peer-is-self" "ERR_INVALID_ARG"
+         (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "s" "0" "100"))))
+      (check "p2p-peer-past-world" "ERR_INVALID_ARG"
+        (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "s" "2" "100"))))
+      (check "nccl-error-state-threaded" '(:dist)
+        (map-keys (dd/distsession-nccl (dd/distreply-session (call s "DIST_INIT" nil)))))
+      (check "p2p-error-state-threaded" 3
+        (mockp2p-calls (dd/distsession-p2p
+                         (dd/distreply-session
+                           (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "s" "1" "999"))))))
+      (check "p2p-stale-handle" "ERR_STALE_HANDLE"
+        (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "s" "1" "999"))))
+      (check "p2p-bad-dtype" "ERR_INVALID_ARG"
+        (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "s" "1" "102"))))
+      (check "p2p-bad-direction" "ERR_PARSE"
+        (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "1" "x" "1" "100"))))
+      (check "p2p-too-many-ops" "ERR_PARSE"
+        (dd/distreply-code (call s "NCCL_P2P_ASYNC" '("0" "0" "0" "5"))))
+      (check "dist-fault-rank-overflow" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_FAULT" '("graph_skip:999"))))
+      (check "dist-slice-bad-arity" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_ALLREDUCE_SLICE" '("0" "1" "sum"))))
+      (check "dist-multi-count-overflow" "ERR_INVALID_ARG"
+        (dd/distreply-code (call s "DIST_ALLREDUCE_MULTI" '("0" "1" "sum" "513" "1"))))
+      (check "dist-hostred-overflow" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_HOSTRED" '("0" "2147483649"))))
+      (check "ts-cap-overflow" "ERR_PARSE" (dd/distreply-code (call s "DIST_TS_CAP" '("33"))))
+      (check "oneshot-bad-mask" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_ONESHOT" '("0" "-1" "bogus"))))
+      (check "dma-sync-pg-overflow" "ERR_PARSE" (dd/distreply-code (call s "SHM_DMA_SYNC" '("16"))))
+      (check "dma-handle-overflow" "ERR_PARSE"
+        (dd/distreply-code (call s "SHM_DMA_AG_ASYNC" '("0" "18446744073709551616" "1" "0" "0"))))
+      (check "dma-cp-count-mismatch" "ERR_PARSE"
+        (dd/distreply-code (call s "SHM_CP_KV_PUT" '("0" "0" "0" "0" "2" "1"))))
+      (check "graph-marks-zero" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" '("0" "0"))))
+      (check "graph-marks-overflow" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" '("0" "65537"))))
+      (check "graph-enable-two" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_ENABLE" '("0" "2"))))
+      (check "graph-pg-overflow" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" '("2147483648" "1"))))
+      (check "graph-missing-group" "ERR_INVALID_ARG"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" '("0" "1"))))
+      (check "graph-drain-extra" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_DRAIN" '("1" "2"))))
+      (check "graph-poisoned" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "DIST_GRAPH_MARKS" '("0" "1"))))
+      (check "enter-poisoned" "ERR_SESSION_POISONED"
+        (dd/distreply-code (call-shm poisoned s "SHM_ENTER" nil)))
+      (check "enter-inproc" "ERR_UNSUPPORTED"
+        (dd/distreply-code (call-shm inproc s "SHM_ENTER" '("1"))))
+      (check "graph-marks-plus" '(control nil "ERR_PARSE" "DIST_GRAPH_MARKS expects pg stride (1..65536)")
+        (out (call s "DIST_GRAPH_MARKS" '("0" "+1"))))
+      (check "graph-marks-plus-pg" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" '("+0" "1"))))
+      (check "graph-enable-plus" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_ENABLE" '("0" "+1"))))
+      (check "graph-drain-plus" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_DRAIN" '("+1"))))
+      (check "graph-marks-vertical-tab" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_MARKS" (list "0" (cat (one-byte 11) "1")))))
+      (check "graph-drain-vertical-tab" "ERR_PARSE"
+        (dd/distreply-code (call s "DIST_GRAPH_DRAIN" (list (cat (one-byte 11) "1")))))
+      (check "ts-cap-vertical-tab" '(shm t "" "3")
+        (out (call s "DIST_TS_CAP" (list (cat (one-byte 11) "3")))))
+      (check "ts-cap-form-feed" '(shm t "" "3")
+        (out (call s "DIST_TS_CAP" (list (cat (one-byte 12) "3")))))
+      (check "ts-cap-plus" '(shm t "" "3") (out (call s "DIST_TS_CAP" '("+3"))))
+      (check "ts-cap-control-reaches-owner"
+        '(shm nil "ERR_PARSE" "DIST_TS_CAP expects cap in 0..32")
+        (out (call s "DIST_TS_CAP" (list (cat (one-byte 127) "3")))))
+      (check "shm-detach-inactive" "ERR_INVALID_ARG"
+        (dd/distreply-code (call s "SHM_DETACH" nil))))))
+
+;;; ---- framing ----
+
+;; Repeats a token n times for cap checks.
+(def- many ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (many (fx- n 1) (cons "1" acc))))
+
+;; N spaces by doubling, so a 16 MiB line costs a handful of copies.
+(def- spaces ((n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) " ")
+    (t (let ((h (spaces (fx/ n 2)))) (cat h h (if (fx= (fxmod n 2) 1) " " ""))))))
+
+;; A line whose content is exactly n bytes, padded after a valid command.
+(def- padded-line ((n i64)) -> str
+  (let ((prefix "V1 5 DIST_TS_CAP 3")) (cat prefix (spaces (fx- n (len prefix))))))
+
+;; Line dispatch through the clean boundaries.
+(def- line ((s (dd/DistSession MockP2p MockDma MockBin)) (text str))
+  -> (dd/DistReply MockP2p MockDma MockBin)
+  (dd/dist-dispatch-line! nccl-driver (clean-shm) s text))
+
+;; Line dispatch with a chosen SHM boundary.
+(def- line-shm ((st (fn (sym (list any)) any)) (s (dd/DistSession MockP2p MockDma MockBin))
+                (text str)) -> (dd/DistReply MockP2p MockDma MockBin)
+  (dd/dist-dispatch-line! nccl-driver st s text))
+
+;; No-argument lines, which an empty token list once made look like overflow.
+(def- test-no-arg-lines ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((live (shm-state nil nil t))
+         (enter (line-shm live s "V1 13 SHM_ENTER\n"))
+         (enter-bare (line-shm live s "V1 14 SHM_ENTER"))
+         (enter-pad (line-shm live s (cat "V1 15 SHM_ENTER  " (one-byte 9) " \n")))
+         (drain (line-shm live s "V1 16 DIST_GRAPH_DRAIN\n"))
+         (detach (line s "V1 17 SHM_DETACH\n"))
+         (init (line s "V1 18 DIST_INIT\n"))
+         (unknown (line s "V1 19 DIST_NOPE\n"))
+         (dw (line s "V1 20 DW_OPEN\n")))
+    (+ (check "no-arg-shm-enter" '(control t "" "SHM_READY") (out enter))
+      (check "no-arg-shm-enter-wire" "OK 13 SHM_READY\n" (dd/dist-format-reply enter))
+      (check "no-arg-shm-enter-bare" "OK 14 SHM_READY\n" (dd/dist-format-reply enter-bare))
+      (check "no-arg-shm-enter-padded" "OK 15 SHM_READY\n" (dd/dist-format-reply enter-pad))
+      (check "no-arg-graph-drain" '(control t "" "draining=0") (out drain))
+      (check "no-arg-detach-reaches-owner" "ERR_INVALID_ARG" (dd/distreply-code detach))
+      (check "no-arg-dist-init" '(nccl nil "ERR_PARSE" "bad DIST_* args") (out init))
+      (check "no-arg-unknown" '(unknown nil "ERR_PARSE" "unknown verb") (out unknown))
+      (check "no-arg-dw-unknown" '(unknown nil "ERR_PARSE" "unknown verb") (out dw))
+      (check "no-arg-req-ids" '(13 16 19)
+        (list (dd/distreply-req enter) (dd/distreply-req drain) (dd/distreply-req unknown))))))
+
+;; C's distributed parser refuses more than 64 tokens in total before it
+;; classifies the verb, so 61 arguments still reach each owner in its own
+;; words and 62, 250 and 253 all answer the parser's. The wide pair splits
+;; earlier and isn't in this loop.
+(def- test-dist-64 ((s (dd/DistSession MockP2p MockDma MockBin)) (rows (list (list any)))) -> int
+  (if (null rows) 0
+    (let* ((row (car rows)) (verb (nth 0 row)))
+      (+ (if (and (string-eq-at verb 0 "DIST_")
+               (not (or (equal verb "DIST_ALL_TO_ALL_V")
+                      (equal verb "DIST_ALLTOALLV_QUANT"))))
+           (+ (check (cat "dist-64-edge-" verb)
+                (list (nth 1 row) nil (nth 2 row) (nth 3 row)) (out (call s verb (many 61 nil))))
+             (check (cat "dist-64-gate-" verb)
+               (list (nth 1 row) nil "ERR_PARSE" "bad DIST_* args")
+               (out (call s verb (many 62 nil))))
+             (check (cat "dist-64-gate-250-" verb) "bad DIST_* args"
+               (dd/distreply-payload (call s verb (many 250 nil))))
+             (check (cat "dist-64-gate-253-" verb) "bad DIST_* args"
+               (dd/distreply-payload (call s verb (many 253 nil)))))
+           0)
+        (test-dist-64 s (cdr rows))))))
+
+;; Framing failures keep the exact session and can't borrow a request id.
+(def- test-framing ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((good (line s "V1 18446744073709551615 DIST_TS_CAP 32\n"))
+         (tabs (line s (cat "V1" (one-byte 9) "7" (one-byte 9) "DIST_TS_CAP" (one-byte 9) "3")))
+         (bad-id (line s "V1 18446744073709551616 DIST_TS_CAP 3"))
+         (neg-id (line s "V1 -1 DIST_TS_CAP 3"))
+         (unknown (line s "V1 9 DIST_NOPE 1"))
+         (lower (call s "dist_init" nil))
+         (trailing (call s "DIST_INIT_" nil))
+         (long (call s "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD" nil))
+         (embedded (call s "DIST_TS_CAP" (list (cat "3" (one-byte 10) "4"))))
+         (space (call s "DIST_TS_CAP" '("3 4")))
+         (nul-token (call s "DIST_TS_CAP" (list (cat "3" (one-byte 0)))))
+         (empty-token (call s "DIST_TS_CAP" '("")))
+         (cap (call s "DIST_TS_CAP" (many 254 nil)))
+         (cap-edge (call s "DIST_TS_CAP" (many 253 nil)))
+         (a2av (call s "DIST_ALL_TO_ALL_V" (many 529 nil)))
+         (quant (call s "DIST_ALLTOALLV_QUANT" (many 529 nil)))
+         (a2av-ok (call s "DIST_ALL_TO_ALL_V" (many 528 nil)))
+         (quant-ok (call s "DIST_ALLTOALLV_QUANT" (many 528 nil)))
+         (a2av-wide (call s "DIST_ALL_TO_ALL_V"
+                      (append '("0" "1" "100" "256") (many 512 nil))))
+         (quant-wide (call s "DIST_ALLTOALLV_QUANT"
+                       (append '("0" "1" "100" "f32" "8" "256") (many 512 nil))))
+         (a2av-line (line s (cat "V1 21 DIST_ALL_TO_ALL_V " (string-join (many 529 nil) " "))))
+         (quant-line (line s (cat "V1 22 DIST_ALLTOALLV_QUANT " (string-join (many 529 nil) " "))))
+         (cap-line (line s (cat "V1 23 DIST_TS_CAP " (string-join (many 254 nil) " "))))
+         (vt-line (line s (cat "V1 24 DIST_TS_CAP " (one-byte 11) "3\n")))
+         (poisoned-cap (line-shm (shm-state t nil t) s
+                         (cat "V1 25 DIST_TS_CAP " (string-join (many 254 nil) " "))))
+         (inproc-cap (line-shm (shm-state nil t t) s
+                       (cat "V1 26 SHM_DMA_SYNC " (string-join (many 254 nil) " "))))
+         (max-line (line s (cat (padded-line 16777215) "\n")))
+         (over-line (line s (cat (padded-line 16777216) "\n")))
+         (over-bare (line s (padded-line 16777216))))
+    (+ (check "line-req-max" 18446744073709551615 (dd/distreply-req good))
+      (check "line-good" "OK 18446744073709551615 32\n" (dd/dist-format-reply good))
+      (check "line-tabs" '(shm t "" "3") (out tabs))
+      (check "line-vertical-tab-cap" '(shm t "" "3") (out vt-line))
+      (check "line-bad-id" (list 0 "ERR_PARSE" "invalid req_id")
+        (list (dd/distreply-req bad-id) (dd/distreply-code bad-id) (dd/distreply-payload bad-id)))
+      (check "line-negative-id" 0 (dd/distreply-req neg-id))
+      (check "line-bad-header" "expected V1 <req_id> <VERB>"
+        (dd/distreply-payload (line s "V2 1 DIST_TS_CAP 3")))
+      (check "line-missing-verb" "ERR_PARSE" (dd/distreply-code (line s "V1 1")))
+      (check "line-nul" "NUL byte not allowed"
+        (dd/distreply-payload (line s (cat "V1 1 DIST_TS_CAP 3" (one-byte 0)))))
+      (check "line-cr" "CR not allowed"
+        (dd/distreply-payload (line s "V1 1 DIST_TS_CAP 3\r\n")))
+      (check "line-embedded-lf" "embedded LF not allowed"
+        (dd/distreply-payload (line s "V1 1 DIST_TS_CAP 3\n4")))
+      (check "line-unknown" (list 9 'unknown "ERR_PARSE" "unknown verb")
+        (list (dd/distreply-req unknown) (dd/distreply-owner unknown)
+          (dd/distreply-code unknown) (dd/distreply-payload unknown)))
+      (check "unknown-rollback" s (dd/distreply-session unknown))
+      (check "bad-id-rollback" s (dd/distreply-session bad-id))
+      (check "lowercase-verb" "malformed or overlong verb" (dd/distreply-payload lower))
+      (check "trailing-underscore" "malformed or overlong verb" (dd/distreply-payload trailing))
+      (check "overlong-verb" "malformed or overlong verb" (dd/distreply-payload long))
+      (check "embedded-token" "malformed command token" (dd/distreply-payload embedded))
+      (check "space-token" "malformed command token" (dd/distreply-payload space))
+      (check "nul-token" "malformed command token" (dd/distreply-payload nul-token))
+      (check "empty-token" "malformed command token" (dd/distreply-payload empty-token))
+      (check "token-cap" '(unknown nil "ERR_PARSE" "too many command tokens") (out cap))
+      (check "token-cap-line" '(unknown nil "ERR_PARSE" "too many command tokens") (out cap-line))
+      (check "token-cap-edge-is-dist-gate"
+        '(shm nil "ERR_PARSE" "bad DIST_* args") (out cap-edge))
+      (check "dist-64-gate-line" '(shm nil "ERR_PARSE" "bad DIST_* args")
+        (out (line s (cat "V1 61 DIST_TS_CAP " (string-join (many 62 nil) " ")))))
+      (check "dist-64-gate-spares-shm" '(dma nil "ERR_PARSE" "SHM_DMA_SYNC expects pg_id")
+        (out (call s "SHM_DMA_SYNC" (many 62 nil))))
+      (check "dist-64-gate-spares-p2p"
+        '(p2p nil "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")
+        (out (call s "NCCL_P2P_ASYNC" (many 62 nil))))
+      (check "wide-cap-528-fits"
+        '(unknown nil "ERR_PARSE" "malformed command token")
+        (out (call s "DIST_ALL_TO_ALL_V" (append (many 527 nil) '("1 2")))))
+      (check "quant-cap-528-fits"
+        '(unknown nil "ERR_PARSE" "malformed command token")
+        (out (call s "DIST_ALLTOALLV_QUANT" (append (many 527 nil) '("1 2")))))
+      (check "token-cap-rollback" s (dd/distreply-session cap))
+      (check "unknown-token-cap-first" '(unknown nil "ERR_PARSE" "too many command tokens")
+        (out (call s "DIST_NOPE" (many 254 nil))))
+      (check "a2av-token-cap" '(nccl nil "ERR_PARSE" "bad DIST_ALL_TO_ALL_V args") (out a2av))
+      (check "a2av-token-cap-line" '(nccl nil "ERR_PARSE" "bad DIST_ALL_TO_ALL_V args")
+        (out a2av-line))
+      (check "quant-token-cap" '(nccl nil "ERR_PARSE" "bad DIST_ALLTOALLV_QUANT args")
+        (out quant))
+      (check "quant-token-cap-line" '(nccl nil "ERR_PARSE" "bad DIST_ALLTOALLV_QUANT args")
+        (out quant-line))
+      (check "a2av-cap-edge" '(nccl nil "ERR_PARSE" "bad DIST_ALL_TO_ALL_V args") (out a2av-ok))
+      (check "quant-cap-edge" '(nccl nil "ERR_PARSE" "bad DIST_ALLTOALLV_QUANT args")
+        (out quant-ok))
+      (check "a2av-wide-reaches-owner" '(nccl nil "ERR_INVALID_ARG" "invalid or inactive pg_id 0")
+        (out a2av-wide))
+      (check "quant-wide-reaches-owner" '(nccl nil "ERR_INVALID_ARG" "invalid or inactive pg_id 0")
+        (out quant-wide))
+      (check "poisoned-before-token-cap" "ERR_SESSION_POISONED" (dd/distreply-code poisoned-cap))
+      (check "poisoned-line-req" 25 (dd/distreply-req poisoned-cap))
+      (check "inproc-before-token-cap" "ERR_UNSUPPORTED" (dd/distreply-code inproc-cap))
+      (check "line-length-max" '(shm t "" "3") (out max-line))
+      (check "line-length-cap" '(unknown nil "ERR_PARSE" "line exceeds max bytes") (out over-line))
+      (check "line-length-cap-bare" '(unknown nil "ERR_PARSE" "line exceeds max bytes")
+        (out over-bare))
+      (check "line-length-rollback" s (dd/distreply-session over-line))
+      (check "line-length-no-req" 0 (dd/distreply-req over-line))
+      (check "format-error" "ERR 9 0 ERR_PARSE unknown verb\n" (dd/dist-format-reply unknown))
+      (test-no-arg-lines s) (test-dist-64 s (expected-rows)))))
+
+;;; ---- binary frames ----
+
+;; Little-endian field of n bytes.
+(def- le ((v int) (n i64)) -> str
+  (if (fx<= n 0) "" (cat (one-byte (mod v 256)) (le (/ v 256) (fx- n 1)))))
+
+;; Upload, download and bulk headers from the C layout.
+(def- frame ((op int) (body str)) -> str
+  (cat (le op 1) (le 0 3) (le 1 8) body))
+
+;; Sequence bookkeeping the binary server published into the session.
+(def- bin-fields ((r (dd/DistReply MockP2p MockDma MockBin))) -> (list any)
+  (let ((bin (dd/distsession-bin (dd/distreply-session r))))
+    (list (get bin 'last-seq) (get bin 'resp-seq) (get bin 'resp-len))))
+
+;; Binary routing. The server publishes finished wire bytes and a status
+;; that only says so, which is why refusals and NUL payloads get their own
+;; checks here instead of trusting that status.
+(def- test-binary ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((upload (dd/dist-dispatch-shm-frame! s 7 (cat (le 1 1) (le 0 1) (le 0 2) (le 1 8) "abcd")))
+         (download (dd/dist-dispatch-shm-frame! s 8 (frame 2 "")))
+         (payload (cat "a" (one-byte 0) "b" (one-byte 255) (one-byte 0) "z"))
+         (wire (cat (le 0 4) (le 6 8) payload))
+         (bulk-body (mlb1/mlb1-frame
+                      (list (mlb1/make-bulkentry 0 1 111 "wxyz")
+                        (mlb1/make-bulkentry 0 2 222 "abcdefgh"))))
+         (bulk (dd/dist-dispatch-shm-frame! s 9
+                 (cat (le 3 1) (le 0 1) (le 0 2) (le (len bulk-body) 4) (le 0 4) bulk-body)))
+         (tiny-bulk (dd/dist-dispatch-shm-frame! s 17
+                      (cat (le 3 1) (le 0 1) (le 0 2) (le 4 4) (le 0 4) "wxyz")))
+         (junk-bulk (dd/dist-dispatch-shm-frame! s 18
+                      (cat (le 3 1) (le 0 1) (le 0 2) (le 8 4) (le 0 4) "wxyzabcd")))
+         (bad-upload (dd/dist-dispatch-shm-frame! s 10 (le 1 1)))
+         (bad-download (dd/dist-dispatch-shm-frame! s 11 (le 2 1)))
+         (stale (dd/dist-dispatch-shm-frame! s 12 (cat (le 2 1) (le 0 3) (le 0 8))))
+         (empty-bulk (dd/dist-dispatch-shm-frame! s 13
+                       (cat (le 3 1) (le 0 1) (le 0 2) (le 0 4) (le 0 4))))
+         (huge (dd/dist-dispatch-shm-frame! s 14 (cat (le 1 1) (spaces 65536))))
+         (opened (binst/open-session (binst/new-registry) 7 (map) 0 nil))
+         (inactive (dd/dist-dispatch-shm-frame!
+                     (dd/make-distsession (dd/distsession-nccl s) (dd/distsession-p2p s)
+                       (dd/distsession-dma-driver s) (dd/distsession-dma s)
+                       (dd/distsession-bin-driver s) (binst/step-value opened))
+                     15 (frame 2 "")))
+         (text (dd/dist-dispatch-shm-frame! s 10 "V1 1 PING"))
+         (empty (dd/dist-dispatch-shm-frame! s 10 ""))
+         (opcode (dd/dist-dispatch-shm-frame! s 10 (frame 4 "")))
+         (seq (dd/dist-dispatch-shm-frame! s 2147483648 (frame 2 "")))
+         (seq-edge (dd/dist-dispatch-shm-frame! s 2147483647 (le 1 1)))
+         (neg (dd/dist-dispatch-shm-frame! s -1 (frame 2 ""))))
+    (+ (check "bin-upload" '(bin t "" "OK 12345\n") (out upload))
+      (check "bin-upload-wire" '(t "OK 12345\n" (7 7 9))
+        (list (dd/distreply-wire upload) (dd/dist-format-reply upload) (bin-fields upload)))
+      (check-true "bin-upload-owned"
+        (has (get (dd/distsession-bin (dd/distreply-session upload)) 'owned) 12345))
+      (check "bin-download-nul-payload" wire (dd/distreply-payload download))
+      (check "bin-download-nul-wire" wire (dd/dist-format-reply download))
+      (check "bin-download-shape" (list 'bin t "" t 18 '(8 8 18))
+        (list (dd/distreply-owner download) (dd/distreply-ok download)
+          (dd/distreply-code download) (dd/distreply-wire download)
+          (len (dd/dist-format-reply download)) (bin-fields download)))
+      (check "bin-download-payload-bytes" payload
+        (sub (dd/dist-format-reply download) 12 18))
+      (check "bin-bulk-frame-is-real" (list 88 "MLB1" 2)
+        (list (len bulk-body) (sub bulk-body 0 4) (byte bulk-body 4)))
+      (check "bin-bulk" '(bin t "" "OK 111 222\n") (out bulk))
+      (check "bin-bulk-tiny-refused"
+        '(bin nil "ERR_INVALID_ARG" "ERR 0 0 ERR_INVALID_ARG binary bulk frame size\n")
+        (out tiny-bulk))
+      (check "bin-bulk-tiny-wire" "ERR 0 0 ERR_INVALID_ARG binary bulk frame size\n"
+        (dd/dist-format-reply tiny-bulk))
+      (check "bin-bulk-junk-refused"
+        '(bin nil "ERR_PARSE" "ERR 0 0 ERR_PARSE invalid bulk header\n") (out junk-bulk))
+      (check "bin-bulk-wire" (list t "OK 111 222\n" '(9 9 11))
+        (list (dd/distreply-wire bulk) (dd/dist-format-reply bulk) (bin-fields bulk)))
+      (check "bin-refused-upload"
+        '(bin nil "ERR_PARSE" "ERR 0 0 ERR_PARSE binary upload header truncated\n")
+        (out bad-upload))
+      (check "bin-refused-upload-wire"
+        (list t "ERR 0 0 ERR_PARSE binary upload header truncated\n" '(10 10 49))
+        (list (dd/distreply-wire bad-upload) (dd/dist-format-reply bad-upload)
+          (bin-fields bad-upload)))
+      (check "bin-refused-download-code" '(bin nil "ERR_PARSE" t)
+        (list (dd/distreply-owner bad-download) (dd/distreply-ok bad-download)
+          (dd/distreply-code bad-download) (dd/distreply-wire bad-download)))
+      (check "bin-refused-download-wire"
+        (cat (one-byte 255) "ERR_PARSE binary download expects 12-byte request")
+        (dd/dist-format-reply bad-download))
+      (check "bin-stale-download" '(bin nil "ERR_STALE_HANDLE" t)
+        (list (dd/distreply-owner stale) (dd/distreply-ok stale)
+          (dd/distreply-code stale) (dd/distreply-wire stale)))
+      (check "bin-stale-download-wire"
+        (cat (one-byte 255) "ERR_STALE_HANDLE stale handle") (dd/dist-format-reply stale))
+      (check "bin-refused-bulk"
+        '(bin nil "ERR_PARSE" "ERR 0 0 ERR_PARSE empty binary bulk frame\n") (out empty-bulk))
+      (check "bin-refused-bulk-wire" "ERR 0 0 ERR_PARSE empty binary bulk frame\n"
+        (dd/dist-format-reply empty-bulk))
+      (check "bin-oversized" '(bin nil "ERR_PARSE")
+        (list (dd/distreply-owner huge) (dd/distreply-ok huge) (dd/distreply-code huge)))
+      (check "bin-oversized-wire" "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n"
+        (dd/dist-format-reply huge))
+      (check "bin-oversized-download-is-text-err"
+        '(bin nil "ERR_PARSE" "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n")
+        (out (dd/dist-dispatch-shm-frame! s 16 (cat (le 2 1) (spaces 65536)))))
+      (check "bin-inactive-not-ok"
+        '(bin nil "ERR_INTERNAL" "binary SHM reply was not a valid frame" nil)
+        (append (out inactive) (list (dd/distreply-wire inactive))))
+      (check "bin-text-refused" '(bin nil "ERR_PARSE" "not a binary SHM frame") (out text))
+      (check "bin-text-format" "ERR 0 0 ERR_PARSE not a binary SHM frame\n"
+        (dd/dist-format-reply text))
+      (check "bin-text-rollback" s (dd/distreply-session text))
+      (check "bin-empty-refused" "ERR_PARSE" (dd/distreply-code empty))
+      (check "bin-opcode-refused" "ERR_PARSE" (dd/distreply-code opcode))
+      (check "bin-seq-overflow" (list "ERR_INVALID_ARG" -100 "SHM sequence out of range")
+        (list (dd/distreply-code seq) (dd/distreply-status seq) (dd/distreply-payload seq)))
+      (check "bin-seq-edge-served" '(bin nil "ERR_PARSE")
+        (list (dd/distreply-owner seq-edge) (dd/distreply-ok seq-edge)
+          (dd/distreply-code seq-edge)))
+      (check "bin-seq-negative" "ERR_INVALID_ARG" (dd/distreply-code neg)))))
+
+;; A blocked DMA setup is WAIT, never an invented wire error, and the
+;; snapshot it returns is the one the caller repeats the request with.
+(def- test-reply-shape ((s (dd/DistSession MockP2p MockDma MockBin))) -> int
+  (let* ((r (call s "SHM_DMA_SYNC" '("0")))
+         (dma (xt/Out-rt (xt/attach-group (dd/distsession-dma s) 0 777 0 2 5000 t)))
+         (s2 (dd/make-distsession (dd/distsession-nccl s) (dd/distsession-p2p s)
+               (dd/distsession-dma-driver s) dma (dd/distsession-bin-driver s)
+               (dd/distsession-bin s)))
+         (w (call s2 "SHM_CP_PREPARE" '("0" "4096" "4096")))
+         (capturing (dd/make-distsession (dd/distsession-nccl s) (dd/distsession-p2p s)
+                      (make-MockDma 900) dma (dd/distsession-bin-driver s)
+                      (dd/distsession-bin s)))
+         (cap-r (call capturing "SHM_CP_PREPARE" '("0" "4096" "4096")))
+         (cap-sync (call capturing "SHM_DMA_SYNC" '("0")))
+         (bad-dma (call s2 "SHM_CP_PREPARE" '("0" "4096")))
+         (bad-sync (call s2 "SHM_DMA_SYNC" '("16")))
+         (next (dd/distsession-dma (dd/distreply-session w)))
+         (chan (or (xt/chan-of next 0) (error "DIST_DISPATCH_ASSERT dma-snapshot-threaded expected a channel got nil"))))
+    (+ (check "reply-not-wait" nil (dd/distreply-wait r))
+      (check "reply-status-zero" 0 (dd/distreply-status r))
+      (check "reply-empty-ok" "OK 0\n" (dd/dist-format-reply r))
+      (check "dma-wait-code" "WAIT" (dd/distreply-code w))
+      (check "dma-wait-flag" t (dd/distreply-wait w))
+      (check "dma-wait-ok" nil (dd/distreply-ok w))
+      (check "dma-wait-no-reply" "" (dd/dist-format-reply w))
+      (check "dma-capture-status"
+        '(dma nil "ERR_CAPTURE" "SHM_CP_PREPARE cannot run during CUDA Graph capture" 900)
+        (append (out cap-r) (list (dd/distreply-status cap-r))))
+      (check "dma-sync-capture-status" 900 (dd/distreply-status cap-sync))
+      (check "dma-parse-keeps-snapshot" s2 (dd/distreply-session bad-dma))
+      (check "dma-parse-code" '(dma nil "ERR_PARSE" "SHM_CP_PREPARE expects pg kv_bytes dkv_bytes")
+        (out bad-dma))
+      (check "dma-sync-parse-keeps-snapshot" s2 (dd/distreply-session bad-sync))
+      (check "dma-snapshot-threaded" '(2 1 1)
+        (list (xt/Rt-cookie next) (len (xt/Rt-chans next))
+          (xt/Group-seq (or (xt/group-of next 0) (error "DIST_DISPATCH_ASSERT dma-snapshot-threaded missing group")))))
+      (check "dma-snapshot-channel" '(setup 1 0 2 1048576 2097152)
+        (list (xt/Chan-state chan) (xt/Chan-owner chan) (xt/Chan-rank chan)
+          (xt/Chan-world chan) (xt/Chan-scratch chan) (xt/Chan-stage chan)))
+      (check "dma-snapshot-vote" '(main 1 5001000000)
+        (list (xt/Vote-kind (or (xt/Chan-vote chan) (error "DIST_DISPATCH_ASSERT dma-snapshot-vote missing")))
+          (xt/Vote-phase (or (xt/Chan-vote chan) (error "vote")))
+          (xt/Vote-due (or (xt/Chan-vote chan) (error "vote")))))
+      (check-true "dma-wait-changes-session" (not (equal (dd/distreply-session w) s2))))))
+
+;; Runs every group and prints one stable count.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((s (base-session))
+         (n (+ (test-inventory s) (test-valid s) (test-admission s) (test-boundaries s)
+              (test-framing s) (test-binary s) (test-reply-shape s))))
+    (print (cat "[PASS] dist_nccl_dispatch: " (str n) " checks, 50 text verbs, 3 binary frames"))
+    0))

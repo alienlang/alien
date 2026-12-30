@@ -1,0 +1,452 @@
+;;; Phase-3 daemon dispatch for distributed, NCCL and SHM commands.
+;;; This module owns framing, session admission and exact-name routing only.
+;;; The family modules keep every argument, dtype, rank, stream and state
+;;; check, so there's one copy of each rule and the router can't drift from
+;;; the engine it calls.
+;;;
+;;; The text surface has 50 verbs, which is what the native daemon admits:
+;;; - dist_nccl_core owns 29 DIST_* process-group, collective, point-to-point,
+;;;   async-comm and host-reduction verbs, including capture through its peer
+;;;   driver. dist_nccl_4d_p2p adds NCCL_P2P_ASYNC.
+;;; - dist_shm_oneshot owns DIST_TS_CAP, DIST_TWOSHOT, DIST_ONESHOT, SHM_INIT
+;;;   and SHM_DETACH. This file parses only the three DIST_GRAPH_* options and
+;;;   SHM_ENTER, whose wire forms that module exposes as typed engine entries.
+;;; - dist_shm_dma_xfer owns the 11 SHM_DMA_* and SHM_CP_* transfers. A WAIT
+;;;   outcome isn't a reply: the caller repeats the same request with the
+;;;   returned session, exactly as that module requires.
+;;; Binary SHM upload, download and bulk frames aren't text verbs. They enter
+;;; through dist-dispatch-shm-frame!, which accepts opcodes 1 to 3 only and
+;;; hands the private frame snapshot to dist_shm_bin_serve. That server
+;;; publishes finished wire bytes, so this file reads the outcome back out of
+;;; those bytes and never formats them again.
+;;;
+;;; Text admission follows the native daemon's order, because a standalone
+;;; entry point can't assume the daemon loop already ran it. Binary frames
+;;; don't pass through it: they carry no verb, and the binary session's own
+;;; gate answers an inactive, closed or poisoned ring in frame form. A malformed verb on a
+;;; poisoned session answers poisoned, an in-process session refuses every
+;;; SHM_* name, and a poisoned session refuses everything except SHUTDOWN,
+;;; which stays unknown here for the integrator that owns it. All three run
+;;; before token caps and family parsing. The staged-bulk guard isn't here:
+;;; its flags belong to the outer daemon loop, and the binary server keeps
+;;; its own guard for frames.
+;;;
+;;; The DW stream bindings stay out. The native daemon rejects DW_STREAM_*,
+;;; DW_OPEN, DW_NEXT_BATCH and DW_CLOSE as unknown, and some of those rows
+;;; open files directly for in-process callers, so advertising them on a
+;;; daemon socket would widen the surface. CUDA session verbs keep that
+;;; lane too: STREAM_*, EVENT_*, CGRAPH_*, the stream-pool NCCL_*_ASYNC and
+;;; NCCL_*_CAPTURE forms in cuda_kv, FSDP_P2P_* in cuda_optim, and
+;;; NCCL_RING_EXCHANGE_ASYNC in hopper. Model collectives and CPU dist_host
+;;; and io.shm verbs likewise keep their existing owners.
+;;;
+;;; A DistSession threads every family snapshot by value, and callers retain
+;;; the returned session on success, error and WAIT alike. Driver functions
+;;; arrive per call and aren't stored, following the family contracts. The
+;;; session map the SHM boundary reports is the admission truth for poison
+;;; and in-process state, so the integrator keeps it describing the same
+;;; daemon session as the snapshots.
+
+(module dist_nccl_dispatch
+  (import dist_nccl_core :as nccl)
+  (import dist_nccl_4d_p2p :as p2p)
+  (import dist_shm_oneshot :as shm)
+  (import dist_shm_core :as shmc)
+  (import dist_shm_plan :as shmp)
+  (import dist_shm_dma_xfer :as xfer)
+  (import dist_shm_dma_xfer_types :as xt)
+  (import dist_shm_bin_state :as binst)
+  (import dist_shm_bin_codec :as binc)
+  (import dist_shm_bin_serve :as bin)
+  (import submods_daemon_cli :as d)
+  (export DistSession make-distsession distsession-p distsession-nccl distsession-p2p
+    distsession-dma-driver distsession-dma distsession-bin-driver distsession-bin
+    DistReply distreply-p distreply-session distreply-owner distreply-ok distreply-wait
+    distreply-code distreply-status distreply-payload distreply-wire distreply-req
+    dist-text-verb-names dist-binary-frame-names dist-verb-owner dist-register-verbs
+    dist-shm-ring-cap dist-dispatch-verb! dist-dispatch-line! dist-dispatch-shm-frame!
+    dist-format-reply)
+
+  ;; Family snapshots of one daemon session. DMA and binary drivers are trait
+  ;; values, while the point-to-point runtime is itself the threaded state.
+  (struct (DistSession p x b) (nccl map) (p2p p) (dma-driver x) (dma xt/Rt)
+    (bin-driver b) (bin map))
+
+  ;; One routed outcome. Code is empty on success, WAIT while a DMA request
+  ;; is blocked, and otherwise the family's exact wire error code. A wire
+  ;; reply carries bytes the binary server already published, NULs included,
+  ;; so its payload is the whole reply rather than a text field of one.
+  (struct (DistReply p x b) (session (DistSession p x b)) (owner sym) (ok bool)
+    (wait bool) (code str) (status int) (payload str) (wire bool) (req int))
+
+  ;; Graph options and ring entry parsed here for typed dist_shm entries.
+  (def- control-names () -> (list str)
+    '("DIST_GRAPH_DRAIN" "DIST_GRAPH_MARKS" "DIST_GRAPH_ENABLE" "SHM_ENTER"))
+
+  ;; Names of DMA verb and tag pairs, taken from the owning module.
+  (def- pair-names ((xs (list (pair str sym)))) -> (list str)
+    (if (null xs) nil (cons (car (car xs)) (pair-names (cdr xs)))))
+
+  ;; Every text verb, grouped by owner rather than sorted.
+  (def dist-text-verb-names () -> (list str)
+    (append (nccl/dist-nccl-verb-names)
+      (append (p2p/dist-nccl-4d-p2p-verb-names)
+        (append (shm/dist-shm-oneshot-verb-names)
+          (append (control-names) (pair-names (xfer/verb-tags)))))))
+
+  ;; Binary frame names in opcode order. These aren't text verbs.
+  (def dist-binary-frame-names () -> (list str)
+    '("SHM_BIN_UPLOAD" "SHM_BIN_DOWNLOAD" "SHM_BIN_BULK_INTO"))
+
+  ;; Exact owner of a text verb, or nil. There's no prefix rule, so a name
+  ;; that merely extends a routed verb stays unknown.
+  (def dist-verb-owner ((verb str)) -> (? sym)
+    (cond
+      ((member verb (nccl/dist-nccl-verb-names)) 'nccl)
+      ((member verb (p2p/dist-nccl-4d-p2p-verb-names)) 'p2p)
+      ((member verb (shm/dist-shm-oneshot-verb-names)) 'shm)
+      ((member verb (control-names)) 'control)
+      ((member verb (pair-names (xfer/verb-tags))) 'dma)
+      (t nil)))
+
+  ;; Adds routed names to a router table, refusing every duplicate claim.
+  (def- register-names ((table map) (xs (list str))) -> map
+    (cond
+      ((null xs) table)
+      ((has table (car xs)) (error (cat "duplicate distributed verb: " (car xs))))
+      (t (register-names (put table (car xs) (dist-verb-owner (car xs))) (cdr xs)))))
+
+  ;; Static owner tags for an outer daemon router. No handler is stored.
+  (def dist-register-verbs ((table map)) -> map (register-names table (dist-text-verb-names)))
+
+  ;; Ring capacity from the binary codec, for the integrator that creates
+  ;; the real ring after SHM_INIT has accepted the request. The codec's
+  ;; clamp is the ring's own, and taking it from there keeps the FFI ring
+  ;; module out of this pure router.
+  (def dist-shm-ring-cap ((requested i64)) -> i64 (binc/shm-clamp-cap requested))
+
+  ;; Builds an outcome without touching the session.
+  (def- (reply p x b) ((s (DistSession p x b)) (owner sym) (code str) (status int) (payload str))
+    -> (DistReply p x b)
+    (make-DistReply s owner (equal code "") (equal code "WAIT") code status payload nil 0))
+
+  ;; Success text of a family value. Nil means an empty C payload.
+  (def- payload-text ((v any)) -> str (cond ((null v) "") ((stringp v) v) (t (str v))))
+
+  ;; Session with only the NCCL snapshot replaced.
+  (def- (with-nccl p x b) ((s (DistSession p x b)) (v map)) -> (DistSession p x b)
+    (make-DistSession v (distsession-p2p s) (distsession-dma-driver s) (distsession-dma s)
+      (distsession-bin-driver s) (distsession-bin s)))
+
+  ;; Session with only the point-to-point runtime replaced.
+  (def- (with-p2p p x b) ((s (DistSession p x b)) (v p)) -> (DistSession p x b)
+    (make-DistSession (distsession-nccl s) v (distsession-dma-driver s) (distsession-dma s)
+      (distsession-bin-driver s) (distsession-bin s)))
+
+  ;; Session with only the DMA snapshot replaced.
+  (def- (with-dma p x b) ((s (DistSession p x b)) (v xt/Rt)) -> (DistSession p x b)
+    (make-DistSession (distsession-nccl s) (distsession-p2p s) (distsession-dma-driver s) v
+      (distsession-bin-driver s) (distsession-bin s)))
+
+  ;; Session with only the binary ring snapshot replaced.
+  (def- (with-bin p x b) ((s (DistSession p x b)) (v map)) -> (DistSession p x b)
+    (make-DistSession (distsession-nccl s) (distsession-p2p s) (distsession-dma-driver s)
+      (distsession-dma s) (distsession-bin-driver s) v))
+
+  ;; Normalizes dist_shm's (ok . value) or (err . RtErr) result.
+  (def- (shm-reply p x b) ((s (DistSession p x b)) (owner sym) (r any)) -> (DistReply p x b)
+    (if (eq (car r) 'ok) (reply s owner "" 0 (payload-text (cdr r)))
+      (reply s owner (shm/rterr-code (cdr r)) 0 (shm/rterr-msg (cdr r)))))
+
+  ;; Runs a graph option after this file has checked its wire bounds. The
+  ;; graph parser is strict, unlike the one-shot value parser: a leading
+  ;; plus or whitespace byte isn't a number here.
+  (def- (graph-verb! p x b !e) ((st (fn (sym (list any)) any !e)) (s (DistSession p x b))
+                                (verb str) (args (list str))) -> (DistReply p x b) !e
+    (cond
+      ((equal verb "DIST_GRAPH_DRAIN")
+       (let ((ms (cond ((= (len args) 0) 0)
+                   ((= (len args) 1) (shmp/dsh-parse-i64 (car args) 0 2147483647))
+                   (t nil))))
+         (if (null ms) (reply s 'control "ERR_PARSE" 0 "DIST_GRAPH_DRAIN expects [wait_ms]")
+           (shm-reply s 'control (shm/dist-graph-drain! st (if (> ms 25000) 25000 ms))))))
+      (t
+       (let* ((enable (equal verb "DIST_GRAPH_ENABLE"))
+              (pg (and (= (len args) 2) (shmp/dsh-i32 (car args))))
+              (knob (and (= (len args) 2)
+                      (shmp/dsh-parse-i64 (cadr args) (if enable 0 1) (if enable 1 65536))))
+              (want (if enable "DIST_GRAPH_ENABLE expects pg 0|1"
+                      "DIST_GRAPH_MARKS expects pg stride (1..65536)")))
+         (if (or (null pg) (null knob)) (reply s 'control "ERR_PARSE" 0 want)
+           (shm-reply s 'control
+             (if enable (shm/dist-graph-set-enable! st pg knob)
+               (shm/dist-graph-set-marks! st pg knob))))))))
+
+  ;; SHM_ENTER, whose admission the shared gate already ran.
+  (def- (enter-verb! p x b !e) ((st (fn (sym (list any)) any !e)) (s (DistSession p x b))
+                                (args (list str))) -> (DistReply p x b) !e
+    (if (not (= (len args) 0)) (reply s 'control "ERR_PARSE" 0 "SHM_ENTER takes no args")
+      (shm-reply s 'control (shm/dist-shm-ring-enter! st))))
+
+  ;; True for the bytes a split line can't put inside a token: the space
+  ;; and tab separators, plus the framing bytes NUL, LF and CR. Other
+  ;; control bytes reach the family parser as they do in C, where a
+  ;; vertical tab before a one-shot cap is leading whitespace and the same
+  ;; byte before a graph stride simply isn't a digit.
+  (def- bad-token-byte? ((c i64)) -> bool
+    (or (fx= c 0) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 32)))
+
+  ;; True when every byte of a token is wire text.
+  (def- token-bytes-ok? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (not (bad-token-byte? (byte s i))) (token-bytes-ok? s (fx+ i 1)))))
+
+  ;; Caller-supplied tokens must be nonempty wire text, never embedded lines.
+  (def- tokens-ok? ((xs (list str))) -> bool
+    (or (null xs)
+      (and (fx> (len (car xs)) 0) (token-bytes-ok? (car xs) 0) (tokens-ok? (cdr xs)))))
+
+  ;; True for the two verbs C splits with the wide all-to-all-v splitter.
+  (def- wide-verb? ((verb str)) -> bool
+    (or (equal verb "DIST_ALL_TO_ALL_V") (equal verb "DIST_ALLTOALLV_QUANT")))
+
+  ;; Rest-token cap. All-to-all-v carries two split lists of up to 256 ranks,
+  ;; which is why C gives it a wider splitter than the generic 253 tokens.
+  (def- token-cap ((verb str)) -> i64 (if (wide-verb? verb) 528 253))
+
+  ;; Token overflow in C's words. The wide splitter runs inside the
+  ;; all-to-all-v handler, so its overflow keeps that handler's own
+  ;; diagnostic, while the generic splitter refuses before any dispatch.
+  (def- (overflow-reply p x b) ((s (DistSession p x b)) (verb str)) -> (DistReply p x b)
+    (if (wide-verb? verb)
+      (reply s 'nccl "ERR_PARSE" 0
+        (if (equal verb "DIST_ALLTOALLV_QUANT") "bad DIST_ALLTOALLV_QUANT args"
+          "bad DIST_ALL_TO_ALL_V args"))
+      (reply s 'unknown "ERR_PARSE" 0 "too many command tokens")))
+
+  ;; Session admission, or nil when the verb may run. The order is the
+  ;; daemon's: a malformed verb reads poison first, then an in-process
+  ;; session refuses every SHM_* name, known or not, then poison refuses
+  ;; everything but SHUTDOWN. Cap and argument checks come after, so a
+  ;; poisoned session can't answer ERR_PARSE for a request C never parsed.
+  (def- (admission! p x b !e) ((st (fn (sym (list any)) any !e)) (s (DistSession p x b))
+                               (verb str)) -> (? (DistReply p x b)) !e
+    (let* ((sess (shmc/sess st)) (poisoned (get sess 'poisoned))
+           (owner (or (dist-verb-owner verb) 'unknown)))
+      (cond
+        ((not (d/daemon-verb-ok verb))
+         (if poisoned (reply s 'unknown "ERR_SESSION_POISONED" 0 "session is poisoned")
+           (reply s 'unknown "ERR_PARSE" 0 "malformed or overlong verb")))
+        ((and (get sess 'inproc) (fx>= (len verb) 4) (string-eq-at verb 0 "SHM_"))
+         (reply s owner "ERR_UNSUPPORTED" 0
+           "SHM transport verbs are not available in-process"))
+        ((and poisoned (not (equal verb "SHUTDOWN")))
+         (reply s owner "ERR_SESSION_POISONED" 0 "session is poisoned"))
+        (t nil))))
+
+  ;; Routes one checked verb to its family and threads back that snapshot.
+  (def- (route! p x b !a !s !pe !xe
+           :where (p2p/P2pDriver p !pe) (xt/XferDriver x !xe))
+    ((c (fn (sym sym any map) any !a)) (st (fn (sym (list any)) any !s))
+     (s (DistSession p x b)) (verb str) (args (list str)))
+    -> (DistReply p x b) (!a !s !pe !xe)
+    (let ((owner (dist-verb-owner verb)))
+      (cond
+        ((eq owner 'nccl)
+         (let* ((r (nccl/dist-nccl-try-dispatch c (distsession-nccl s) verb args))
+                (next (with-nccl s (cdr r))) (v (car r)))
+           (if (eq (at v 0) 'ok) (reply next owner "" 0 (payload-text (at v 1)))
+             (reply next owner (at v 1) 0 (at v 2)))))
+        ((eq owner 'p2p)
+         (let ((r (p2p/dist-nccl-4d-p2p-try-dispatch (distsession-p2p s) verb args)))
+           (if (null r) (reply s 'unknown "ERR_PARSE" 0 "unknown verb")
+             (let ((next (with-p2p s (cdr r))) (v (car r)))
+               (if (eq (car v) 'ok) (reply next owner "" 0 (payload-text (cdr v)))
+                 (reply next owner (car (cdr v)) 0 (cdr (cdr v))))))))
+        ((eq owner 'shm) (shm-reply s owner (shm/dist-shm-oneshot-try-dispatch st verb args)))
+        ((equal verb "SHM_ENTER") (enter-verb! st s args))
+        ((eq owner 'control) (graph-verb! st s verb args))
+        ((eq owner 'dma)
+         (let ((r (xfer/dispatch! (distsession-dma-driver s) (distsession-dma s) verb args)))
+           (reply (with-dma s (xt/Out-rt r)) owner (xt/Out-code r) (xt/Out-status r)
+             (if (equal (xt/Out-code r) "") (payload-text (xt/Out-value r)) (xt/Out-msg r)))))
+        (t (reply s 'unknown "ERR_PARSE" 0 "unknown verb")))))
+
+  ;; True when C's distributed RPC parser owns the token-count verdict.
+  ;; It refuses more than 64 tokens in total before it classifies the verb
+  ;; or any extension handler runs, so every routed DIST_* verb past 61
+  ;; arguments answers the parser's words. The wide all-to-all-v pair
+  ;; splits earlier, inside its own handler, and keeps its higher cap.
+  (def- dist-rpc-verb? ((verb str)) -> bool
+    (and (dist-verb-owner verb) (fx>= (len verb) 5) (string-eq-at verb 0 "DIST_")
+      (not (wide-verb? verb))))
+
+  ;; Caps, name and token checks for a verb admission already cleared.
+  ;; The splitter cap comes first, then the distributed parser's 64-token
+  ;; gate, which is the order handle_line reaches them in.
+  (def- (dispatch-admitted! p x b !a !s !pe !xe
+           :where (p2p/P2pDriver p !pe) (xt/XferDriver x !xe))
+    ((c (fn (sym sym any map) any !a)) (st (fn (sym (list any)) any !s))
+     (s (DistSession p x b)) (verb str) (args (list str)))
+    -> (DistReply p x b) (!a !s !pe !xe)
+    (cond
+      ((fx> (len args) (token-cap verb)) (overflow-reply s verb))
+      ((and (dist-rpc-verb? verb) (fx> (fx+ (len args) 3) 64))
+       (reply s (or (dist-verb-owner verb) 'unknown) "ERR_PARSE" 0 "bad DIST_* args"))
+      ((null (dist-verb-owner verb)) (reply s 'unknown "ERR_PARSE" 0 "unknown verb"))
+      ((not (tokens-ok? args)) (reply s 'unknown "ERR_PARSE" 0 "malformed command token"))
+      (t (route! c st s verb args))))
+
+  ;; Dispatches tokenized arguments after the verb. Admission, framing
+  ;; refusals and token overflow change no family snapshot.
+  (def (dist-dispatch-verb! p x b !a !s !pe !xe
+         :where (p2p/P2pDriver p !pe) (xt/XferDriver x !xe))
+    ((c (fn (sym sym any map) any !a)) (st (fn (sym (list any)) any !s))
+     (s (DistSession p x b)) (verb str) (args (list str)))
+    -> (DistReply p x b) (!a !s !pe !xe)
+    (let ((refused (admission! st s verb)))
+      (if refused refused (dispatch-admitted! c st s verb args))))
+
+  ;; First bad line byte kind, matching the daemon's NUL before CR priority.
+  (def- line-fault ((s str) (i i64) (nul bool) (cr bool) (lf bool)) -> (? sym)
+    (if (fx>= i (len s))
+      (cond (nul 'nul) (cr 'cr) (lf 'lf) (t nil))
+      (let ((c (byte s i)))
+        (line-fault s (fx+ i 1) (or nul (fx= c 0)) (or cr (fx= c 13)) (or lf (fx= c 10))))))
+
+  ;; Skips spaces and tabs, the only V1 separators.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-ws s (fx+ i 1)) i))
+
+  ;; End of one token.
+  (def- token-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (not (fx= (byte s i) 32)) (not (fx= (byte s i) 9)))
+      (token-end s (fx+ i 1)) i))
+
+  ;; Splits at most cap tokens as (fits . tokens). The flag carries the
+  ;; verdict, because an empty token list is a perfectly good no-argument
+  ;; command and can't also mean overflow.
+  (def- split-capped ((s str) (i i64) (cap i64) (acc (list str))) -> (pair bool (list str))
+    (let ((a (skip-ws s i)))
+      (cond
+        ((fx>= a (len s)) (cons t (reverse acc)))
+        ((fx<= cap 0) (cons nil nil))
+        (t (let ((z (token-end s a)))
+             (split-capped s z (fx- cap 1) (cons (sub s a z) acc)))))))
+
+  ;; Reply stamped with the request id of its line.
+  (def- (stamped p x b) ((r (DistReply p x b)) (req int)) -> (DistReply p x b)
+    (make-DistReply (distreply-session r) (distreply-owner r) (distreply-ok r) (distreply-wait r)
+      (distreply-code r) (distreply-status r) (distreply-payload r) (distreply-wire r) req))
+
+  ;; Dispatches one V1 line, with or without its final LF. Framing failures
+  ;; don't reach admission, and a bad header can't borrow a request id. The
+  ;; length cap counts the LF, so the content stops one byte short of it.
+  (def (dist-dispatch-line! p x b !a !s !pe !xe
+         :where (p2p/P2pDriver p !pe) (xt/XferDriver x !xe))
+    ((c (fn (sym sym any map) any !a)) (st (fn (sym (list any)) any !s))
+     (s (DistSession p x b)) (line0 str))
+    -> (DistReply p x b) (!a !s !pe !xe)
+    (let ((line (if (and (fx> (len line0) 0) (fx= (byte line0 (fx- (len line0) 1)) 10))
+                  (sub line0 0 (fx- (len line0) 1)) line0)))
+      (if (>= (len line) (d/daemon-max-line-bytes))
+        (reply s 'unknown "ERR_PARSE" 0 "line exceeds max bytes")
+        (let* ((fault (line-fault line 0 nil nil nil)) (h (d/daemon-parse-header line)))
+          (cond
+            (fault (reply s 'unknown "ERR_PARSE" 0
+                     (case fault (nul "NUL byte not allowed") (cr "CR not allowed")
+                       (else "embedded LF not allowed"))))
+            ((or (not (d/daemonheader-ok h)) (not (d/daemonheader-v1 h)))
+             (reply s 'unknown "ERR_PARSE" 0 "expected V1 <req_id> <VERB>"))
+            ((not (d/daemonheader-req-ok h)) (reply s 'unknown "ERR_PARSE" 0 "invalid req_id"))
+            (t
+             (let* ((verb (d/daemonheader-verb h)) (refused (admission! st s verb)))
+               (stamped
+                 (if refused refused
+                   (let ((split (split-capped (d/daemonheader-rest h) 0 (token-cap verb) nil)))
+                     (if (car split) (dispatch-admitted! c st s verb (cdr split))
+                       (overflow-reply s verb))))
+                 (d/daemonheader-req-id h)))))))))
+
+  ;; End of one code token. Published error text separates fields with
+  ;; spaces, and a clipped or LF-ended line still ends its last token.
+  (def- code-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx> (byte s i) 32)) (code-end s (fx+ i 1)) i))
+
+  ;; The nth space-separated token at or after i, or "" when there isn't one.
+  (def- nth-code ((s str) (i i64) (n i64)) -> str
+    (let ((a (skip-ws s i)))
+      (cond ((fx>= a (len s)) "")
+        ((fx<= n 0) (sub s a (code-end s a)))
+        (t (nth-code s (code-end s a) (fx- n 1))))))
+
+  ;; Little-endian length field of a download header, in exact integers.
+  (def- le-loop ((s str) (i i64) (n i64) (acc int)) -> int
+    (if (fx<= n 0) acc
+      (le-loop s (fx- i 1) (fx- n 1) (+ (* acc 256) (byte s i)))))
+
+  ;; True for a published download: four zero bytes, then a length that
+  ;; names exactly the bytes that follow the 12-byte header.
+  (def- download-wire? ((bytes str)) -> bool
+    (and (fx>= (len bytes) 12) (fx= (byte bytes 0) 0) (fx= (byte bytes 1) 0)
+      (fx= (byte bytes 2) 0) (fx= (byte bytes 3) 0)
+      (= (le-loop bytes 11 8 0) (- (len bytes) 12))))
+
+  ;; True for a published text success, which is OK alone or OK and fields.
+  (def- ok-wire? ((bytes str)) -> bool
+    (and (fx>= (len bytes) 2) (equal (sub bytes 0 2) "OK")
+      (or (fx= (len bytes) 2) (fx= (byte bytes 2) 32) (fx= (byte bytes 2) 10))))
+
+  ;; Outcome of published binary bytes: "" on success, the exact error code
+  ;; of an ERR line or a 0xFF download refusal, and ERR_INTERNAL for bytes
+  ;; that aren't a reply at all. The serve step's status only says a reply
+  ;; was published, so the bytes themselves decide whether it succeeded.
+  (def- served-code ((op i64) (bytes str)) -> str
+    (cond
+      ((fx= (len bytes) 0) "ERR_INTERNAL")
+      ((fx= (byte bytes 0) 255)
+       (let ((code (nth-code bytes 1 0))) (if (equal code "") "ERR_INTERNAL" code)))
+      ((and (fx>= (len bytes) 4) (equal (sub bytes 0 4) "ERR "))
+       (let ((code (nth-code bytes 0 3))) (if (equal code "") "ERR_INTERNAL" code)))
+      ((fx= op 2) (if (download-wire? bytes) "" "ERR_INTERNAL"))
+      ((ok-wire? bytes) "")
+      (t "ERR_INTERNAL")))
+
+  ;; True when published bytes are a reply this router can pass through.
+  ;; An internal verdict on unrecognised bytes isn't one, while an ERR line
+  ;; that happens to carry ERR_INTERNAL is.
+  (def- wire-reply? ((op i64) (bytes str) (code str)) -> bool
+    (or (equal code "")
+      (and (fx> (len bytes) 0)
+        (or (fx= (byte bytes 0) 255)
+          (and (fx>= (len bytes) 4) (equal (sub bytes 0 4) "ERR "))))))
+
+  ;; Serves one binary SHM frame. Text, empty frames and unknown opcodes fail
+  ;; closed here, so a binary caller can't smuggle a text verb past routing.
+  ;; A served frame keeps its published bytes whole, with the session the
+  ;; server booked the sequence into, on refusal and success alike.
+  (def (dist-dispatch-shm-frame! p x b !e :where (binst/ShmBinDriver b !e))
+    ((s (DistSession p x b)) (seq int) (frame str)) -> (DistReply p x b) !e
+    (cond
+      ((or (< seq 0) (> seq 2147483647))
+       (reply s 'bin "ERR_INVALID_ARG" -100 "SHM sequence out of range"))
+      ((or (= (len frame) 0) (not (member (byte frame 0) '(1 2 3))))
+       (reply s 'bin "ERR_PARSE" 0 "not a binary SHM frame"))
+      (t
+       (let* ((r (bin/shm-serve-step! (distsession-bin-driver s) (distsession-bin s) seq frame))
+              (next (with-bin s (binst/step-state r))) (bytes (binst/step-value r))
+              (text (if (stringp bytes) bytes "")) (code (served-code (byte frame 0) text)))
+         (if (wire-reply? (byte frame 0) text code)
+           (make-DistReply next 'bin (equal code "") nil code (binst/step-status r) text t 0)
+           (reply next 'bin "ERR_INTERNAL" (binst/step-status r)
+             "binary SHM reply was not a valid frame"))))))
+
+  ;; Wire bytes of a finished reply. WAIT has no reply yet, so it formats as
+  ;; the empty string rather than inventing an error the client would act on.
+  ;; A binary reply already is its wire form and passes through untouched,
+  ;; because text formatting would stop a download at its first NUL.
+  (def (dist-format-reply p x b) ((r (DistReply p x b))) -> str
+    (cond
+      ((distreply-wait r) "")
+      ((distreply-wire r) (distreply-payload r))
+      ((distreply-ok r) (d/daemon-fmt-ok (distreply-req r) (distreply-payload r)))
+      (t (d/daemon-fmt-err (distreply-req r) 0 (distreply-code r) (distreply-payload r) nil)))))
