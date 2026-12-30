@@ -84,14 +84,14 @@
        "[ -z \"$STUB_HANG\" ] || timeout 90 /bin/sh -c 'trap \"\" TERM; echo \"h $1 $$\" >>\"$STUB_LOG\"; sleep 80; sleep 80' sh $$\n"
        "sleep 0.01; echo - >>\"$STUB_LOG\"\n"))
 
-;; Make a repository in dir/repo that has just what run_ml_tests.aln looks for, with stubs for the tools, and four suites of
+;; Make a repository in dir/repo that has just what run_ml_tests.aln looks for, with stubs for the tools, and eight suites of
 ;; rt_aln. dir/tmp is for temporary files.
 (def- make-stubs ((dir str)) -> bool (!fs !exec)
   (write-file (sh/path-join dir "stub") (stub-script))
   (check "stub repository"
     (at (sh/exec-cmd (list "/bin/sh" "-ec"
           (cat "cd \"$1\"; chmod 755 stub; mkdir -p repo/build repo/tests/ml/core repo/tests/ml/rt_aln bin tmp\n"
-               ": >repo/tests/ml/core/m0_num_test.aln; for i in 1 2 3 4; do echo ';;; Runner: alien-run' >repo/tests/ml/rt_aln/test_$i.aln; done\n"
+               ": >repo/tests/ml/core/m0_num_test.aln; for i in 1 2 3 4 5 6 7 8; do echo ';;; Runner: alien-run' >repo/tests/ml/rt_aln/test_$i.aln; done\n"
                "for t in alien alien-run alien-ir-verify; do ln -s ../../stub repo/build/$t; done; for t in make gcc cc clang; do ln -s ../stub bin/$t; done")
           "sh" dir) "") 0) 0))
 
@@ -246,7 +246,7 @@
 ;; same checks. A CI part with two jobs runs two at a time, or one when memory is short. Every run has a daemon of its own for
 ;; m18, also when m18 runs in two modes.
 (def- width-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let* ((want (append (list "test_1" "test_2" "test_3" "test_4") (expected-checks)))
+  (let* ((want (append (list "test_1" "test_2" "test_3" "test_4" "test_5" "test_6" "test_7" "test_8") (expected-checks)))
          (one (stub-run dir runner (list "--fast" "--jobs" "1" "cpu")))
          (eight (stub-run dir runner (list "--fast" "--jobs" "8" "cpu")))
          (full (stub-run dir runner (list "--full" "--jobs" "8" "cpu")))
@@ -264,6 +264,28 @@
     (daemon-folder (at full 2) 2)
     (if (null new) t (progn (print (cat "[NOTE] expected-checks does not have " (string-join new " "))) t))))
 
+;; Small rt_aln trees (4 and 7 suites, below the 8-part count) must stay compatible with the 80-worker cpu cut table:
+;; cpu_e and cpu_f both succeed with exit 0 and cover every discovered suite once across the split.
+(def- small-rt-aln-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((rt-dir (sh/path-join dir "repo/tests/ml/rt_aln"))
+         (keep-n (lambda ((n i64)) -> i64
+                   (at (sh/exec-cmd (list "/bin/sh" "-ec"
+                         (cat "cd \"$1\"; rm -f test_*.aln; i=1; while [ \"$i\" -le \"$2\" ]; do echo ';;; Runner: alien-run' > \"test_$i.aln\"; i=$((i + 1)); done")
+                         "sh" rt-dir (str n)) "") 0)))
+         (_k4 (check "prepare 4 rt_aln stubs" (keep-n 4) 0))
+         (e4 (stub-run dir runner (list "--tail" "0" "--fast" "--jobs" "2" "cpu_e")))
+         (f4 (stub-run dir runner (list "--tail" "1" "--fast" "--jobs" "2" "cpu_f")))
+         (_c4 (check "4 rt_aln suites covered across cpu_e + cpu_f"
+                     (gone (list "test_1" "test_2" "test_3" "test_4")
+                           (append (names (at e4 2)) (names (at f4 2))))
+                     nil))
+         (_f4n (check "4 rt_aln suites: cpu_f runs 2 suites" (len (names (at f4 2))) 2))
+         (_k7 (check "prepare 7 rt_aln stubs" (keep-n 7) 0))
+         (f7 (stub-run dir runner (list "--tail" "1" "--fast" "--jobs" "2" "cpu_f")))
+         (_f7n (check "7 rt_aln suites: cpu_f runs 3 suites" (len (names (at f7 2))) 3))
+         (_k8 (check "restore 8 rt_aln stubs" (keep-n 8) 0)))
+    t))
+
 ;; Exit status and output of the program runner with args in the stub repository of dir.
 (def- run-out ((dir str) (runner str) (args (list str))) -> (pair i64 str) (!fs !exec)
   (write-file (sh/path-join dir "log") "")
@@ -275,7 +297,7 @@
 ;; The runner source src with one cpu part more, whatever number it has.
 (def- one-part-more ((src str)) -> str
   (let* ((i (parts-at src)) (j (digits-end src i)) (e (string-find src ")" (string-find src "(cons \"cpu\" '(" 0))))
-    (cat (sub src 0 e) " 75" (sub src e i) (str (fx+ (s/parse-uint (sub src i j)) 1)) (sub src j (len src)))))
+    (cat (sub src 0 e) " 79" (sub src e i) (str (fx+ (s/parse-uint (sub src i j)) 1)) (sub src j (len src)))))
 
 ;; What `make test-ml-cpu` with args would start as its runner. tail is ML_TEST_TAIL in the environment. A make around this test
 ;; must not add its own settings.
@@ -676,6 +698,7 @@
             (print "[PASS] jobs come back in time, and have failed when their output stays open, which ends nobody")
             (said-checks dir)
             (width-checks dir runner)
+            (small-rt-aln-checks dir runner)
             (print "[PASS] every check, no command twice, and as many at a time as --jobs says")
             (tail-checks dir runner)
             (print "[PASS] ML_TEST_TAIL must fit the number of cpu parts in the runner that runs")

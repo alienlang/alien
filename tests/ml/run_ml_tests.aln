@@ -2576,14 +2576,29 @@
        (print (cat "[PASS] rt_aln/" rel))
        (tally-skips lines (tally-pass tally) t)))))
 
-;; Balanced slice of discovered rt_aln suites for part `part` of `parts` (whole list when parts <= 1).
+;; Map suite index `idx` to its balanced part in `0..parts-1`. For even `parts = 2*h`, alternates between
+;; the first half (`0..h-1`, scheduled in cpu_e) and second half (`h..2h-1`, scheduled in cpu_f) so even
+;; small trees (2..parts-1 suites) assign at least one suite to both halves while keeping every subdirectory
+;; evenly interleaved across all parts for full trees.
+(def- rt-aln-part-for ((idx i64) (parts i64)) -> i64
+  (if (fx= (fxmod parts 2) 0)
+    (let ((half (fx/ parts 2)))
+      (fx+ (fx* (fxmod idx 2) half) (fxmod (fx/ idx 2) half)))
+    (fxmod idx parts)))
+
+;; Interleaved round-robin helper for rt-aln-part-slice: keeps every suite mapped to `part`.
+(def- rt-aln-part-slice-go ((suites (list str)) (idx i64) (part i64) (parts i64) (acc (list str))) -> (list str)
+  (if (null suites)
+    (reverse acc)
+    (rt-aln-part-slice-go (cdr suites) (fx+ idx 1) part parts
+      (if (fx= (rt-aln-part-for idx parts) part) (cons (car suites) acc) acc))))
+
+;; Balanced interleaved slice of discovered rt_aln suites for part `part` of `parts` (whole list when parts <= 1).
+;; Round-robin assignment mixes every subdirectory evenly across parts so no single subdirectory overloads one worker.
 (def- rt-aln-part-slice ((suites (list str)) (part i64) (parts i64)) -> (list str)
   (if (fx<= parts 1)
     suites
-    (let* ((n (len suites))
-           (lo (fx/ (fx* part n) parts))
-           (hi (fx/ (fx* (fx+ part 1) n) parts)))
-      (slice-list suites 0 lo hi))))
+    (rt-aln-part-slice-go suites 0 part parts nil)))
 
 ;; Effective worker width for run-rt-aln: honor explicit --jobs N (1..16 via sh/run-parallel),
 ;; or default to min(4, max(1, nproc)) when --jobs is unspecified (jobs <= 0).
@@ -3053,23 +3068,24 @@
 (def- worker-limit-s () -> i64 1500)
 
 ;; First index of each part of the two list-shaped sections; the last part runs to the end. Cut by measured 4-vCPU CI
-;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
-;; six, which outgrew one part: four and two of them, because a part runs two side by side, and a third one would leave a slot
-;; idle at the end. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
+;; time (runs 52338741275, 52356146122 & 52739313019): cpu_a..cpu_d hold the first 70 of the 80 workers. cpu_e and cpu_f
+;; share the remaining 10 workers: pure_gpu_ae, pure_gpu_af + rt_aln_a..d (6) in cpu_e and rt_aln_e..h (4) + ML_TEST_TAIL=1
+;; in cpu_f. Splitting rt_aln into 8 interleaved parts (~45 suites each) keeps every individual rt_aln worker around
+;; ~650-750s, well below the 1500s worker-limit-s.
 ;; pure_gpu splits the 94 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 ;; Each split suite keeps both halves in the part the original suite occupied, and the cuts after it shift
 ;; by one, so no other part gains or loses a job.
 (def- part-cut-table () -> (list (pair str (list i64)))
-  (list (cons "cpu" '(0 28 47 61 70 74))
+  (list (cons "cpu" '(0 28 47 61 70 76))
         (cons "pure_gpu"
               '(0 4 24 28 31 33 41 43 44 47 48 49 51 53 54 55 56 57 59
                 61 63 65 67 68 70 71 73 76 81 83 87 89))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 6) ("pure_gpu" . 32) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 4) ("rt_aln" . 4)))
+  '(("cpu" . 6) ("pure_gpu" . 32) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 4) ("rt_aln" . 8)))
 
 ;; How many rows of table name base.
 (def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
@@ -3643,7 +3659,7 @@
          (rt-has-any (or (fx> rt-n 0) (not (null (cdr rt-found)))))
          (all-workers
            (cond
-             ((fx>= rt-n 4) (cpu-workers (append base-secs (list "rt_aln"))))
+             ((fx>= rt-n 2) (cpu-workers (append base-secs (list "rt_aln"))))
              (rt-has-any (append (cpu-workers base-secs) (list "rt_aln")))
              (t (cpu-workers base-secs))))
          (mine (part-slice all-workers "cpu" (at sp 1) (at sp 2)))
