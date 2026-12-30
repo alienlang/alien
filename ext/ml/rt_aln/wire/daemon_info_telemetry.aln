@@ -1,0 +1,595 @@
+;;; ext/ml/rt_aln/wire/daemon_info_telemetry.aln -- Full INFO telemetry for the Pure-Alien ML daemon.
+;;;
+;;; The snapshot API takes telemetry from its caller; the daemon loop doesn't use this module yet, because
+;;; a transport shouldn't invent counters it can't see. The C daemon emits 123 fields for standard INFO, and
+;;; a 23-field base reply for INFO on Metal or MTL_INFO on any backend. In a Vulkan-enabled build, either
+;;; reply appends five fields after the cache path when the Vulkan context exists; this module selects that
+;;; appendix from the backend tag, which matches the current exclusive startup states. Neither reply contains
+;;; ring state, protocol version, a socket path, or the generic cpu= and cuda= fields of the placeholder
+;;; reply. A completed SHM reply uses the same INFO payload bytes as a completed socket reply.
+;;;
+;;; Derived counters come from their sources, and the parser checks those relationships. Ordinary values
+;;; can't contain whitespace or controls, but the paths come from the environment and may. The daemon takes
+;;; TMPDIR and its cache base as they are, so a snapshot keeps their raw bytes (a NUL can't occur in a C
+;;; environment path, and is refused here). Formatting replaces each control byte or DEL in a path with '?',
+;;; as send_ok's wire cleaning does, and leaves non-ASCII bytes unchanged. Spaces and field-like text
+;;; survive in either path. One cache tag splits the paths directly, while several tags need exactly one
+;;; split whose session and cache paths carry the suffixes the daemon itself appends; the parser refuses a
+;;; reply with no such split or more than one, rather than returning paths it guessed at. A synthetic path
+;;; pair with several cache tags and neither real suffix can't round-trip, by design. Oversized payloads
+;;; fail closed at the Linux-sized caps below, the short shape included, before the parser searches the
+;;; full reply or parses its fields. This module doesn't copy the C payload truncation, and it doesn't
+;;; account for smaller platform PATH_MAX values.
+
+(module wire.daemon_info_telemetry
+  (export DaemonInfoSnapshot daemon-info-new daemon-info-with-int daemon-info-with-ints daemon-info-with-text
+          daemon-info-with-texts daemon-info-reset-peak daemon-info-variant daemon-info-session-dir
+          daemon-info-cache-dir daemon-info-field-names daemon-info-value daemon-info-payload-cap
+          daemon-info-sanitize-device-name daemon-info-cp-ac-mode daemon-info-format-fixed
+          format-daemon-info-reply parse-daemon-info-reply)
+
+  ;; One immutable telemetry snapshot. Maps hold only checked source values, and the raw environment
+  ;; paths stay separate because they don't follow the token rules of the counters.
+  (struct DaemonInfoSnapshot (variant sym) (ints (map str int)) (texts (map str str))
+                              (session-dir str) (cache-dir str))
+
+  ;; A successful result in the runtime's usual pair shape.
+  (def- ok ((x any)) -> (pair sym any) (cons 'ok x))
+
+  ;; A refusal with text a transport can put after its own error code.
+  (def- err ((m str)) -> (pair sym any) (cons 'err m))
+
+  ;; The 123 standard fields, in the only order a client should ever see.
+  (def- standard-fields () -> (list (pair str sym))
+    '(("backend" . text) ("device_id" . n32) ("device_name" . text) ("sm_arch" . text) ("cublas" . flag)
+     ("cublas_gemm_ex" . flag) ("active_handles" . n32) ("active_dyn_tables" . n32) ("active_blobs" . n32)
+     ("epoch_depth" . n32) ("active_bytes" . u64) ("dyn_emb_bytes" . u64) ("peak_bytes" . u64) ("pool_bytes" . u64)
+     ("cuda_allocs" . u64) ("cuda_reuses" . u64) ("cuda_launches" . u64) ("cuda_syncs" . u64) ("cublas_calls" . u64)
+     ("lt_tune_scratch_allocs" . u64) ("last_batch_ms" . fixed6) ("fp8_qgemm" . text) ("fa4_ready" . flag)
+     ("fa4_launches" . u64) ("fa4_fwd_bf16_launches" . u64) ("fa4_fwd_fp8_launches" . u64)
+     ("fa4_bwd_bf16_launches" . u64) ("fa4_fwd_b256_launches" . u64) ("fa4_fwd_cg2_launches" . u64)
+     ("fa4_fwd_fp8_cg2_launches" . u64) ("hsoc_fa3_bf16_launches" . u64) ("hsoc_fa3_fp8_launches" . u64)
+     ("hsoc_gg_launches" . u64) ("hsoc_rms_launches" . u64) ("legacy_fa3_bf16_launches" . u64)
+     ("legacy_fa3_fp8_launches" . u64) ("legacy_gg_tma_launches" . u64) ("legacy_gg_fb_launches" . u64)
+     ("gqa16_tc_launches" . u64) ("flash_bwd_v2_ready" . flag) ("flash_bwd_v2_launches" . u64)
+     ("flash_det_bwd_launches" . u64) ("xform_det_embed_launches" . u64) ("sk_swiglu_avail" . flag)
+     ("sk_swiglu_m32_avail" . flag) ("sk_swiglu_128x80_avail" . flag) ("sk_swiglu_m32_hits" . u64)
+     ("sk_f32_inplace_hits" . u64) ("sk_f32_inplace_last_splitk" . n32) ("lt_graph_ws_recycled" . u64)
+     ("vram_free" . u64) ("vram_total" . u64) ("cp_ac" . cp) ("nccl_pg_mask" . mask) ("capturing" . flag)
+     ("live_graphs" . n32) ("deterministic" . flag) ("cublas_workspaces" . n32) ("dist_colls" . u64)
+     ("dist_coll_ns" . u64) ("dist_fx_inline" . u64) ("dist_fx_hdr" . u64) ("dist_fx_trusted" . u64)
+     ("dist_fx_audit_notes" . u64) ("dist_fx_lane_audits" . u64) ("dist_graph_colls" . u64)
+     ("dist_graph_replays" . u64) ("dist_graph_replay_colls" . u64) ("dist_graph_ns" . u64)
+     ("dist_oneshot_colls" . u64) ("dist_oneshot_replay_colls" . u64) ("dist_oneshot_ready_groups" . n32)
+     ("dist_oneshot_transport" . text) ("dist_oneshot_reason" . text) ("dist_oneshot_errors" . u64)
+     ("dist_oneshot_drain_us" . u64) ("dist_oneshot_parked" . n32) ("dist_twoshot_colls" . u64)
+     ("dist_oneshot_twoshot_colls" . u64) ("dist_oneshot_twoshot_bytes" . u32) ("dist_hostred_colls" . u64)
+     ("dist_hostred_bytes" . u64) ("dist_hostred_chunks" . u64) ("dist_hostred_fallbacks" . u64)
+     ("dist_hostred_min_bytes" . u32) ("llama3_mode" . text) ("llama3_mode_reason" . text)
+     ("llama3_step_replays" . u64) ("llama3_control_us" . fixed0) ("llama3_oneshot_bytes" . i64)
+     ("llama3_oneshot_reason" . text) ("llama3_gemm" . text) ("llama3_load_ms" . fixed1)
+     ("llama3_rope_scaling" . text) ("llama3_kv_dtype" . text) ("llama3_spec" . n32) ("host_allocs" . u64)
+     ("arena_slot_reuses" . u64) ("arena_bytes" . u64) ("host_pool_bytes" . u64) ("cpu_fused" . flag)
+     ("cpu_avx512" . flag) ("cpu_avx512_bf16" . flag) ("qd_fast_hits" . u64) ("cpu_threads" . n32)
+     ("pool_threads" . n32) ("tbe_scratch_bytes" . u64) ("qgemm_scratch_bytes" . u64) ("cu_pool_bytes" . u64)
+     ("cu_pool_cap_bytes" . u64) ("cu_pool_entries" . u32) ("cu_pool_trims" . u64) ("cu_pool_trimmed_bytes" . u64)
+     ("cu_pool_evictions" . u64) ("cu_pool_oom_flushes" . u64) ("cg_patch_hits" . u64) ("cg_patch_fallbacks" . u64)
+     ("cg_d2d_bytes_saved" . u64) ("cg_patch_node_sets" . u64) ("cg_patch_plans" . u64) ("cg_patch_rejects" . u64)
+     ("session_dir" . session) ("cache_dir" . cache)))
+
+  ;; The 23 fields of the Metal shape, which the legacy daemon sends for INFO on Metal and for MTL_INFO on any backend.
+  (def- metal-fields () -> (list (pair str sym))
+    '(("backend" . text) ("device_id" . n32) ("device_name" . text) ("sm_arch" . text) ("cublas" . flag)
+     ("cublas_gemm_ex" . flag) ("cpu_fused" . flag) ("metal" . flag) ("unified_memory" . flag)
+     ("max_buffer_bytes" . u64) ("simdgroup_matrix" . flag) ("simdgroup_enabled" . flag) ("metal_kernels" . n32)
+     ("metal_active_handles" . u64) ("metal_live_bytes" . u64) ("metal_pool_bytes" . u64) ("metal_dispatches" . u64)
+     ("active_handles" . n32) ("active_bytes" . u64) ("peak_bytes" . u64) ("epoch_depth" . n32)
+     ("session_dir" . session) ("cache_dir" . cache)))
+
+  ;; The five fields a Vulkan-enabled daemon appends to either base shape when its Vulkan context exists.
+  (def- vulkan-fields () -> (list (pair str sym))
+    '(("vulkan_active_handles" . u64) ("vulkan_live_bytes" . u64) ("vulkan_dispatches" . u64)
+     ("vulkan_available" . flag) ("vulkan_device_type" . u32)))
+
+  ;; The shape a variant uses before any Vulkan appendix.
+  (def- base-fields ((variant sym)) -> (list (pair str sym))
+    (if (eq variant 'metal) (metal-fields) (standard-fields)))
+
+  ;; Every emitted field for a variant and backend.
+  (def- fields-for ((variant sym) (backend str)) -> (list (pair str sym))
+    (if (equal backend "vulkan") (append (base-fields variant) (vulkan-fields)) (base-fields variant)))
+
+  ;; Field names in wire order.
+  (def- names-of ((fields (list (pair str sym))) (acc (list str))) -> (list str)
+    (if (null fields) (reverse acc) (names-of (cdr fields) (cons (car (car fields)) acc))))
+
+  ;; Returns the canonical field names for the requested shape and backend tag.
+  (def daemon-info-field-names ((variant sym) (backend str)) -> (list str) (names-of (fields-for variant backend) nil))
+
+  ;; The kind of one field, or nil when the shape doesn't have it.
+  (def- kind-of ((fields (list (pair str sym))) (key str)) -> (? sym)
+    (cond ((null fields) nil)
+          ((equal (car (car fields)) key) (cdr (car fields)))
+          (t (kind-of (cdr fields) key))))
+
+  ;; True for values stored as checked text.
+  (def- text-kind? ((kind sym)) -> bool (or (eq kind 'text) (eq kind 'fixed0) (eq kind 'fixed1) (eq kind 'fixed6)))
+
+  ;; Counters the formatter derives, so callers can't make them disagree with their sources.
+  (def- derived? ((key str)) -> bool
+    (member key (list "active_handles" "active_bytes" "pool_bytes" "fa4_launches"
+                      "dist_oneshot_twoshot_colls" "cpu_fused")))
+
+  ;; True when every byte from i lies in the inclusive range, apart from one refused byte.
+  (def- bytes-ok? ((s str) (i i64) (lo i64) (hi i64) (bad i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (fx>= b lo) (fx<= b hi) (not (fx= b bad)) (bytes-ok? s (fx+ i 1) lo hi bad)))))
+
+  ;; True for path bytes already on the wire. Spaces and bytes above ASCII stay intact, but controls and DEL don't.
+  (def- path-bytes? ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 127)) (path-bytes? s (fx+ i 1))))))
+
+  ;; True when a raw environment path has no NUL byte, which a C environment string couldn't carry either.
+  (def- no-nul? ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t (and (not (fx= (byte s i) 0)) (no-nul? s (fx+ i 1)))))
+
+  ;; Replaces each ASCII control byte or DEL with '?', matching send_ok's wire cleaning byte for byte.
+  (def- clean-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s)) (string-join (reverse acc) "")
+      (let ((b (byte s i)))
+        (clean-loop s (fx+ i 1)
+                    (cons (if (or (fx< b 32) (fx= b 127)) "?" (sub s i (fx+ i 1))) acc)))))
+
+  ;; The wire form of a raw path. Cleaning keeps the length, and non-ASCII bytes pass through unchanged.
+  (def- wire-clean ((s str)) -> str (clean-loop s 0 nil))
+
+  ;; Returns the local width bound for each ordinary token; text-ok? also checks bytes and known enum spellings.
+  (def- text-cap ((key str)) -> i64
+    (cond ((equal key "sm_arch") 15)
+          ((member key (list "dist_oneshot_reason" "llama3_rope_scaling")) 63)
+          ((member key (list "llama3_mode_reason" "llama3_gemm")) 95)
+          (t 127)))
+
+  ;; True when an enum field holds a value the legacy daemon could produce.
+  (def- enum-ok? ((key str) (v str)) -> bool
+    (cond ((equal key "backend") (member v (list "cpu" "cuda" "metal" "vulkan")))
+          ((equal key "fp8_qgemm") (member v (list "none" "portable" "native")))
+          ((equal key "dist_oneshot_transport") (member v (list "none" "multimem" "host" "p2p")))
+          ((equal key "llama3_mode") (member v (list "none" "eager" "layer" "step")))
+          ((equal key "llama3_kv_dtype") (member v (list "none" "bf16" "int8" "fp8")))
+          (t t)))
+
+  ;; True for a run of decimal digits.
+  (def- digits? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57) (digits? s (fx+ i 1) end)))))
+
+  ;; True for the integer part of a fixed decimal, with no leading zero unless the part is zero itself.
+  (def- whole-ok? ((s str) (a i64) (b i64)) -> bool
+    (and (fx< a b) (digits? s a b)
+         (or (fx= (fx- b a) 1) (not (fx= (byte s a) 48)))))
+
+  ;; True for what the legacy fixed conversion could leave in its 32-byte buffer, so a huge timing may
+  ;; arrive as 31 digits with no dot, or with its fraction cut short; complete decimals and inf/nan also hold.
+  (def- fixed-ok? ((v str) (places i64)) -> bool
+    (cond ((member v (list "nan" "-nan" "inf" "-inf")) t)
+          ((fx= (len v) 0) nil)
+          (t
+           (let* ((a (if (fx= (byte v 0) 45) 1 0))
+                  (n (len v)) (dot (string-find v "." 0)))
+             (cond ((fx= places 0) (whole-ok? v a n))
+                   ((fx< dot 0) (and (fx= n 31) (whole-ok? v a n)))
+                   (t (let ((frac (fx- n (fx+ dot 1))))
+                        (and (fx> dot a) (whole-ok? v a dot) (digits? v (fx+ dot 1) n)
+                             (or (fx= frac places) (and (fx= n 31) (fx< frac places)))))))))))
+
+  ;; True when a text value fits its field and can't break token framing.
+  (def- text-ok? ((key str) (kind sym) (v str)) -> bool
+    (cond ((eq kind 'fixed0) (and (fx<= (len v) 31) (fixed-ok? v 0)))
+          ((eq kind 'fixed1) (and (fx<= (len v) 31) (fixed-ok? v 1)))
+          ((eq kind 'fixed6) (and (fx<= (len v) 31) (fixed-ok? v 6)))
+          (t (and (fx>= (len v) 1) (fx<= (len v) (text-cap key))
+                  (bytes-ok? v 0 33 126 -1) (enum-ok? key v)
+                  (or (not (equal key "device_name")) (fx< (string-find v "=" 0) 0))))))
+
+  ;; True when an integer fits the source type behind its field, not merely the wire conversion.
+  (def- int-ok? ((kind sym) (v int)) -> bool
+    (cond ((eq kind 'flag) (or (= v 0) (= v 1)))
+          ((eq kind 'cp) (and (>= v -1) (<= v 1)))
+          ((eq kind 'mask) (and (>= v 0) (< v 2147483648)))
+          ((eq kind 'n32) (and (>= v 0) (<= v 2147483647)))
+          ((eq kind 'u32) (and (>= v 0) (<= v 4294967295)))
+          ((eq kind 'i64) (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+          (t (and (>= v 0) (<= v 18446744073709551615)))))
+
+  ;; A raw session path. The daemon takes TMPDIR as it is, so the path may contain spaces and control bytes.
+  (def- session-ok? ((s str)) -> bool (and (fx>= (len s) 1) (fx<= (len s) 4095) (no-nul? s 0)))
+
+  ;; A raw cache path, with the same environment bytes as the session path; formatting cleans both for the wire.
+  (def- cache-ok? ((s str)) -> bool (and (fx>= (len s) 1) (fx<= (len s) 4095) (no-nul? s 0)))
+
+  ;; A path read back from the wire, where send_ok has already replaced every control byte and DEL.
+  (def- wire-path? ((s str)) -> bool (and (fx>= (len s) 1) (fx<= (len s) 4095) (path-bytes? s 0)))
+
+  ;; Legacy text defaults. An absent model says none, and its timings still keep their decimal shapes.
+  (def- default-texts () -> (map str str)
+    (map "backend" "cpu" "device_name" "cpu" "sm_arch" "none" "last_batch_ms" "0.000000"
+         "fp8_qgemm" "none" "dist_oneshot_transport" "none" "dist_oneshot_reason" "none"
+         "llama3_mode" "none" "llama3_mode_reason" "none" "llama3_control_us" "0"
+         "llama3_oneshot_reason" "none" "llama3_gemm" "none" "llama3_load_ms" "0.0"
+         "llama3_rope_scaling" "none" "llama3_kv_dtype" "none"))
+
+  ;; Starts a standard or Metal snapshot. Counters default to zero, except cp_ac (-1) and the 18 Metal kernels.
+  (def daemon-info-new ((variant sym) (session-dir str) (cache-dir str)) -> (pair sym any)
+    (cond ((not (or (eq variant 'standard) (eq variant 'metal))) (err "INFO variant must be standard or metal"))
+          ((not (session-ok? session-dir)) (err "INFO session_dir must be a path without NUL bytes"))
+          ((not (cache-ok? cache-dir)) (err "INFO cache_dir must be a path without NUL bytes"))
+          (t (ok (make-daemoninfosnapshot variant (map "cp_ac" -1 "metal_kernels" 18) (default-texts) session-dir cache-dir)))))
+
+  ;; The kind a setter may use, including private slot sources and the Vulkan appendix. A 23-field snapshot
+  ;; also stores dyn_emb_bytes without printing it, because peak reset needs those live dynamic-table bytes.
+  (def- settable-kind ((snap DaemonInfoSnapshot) (key str)) -> (? sym)
+    (cond ((equal key "slot_handles") 'n32)
+          ((equal key "slot_bytes") 'u64)
+          ((equal key "dyn_emb_bytes") 'u64)
+          ((derived? key) nil)
+          (t (let ((k (kind-of (append (base-fields (daemoninfosnapshot-variant snap)) (vulkan-fields)) key)))
+               (if (or (null k) (eq k 'session) (eq k 'cache)) nil k)))))
+
+  ;; Sets one checked integer source counter and returns a new snapshot.
+  (def daemon-info-with-int ((snap DaemonInfoSnapshot) (key str) (v int)) -> (pair sym any)
+    (let ((kind (settable-kind snap key)))
+      (cond ((or (null kind) (text-kind? kind)) (err (cat "INFO field " key " is not a settable integer counter")))
+            ((not (int-ok? kind v)) (err (cat "INFO field " key " is outside its legacy range")))
+            (t (ok (daemoninfosnapshot-with-ints snap (put (daemoninfosnapshot-ints snap) key v)))))))
+
+  ;; Applies integer rows in order. The first refusal comes back alone, and the caller's snapshot stays usable.
+  (def daemon-info-with-ints ((snap DaemonInfoSnapshot) (rows (list (pair str int)))) -> (pair sym any)
+    (if (null rows) (ok snap)
+      (let ((r (daemon-info-with-int snap (car (car rows)) (cdr (car rows)))))
+        (if (eq (car r) 'err) r (daemon-info-with-ints (cdr r) (cdr rows))))))
+
+  ;; Sets one checked text or fixed-decimal token and returns a new snapshot.
+  (def daemon-info-with-text ((snap DaemonInfoSnapshot) (key str) (v str)) -> (pair sym any)
+    (let ((kind (settable-kind snap key)))
+      (cond ((or (null kind) (not (text-kind? kind))) (err (cat "INFO field " key " is not a settable text token")))
+            ((not (text-ok? key kind v)) (err (cat "INFO field " key " is not a valid wire token")))
+            ((and (equal key "backend") (eq (daemoninfosnapshot-variant snap) 'standard) (equal v "metal"))
+             (err "a Metal session uses the Metal INFO shape"))
+            (t (ok (daemoninfosnapshot-with-texts snap (put (daemoninfosnapshot-texts snap) key v)))))))
+
+  ;; Applies text rows in order, stopping at the first refusal.
+  (def daemon-info-with-texts ((snap DaemonInfoSnapshot) (rows (list (pair str str)))) -> (pair sym any)
+    (if (null rows) (ok snap)
+      (let ((r (daemon-info-with-text snap (car (car rows)) (cdr (car rows)))))
+        (if (eq (car r) 'err) r (daemon-info-with-texts (cdr r) (cdr rows))))))
+
+  ;; Reads a source counter, or zero when the owner never set it.
+  (def- raw ((snap DaemonInfoSnapshot) (key str)) -> int (map-get-or (daemoninfosnapshot-ints snap) key 0))
+
+  ;; Reads a text token.
+  (def- word ((snap DaemonInfoSnapshot) (key str)) -> str (map-get-or (daemoninfosnapshot-texts snap) key "none"))
+
+  ;; Live bytes in the shape's own accounting.
+  (def- live-bytes ((snap DaemonInfoSnapshot)) -> int
+    (+ (raw snap "slot_bytes")
+       (if (eq (daemoninfosnapshot-variant snap) 'standard) (raw snap "dyn_emb_bytes") 0)))
+
+  ;; Sets the peak to slot plus dynamic-table bytes on either shape, matching RESET_PEAK rather than clearing
+  ;; it to zero. A parsed 23-field reply carries no dynamic source, so its caller must supply one before reset.
+  (def daemon-info-reset-peak ((snap DaemonInfoSnapshot)) -> (pair sym any)
+    (daemon-info-with-int snap "peak_bytes" (+ (raw snap "slot_bytes") (raw snap "dyn_emb_bytes"))))
+
+  ;; Any emitted integer, including derived counters.
+  (def- int-of ((snap DaemonInfoSnapshot) (key str)) -> int
+    (cond ((equal key "active_handles")
+           (+ (raw snap "slot_handles")
+              (if (eq (daemoninfosnapshot-variant snap) 'standard) (raw snap "active_dyn_tables") 0)))
+          ((equal key "active_bytes") (live-bytes snap))
+          ((equal key "pool_bytes") (raw snap "cu_pool_bytes"))
+          ((equal key "fa4_launches")
+           (mod (+ (raw snap "fa4_fwd_bf16_launches") (raw snap "fa4_fwd_fp8_launches")
+                   (raw snap "fa4_bwd_bf16_launches"))
+                18446744073709551616))
+          ((equal key "dist_oneshot_twoshot_colls") (raw snap "dist_twoshot_colls"))
+          ((equal key "cpu_fused") (if (equal (word snap "backend") "cuda") 0 1))
+          (t (raw snap key))))
+
+  ;; The snapshot's shape.
+  (def daemon-info-variant ((snap DaemonInfoSnapshot)) -> sym (daemoninfosnapshot-variant snap))
+
+  ;; The daemon's session directory.
+  (def daemon-info-session-dir ((snap DaemonInfoSnapshot)) -> str (daemoninfosnapshot-session-dir snap))
+
+  ;; The kernel cache directory, which isn't the session directory unless the caller truly made it so.
+  (def daemon-info-cache-dir ((snap DaemonInfoSnapshot)) -> str (daemoninfosnapshot-cache-dir snap))
+
+  ;; Returns the Linux-sized payload limit excluding its terminator: 12287 standard bytes, 9215 for the short shape.
+  (def daemon-info-payload-cap ((variant sym)) -> i64
+    (if (eq variant 'metal) 9215 12287))
+
+  ;; One emitted value as text, or nil for a field this snapshot doesn't carry.
+  (def daemon-info-value ((snap DaemonInfoSnapshot) (key str)) -> (? str)
+    (let ((kind (kind-of (fields-for (daemoninfosnapshot-variant snap) (word snap "backend")) key)))
+      (cond ((null kind) nil)
+            ((eq kind 'session) (wire-clean (daemon-info-session-dir snap)))
+            ((eq kind 'cache) (wire-clean (daemon-info-cache-dir snap)))
+            ((text-kind? kind) (word snap key))
+            (t (str (int-of snap key))))))
+
+  ;; True when any named source counter is nonzero.
+  (def- any-nonzero? ((snap DaemonInfoSnapshot) (keys (list str))) -> bool
+    (and (not (null keys)) (or (not (= (raw snap (car keys)) 0)) (any-nonzero? snap (cdr keys)))))
+
+  ;; The 23-field reply the daemon can actually send. It always names all 18 Metal kernels, sets the metal
+  ;; flag only on Metal, calls a CPU or CUDA device cpu, and leaves every live Metal counter at zero off Metal.
+  (def- short-error ((snap DaemonInfoSnapshot) (backend str)) -> (? str)
+    (cond ((not (= (raw snap "metal_kernels") 18)) "INFO metal_kernels doesn't match the legacy daemon")
+          ((not (= (raw snap "metal") (if (equal backend "metal") 1 0)))
+           "INFO metal flag doesn't match the backend")
+          ((and (member backend (list "cpu" "cuda")) (not (equal (word snap "device_name") "cpu")))
+           "INFO device fields don't match the backend")
+          ((and (not (equal backend "metal"))
+                (any-nonzero? snap (list "unified_memory" "max_buffer_bytes" "simdgroup_matrix"
+                                         "simdgroup_enabled" "metal_active_handles" "metal_live_bytes"
+                                         "metal_pool_bytes" "metal_dispatches")))
+           "INFO Metal counters don't match the backend")
+          (t nil)))
+
+  ;; Cross-field checks that no single setter can decide on its own.
+  (def- snapshot-error ((snap DaemonInfoSnapshot)) -> (? str)
+    (let* ((variant (daemoninfosnapshot-variant snap)) (backend (word snap "backend"))
+           (cuda (equal backend "cuda")) (metal (eq variant 'metal))
+           (short (if metal (short-error snap backend) nil)))
+      (cond ((and (not metal) (equal backend "metal")) "a Metal session uses the Metal INFO shape")
+            ((and (or metal (not cuda))
+                  (or (not (= (raw snap "device_id") 0)) (not (equal (word snap "sm_arch") "none"))
+                      (not (= (raw snap "cublas") 0)) (not (= (raw snap "cublas_gemm_ex") 0))))
+             "INFO device fields don't match the backend")
+            (short short)
+            ((and (= (raw snap "cublas") 0) (= (raw snap "cublas_gemm_ex") 1))
+             "INFO cublas_gemm_ex requires cublas")
+            ((not (int-ok? 'n32 (int-of snap "active_handles"))) "INFO active_handles overflows its legacy range")
+            ((not (int-ok? 'u64 (live-bytes snap))) "INFO active_bytes overflows u64")
+            (t nil))))
+
+  ;; Builds key=value parts in schema order.
+  (def- parts-of ((snap DaemonInfoSnapshot) (fields (list (pair str sym))) (acc (list str))) -> (list str)
+    (if (null fields) (reverse acc)
+      (let* ((key (car (car fields))) (kind (cdr (car fields)))
+             (v (cond ((eq kind 'session) (wire-clean (daemon-info-session-dir snap)))
+                      ((eq kind 'cache) (wire-clean (daemon-info-cache-dir snap)))
+                      ((text-kind? kind) (word snap key)) (t (str (int-of snap key))))))
+        (parts-of snap (cdr fields) (cons (cat key "=" v) acc)))))
+
+  ;; Formats one complete local INFO payload, or refuses invalid state or a payload over the Linux-sized limit.
+  (def format-daemon-info-reply ((snap DaemonInfoSnapshot)) -> (pair sym any)
+    (let ((bad (snapshot-error snap)))
+      (if bad (err bad)
+        (let* ((fields (fields-for (daemoninfosnapshot-variant snap) (word snap "backend")))
+               (text (string-join (parts-of snap fields nil) " ")))
+          (if (fx> (len text) (daemon-info-payload-cap (daemoninfosnapshot-variant snap)))
+            (err "INFO payload exceeds the legacy reply buffer")
+            (ok text))))))
+
+  ;; Replaces each device-name byte that can't live in a token with an underscore, as the daemon did at startup.
+  (def- sanitize-loop ((s str) (i i64) (end i64) (acc (list str))) -> str
+    (if (fx>= i end) (string-join (reverse acc) "")
+      (let ((b (byte s i)))
+        (sanitize-loop s (fx+ i 1) end
+                       (cons (if (or (fx<= b 32) (fx> b 126) (fx= b 61)) "_" (sub s i (fx+ i 1))) acc)))))
+
+  ;; The first NUL byte, or the end of the string. A C device name ends at its first NUL, suffix and all.
+  (def- name-end ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) (len s)) ((fx= (byte s i) 0) i) (t (name-end s (fx+ i 1)))))
+
+  ;; Processes at most 127 bytes before the first NUL and returns cpu on an empty name; the daemon's own
+  ;; startup fallback selection is backend-dependent, so a caller with a better name supplies it instead.
+  (def daemon-info-sanitize-device-name ((s str)) -> str
+    (let ((end (name-end s 0)))
+      (if (fx= end 0) "cpu" (sanitize-loop s 0 (if (fx> end 127) 127 end) nil))))
+
+  ;; The checkpoint activation mode: only the exact strings 0 and 1 choose one, and everything else is -1.
+  (def daemon-info-cp-ac-mode ((v (? str))) -> i64 (cond ((equal v "0") 0) ((equal v "1") 1) (t -1)))
+
+  ;; Pads a nonnegative fraction on the left.
+  (def- pad-left ((s str) (n i64)) -> str (if (fx>= (len s) n) s (pad-left (cat "0" s) n)))
+
+  ;; Ten to a small nonnegative power.
+  (def- pow10 ((n i64)) -> int (if (fx<= n 0) 1 (* 10 (pow10 (fx- n 1)))))
+
+  ;; The first 31 bytes of a timing, which is all the legacy 32-byte snprintf buffer can hold.
+  (def- timing-prefix ((text str)) -> str (if (fx> (len text) 31) (sub text 0 31) text))
+
+  ;; Formats an already-rounded scaled integer for 0, 1 or 6 places, truncated to the legacy buffer's
+  ;; 31 bytes so even FLT_MAX passes the checked setter. The caller does the rounding and chooses its rule;
+  ;; a value that rounds to zero carries no sign here, so signed zero and nonfinites go as text.
+  (def daemon-info-format-fixed ((scaled int) (places i64)) -> str
+    (timing-prefix
+      (if (fx<= places 0) (str scaled)
+        (let* ((neg (< scaled 0)) (a (if neg (- 0 scaled) scaled)) (d (pow10 places))
+               (whole (/ a d)) (frac (mod a d)))
+          (cat (if neg "-" "") (str whole) "." (pad-left (str frac) places))))))
+
+  ;; The next space at or after i, or the end of the payload.
+  (def- space-at ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) (len s)) ((fx= (byte s i) 32) i) (t (space-at s (fx+ i 1)))))
+
+  ;; Folds already-checked decimal digits into an exact integer.
+  (def- fold-digits ((v str) (i i64) (acc int)) -> int
+    (if (fx>= i (len v)) acc (fold-digits v (fx+ i 1) (+ (* acc 10) (fx- (byte v i) 48)))))
+
+  ;; True for an integer token wider than any legacy value. Callers refuse it before folding, because exact
+  ;; digit folding grows quadratically and a hostile token shouldn't buy seconds of work with kilobytes.
+  (def- int-too-wide? ((v str)) -> bool
+    (fx> (fx- (len v) (if (and (fx> (len v) 0) (fx= (byte v 0) 45)) 1 0)) 20))
+
+  ;; Reads a canonical decimal integer, refusing a plus sign, leading zeros and negative zero.
+  (def- parse-int ((v str)) -> (? int)
+    (if (or (fx= (len v) 0) (int-too-wide? v)) nil
+      (let ((a (if (fx= (byte v 0) 45) 1 0)))
+        (if (or (fx>= a (len v)) (not (digits? v a (len v)))
+                (and (fx> (fx- (len v) a) 1) (fx= (byte v a) 48))
+                (and (fx= a 1) (equal v "-0")))
+          nil
+          (let ((n (fold-digits v a 0))) (if (fx= a 1) (- 0 n) n))))))
+
+  ;; Parses fields until session_dir. Each key must appear exactly where the schema says it belongs.
+  (def- parse-head ((s str) (pos i64) (fields (list (pair str sym))) (first bool)
+                    (ints (map str int)) (texts (map str str))) -> (pair sym any)
+    (let* ((key (car (car fields))) (kind (cdr (car fields))))
+      (if (eq kind 'session) (ok (list pos ints texts))
+        (let* ((prefix (cat (if first "" " ") key "=")) (a (fx+ pos (len prefix))))
+          (cond ((not (string-eq-at s pos prefix)) (err (cat "INFO expected " key " in canonical position")))
+                (t (let* ((b (space-at s a)) (v (sub s a b)))
+                     (cond ((fx>= b (len s)) (err (cat "INFO ended inside " key)))
+                           ((text-kind? kind)
+                            (if (text-ok? key kind v)
+                              (parse-head s b (cdr fields) nil ints (put texts key v))
+                              (err (cat "INFO field " key " is not a valid wire token"))))
+                           ((int-too-wide? v)
+                            (err (cat "INFO field " key " integer token exceeds 20 digits")))
+                           (t (let ((n (parse-int v)))
+                                (if (or (null n) (not (int-ok? kind n)))
+                                  (err (cat "INFO field " key " is not a canonical in-range integer"))
+                                  (parse-head s b (cdr fields) nil (put ints key n) texts))))))))))))
+
+  ;; Parses the Vulkan appendix. The last value must end the payload, with no tail left over.
+  (def- parse-vulkan ((s str) (pos i64) (fields (list (pair str sym))) (ints (map str int))) -> (pair sym any)
+    (if (null fields) (if (fx= pos (len s)) (ok ints) (err "INFO has bytes after the Vulkan counters"))
+      (let* ((key (car (car fields))) (prefix (cat " " key "=")) (a (fx+ pos (len prefix))))
+        (if (not (string-eq-at s pos prefix)) (err (cat "INFO expected " key " in canonical position"))
+          (let* ((b (space-at s a)) (v (sub s a b)))
+            (if (int-too-wide? v) (err (cat "INFO field " key " integer token exceeds 20 digits"))
+              (let ((n (parse-int v)))
+                (if (or (null n) (not (int-ok? (cdr (car fields)) n)))
+                  (err (cat "INFO field " key " is not a canonical in-range integer"))
+                  (parse-vulkan s b (cdr fields) (put ints key n))))))))))
+
+  ;; Removes derived integers after a parse has checked them.
+  (def- source-ints ((ints (map str int)) (snap-variant sym)) -> (map str int)
+    (let* ((dyn (if (eq snap-variant 'standard) (map-get-or ints "active_dyn_tables" 0) 0))
+           (dyn-bytes (if (eq snap-variant 'standard) (map-get-or ints "dyn_emb_bytes" 0) 0))
+           (with-slots (put (put ints "slot_handles" (- (map-get-or ints "active_handles" 0) dyn))
+                            "slot_bytes" (- (map-get-or ints "active_bytes" 0) dyn-bytes))))
+      (map-del (map-del (map-del (map-del (map-del (map-del with-slots "active_handles") "active_bytes")
+                                 "pool_bytes") "fa4_launches") "dist_oneshot_twoshot_colls") "cpu_fused")))
+
+  ;; Checks parsed derived values against the sources, then rebuilds the snapshot they'd come from.
+  (def- finish-parse ((s str) (variant sym) (ints (map str int)) (texts (map str str))
+                      (session-dir str) (cache-dir str)) -> (pair sym any)
+    (let* ((snap (make-daemoninfosnapshot variant (source-ints ints variant) texts session-dir cache-dir))
+           (bad (snapshot-error snap)))
+      (cond (bad (err bad))
+            ((not (int-ok? 'n32 (raw snap "slot_handles"))) (err "INFO active_handles is below its dynamic tables"))
+            ((not (int-ok? 'u64 (raw snap "slot_bytes"))) (err "INFO active_bytes is below its dynamic bytes"))
+            (t (let ((again (format-daemon-info-reply snap)))
+                 (if (and (eq (car again) 'ok) (equal (cdr again) s)) (ok snap)
+                   (err "INFO counters don't match their source counters")))))))
+
+  ;; The last occurrence of a tag at or after at, because a cache path may contain earlier copies of it.
+  (def- last-find-loop ((s str) (tag str) (at i64) (best i64)) -> i64
+    (let ((hit (string-find s tag at)))
+      (if (fx< hit 0) best (last-find-loop s tag (fx+ hit 1) hit))))
+
+  ;; The start of the digit run ending at i, never crossing lo. Reading a path component backward from
+  ;; its candidate split keeps that candidate's work bounded, however long the environment base is.
+  (def- digit-start ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fx>= (byte s (fx- i 1)) 48) (fx<= (byte s (fx- i 1)) 57))
+      (digit-start s (fx- i 1) lo) i))
+
+  ;; True for one lowercase hex byte, which is how the daemon writes its session nonce.
+  (def- hex-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; The start of the hex run ending at i, never crossing lo.
+  (def- hex-start ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (hex-byte? (byte s (fx- i 1)))) (hex-start s (fx- i 1) lo) i))
+
+  ;; Folds a short digit span whose length a caller has already bounded.
+  (def- fold-span ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end) acc (fold-span s (fx+ i 1) end (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; True for a number spelled the way the daemon spells a user or process id: canonical, inside u32.
+  (def- id-span? ((s str) (a i64) (end i64)) -> bool
+    (let ((n (fx- end a)))
+      (and (fx>= n 1) (fx<= n 10) (digits? s a end)
+           (or (fx= n 1) (not (fx= (byte s a) 48)))
+           (<= (fold-span s a end 0) 4294967295))))
+
+  ;; True when the span is an absolute session path ending in the daemon's own final component. The nonce
+  ;; carries one to eight hex digits with no leading zero, because the daemon masks it to 32 bits.
+  (def- session-suffix? ((s str) (a i64) (end i64)) -> bool
+    (let ((h (hex-start s end a)))
+      (and (fx< a end) (fx= (byte s a) 47)
+           (fx>= (fx- end h) 1) (fx<= (fx- end h) 8)
+           (or (fx= (fx- end h) 1) (not (fx= (byte s h) 48)))
+           (fx> h a) (fx= (byte s (fx- h 1)) 45)
+           (let* ((p (digit-start s (fx- h 1) a)) (u (digit-start s (fx- p 1) a)))
+             (and (id-span? s p (fx- h 1)) (fx> p a) (fx= (byte s (fx- p 1)) 45)
+                  (id-span? s u (fx- p 1)) (fx>= (fx- u 10) a)
+                  (string-eq-at s (fx- u 10) "/alien-ml-"))))))
+
+  ;; True when the span is an absolute cache path the daemon builds, rather than a decoy's relative tail.
+  (def- cache-suffix? ((s str) (a i64) (end i64)) -> bool
+    (and (fx< a end) (fx= (byte s a) 47)
+         (or (and (fx>= (fx- end a) 10) (string-eq-at s (fx- end 9) "/alien-ml"))
+             (and (string-eq-at s a "/tmp/alien-ml-cache-") (id-span? s (fx+ a 20) end)))))
+
+  ;; Counts cache tags before end in one forward pass and remembers the splits the daemon's own paths can
+  ;; explain. Each candidate checks bounded spans in place and copies nothing, so decoy tags can't turn a
+  ;; long path quadratic. The result holds the tag count, the last tag, and the explainable count and tag.
+  (def- split-loop ((s str) (a i64) (at i64) (end i64) (tags i64) (last i64) (good i64) (good-at i64)) -> (list i64)
+    (let ((hit (string-find s " cache_dir=" at)))
+      (if (or (fx< hit 0) (fx>= hit end)) (list tags last good good-at)
+        (let ((real (and (fx> hit a) (hex-byte? (byte s (fx- hit 1)))
+                         (fx< (fx+ hit 11) end) (fx= (byte s (fx+ hit 11)) 47)
+                         (session-suffix? s a hit) (cache-suffix? s (fx+ hit 11) end))))
+          (split-loop s a (fx+ hit 1) end (fx+ tags 1) hit (if real (fx+ good 1) good)
+                      (if real hit good-at))))))
+
+  ;; Reads the cache path up to end, then parses exactly five Vulkan numbers when a trailer follows it.
+  (def- parse-cache ((s str) (variant sym) (ints (map str int)) (texts (map str str))
+                     (session-dir str) (c i64) (end i64) (trailer i64)) -> (pair sym any)
+    (let ((cache-dir (sub s c end)))
+      (cond ((not (wire-path? cache-dir)) (err "INFO cache_dir must be a wire-clean path"))
+            ((fx< trailer 0) (finish-parse s variant ints texts session-dir cache-dir))
+            (t (let ((vk (parse-vulkan s trailer (vulkan-fields) ints)))
+                 (if (eq (car vk) 'err) vk (finish-parse s variant (cdr vk) texts session-dir cache-dir)))))))
+
+  ;; Splits the two environment paths. A Vulkan reply first cuts its trailer at the last counter tag, so
+  ;; the cache path can't hide the real counters. Several cache tags then need exactly one split that the
+  ;; daemon's own session and cache suffixes explain; anything else is ambiguous and gets refused, because
+  ;; a TMPDIR and a cache base can each carry the literal tag and guessing would return the wrong paths.
+  (def- parse-paths ((s str) (variant sym) (pos i64) (ints (map str int)) (texts (map str str))) -> (pair sym any)
+    (let ((tag " session_dir="))
+      (if (not (string-eq-at s pos tag)) (err "INFO expected session_dir in canonical position")
+        (let* ((a (fx+ pos (len tag)))
+               (trailer (if (equal (map-get-or texts "backend" "") "vulkan")
+                          (last-find-loop s " vulkan_active_handles=" a -1) -1))
+               (end (if (fx< trailer 0) (len s) trailer)))
+          (if (and (equal (map-get-or texts "backend" "") "vulkan") (fx< trailer 0))
+            (err "INFO expected vulkan_active_handles in canonical position")
+            (let* ((info (split-loop s a a end 0 -1 0 -1)) (tags (nth 0 info)) (good (nth 2 info))
+                   (b (cond ((fx= tags 1) (nth 1 info)) ((fx= good 1) (nth 3 info)) (t -1))))
+              (cond ((fx= tags 0) (err "INFO expected cache_dir in canonical position"))
+                    ((fx< b 0) (err "INFO cache_dir delimiter is ambiguous in the environment paths"))
+                    ((not (wire-path? (sub s a b))) (err "INFO session_dir must be a wire-clean path"))
+                    (t (parse-cache s variant ints texts (sub s a b) (fx+ b 11) end trailer)))))))))
+
+  ;; Parses and verifies a complete payload. A bounded 512-byte prefix names the shape, since the short
+  ;; reply's metal field always sits there, and both size caps then run before the parser searches the
+  ;; full reply or parses any field. Order, ranges, path framing and this formatter all have to hold.
+  (def parse-daemon-info-reply ((s str)) -> (pair sym any)
+    (if (fx> (len s) 12287) (err "INFO payload exceeds the legacy reply buffer")
+      (let ((variant (if (fx>= (string-find (sub s 0 (if (fx> (len s) 512) 512 (len s))) " metal=" 0) 0)
+                       'metal 'standard)))
+        (cond ((fx> (len s) (daemon-info-payload-cap variant))
+               (err "INFO payload exceeds the legacy reply buffer"))
+              ((fx< (string-find s " session_dir=" 0) 0) (err "INFO has no session_dir"))
+              (t (let ((head (parse-head s 0 (base-fields variant) t (map) (map))))
+                   (if (eq (car head) 'err) head
+                     (parse-paths s variant (nth 0 (cdr head)) (nth 1 (cdr head)) (nth 2 (cdr head))))))))))
+)

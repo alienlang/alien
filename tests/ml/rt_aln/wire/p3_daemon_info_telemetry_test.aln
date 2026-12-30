@@ -1,0 +1,859 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_info_telemetry_test.aln -- Exact INFO telemetry payloads and refusals.
+;;;
+;;; The byte-for-byte expected payloads are hand-authored literals, independent of the implementation schema,
+;;; not captures from the C daemon. The synthetic CUDA-shaped input sets recognizable values in the
+;;; dynamic-table, CUDA-pool, graph, distributed and model fields; those counters needn't coexist on a real
+;;; CUDA daemon. Other cases exercise the CPU, Metal and Vulkan forms, the 23-field shape on other backends,
+;;; spaced and control-bearing paths, wrapping and truncated values, limits from both sides, and malformed
+;;; replies. One assertion checks that the synthetic CUDA reply omits SHM, socket and version fields.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_info_telemetry_test.aln \
+;;;     --link-exe /tmp/p3_daemon_info_telemetry_test && /tmp/p3_daemon_info_telemetry_test
+
+(import str :as s)
+(import wire.daemon_info_telemetry :as i)
+
+;; Raises with the check that failed, and otherwise contributes one to the count.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "daemon INFO telemetry FAIL: " label))))
+
+;; Unwraps a result that has to succeed.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "daemon INFO telemetry FAIL: " label ": " (str (cdr r))))))
+
+;; Checks a strict refusal and its whole diagnostic, since a wrong field name shouldn't pass either.
+(def- refuses ((label str) (r (pair sym any)) (expected str)) -> i64
+  (check label (if (eq (car r) 'err) (equal (cdr r) expected) nil)))
+
+;; The exact range refusal for one field.
+(def- range-err ((key str)) -> str (cat "INFO field " key " is outside its legacy range"))
+
+;; The exact wire-token refusal for one field.
+(def- token-err ((key str)) -> str (cat "INFO field " key " is not a valid wire token"))
+
+;; The exact refusal for a counter no caller may set.
+(def- counter-err ((key str)) -> str (cat "INFO field " key " is not a settable integer counter"))
+
+;; The exact refusal for a text value no caller may set.
+(def- text-setter-err ((key str)) -> str (cat "INFO field " key " is not a settable text token"))
+
+;; The exact refusal for a noncanonical or out-of-range wire integer.
+(def- canonical-err ((key str)) -> str (cat "INFO field " key " is not a canonical in-range integer"))
+
+;; The exact refusal for an integer token past 20 digits.
+(def- wide-err ((key str)) -> str (cat "INFO field " key " integer token exceeds 20 digits"))
+
+;; The exact refusal for a field that isn't in its canonical position.
+(def- expected-err ((key str)) -> str (cat "INFO expected " key " in canonical position"))
+
+;; Formats a snapshot that has to be valid.
+(def- payload ((label str) (snap any)) -> str (must label (i/format-daemon-info-reply snap)))
+
+;; True when an operation succeeded, for boundary rows that only need the verdict.
+(def- ok? ((r (pair sym any))) -> bool (eq (car r) 'ok))
+
+;; Parses a payload that has to be valid.
+(def- parsed ((label str) (text str)) -> any (must label (i/parse-daemon-info-reply text)))
+
+;; Starts a snapshot on one backend, so each case can state only the values it cares about.
+(def- backend-snap ((variant sym) (backend str) (session str) (cache str)) -> any
+  (must "backend snapshot"
+        (i/daemon-info-with-text (must "snapshot" (i/daemon-info-new variant session cache)) "backend" backend)))
+
+;; Applies counters that have to be valid.
+(def- with-ints ((snap any) (rows (list (pair str int)))) -> any
+  (must "counters" (i/daemon-info-with-ints snap rows)))
+
+;; Replaces the first occurrence of a literal, failing the fixture itself when it isn't there.
+(def- swap ((s str) (old str) (new str)) -> str
+  (let ((at (string-find s old 0)))
+    (if (fx< at 0) (error (cat "daemon INFO telemetry fixture missing " old))
+      (cat (sub s 0 at) new (sub s (fx+ at (len old)) (len s))))))
+
+;; Builds a string containing one raw byte that source escapes can't be trusted to express.
+(def- with-byte ((a str) (b i64) (z str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 32) a) b) z)))
+
+;; Every field name in order, written out rather than read back from the module schema.
+(def- standard-names () -> (list str)
+  (list
+     "backend" "device_id" "device_name" "sm_arch" "cublas" "cublas_gemm_ex" "active_handles" "active_dyn_tables"
+     "active_blobs" "epoch_depth" "active_bytes" "dyn_emb_bytes" "peak_bytes" "pool_bytes" "cuda_allocs"
+     "cuda_reuses" "cuda_launches" "cuda_syncs" "cublas_calls" "lt_tune_scratch_allocs" "last_batch_ms" "fp8_qgemm"
+     "fa4_ready" "fa4_launches" "fa4_fwd_bf16_launches" "fa4_fwd_fp8_launches" "fa4_bwd_bf16_launches"
+     "fa4_fwd_b256_launches" "fa4_fwd_cg2_launches" "fa4_fwd_fp8_cg2_launches" "hsoc_fa3_bf16_launches"
+     "hsoc_fa3_fp8_launches" "hsoc_gg_launches" "hsoc_rms_launches" "legacy_fa3_bf16_launches"
+     "legacy_fa3_fp8_launches" "legacy_gg_tma_launches" "legacy_gg_fb_launches" "gqa16_tc_launches"
+     "flash_bwd_v2_ready" "flash_bwd_v2_launches" "flash_det_bwd_launches" "xform_det_embed_launches"
+     "sk_swiglu_avail" "sk_swiglu_m32_avail" "sk_swiglu_128x80_avail" "sk_swiglu_m32_hits" "sk_f32_inplace_hits"
+     "sk_f32_inplace_last_splitk" "lt_graph_ws_recycled" "vram_free" "vram_total" "cp_ac" "nccl_pg_mask" "capturing"
+     "live_graphs" "deterministic" "cublas_workspaces" "dist_colls" "dist_coll_ns" "dist_fx_inline" "dist_fx_hdr"
+     "dist_fx_trusted" "dist_fx_audit_notes" "dist_fx_lane_audits" "dist_graph_colls" "dist_graph_replays"
+     "dist_graph_replay_colls" "dist_graph_ns" "dist_oneshot_colls" "dist_oneshot_replay_colls"
+     "dist_oneshot_ready_groups" "dist_oneshot_transport" "dist_oneshot_reason" "dist_oneshot_errors"
+     "dist_oneshot_drain_us" "dist_oneshot_parked" "dist_twoshot_colls" "dist_oneshot_twoshot_colls"
+     "dist_oneshot_twoshot_bytes" "dist_hostred_colls" "dist_hostred_bytes" "dist_hostred_chunks"
+     "dist_hostred_fallbacks" "dist_hostred_min_bytes" "llama3_mode" "llama3_mode_reason" "llama3_step_replays"
+     "llama3_control_us" "llama3_oneshot_bytes" "llama3_oneshot_reason" "llama3_gemm" "llama3_load_ms"
+     "llama3_rope_scaling" "llama3_kv_dtype" "llama3_spec" "host_allocs" "arena_slot_reuses" "arena_bytes"
+     "host_pool_bytes" "cpu_fused" "cpu_avx512" "cpu_avx512_bf16" "qd_fast_hits" "cpu_threads" "pool_threads"
+     "tbe_scratch_bytes" "qgemm_scratch_bytes" "cu_pool_bytes" "cu_pool_cap_bytes" "cu_pool_entries" "cu_pool_trims"
+     "cu_pool_trimmed_bytes" "cu_pool_evictions" "cu_pool_oom_flushes" "cg_patch_hits" "cg_patch_fallbacks"
+     "cg_d2d_bytes_saved" "cg_patch_node_sets" "cg_patch_plans" "cg_patch_rejects" "session_dir" "cache_dir"))
+
+;; The Metal shape in order.
+(def- metal-names () -> (list str)
+  (list
+     "backend" "device_id" "device_name" "sm_arch" "cublas" "cublas_gemm_ex" "cpu_fused" "metal" "unified_memory"
+     "max_buffer_bytes" "simdgroup_matrix" "simdgroup_enabled" "metal_kernels" "metal_active_handles"
+     "metal_live_bytes" "metal_pool_bytes" "metal_dispatches" "active_handles" "active_bytes" "peak_bytes"
+     "epoch_depth" "session_dir" "cache_dir"))
+
+;; The Vulkan appendix in order.
+(def- vulkan-names () -> (list str)
+  (list
+     "vulkan_active_handles" "vulkan_live_bytes" "vulkan_dispatches" "vulkan_available" "vulkan_device_type"))
+
+;; A CPU daemon before any tensor allocation, with its thread pool already sized.
+(def- cpu-snap () -> any
+  (must "CPU counters"
+    (i/daemon-info-with-ints
+      (must "CPU snapshot" (i/daemon-info-new 'standard "/tmp/alien-ml-1000-42" "/var/cache/alien-ml"))
+      (list (cons "cpu_avx512" 1) (cons "cpu_avx512_bf16" 1) (cons "cpu_threads" 16)
+            (cons "pool_threads" 8) (cons "host_allocs" 3)))))
+
+;; The exact CPU reply. Zeroes matter here, as do cp_ac=-1 and the distinct session and cache directories.
+(def- cpu-expected () -> str
+  (cat
+      "backend=cpu device_id=0 device_name=cpu sm_arch=none cublas=0 cublas_gemm_ex=0 active_handles=0"
+      " active_dyn_tables=0 active_blobs=0 epoch_depth=0 active_bytes=0 dyn_emb_bytes=0 peak_bytes=0"
+      " pool_bytes=0 cuda_allocs=0 cuda_reuses=0 cuda_launches=0 cuda_syncs=0 cublas_calls=0"
+      " lt_tune_scratch_allocs=0 last_batch_ms=0.000000 fp8_qgemm=none fa4_ready=0 fa4_launches=0"
+      " fa4_fwd_bf16_launches=0 fa4_fwd_fp8_launches=0 fa4_bwd_bf16_launches=0 fa4_fwd_b256_launches=0"
+      " fa4_fwd_cg2_launches=0 fa4_fwd_fp8_cg2_launches=0 hsoc_fa3_bf16_launches=0 hsoc_fa3_fp8_launches=0"
+      " hsoc_gg_launches=0 hsoc_rms_launches=0 legacy_fa3_bf16_launches=0 legacy_fa3_fp8_launches=0"
+      " legacy_gg_tma_launches=0 legacy_gg_fb_launches=0 gqa16_tc_launches=0 flash_bwd_v2_ready=0"
+      " flash_bwd_v2_launches=0 flash_det_bwd_launches=0 xform_det_embed_launches=0 sk_swiglu_avail=0"
+      " sk_swiglu_m32_avail=0 sk_swiglu_128x80_avail=0 sk_swiglu_m32_hits=0 sk_f32_inplace_hits=0"
+      " sk_f32_inplace_last_splitk=0 lt_graph_ws_recycled=0 vram_free=0 vram_total=0 cp_ac=-1 nccl_pg_mask=0"
+      " capturing=0 live_graphs=0 deterministic=0 cublas_workspaces=0 dist_colls=0 dist_coll_ns=0"
+      " dist_fx_inline=0 dist_fx_hdr=0 dist_fx_trusted=0 dist_fx_audit_notes=0 dist_fx_lane_audits=0"
+      " dist_graph_colls=0 dist_graph_replays=0 dist_graph_replay_colls=0 dist_graph_ns=0"
+      " dist_oneshot_colls=0 dist_oneshot_replay_colls=0 dist_oneshot_ready_groups=0"
+      " dist_oneshot_transport=none dist_oneshot_reason=none dist_oneshot_errors=0 dist_oneshot_drain_us=0"
+      " dist_oneshot_parked=0 dist_twoshot_colls=0 dist_oneshot_twoshot_colls=0 dist_oneshot_twoshot_bytes=0"
+      " dist_hostred_colls=0 dist_hostred_bytes=0 dist_hostred_chunks=0 dist_hostred_fallbacks=0"
+      " dist_hostred_min_bytes=0 llama3_mode=none llama3_mode_reason=none llama3_step_replays=0"
+      " llama3_control_us=0 llama3_oneshot_bytes=0 llama3_oneshot_reason=none llama3_gemm=none"
+      " llama3_load_ms=0.0 llama3_rope_scaling=none llama3_kv_dtype=none llama3_spec=0 host_allocs=3"
+      " arena_slot_reuses=0 arena_bytes=0 host_pool_bytes=0 cpu_fused=1 cpu_avx512=1 cpu_avx512_bf16=1"
+      " qd_fast_hits=0 cpu_threads=16 pool_threads=8 tbe_scratch_bytes=0 qgemm_scratch_bytes=0"
+      " cu_pool_bytes=0 cu_pool_cap_bytes=0 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0"
+      " cu_pool_evictions=0 cu_pool_oom_flushes=0 cg_patch_hits=0 cg_patch_fallbacks=0 cg_d2d_bytes_saved=0"
+      " cg_patch_node_sets=0 cg_patch_plans=0 cg_patch_rejects=0 session_dir=/tmp/alien-ml-1000-42"
+      " cache_dir=/var/cache/alien-ml"))
+
+;; Text and fixed-decimal values for a busy CUDA session.
+(def- active-texts () -> (list (pair str str))
+  (list
+     (cons "backend" "cuda") (cons "device_name" "NVIDIA_H100_80GB_HBM3") (cons "sm_arch" "sm_90a")
+     (cons "last_batch_ms" "12.340500") (cons "fp8_qgemm" "native") (cons "dist_oneshot_transport" "multimem")
+     (cons "dist_oneshot_reason" "ready") (cons "llama3_mode" "step") (cons "llama3_mode_reason" "graph")
+     (cons "llama3_control_us" "987") (cons "llama3_oneshot_reason" "multimem")
+     (cons "llama3_gemm" "pp1/1:qkv1,gu2|bi") (cons "llama3_load_ms" "1234.5")
+     (cons "llama3_rope_scaling" "llama3(f=8.0,lo=1.0,hi=4.0,orig=8192)") (cons "llama3_kv_dtype" "fp8")))
+
+;; These integer rows populate the synthetic CUDA-shaped fixture, including fields not simultaneously reachable live.
+(def- active-ints () -> (list (pair str int))
+  (list
+     (cons "slot_handles" 7) (cons "slot_bytes" 1000) (cons "device_id" 2) (cons "cublas" 1)
+     (cons "cublas_gemm_ex" 1) (cons "active_dyn_tables" 3) (cons "active_blobs" 4) (cons "epoch_depth" 2)
+     (cons "dyn_emb_bytes" 250) (cons "peak_bytes" 999999) (cons "cuda_allocs" 433001299)
+     (cons "cuda_reuses" 470001410) (cons "cuda_launches" 507001521) (cons "cuda_syncs" 544001632)
+     (cons "cublas_calls" 581001743) (cons "lt_tune_scratch_allocs" 618001854) (cons "fa4_ready" 1)
+     (cons "fa4_fwd_bf16_launches" 11) (cons "fa4_fwd_fp8_launches" 13) (cons "fa4_bwd_bf16_launches" 17)
+     (cons "fa4_fwd_b256_launches" 19) (cons "fa4_fwd_cg2_launches" 840002520)
+     (cons "fa4_fwd_fp8_cg2_launches" 877002631) (cons "hsoc_fa3_bf16_launches" 914002742)
+     (cons "hsoc_fa3_fp8_launches" 951002853) (cons "hsoc_gg_launches" 988002964)
+     (cons "hsoc_rms_launches" 1025003075) (cons "legacy_fa3_bf16_launches" 1062003186)
+     (cons "legacy_fa3_fp8_launches" 1099003297) (cons "legacy_gg_tma_launches" 1136003408)
+     (cons "legacy_gg_fb_launches" 1173003519) (cons "gqa16_tc_launches" 1210003630) (cons "flash_bwd_v2_ready" 1)
+     (cons "flash_bwd_v2_launches" 1284003852) (cons "flash_det_bwd_launches" 1321003963)
+     (cons "xform_det_embed_launches" 1358004074) (cons "sk_swiglu_avail" 1) (cons "sk_swiglu_m32_avail" 0)
+     (cons "sk_swiglu_128x80_avail" 1) (cons "sk_swiglu_m32_hits" 1506004518)
+     (cons "sk_f32_inplace_hits" 1543004629) (cons "sk_f32_inplace_last_splitk" 581)
+     (cons "lt_graph_ws_recycled" 1617004851) (cons "vram_free" 123456789012345) (cons "vram_total" 987654321098765)
+     (cons "cp_ac" 1) (cons "nccl_pg_mask" 10) (cons "capturing" 1) (cons "live_graphs" 840)
+     (cons "deterministic" 1) (cons "cublas_workspaces" 914) (cons "dist_colls" 1950005850)
+     (cons "dist_coll_ns" 1987005961) (cons "dist_fx_inline" 2024006072) (cons "dist_fx_hdr" 2061006183)
+     (cons "dist_fx_trusted" 2098006294) (cons "dist_fx_audit_notes" 2135006405)
+     (cons "dist_fx_lane_audits" 2172006516) (cons "dist_graph_colls" 2209006627)
+     (cons "dist_graph_replays" 2246006738) (cons "dist_graph_replay_colls" 2283006849)
+     (cons "dist_graph_ns" 2320006960) (cons "dist_oneshot_colls" 2357007071)
+     (cons "dist_oneshot_replay_colls" 2394007182) (cons "dist_oneshot_ready_groups" 432)
+     (cons "dist_oneshot_errors" 2468007404) (cons "dist_oneshot_drain_us" 2505007515)
+     (cons "dist_oneshot_parked" 543) (cons "dist_twoshot_colls" 23) (cons "dist_oneshot_twoshot_bytes" 2616000)
+     (cons "dist_hostred_colls" 2653007959) (cons "dist_hostred_bytes" 2690008070)
+     (cons "dist_hostred_chunks" 2727008181) (cons "dist_hostred_fallbacks" 2764008292)
+     (cons "dist_hostred_min_bytes" 2801000) (cons "llama3_step_replays" 2838008514)
+     (cons "llama3_oneshot_bytes" -1234567890123) (cons "llama3_spec" 4) (cons "host_allocs" 2949008847)
+     (cons "arena_slot_reuses" 2986008958) (cons "arena_bytes" 3023009069) (cons "host_pool_bytes" 3060009180)
+     (cons "cpu_avx512" 1) (cons "cpu_avx512_bf16" 0) (cons "qd_fast_hits" 3171009513) (cons "cpu_threads" 16)
+     (cons "pool_threads" 8) (cons "tbe_scratch_bytes" 3282009846) (cons "qgemm_scratch_bytes" 3319009957)
+     (cons "cu_pool_bytes" 4096) (cons "cu_pool_cap_bytes" 3393010179) (cons "cu_pool_entries" 3430000)
+     (cons "cu_pool_trims" 3467010401) (cons "cu_pool_trimmed_bytes" 3504010512)
+     (cons "cu_pool_evictions" 3541010623) (cons "cu_pool_oom_flushes" 3578010734) (cons "cg_patch_hits" 3615010845)
+     (cons "cg_patch_fallbacks" 3652010956) (cons "cg_d2d_bytes_saved" 3689011067)
+     (cons "cg_patch_node_sets" 3726011178) (cons "cg_patch_plans" 3763011289) (cons "cg_patch_rejects" 3800011400)))
+
+;; The busy CUDA snapshot itself.
+(def- active-snap () -> any
+  (must "active counters"
+    (i/daemon-info-with-ints
+      (must "active text"
+        (i/daemon-info-with-texts
+          (must "active snapshot" (i/daemon-info-new 'standard "/dev/shm/alien-ml-1000-7" "/srv/cache/alien-ml"))
+          (active-texts)))
+      (active-ints))))
+
+;; The exact busy reply, including derived active, pool, FlashAttention and two-shot counters.
+(def- active-expected () -> str
+  (cat
+      "backend=cuda device_id=2 device_name=NVIDIA_H100_80GB_HBM3 sm_arch=sm_90a cublas=1 cublas_gemm_ex=1"
+      " active_handles=10 active_dyn_tables=3 active_blobs=4 epoch_depth=2 active_bytes=1250"
+      " dyn_emb_bytes=250 peak_bytes=999999 pool_bytes=4096 cuda_allocs=433001299 cuda_reuses=470001410"
+      " cuda_launches=507001521 cuda_syncs=544001632 cublas_calls=581001743 lt_tune_scratch_allocs=618001854"
+      " last_batch_ms=12.340500 fp8_qgemm=native fa4_ready=1 fa4_launches=41 fa4_fwd_bf16_launches=11"
+      " fa4_fwd_fp8_launches=13 fa4_bwd_bf16_launches=17 fa4_fwd_b256_launches=19"
+      " fa4_fwd_cg2_launches=840002520 fa4_fwd_fp8_cg2_launches=877002631 hsoc_fa3_bf16_launches=914002742"
+      " hsoc_fa3_fp8_launches=951002853 hsoc_gg_launches=988002964 hsoc_rms_launches=1025003075"
+      " legacy_fa3_bf16_launches=1062003186 legacy_fa3_fp8_launches=1099003297"
+      " legacy_gg_tma_launches=1136003408 legacy_gg_fb_launches=1173003519 gqa16_tc_launches=1210003630"
+      " flash_bwd_v2_ready=1 flash_bwd_v2_launches=1284003852 flash_det_bwd_launches=1321003963"
+      " xform_det_embed_launches=1358004074 sk_swiglu_avail=1 sk_swiglu_m32_avail=0 sk_swiglu_128x80_avail=1"
+      " sk_swiglu_m32_hits=1506004518 sk_f32_inplace_hits=1543004629 sk_f32_inplace_last_splitk=581"
+      " lt_graph_ws_recycled=1617004851 vram_free=123456789012345 vram_total=987654321098765 cp_ac=1"
+      " nccl_pg_mask=10 capturing=1 live_graphs=840 deterministic=1 cublas_workspaces=914"
+      " dist_colls=1950005850 dist_coll_ns=1987005961 dist_fx_inline=2024006072 dist_fx_hdr=2061006183"
+      " dist_fx_trusted=2098006294 dist_fx_audit_notes=2135006405 dist_fx_lane_audits=2172006516"
+      " dist_graph_colls=2209006627 dist_graph_replays=2246006738 dist_graph_replay_colls=2283006849"
+      " dist_graph_ns=2320006960 dist_oneshot_colls=2357007071 dist_oneshot_replay_colls=2394007182"
+      " dist_oneshot_ready_groups=432 dist_oneshot_transport=multimem dist_oneshot_reason=ready"
+      " dist_oneshot_errors=2468007404 dist_oneshot_drain_us=2505007515 dist_oneshot_parked=543"
+      " dist_twoshot_colls=23 dist_oneshot_twoshot_colls=23 dist_oneshot_twoshot_bytes=2616000"
+      " dist_hostred_colls=2653007959 dist_hostred_bytes=2690008070 dist_hostred_chunks=2727008181"
+      " dist_hostred_fallbacks=2764008292 dist_hostred_min_bytes=2801000 llama3_mode=step"
+      " llama3_mode_reason=graph llama3_step_replays=2838008514 llama3_control_us=987"
+      " llama3_oneshot_bytes=-1234567890123 llama3_oneshot_reason=multimem llama3_gemm=pp1/1:qkv1,gu2|bi"
+      " llama3_load_ms=1234.5 llama3_rope_scaling=llama3(f=8.0,lo=1.0,hi=4.0,orig=8192) llama3_kv_dtype=fp8"
+      " llama3_spec=4 host_allocs=2949008847 arena_slot_reuses=2986008958 arena_bytes=3023009069"
+      " host_pool_bytes=3060009180 cpu_fused=0 cpu_avx512=1 cpu_avx512_bf16=0 qd_fast_hits=3171009513"
+      " cpu_threads=16 pool_threads=8 tbe_scratch_bytes=3282009846 qgemm_scratch_bytes=3319009957"
+      " cu_pool_bytes=4096 cu_pool_cap_bytes=3393010179 cu_pool_entries=3430000 cu_pool_trims=3467010401"
+      " cu_pool_trimmed_bytes=3504010512 cu_pool_evictions=3541010623 cu_pool_oom_flushes=3578010734"
+      " cg_patch_hits=3615010845 cg_patch_fallbacks=3652010956 cg_d2d_bytes_saved=3689011067"
+      " cg_patch_node_sets=3726011178 cg_patch_plans=3763011289 cg_patch_rejects=3800011400"
+      " session_dir=/dev/shm/alien-ml-1000-7 cache_dir=/srv/cache/alien-ml"))
+
+;; This synthetic Metal-shaped fixture has live buffers and dispatches; its counters are synthetic, while its kernel count is the live one.
+(def- metal-snap () -> any
+  (must "Metal counters"
+    (i/daemon-info-with-ints
+      (must "Metal text"
+        (i/daemon-info-with-texts
+          (must "Metal snapshot" (i/daemon-info-new 'metal "/tmp/alien-ml-501-3" "/var/cache/alien-ml"))
+          (list (cons "backend" "metal") (cons "device_name" "Apple_M3_Max"))))
+      (list (cons "metal" 1) (cons "unified_memory" 1) (cons "max_buffer_bytes" 17179869184)
+            (cons "simdgroup_matrix" 1) (cons "simdgroup_enabled" 1) (cons "metal_kernels" 18)
+            (cons "metal_active_handles" 5) (cons "metal_live_bytes" 8192) (cons "metal_pool_bytes" 4096)
+            (cons "metal_dispatches" 99) (cons "slot_handles" 5) (cons "slot_bytes" 8192)
+            (cons "peak_bytes" 16384) (cons "epoch_depth" 1)))))
+
+;; A Vulkan session, whose five counters follow the cache path.
+(def- vulkan-snap () -> any
+  (must "Vulkan counters"
+    (i/daemon-info-with-ints
+      (must "Vulkan text"
+        (i/daemon-info-with-texts
+          (must "Vulkan snapshot" (i/daemon-info-new 'standard "/tmp/alien-ml-1000-9" "/var/cache/alien-ml"))
+          (list (cons "backend" "vulkan") (cons "device_name" "llvmpipe"))))
+      (list (cons "slot_handles" 1) (cons "slot_bytes" 64) (cons "peak_bytes" 64)
+            (cons "vulkan_active_handles" 1) (cons "vulkan_live_bytes" 64) (cons "vulkan_dispatches" 15)
+            (cons "vulkan_available" 1) (cons "vulkan_device_type" 4)))))
+
+;; Exact shapes, field counts and round trips.
+(def- shape-checks () -> i64
+  (let* ((cpu (payload "CPU payload" (cpu-snap))) (active (payload "active payload" (active-snap)))
+         (metal (payload "Metal payload" (metal-snap))) (vulkan (payload "Vulkan payload" (vulkan-snap)))
+         (parsed (must "parse active" (i/parse-daemon-info-reply active))))
+    (+ (check "123 standard names" (and (fx= (length (standard-names)) 123)
+                                         (equal (i/daemon-info-field-names 'standard "cpu") (standard-names))))
+       (check "128 Vulkan names" (equal (i/daemon-info-field-names 'standard "vulkan")
+                                         (append (standard-names) (vulkan-names))))
+       (check "23 Metal names" (and (fx= (length (metal-names)) 23)
+                                     (equal (i/daemon-info-field-names 'metal "metal") (metal-names))))
+       (check "exact CPU payload" (equal cpu (cpu-expected)))
+       (check "exact active payload" (equal active (active-expected)))
+       (check "exact Metal payload" (equal metal
+         (cat
+      "backend=metal device_id=0 device_name=Apple_M3_Max sm_arch=none cublas=0 cublas_gemm_ex=0 cpu_fused=1"
+      " metal=1 unified_memory=1 max_buffer_bytes=17179869184 simdgroup_matrix=1 simdgroup_enabled=1"
+      " metal_kernels=18 metal_active_handles=5 metal_live_bytes=8192 metal_pool_bytes=4096"
+      " metal_dispatches=99 active_handles=5 active_bytes=8192 peak_bytes=16384 epoch_depth=1"
+      " session_dir=/tmp/alien-ml-501-3 cache_dir=/var/cache/alien-ml")))
+       (check "Vulkan appendix" (equal vulkan
+         (cat
+      "backend=vulkan device_id=0 device_name=llvmpipe sm_arch=none cublas=0 cublas_gemm_ex=0"
+      " active_handles=1 active_dyn_tables=0 active_blobs=0 epoch_depth=0 active_bytes=64 dyn_emb_bytes=0"
+      " peak_bytes=64 pool_bytes=0 cuda_allocs=0 cuda_reuses=0 cuda_launches=0 cuda_syncs=0 cublas_calls=0"
+      " lt_tune_scratch_allocs=0 last_batch_ms=0.000000 fp8_qgemm=none fa4_ready=0 fa4_launches=0"
+      " fa4_fwd_bf16_launches=0 fa4_fwd_fp8_launches=0 fa4_bwd_bf16_launches=0 fa4_fwd_b256_launches=0"
+      " fa4_fwd_cg2_launches=0 fa4_fwd_fp8_cg2_launches=0 hsoc_fa3_bf16_launches=0 hsoc_fa3_fp8_launches=0"
+      " hsoc_gg_launches=0 hsoc_rms_launches=0 legacy_fa3_bf16_launches=0 legacy_fa3_fp8_launches=0"
+      " legacy_gg_tma_launches=0 legacy_gg_fb_launches=0 gqa16_tc_launches=0 flash_bwd_v2_ready=0"
+      " flash_bwd_v2_launches=0 flash_det_bwd_launches=0 xform_det_embed_launches=0 sk_swiglu_avail=0"
+      " sk_swiglu_m32_avail=0 sk_swiglu_128x80_avail=0 sk_swiglu_m32_hits=0 sk_f32_inplace_hits=0"
+      " sk_f32_inplace_last_splitk=0 lt_graph_ws_recycled=0 vram_free=0 vram_total=0 cp_ac=-1 nccl_pg_mask=0"
+      " capturing=0 live_graphs=0 deterministic=0 cublas_workspaces=0 dist_colls=0 dist_coll_ns=0"
+      " dist_fx_inline=0 dist_fx_hdr=0 dist_fx_trusted=0 dist_fx_audit_notes=0 dist_fx_lane_audits=0"
+      " dist_graph_colls=0 dist_graph_replays=0 dist_graph_replay_colls=0 dist_graph_ns=0"
+      " dist_oneshot_colls=0 dist_oneshot_replay_colls=0 dist_oneshot_ready_groups=0"
+      " dist_oneshot_transport=none dist_oneshot_reason=none dist_oneshot_errors=0 dist_oneshot_drain_us=0"
+      " dist_oneshot_parked=0 dist_twoshot_colls=0 dist_oneshot_twoshot_colls=0 dist_oneshot_twoshot_bytes=0"
+      " dist_hostred_colls=0 dist_hostred_bytes=0 dist_hostred_chunks=0 dist_hostred_fallbacks=0"
+      " dist_hostred_min_bytes=0 llama3_mode=none llama3_mode_reason=none llama3_step_replays=0"
+      " llama3_control_us=0 llama3_oneshot_bytes=0 llama3_oneshot_reason=none llama3_gemm=none"
+      " llama3_load_ms=0.0 llama3_rope_scaling=none llama3_kv_dtype=none llama3_spec=0 host_allocs=0"
+      " arena_slot_reuses=0 arena_bytes=0 host_pool_bytes=0 cpu_fused=1 cpu_avx512=0 cpu_avx512_bf16=0"
+      " qd_fast_hits=0 cpu_threads=0 pool_threads=0 tbe_scratch_bytes=0 qgemm_scratch_bytes=0 cu_pool_bytes=0"
+      " cu_pool_cap_bytes=0 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0"
+      " cu_pool_oom_flushes=0 cg_patch_hits=0 cg_patch_fallbacks=0 cg_d2d_bytes_saved=0 cg_patch_node_sets=0"
+      " cg_patch_plans=0 cg_patch_rejects=0 session_dir=/tmp/alien-ml-1000-9"
+      " cache_dir=/var/cache/alien-ml vulkan_active_handles=1 vulkan_live_bytes=64"
+      " vulkan_dispatches=15 vulkan_available=1 vulkan_device_type=4")))
+       (check "active round trip" (equal (payload "reformat active" parsed) active))
+       (check "Metal round trip" (equal (payload "reformat Metal" (must "parse Metal" (i/parse-daemon-info-reply metal))) metal))
+       (check "Vulkan round trip" (equal (payload "reformat Vulkan" (must "parse Vulkan" (i/parse-daemon-info-reply vulkan))) vulkan))
+       (check "parsed live values" (and (equal (i/daemon-info-value parsed "active_handles") "10")
+                                         (equal (i/daemon-info-value parsed "active_bytes") "1250")
+                                         (equal (i/daemon-info-value parsed "pool_bytes") "4096")
+                                         (equal (i/daemon-info-value parsed "fa4_launches") "41")))
+       (check "SHM isn't INFO" (and (fx< (string-find active " shm" 0) 0) (fx< (string-find active " sock=" 0) 0)
+                                     (fx< (string-find active " version=" 0) 0))))))
+
+;; Peak reset and a cache directory that tries to look like more telemetry.
+(def- state-checks () -> i64
+  (let* ((cache "/tmp/cache cpu_fused=0 active_handles=999 session_dir=fake cache_dir=fake/alien-ml")
+         (snap (must "custom counters"
+                 (i/daemon-info-with-ints
+                   (must "custom cache" (i/daemon-info-new 'standard "/tmp/alien-ml-501-7-ab12" cache))
+                   (list (cons "slot_handles" 2) (cons "slot_bytes" 500) (cons "dyn_emb_bytes" 100)
+                         (cons "active_dyn_tables" 1) (cons "peak_bytes" 100000)))))
+         (text (payload "custom payload" snap)) (back (must "parse custom" (i/parse-daemon-info-reply text)))
+         (reset (must "reset peak" (i/daemon-info-reset-peak snap))))
+    (+ (check "cache remainder is one path" (equal (i/daemon-info-cache-dir back) cache))
+       (check "cache can't override fields" (and (equal (i/daemon-info-value back "cpu_fused") "1")
+                                                   (equal (i/daemon-info-value back "active_handles") "3")
+                                                   (equal (i/daemon-info-session-dir back) "/tmp/alien-ml-501-7-ab12")))
+       (check "custom cache round trip" (equal (payload "reformat custom" back) text))
+       (check "reset peak to live bytes" (equal (i/daemon-info-value reset "peak_bytes") "600"))
+       (check "reset leaves live bytes" (equal (i/daemon-info-value reset "active_bytes") "600"))
+       (check "cp_ac absent" (fx= (i/daemon-info-cp-ac-mode nil) -1))
+       (check "cp_ac exact modes" (and (fx= (i/daemon-info-cp-ac-mode "0") 0) (fx= (i/daemon-info-cp-ac-mode "1") 1)
+                                        (fx= (i/daemon-info-cp-ac-mode "yes") -1) (fx= (i/daemon-info-cp-ac-mode "") -1)))
+       (check "device sanitizer" (equal (i/daemon-info-sanitize-device-name "NVIDIA H100=80GB") "NVIDIA_H100_80GB"))
+       (check "empty device is cpu" (equal (i/daemon-info-sanitize-device-name "") "cpu"))
+       (check "fixed timings" (and (equal (i/daemon-info-format-fixed 12340500 6) "12.340500")
+                                    (equal (i/daemon-info-format-fixed 5 6) "0.000005")
+                                    (equal (i/daemon-info-format-fixed 12345 1) "1234.5")
+                                    (equal (i/daemon-info-format-fixed -987 0) "-987"))))))
+
+;; Integer limits, including values that don't fit in a fixnum.
+(def- limit-checks () -> i64
+  (let* ((base (cpu-snap))
+         (snap (must "limit counters"
+                 (i/daemon-info-with-ints base
+                   (list (cons "slot_bytes" 18446744073709551615) (cons "peak_bytes" 18446744073709551615)
+                         (cons "vram_total" 18446744073709551615) (cons "llama3_oneshot_bytes" -9223372036854775808)
+                         (cons "cu_pool_entries" 4294967295) (cons "nccl_pg_mask" 2147483647)))))
+         (text (payload "limit payload" snap)))
+    (+ (check "u64 and i64 limits" (and (fx>= (string-find text "active_bytes=18446744073709551615" 0) 0)
+                                         (fx>= (string-find text "llama3_oneshot_bytes=-9223372036854775808" 0) 0)))
+       (check "limit round trip" (equal (payload "reformat limits" (must "parse limits" (i/parse-daemon-info-reply text))) text))
+       (refuses "u64 over" (i/daemon-info-with-int base "vram_total" 18446744073709551616) (range-err "vram_total"))
+       (refuses "negative counter" (i/daemon-info-with-int base "host_allocs" -1) (range-err "host_allocs"))
+       (refuses "flag two" (i/daemon-info-with-int base "deterministic" 2) (range-err "deterministic"))
+       (refuses "cp_ac two" (i/daemon-info-with-int base "cp_ac" 2) (range-err "cp_ac"))
+       (refuses "mask bit 31" (i/daemon-info-with-int base "nccl_pg_mask" 2147483648) (range-err "nccl_pg_mask"))
+       (refuses "u32 over" (i/daemon-info-with-int base "cu_pool_entries" 4294967296) (range-err "cu_pool_entries"))
+       (refuses "derived setter" (i/daemon-info-with-int base "active_bytes" 1) (counter-err "active_bytes"))
+       (refuses "derived pool" (i/daemon-info-with-int base "pool_bytes" 1) (counter-err "pool_bytes"))
+       (refuses "unknown counter" (i/daemon-info-with-int base "shm_bytes" 1) (counter-err "shm_bytes"))
+       (refuses "live bytes overflow"
+                (i/format-daemon-info-reply
+                  (must "overflow snapshot" (i/daemon-info-with-ints base
+                    (list (cons "slot_bytes" 18446744073709551615) (cons "dyn_emb_bytes" 1))))) "INFO active_bytes overflows u64"))))
+
+;; NUL paths and cross-field combinations a formatter shouldn't emit.
+(def- refusal-checks () -> i64
+  (let ((base (cpu-snap)))
+    (+ (refuses "NUL in session" (i/daemon-info-new 'standard (with-byte "/tmp/a" 0 "b") "/cache") "INFO session_dir must be a path without NUL bytes")
+       (refuses "NUL in cache" (i/daemon-info-new 'standard "/tmp/a" (with-byte "/cache" 0 "x")) "INFO cache_dir must be a path without NUL bytes")
+       (refuses "space token" (i/daemon-info-with-text base "device_name" "my gpu") (token-err "device_name"))
+       (refuses "equals device" (i/daemon-info-with-text base "device_name" "gpu=1") (token-err "device_name"))
+       (refuses "control token" (i/daemon-info-with-text base "llama3_gemm" (with-byte "a" 1 "b")) (token-err "llama3_gemm"))
+       (refuses "bad backend" (i/daemon-info-with-text base "backend" "tpu") (token-err "backend"))
+       (refuses "Metal on standard" (i/daemon-info-with-text base "backend" "metal") "a Metal session uses the Metal INFO shape")
+       (refuses "bad model mode" (i/daemon-info-with-text base "llama3_mode" "fast") (token-err "llama3_mode"))
+       (refuses "short fixed" (i/daemon-info-with-text base "last_batch_ms" "1.25") (token-err "last_batch_ms"))
+       (refuses "leading fixed zero" (i/daemon-info-with-text base "llama3_load_ms" "01.0") (token-err "llama3_load_ms"))
+       (refuses "exponent fixed" (i/daemon-info-with-text base "llama3_load_ms" "1e3") (token-err "llama3_load_ms"))
+       (refuses "long architecture" (i/daemon-info-with-text base "sm_arch" "sm_12345678901234") (token-err "sm_arch"))
+       (refuses "CPU device id"
+                (i/format-daemon-info-reply (must "cpu device" (i/daemon-info-with-int base "device_id" 1)))
+                "INFO device fields don't match the backend")
+       (check "payload caps" (and (fx= (i/daemon-info-payload-cap 'standard) 12287)
+                                   (fx= (i/daemon-info-payload-cap 'metal) 9215))))))
+
+;; These negative rows check selected diagnostics for spelling, size, consistency and suffix errors.
+(def- parser-checks () -> i64
+  (let* ((cpu (cpu-expected)) (active (active-expected))
+         (vulkan (payload "Vulkan parser" (vulkan-snap))) (metal (payload "Metal parser" (metal-snap))))
+    (+ (refuses "missing field" (i/parse-daemon-info-reply (swap cpu " active_blobs=0" "")) (expected-err "active_blobs"))
+       (refuses "extra field" (i/parse-daemon-info-reply (swap cpu " active_blobs=0" " shm_bytes=1 active_blobs=0")) (expected-err "active_blobs"))
+       (refuses "reordered paths"
+                (i/parse-daemon-info-reply
+                  (swap cpu " session_dir=/tmp/alien-ml-1000-42 cache_dir=/var/cache/alien-ml"
+                        " cache_dir=/var/cache/alien-ml session_dir=/tmp/alien-ml-1000-42")) (expected-err "session_dir"))
+       (refuses "leading zero" (i/parse-daemon-info-reply (swap cpu "host_allocs=3" "host_allocs=03")) (canonical-err "host_allocs"))
+       (refuses "plus sign" (i/parse-daemon-info-reply (swap cpu "host_allocs=3" "host_allocs=+3")) (canonical-err "host_allocs"))
+       (refuses "negative zero" (i/parse-daemon-info-reply (swap cpu "cp_ac=-1" "cp_ac=-0")) (canonical-err "cp_ac"))
+       (refuses "u64 wire overflow" (i/parse-daemon-info-reply (swap cpu "vram_total=0" "vram_total=18446744073709551616")) (canonical-err "vram_total"))
+       (refuses "backend mismatch" (i/parse-daemon-info-reply (swap cpu "device_id=0" "device_id=1")) "INFO device fields don't match the backend")
+       (refuses "pool mismatch" (i/parse-daemon-info-reply (swap active " pool_bytes=4096" " pool_bytes=4097")) "INFO counters don't match their source counters")
+       (refuses "FlashAttention mismatch" (i/parse-daemon-info-reply (swap active "fa4_launches=41" "fa4_launches=60")) "INFO counters don't match their source counters")
+       (refuses "two-shot mismatch" (i/parse-daemon-info-reply (swap active "dist_oneshot_twoshot_colls=23" "dist_oneshot_twoshot_colls=24")) "INFO counters don't match their source counters")
+       (refuses "cpu fused mismatch" (i/parse-daemon-info-reply (swap cpu "cpu_fused=1" "cpu_fused=0")) "INFO counters don't match their source counters")
+       (refuses "dynamic over active" (i/parse-daemon-info-reply (swap cpu "active_dyn_tables=0" "active_dyn_tables=1")) "INFO active_handles is below its dynamic tables")
+       (refuses "control in reply" (i/parse-daemon-info-reply (cat cpu (with-byte "" 10 ""))) "INFO cache_dir must be a wire-clean path")
+       (refuses "Vulkan tail" (i/parse-daemon-info-reply (cat vulkan " extra=1")) "INFO has bytes after the Vulkan counters")
+       (refuses "Vulkan missing"
+                (i/parse-daemon-info-reply (swap vulkan " vulkan_device_type=4" "")) (expected-err "vulkan_device_type"))
+       (refuses "size cap before backend"
+                (i/parse-daemon-info-reply (cat (swap cpu "backend=cpu" "backend=tpu") (s/repeat "a" 11000)))
+                "INFO payload exceeds the legacy reply buffer")
+       (refuses "short size cap before backend"
+                (i/parse-daemon-info-reply (cat (swap metal "backend=metal" "backend=tpu") (s/repeat "a" 9000)))
+                "INFO payload exceeds the legacy reply buffer")
+       (refuses "21 digit integer"
+                (i/parse-daemon-info-reply (swap cpu "host_allocs=3" "host_allocs=100000000000000000000"))
+                (wide-err "host_allocs"))
+       (refuses "long integer within cap"
+                (i/parse-daemon-info-reply (swap cpu "host_allocs=3" (cat "host_allocs=" (s/repeat "9" 5000))))
+                (wide-err "host_allocs"))
+       (refuses "long Vulkan integer"
+                (i/parse-daemon-info-reply
+                  (swap vulkan "vulkan_dispatches=15" (cat "vulkan_dispatches=" (s/repeat "9" 21)))) (wide-err "vulkan_dispatches"))
+       (refuses "empty reply" (i/parse-daemon-info-reply "") "INFO has no session_dir")
+       (refuses "six field reply"
+                (i/parse-daemon-info-reply "backend=cpu cpu=1 cuda=0 session_dir=/tmp/s cache_dir=/tmp/s sock=/tmp/s/rpc.sock")
+                (expected-err "device_id")))))
+
+;; True when a payload carries one exact fragment.
+(def- has? ((text str) (part str)) -> bool (fx>= (string-find text part 0) 0))
+
+;; Environment paths as the daemon really receives them: spaces, controls, high bytes and fake trailers.
+(def- path-checks () -> i64
+  (let* ((session "/tmp/My Tmp/alien-ml-1")
+         (spaced (payload "spaced session" (backend-snap 'standard "cpu" session "/var/cache/alien-ml")))
+         (vk-cache "/tmp/my cache vulkan_active_handles=9/alien-ml")
+         (vk (payload "spaced Vulkan cache"
+               (with-ints (backend-snap 'standard "vulkan" "/tmp/s" vk-cache)
+                 (list (cons "vulkan_active_handles" 1) (cons "vulkan_live_bytes" 64)
+                       (cons "vulkan_dispatches" 15) (cons "vulkan_available" 1)
+                       (cons "vulkan_device_type" 2147483648)))))
+         (raw-cache (with-byte (with-byte (with-byte (with-byte "/var/cache/a" 9 "b") 10 "c") 127 "d") 195 "e"))
+         (clean-cache (with-byte "/var/cache/a?b?c?d" 195 "e"))
+         (dirty-snap (must "control cache" (i/daemon-info-new 'standard "/tmp/s" raw-cache)))
+         (dirty (payload "control cache" dirty-snap))
+         (raw-session (with-byte (with-byte "/tmp/a" 9 "b") 13 "c"))
+         (dirty-session (payload "control session" (must "control session" (i/daemon-info-new 'standard raw-session "/var/cache/x"))))
+         (fake "/var/cache/x vulkan_active_handles=1 vulkan_live_bytes=2 vulkan_dispatches=3 vulkan_available=1 vulkan_device_type=4")
+         (fake-text (payload "fake appendix" (backend-snap 'standard "cpu" "/tmp/s" fake)))
+         (literal (payload "literal cache tag"
+                    (backend-snap 'standard "cpu" "/tmp/a cache_dir=fake/session" "/var/cache/x")))
+         (high (with-byte "/var/cache/caf" 195 (with-byte "" 169 "/alien-ml")))
+         (high-text (payload "high bytes" (backend-snap 'standard "cpu" "/tmp/s" high)))
+         (long-session (payload "4095 session" (backend-snap 'standard "cpu" (s/repeat "s" 4095) "/var/cache/x")))
+         (long-cache (payload "4095 cache" (backend-snap 'standard "cpu" "/tmp/s" (s/repeat "c" 4095)))))
+    (+ (check "spaced session round trip" (and (equal (i/daemon-info-session-dir (parsed "spaced session" spaced)) session)
+                                               (equal (payload "spaced again" (parsed "spaced session" spaced)) spaced)))
+       (check "spaced Vulkan cache round trip" (and (equal (i/daemon-info-cache-dir (parsed "spaced Vulkan" vk)) vk-cache)
+                                                    (equal (payload "Vulkan again" (parsed "spaced Vulkan" vk)) vk)))
+       (check "Vulkan type bit 31" (equal (i/daemon-info-value (parsed "Vulkan type" vk) "vulkan_device_type") "2147483648"))
+       (check "raw cache stays in snapshot" (equal (i/daemon-info-cache-dir dirty-snap) raw-cache))
+       (check "controls become three questions" (and (has? dirty (cat "cache_dir=" clean-cache))
+                                                      (equal (i/daemon-info-cache-dir (parsed "clean cache" dirty)) clean-cache)
+                                                      (equal (i/daemon-info-value dirty-snap "cache_dir") clean-cache)))
+       (check "session controls cleaned" (and (has? dirty-session "session_dir=/tmp/a?b?c ")
+                                               (equal (i/daemon-info-session-dir (parsed "clean session" dirty-session)) "/tmp/a?b?c")))
+       (check "CPU keeps fake Vulkan appendix" (equal (i/daemon-info-cache-dir (parsed "fake appendix" fake-text)) fake))
+       (check "formatter takes literal cache tag" (has? literal "session_dir=/tmp/a cache_dir=fake/session cache_dir=/var/cache/x"))
+       (check "non-ASCII cache round trip" (equal (i/daemon-info-cache-dir (parsed "high bytes" high-text)) high))
+       (check "4095 session accepted" (fx= (len (i/daemon-info-session-dir (parsed "long session" long-session))) 4095))
+       (check "4095 cache accepted" (fx= (len (i/daemon-info-cache-dir (parsed "long cache" long-cache))) 4095))
+       (refuses "4096 session" (i/daemon-info-new 'standard (s/repeat "s" 4096) "/var/cache/x") "INFO session_dir must be a path without NUL bytes")
+       (refuses "4096 cache" (i/daemon-info-new 'standard "/tmp/s" (s/repeat "c" 4096)) "INFO cache_dir must be a path without NUL bytes")
+       (refuses "4096 wire cache" (i/parse-daemon-info-reply (cat long-cache "c")) "INFO cache_dir must be a wire-clean path"))))
+
+;; The 23-field shape on every backend, with and without the Vulkan trailer.
+(def- short-shape-checks () -> i64
+  (let* ((cpu (payload "short CPU" (backend-snap 'metal "cpu" "/tmp/s" "/var/cache/alien-ml")))
+         (metal (with-ints (backend-snap 'metal "metal" "/tmp/s" "/var/cache/x")
+                  (list (cons "metal" 1) (cons "slot_handles" 1) (cons "slot_bytes" 64) (cons "dyn_emb_bytes" 128)
+                        (cons "metal_dispatches" 4294967296) (cons "peak_bytes" 999))))
+         (metal-text (payload "short Metal" metal))
+         (vk-cache "/tmp/my cache vulkan_active_handles=9/alien-ml")
+         (vk (with-ints (backend-snap 'metal "vulkan" "/tmp/s" vk-cache)
+               (list (cons "slot_bytes" 64) (cons "dyn_emb_bytes" 128) (cons "vulkan_active_handles" 2)
+                     (cons "vulkan_dispatches" 7) (cons "vulkan_available" 1)
+                     (cons "vulkan_device_type" 2147483648))))
+         (vk-text (payload "short Vulkan" vk))
+         (cuda (backend-snap 'metal "cuda" "/tmp/s" "/var/cache/x"))
+         (cuda-text (payload "short CUDA" cuda)))
+    (+ (check "exact short CPU payload" (equal cpu
+         (cat "backend=cpu device_id=0 device_name=cpu sm_arch=none cublas=0 cublas_gemm_ex=0 cpu_fused=1"
+              " metal=0 unified_memory=0 max_buffer_bytes=0 simdgroup_matrix=0 simdgroup_enabled=0"
+              " metal_kernels=18 metal_active_handles=0 metal_live_bytes=0 metal_pool_bytes=0"
+              " metal_dispatches=0 active_handles=0 active_bytes=0 peak_bytes=0 epoch_depth=0"
+              " session_dir=/tmp/s cache_dir=/var/cache/alien-ml")))
+       (check "short CPU has no appendix" (and (equal (i/daemon-info-field-names 'metal "cpu") (metal-names))
+                                               (not (has? cpu "vulkan_"))))
+       (check "short Vulkan names" (equal (i/daemon-info-field-names 'metal "vulkan")
+                                          (append (metal-names) (vulkan-names))))
+       (check "23 fields hide dynamic bytes" (and (has? metal-text " active_bytes=64 ")
+                                                  (not (has? metal-text "dyn_emb_bytes"))
+                                                  (null (i/daemon-info-value metal "dyn_emb_bytes"))))
+       (check "short peak reset adds dynamic" (equal (i/daemon-info-value (must "reset" (i/daemon-info-reset-peak metal)) "peak_bytes") "192"))
+       (check "Metal dispatches past u32" (and (has? metal-text "metal_dispatches=4294967296")
+                                               (equal (payload "Metal again" (parsed "short Metal" metal-text)) metal-text)))
+       (check "short Vulkan trailer" (and (has? vk-text (cat "cache_dir=" vk-cache " vulkan_active_handles=2"))
+                                           (equal (i/daemon-info-cache-dir (parsed "short Vulkan" vk-text)) vk-cache)
+                                           (equal (payload "short Vulkan again" (parsed "short Vulkan" vk-text)) vk-text)))
+       (check "short Vulkan peak reset" (equal (i/daemon-info-value (must "reset Vulkan" (i/daemon-info-reset-peak vk)) "peak_bytes") "192"))
+       (check "short CUDA is not fused" (and (has? cuda-text "cpu_fused=0") (not (has? cuda-text "vulkan_"))
+                                             (equal (payload "short CUDA again" (parsed "short CUDA" cuda-text)) cuda-text)))
+       (refuses "short CUDA device id"
+                (i/format-daemon-info-reply (with-ints cuda (list (cons "device_id" 1)))) "INFO device fields don't match the backend")
+       (refuses "gemm_ex without cublas"
+                (i/format-daemon-info-reply
+                  (with-ints (backend-snap 'standard "cuda" "/tmp/s" "/var/cache/x")
+                    (list (cons "cublas_gemm_ex" 1)))) "INFO cublas_gemm_ex requires cublas"))))
+
+;; Integer and text limits from both sides, plus the wrapping launch sum and quiet enum spellings.
+(def- boundary-checks () -> i64
+  (let* ((base (cpu-snap))
+         (edges (payload "integer edges"
+                  (with-ints base (list (cons "live_graphs" 2147483647)
+                                        (cons "cu_pool_bytes" 18446744073709551615)
+                                        (cons "llama3_oneshot_bytes" 9223372036854775807)))))
+         (wrapped (payload "wrapped launches"
+                    (with-ints base (list (cons "fa4_fwd_bf16_launches" 18446744073709551615)
+                                          (cons "fa4_fwd_fp8_launches" 1)))))
+         (p2p (payload "p2p" (must "p2p text" (i/daemon-info-with-texts base
+                (list (cons "dist_oneshot_transport" "p2p") (cons "llama3_kv_dtype" "int8"))))))
+         (host (payload "host" (must "host text" (i/daemon-info-with-text base "dist_oneshot_transport" "host")))))
+    (+ (check "n32 and i64 maxima" (and (has? edges "live_graphs=2147483647")
+                                        (has? edges "pool_bytes=18446744073709551615")
+                                        (has? edges "llama3_oneshot_bytes=9223372036854775807")
+                                        (equal (payload "edges again" (parsed "edges" edges)) edges)))
+       (refuses "n32 over" (i/daemon-info-with-int base "live_graphs" 2147483648) (range-err "live_graphs"))
+       (refuses "n32 negative" (i/daemon-info-with-int base "live_graphs" -1) (range-err "live_graphs"))
+       (refuses "i64 over" (i/daemon-info-with-int base "llama3_oneshot_bytes" 9223372036854775808) (range-err "llama3_oneshot_bytes"))
+       (refuses "i64 under" (i/daemon-info-with-int base "llama3_oneshot_bytes" -9223372036854775809) (range-err "llama3_oneshot_bytes"))
+       (refuses "cp_ac minus two" (i/daemon-info-with-int base "cp_ac" -2) (range-err "cp_ac"))
+       (check "text 15 accepted" (ok? (i/daemon-info-with-text base "sm_arch" (s/repeat "a" 15))))
+       (refuses "text 16" (i/daemon-info-with-text base "sm_arch" (s/repeat "a" 16)) (token-err "sm_arch"))
+       (check "text 63 accepted" (ok? (i/daemon-info-with-text base "dist_oneshot_reason" (s/repeat "a" 63))))
+       (refuses "text 64" (i/daemon-info-with-text base "dist_oneshot_reason" (s/repeat "a" 64)) (token-err "dist_oneshot_reason"))
+       (check "text 95 accepted" (ok? (i/daemon-info-with-text base "llama3_mode_reason" (s/repeat "a" 95))))
+       (refuses "text 96" (i/daemon-info-with-text base "llama3_mode_reason" (s/repeat "a" 96)) (token-err "llama3_mode_reason"))
+       (check "text 127 accepted" (ok? (i/daemon-info-with-text base "device_name" (s/repeat "a" 127))))
+       (refuses "text 128" (i/daemon-info-with-text base "device_name" (s/repeat "a" 128)) (token-err "device_name"))
+       (check "fa4 sum wraps to zero" (and (has? wrapped " fa4_launches=0 ")
+                                           (equal (payload "wrapped again" (parsed "wrapped" wrapped)) wrapped)
+                                           (equal (i/daemon-info-value (parsed "wrapped" wrapped) "fa4_fwd_bf16_launches")
+                                                  "18446744073709551615")))
+       (refuses "wrapped aggregate nonzero"
+                (i/parse-daemon-info-reply (swap wrapped " fa4_launches=0 " " fa4_launches=1 ")) "INFO counters don't match their source counters")
+       (check "p2p and int8 enums" (and (has? p2p "dist_oneshot_transport=p2p") (has? p2p "llama3_kv_dtype=int8")))
+       (check "host enum" (has? host "dist_oneshot_transport=host")))))
+
+;; Fixed timings at the 32-byte buffer edge, nonfinites, and the device-name sanitizer.
+(def- text-checks () -> i64
+  (let* ((base (cpu-snap)) (huge "3402823466385288598117041834845")
+         (timed (payload "truncated timings" (must "timing text" (i/daemon-info-with-texts base
+                  (list (cons "last_batch_ms" huge) (cons "llama3_load_ms" (s/repeat "1" 31))
+                        (cons "llama3_control_us" (s/repeat "2" 31)))))))
+         (partial (cat (s/repeat "1" 25) "." (s/repeat "2" 5))))
+    (+ (check "31 digit timings round trip" (and (fx= (len huge) 31) (has? timed (cat "last_batch_ms=" huge))
+                                                 (equal (payload "timed again" (parsed "timed" timed)) timed)))
+       (check "cut fraction and dot" (and (ok? (i/daemon-info-with-text base "last_batch_ms" partial))
+                                          (ok? (i/daemon-info-with-text base "last_batch_ms" (cat (s/repeat "1" 30) ".")))
+                                          (ok? (i/daemon-info-with-text base "last_batch_ms" (cat "-" (s/repeat "1" 30))))))
+       (check "complete 31 timing" (ok? (i/daemon-info-with-text base "last_batch_ms"
+                                          (cat (s/repeat "1" 24) "." (s/repeat "2" 6)))))
+       (refuses "complete 32 timing" (i/daemon-info-with-text base "last_batch_ms"
+                                        (cat (s/repeat "1" 25) "." (s/repeat "2" 6))) (token-err "last_batch_ms"))
+       (refuses "30 digits no dot" (i/daemon-info-with-text base "last_batch_ms" (s/repeat "1" 30)) (token-err "last_batch_ms"))
+       (refuses "short cut fraction" (i/daemon-info-with-text base "last_batch_ms"
+                                        (cat (s/repeat "1" 24) "." (s/repeat "2" 5))) (token-err "last_batch_ms"))
+       (refuses "32 digit control" (i/daemon-info-with-text base "llama3_control_us" (s/repeat "1" 32)) (token-err "llama3_control_us"))
+       (check "signed specials" (and (ok? (i/daemon-info-with-text base "last_batch_ms" "nan"))
+                                     (ok? (i/daemon-info-with-text base "last_batch_ms" "-nan"))
+                                     (ok? (i/daemon-info-with-text base "last_batch_ms" "inf"))
+                                     (ok? (i/daemon-info-with-text base "last_batch_ms" "-inf"))
+                                     (ok? (i/daemon-info-with-text base "last_batch_ms" "-0.000000"))))
+       (check "negative small fixed" (and (equal (i/daemon-info-format-fixed -5 1) "-0.5")
+                                          (equal (i/daemon-info-format-fixed -5 6) "-0.000005")))
+       (check "sanitizer cuts to 127" (equal (i/daemon-info-sanitize-device-name (s/repeat "a" 128)) (s/repeat "a" 127)))
+       (check "sanitizer high bytes" (and (equal (i/daemon-info-sanitize-device-name (with-byte "G" 127 "U")) "G_U")
+                                          (equal (i/daemon-info-sanitize-device-name (with-byte "G" 195 "U")) "G_U")))
+       (check "sanitizer stops at NUL" (equal (i/daemon-info-sanitize-device-name (with-byte "GPU" 0 "suffix")) "GPU"))
+       (check "sanitizer cleans before NUL"
+              (equal (i/daemon-info-sanitize-device-name (with-byte (with-byte "G P" 195 "U") 0 "suffix")) "G_P_U"))
+       (check "sanitizer empty at NUL" (equal (i/daemon-info-sanitize-device-name (with-byte "" 0 "GPU")) "cpu")))))
+
+;; Raises one field as far as its own type allows, so a payload can reach the reply cap honestly.
+(def- maximize-one ((snap any) (key str)) -> any
+  (let ((a (i/daemon-info-with-int snap key 18446744073709551615)))
+    (if (ok? a) (cdr a)
+      (let ((b (i/daemon-info-with-int snap key 4294967295)))
+        (if (ok? b) (cdr b)
+          (let ((c (i/daemon-info-with-int snap key 2147483647)))
+            (if (ok? c) (cdr c)
+              (let ((d (i/daemon-info-with-int snap key 1))) (if (ok? d) (cdr d) snap)))))))))
+
+;; Maximizes every settable standard counter except the device fields a CPU reply must keep at zero.
+(def- maximize ((snap any) (keys (list str))) -> any
+  (if (null keys) snap
+    (maximize (if (member (car keys) (list "device_id" "cublas" "cublas_gemm_ex")) snap
+                (maximize-one snap (car keys)))
+              (cdr keys))))
+
+;; A synthetic maximum-width snapshot whose path lengths decide the whole payload size.
+(def- wide-snap ((session str) (cache str)) -> any
+  (maximize (must "wide text" (i/daemon-info-with-texts (backend-snap 'standard "cpu" session cache)
+              (list (cons "device_name" (s/repeat "a" 127)) (cons "last_batch_ms" (s/repeat "1" 31))
+                    (cons "dist_oneshot_reason" (s/repeat "b" 63))
+                    (cons "llama3_mode_reason" (s/repeat "c" 95))
+                    (cons "llama3_control_us" (s/repeat "2" 31))
+                    (cons "llama3_oneshot_reason" (s/repeat "d" 127))
+                    (cons "llama3_gemm" (s/repeat "e" 95)) (cons "llama3_load_ms" (s/repeat "3" 31))
+                    (cons "llama3_rope_scaling" (s/repeat "f" 63)))))
+            (standard-names)))
+
+;; The whole-text cap from both sides, in the formatter and the parser alike.
+(def- cap-checks () -> i64
+  (let* ((probe (payload "wide probe" (wide-snap "s" "c")))
+         (cache-len (fx- (fx- 12287 (fx- (len probe) 2)) 4095))
+         (exact (payload "exact cap" (wide-snap (s/repeat "s" 4095) (s/repeat "c" cache-len)))))
+    (+ (check "exact fixture fits paths" (and (fx> cache-len 0) (fx< cache-len 4095)))
+       (check "formatter takes 12287" (fx= (len exact) 12287))
+       (check "parser takes 12287" (equal (payload "exact again" (parsed "exact" exact)) exact))
+       (refuses "formatter refuses 12288"
+                (i/format-daemon-info-reply (wide-snap (s/repeat "s" 4095) (s/repeat "c" (fx+ cache-len 1))))
+                "INFO payload exceeds the legacy reply buffer")
+       (refuses "parser refuses 12288" (i/parse-daemon-info-reply (cat exact "c")) "INFO payload exceeds the legacy reply buffer")
+       (refuses "two long paths at maximum"
+                (i/format-daemon-info-reply (wide-snap (s/repeat "s" 4095) (s/repeat "c" 4095)))
+                "INFO payload exceeds the legacy reply buffer"))))
+
+
+;; Environment bases that carry the literal cache tag. The daemon appends its own session and cache
+;; suffixes to those bases, and exactly those suffixes tell the parser where the real split sits.
+(def- environment-path-checks () -> i64
+  (let* ((tmp-session "/tmp/a cache_dir=b/alien-ml-501-123-ab12")
+         (plain-cache "/var/cache/alien-ml")
+         (xdg-cache "/var/x cache_dir=y/alien-ml")
+         (plain-session "/tmp/alien-ml-501-123-ab12")
+         (tmp-text (payload "TMPDIR cache tag" (backend-snap 'standard "cpu" tmp-session plain-cache)))
+         (mtl-text (payload "MTL TMPDIR cache tag" (backend-snap 'metal "cpu" tmp-session plain-cache)))
+         (xdg-text (payload "cache base tag" (backend-snap 'standard "cpu" plain-session xdg-cache)))
+         (both-text (payload "both bases tagged" (backend-snap 'standard "cpu" tmp-session xdg-cache)))
+         (fallback (payload "fallback cache"
+                     (backend-snap 'standard "cpu" tmp-session "/tmp/alien-ml-cache-501")))
+         (vk-text (payload "Vulkan TMPDIR tag"
+                    (with-ints (backend-snap 'standard "vulkan" tmp-session plain-cache)
+                      (list (cons "vulkan_active_handles" 2) (cons "vulkan_available" 1)
+                            (cons "vulkan_device_type" 4)))))
+         (decoy-session "/tmp/a/alien-ml-1-2-a cache_dir=/tmp/b/alien-ml-3-4-b")
+         (decoy (payload "decoy session suffix"
+                  (backend-snap 'standard "cpu" decoy-session "/tmp/alien-ml-cache-501")))
+         (ambiguous (payload "ambiguous tags"
+                      (backend-snap 'standard "cpu" "/tmp/a/alien-ml-1-2-a cache_dir=/tmp/b/alien-ml-3-4-b"
+                                    plain-cache)))
+         (relative-cache "/var/a/alien-ml-1-2-a cache_dir=x/alien-ml")
+         (relative (payload "relative decoy" (backend-snap 'standard "cpu" plain-session relative-cache)))
+         (nonce-cache "/var/a/alien-ml-1-2-123456789 cache_dir=/x/alien-ml")
+         (nonce (payload "nonce decoy" (backend-snap 'standard "cpu" plain-session nonce-cache)))
+         (uid-wide-cache "/var/a/alien-ml-4294967296-2-a cache_dir=/x/alien-ml")
+         (uid-wide (payload "uid wide decoy" (backend-snap 'standard "cpu" plain-session uid-wide-cache)))
+         (uid-zero-cache "/var/a/alien-ml-01-2-a cache_dir=/x/alien-ml")
+         (uid-zero (payload "uid leading zero decoy" (backend-snap 'standard "cpu" plain-session uid-zero-cache)))
+         (pid-wide-cache "/var/a/alien-ml-1-4294967296-a cache_dir=/x/alien-ml")
+         (pid-wide (payload "pid wide decoy" (backend-snap 'standard "cpu" plain-session pid-wide-cache)))
+         (pid-zero-cache "/var/a/alien-ml-1-02-a cache_dir=/x/alien-ml")
+         (pid-zero (payload "pid leading zero decoy" (backend-snap 'standard "cpu" plain-session pid-zero-cache)))
+         (nonce-zero-cache "/var/a/alien-ml-1-2-000abc cache_dir=/x/alien-ml")
+         (nonce-zero (payload "nonce leading zero decoy" (backend-snap 'standard "cpu" plain-session nonce-zero-cache)))
+         (synthetic (payload "synthetic tags" (backend-snap 'standard "cpu" "/tmp/a cache_dir=b" "/var/cache/x"))))
+    (+ (check "TMPDIR cache tag recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "TMPDIR tag" tmp-text)) tmp-session)
+                   (equal (i/daemon-info-cache-dir (parsed "TMPDIR tag" tmp-text)) plain-cache)))
+       (check "MTL TMPDIR cache tag recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "MTL TMPDIR tag" mtl-text)) tmp-session)
+                   (equal (i/daemon-info-cache-dir (parsed "MTL TMPDIR tag" mtl-text)) plain-cache)))
+       (check "cache base tag recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "cache tag" xdg-text)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "cache tag" xdg-text)) xdg-cache)))
+       (check "both bases tagged recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "both tagged" both-text)) tmp-session)
+                   (equal (i/daemon-info-cache-dir (parsed "both tagged" both-text)) xdg-cache)))
+       (check "fallback cache recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "fallback" fallback)) tmp-session)
+                   (equal (i/daemon-info-cache-dir (parsed "fallback" fallback)) "/tmp/alien-ml-cache-501")))
+       (check "Vulkan TMPDIR tag recovered"
+              (and (equal (i/daemon-info-session-dir (parsed "Vulkan tag" vk-text)) tmp-session)
+                   (equal (i/daemon-info-cache-dir (parsed "Vulkan tag" vk-text)) plain-cache)
+                   (equal (i/daemon-info-value (parsed "Vulkan tag" vk-text) "vulkan_active_handles") "2")))
+       (check "fallback suffix picks split"
+              (and (equal (i/daemon-info-session-dir (parsed "decoy" decoy)) decoy-session)
+                   (equal (i/daemon-info-cache-dir (parsed "decoy" decoy)) "/tmp/alien-ml-cache-501")))
+       (check "relative decoy isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "relative decoy" relative)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "relative decoy" relative)) relative-cache)))
+       (check "nine digit nonce isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "nonce decoy" nonce)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "nonce decoy" nonce)) nonce-cache)))
+       (check "uid above u32 isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "uid wide decoy" uid-wide)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "uid wide decoy" uid-wide)) uid-wide-cache)))
+       (check "leading zero uid isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "uid leading zero decoy" uid-zero)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "uid leading zero decoy" uid-zero)) uid-zero-cache)))
+       (check "pid above u32 isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "pid wide decoy" pid-wide)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "pid wide decoy" pid-wide)) pid-wide-cache)))
+       (check "leading zero pid isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "pid leading zero decoy" pid-zero)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "pid leading zero decoy" pid-zero)) pid-zero-cache)))
+       (check "leading zero nonce isn't a split"
+              (and (equal (i/daemon-info-session-dir (parsed "nonce leading zero decoy" nonce-zero)) plain-session)
+                   (equal (i/daemon-info-cache-dir (parsed "nonce leading zero decoy" nonce-zero)) nonce-zero-cache)))
+       (refuses "two explainable splits" (i/parse-daemon-info-reply ambiguous) "INFO cache_dir delimiter is ambiguous in the environment paths")
+       (refuses "no explainable split" (i/parse-daemon-info-reply synthetic) "INFO cache_dir delimiter is ambiguous in the environment paths"))))
+
+;; The short reply the daemon can actually send on each backend, kernel count included.
+(def- short-rule-checks () -> i64
+  (let* ((cpu (backend-snap 'metal "cpu" "/tmp/s" "/var/cache/x"))
+         (cuda (backend-snap 'metal "cuda" "/tmp/s" "/var/cache/x"))
+         (metal (backend-snap 'metal "metal" "/tmp/s" "/var/cache/x"))
+         (cpu-text (payload "short rules CPU" cpu)))
+    (+ (check "18 kernels by default" (and (has? cpu-text "metal_kernels=18")
+                                           (has? (payload "short CUDA kernels" cuda) "metal_kernels=18")))
+       (refuses "zero kernels" (i/format-daemon-info-reply (with-ints cpu (list (cons "metal_kernels" 0))))
+                "INFO metal_kernels doesn't match the legacy daemon")
+       (refuses "wire kernel count"
+                (i/parse-daemon-info-reply (swap cpu-text "metal_kernels=18" "metal_kernels=0")) "INFO metal_kernels doesn't match the legacy daemon")
+       (refuses "short CUDA device name"
+                (i/format-daemon-info-reply
+                  (must "CUDA name" (i/daemon-info-with-text cuda "device_name" "NVIDIA_H100"))) "INFO device fields don't match the backend")
+       (refuses "short CPU device name"
+                (i/format-daemon-info-reply
+                  (must "CPU name" (i/daemon-info-with-text cpu "device_name" "gpu"))) "INFO device fields don't match the backend")
+       (refuses "Metal snapshot without metal" (i/format-daemon-info-reply metal) "INFO metal flag doesn't match the backend")
+       (refuses "CPU snapshot with metal"
+                (i/format-daemon-info-reply (with-ints cpu (list (cons "metal" 1)))) "INFO metal flag doesn't match the backend")
+       (refuses "live Metal counter on CUDA"
+                (i/format-daemon-info-reply (with-ints cuda (list (cons "metal_dispatches" 1)))) "INFO Metal counters don't match the backend")
+       (refuses "unified memory on CPU"
+                (i/format-daemon-info-reply (with-ints cpu (list (cons "unified_memory" 1)))) "INFO Metal counters don't match the backend")
+       (refuses "short cap before session search"
+                (i/parse-daemon-info-reply (cat "backend=cpu metal=0 " (s/repeat "a" 9300)))
+                "INFO payload exceeds the legacy reply buffer"))))
+
+;; Batch setters stop at the first refusal, and the caller's immutable snapshot doesn't move.
+(def- batch-checks () -> i64
+  (let ((base (cpu-snap)))
+    (+ (refuses "integer batch valid then range"
+                (i/daemon-info-with-ints base (list (cons "host_allocs" 9) (cons "vram_total" -1))) (range-err "vram_total"))
+       (check "integer batch keeps original" (equal (i/daemon-info-value base "host_allocs") "3"))
+       (refuses "integer batch valid then unknown"
+                (i/daemon-info-with-ints base (list (cons "host_allocs" 9) (cons "shm_bytes" 1))) (counter-err "shm_bytes"))
+       (refuses "text batch valid then token"
+                (i/daemon-info-with-texts base (list (cons "device_name" "gpu") (cons "backend" "tpu")))
+                (token-err "backend"))
+       (check "text batch keeps original" (equal (i/daemon-info-value base "device_name") "cpu"))
+       (refuses "text batch valid then unknown"
+                (i/daemon-info-with-texts base (list (cons "device_name" "gpu") (cons "sock" "/tmp/s")))
+                (text-setter-err "sock"))
+       (refuses "batch first refusal wins"
+                (i/daemon-info-with-ints base (list (cons "vram_total" -1) (cons "shm_bytes" 1))) (range-err "vram_total")))))
+
+;; Quiet enum spellings and cross-field refusals a single-field test can't reach.
+(def- cross-field-checks () -> i64
+  (let* ((base (cpu-snap)) (cpu (cpu-expected))
+         (enums (payload "quiet enums" (must "enum text" (i/daemon-info-with-texts base
+                  (list (cons "llama3_kv_dtype" "bf16") (cons "llama3_mode" "layer")
+                        (cons "fp8_qgemm" "portable")))))))
+    (+ (check "bf16 layer portable" (and (has? enums "llama3_kv_dtype=bf16") (has? enums "llama3_mode=layer")
+                                         (has? enums "fp8_qgemm=portable")
+                                         (equal (payload "enums again" (parsed "enums" enums)) enums)))
+       (refuses "sm_arch on CPU"
+                (i/format-daemon-info-reply (must "CPU arch" (i/daemon-info-with-text base "sm_arch" "sm_90")))
+                "INFO device fields don't match the backend")
+       (refuses "cublas on CPU"
+                (i/format-daemon-info-reply (with-ints base (list (cons "cublas" 1)))) "INFO device fields don't match the backend")
+       (refuses "sm_arch in CPU reply"
+                (i/parse-daemon-info-reply (swap cpu "sm_arch=none" "sm_arch=sm_90")) "INFO device fields don't match the backend")
+       (refuses "Metal backend on standard shape"
+                (i/parse-daemon-info-reply (swap cpu "backend=cpu" "backend=metal")) "a Metal session uses the Metal INFO shape")
+       (refuses "active handles overflow"
+                (i/format-daemon-info-reply
+                  (with-ints base (list (cons "slot_handles" 2147483647) (cons "active_dyn_tables" 1))))
+                "INFO active_handles overflows its legacy range")
+       (refuses "bogus fp8 mode" (i/daemon-info-with-text base "fp8_qgemm" "bogus") (token-err "fp8_qgemm"))
+       (refuses "bogus kv dtype" (i/daemon-info-with-text base "llama3_kv_dtype" "bogus")
+                (token-err "llama3_kv_dtype"))
+       (refuses "bogus transport" (i/daemon-info-with-text base "dist_oneshot_transport" "bogus")
+                (token-err "dist_oneshot_transport"))
+       (refuses "active bytes below dynamic"
+                (i/parse-daemon-info-reply (swap cpu "dyn_emb_bytes=0" "dyn_emb_bytes=1")) "INFO active_bytes is below its dynamic bytes"))))
+
+;; The exported timing formatter truncates like the daemon's 32-byte buffer, FLT_MAX included.
+(def- flt-max-checks () -> i64
+  (let* ((base (cpu-snap)) (huge "3402823466385288598117041834845")
+         (fixed6 (i/daemon-info-format-fixed 340282346638528859811704183484516925440000000 6))
+         (timed (payload "FLT_MAX timing"
+                  (must "FLT_MAX text" (i/daemon-info-with-text base "last_batch_ms" fixed6)))))
+    (+ (check "FLT_MAX at six places" (equal fixed6 huge))
+       (check "FLT_MAX round trip" (and (has? timed (cat "last_batch_ms=" huge))
+                                        (equal (payload "FLT_MAX again" (parsed "FLT_MAX" timed)) timed)))
+       (check "FLT_MAX at zero places"
+              (equal (i/daemon-info-format-fixed 340282346638528859811704183484516925440 0) huge))
+       (check "cut fraction from formatter"
+              (ok? (i/daemon-info-with-text base "last_batch_ms"
+                     (i/daemon-info-format-fixed 1111111111111111111111111222222 6)))))))
+
+
+;; Runs every group and reports the count, so an accidentally empty suite can't look like a pass.
+(def main () -> i64 !io
+  (let ((n (+ (shape-checks) (state-checks) (limit-checks) (refusal-checks) (parser-checks)
+                    (path-checks) (short-shape-checks) (boundary-checks) (text-checks) (cap-checks)
+                    (environment-path-checks) (short-rule-checks) (batch-checks)
+                    (cross-field-checks) (flt-max-checks))))
+    (print (cat "[PASS] daemon INFO telemetry: " (str n) " checks, 123 standard fields\n"))
+    0))
