@@ -1,12 +1,5 @@
-;;; lib/touch/mvc.aln -- AlienMVC Pure Core & Declarative View DSL for AlienTouch.
-;;; Built directly on top of shared mvc.{core,changeset,schema} (zero duplicate ADTs/validators):
-;;;   1. Reuses mvc.core (FieldErr, Changeset, BeforeOutcome, RawParams, PermittedParams)
-;;;      and mvc.changeset (validators, canonical RFC 8259 cs-errors->json)
-;;;      and mvc.schema (strong-params mvc__permit, defschema)
-;;;   2. Generic fail-closed BeforeOutcome(ctx, resp) controller before-action pipeline
-;;;   3. Pure canonical route matcher & typed path builder aligned with AM_EV_DEEP_LINK & AM_PRES_NAV
-;;;   4. Compile-time flat :keyword S-expr view macro (mvc-node / deftouch-view) lowering to touch.dsl
-;;; 100% pure (--caps none --strict-types), 0 !dyn, Wave R0 compliant.
+;;; lib/touch/mvc.aln -- AlienMVC pure core, O(S) route trie, SSE/JSON sync & view DSL for AlienTouch.
+;;; 100% pure (--caps none --strict-types), 0 !dyn, built directly on mvc.{core,changeset,schema}.
 
 (module touch.mvc
   (import touch.ui :as ui)
@@ -21,93 +14,55 @@
   (export cs-new cs-for-create cs-for-update cs-add-error cs-valid-p cs-errors-for cs-has-error-p
           validate-required validate-length validate-utf8-length validate-range-i64
           validate-inclusion validate-format validate-custom cs-errors->json
-          permit-params permit-raw-params
-          run-before-actions
-          TouchRoute make-touchroute touchroute-p
-          touchroute-name touchroute-pattern touchroute-screen-id
-          touchroute-pres-kind touchroute-nav-transition touchroute-title
+          permit-params permit-raw-params run-before-actions
+          TouchRoute make-touchroute touchroute-p touchroute-name touchroute-pattern
+          touchroute-screen-id touchroute-pres-kind touchroute-nav-transition touchroute-title
           RouteMatch make-routematch routematch-p routematch-route routematch-params
           TouchRouteTable touchroutetable-p compile-touch-routes match-touch-route-table
           match-touch-route route-param-str route-param-i64 build-route-path
           TouchSyncEvent SyncOp SyncResync SyncRevoked SyncKeepalive SyncInvalid
-          TouchSyncCursor make-touchsynccursor touchsynccursor-p
-          touchsynccursor-channel touchsynccursor-last-seq touchsynccursor-db-gen
-          touchsynccursor-needs-resync sync-cursor-init sync-cursor-advance
-          parse-mvc-sse-frame
-          AlienPicDelta make-alienpicdelta alienpicdelta-p
-          alienpicdelta-kind alienpicdelta-photo-id alienpicdelta-user-id
-          alienpicdelta-value alienpicdelta-body
-          encode-alienpic-delta decode-alienpic-delta
-          mvc__build-node mvc-node deftouch-view)
+          TouchSyncCursor make-touchsynccursor touchsynccursor-p touchsynccursor-channel
+          touchsynccursor-last-seq touchsynccursor-db-gen touchsynccursor-needs-resync
+          sync-cursor-init sync-cursor-advance parse-mvc-sse-frame
+          AlienPicDelta make-alienpicdelta alienpicdelta-p alienpicdelta-kind alienpicdelta-photo-id
+          alienpicdelta-user-id alienpicdelta-value alienpicdelta-body
+          encode-alienpic-delta decode-alienpic-delta mvc__build-node mvc-node deftouch-view)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Pure Changesets & Validation Pipeline (delegated directly to mvc.*)
+  ;; 1. Pure Changesets, Strong-Params & Guard Pipeline (delegated to mvc.*)
   ;; ---------------------------------------------------------------------------
 
-  ;; Construct a fresh valid changeset wrapping domain model value d (provenance 'mobile create).
-  (def (cs-new a) ((d a)) -> (mvcc/Changeset a)
-    (mvcs/cs-for-create 'mobile d))
-
-  ;; Construct a create changeset tagged with model-tag.
-  (def (cs-for-create a) ((model-tag sym) (d a)) -> (mvcc/Changeset a)
-    (mvcs/cs-for-create model-tag d))
-
-  ;; Construct an update changeset tagged with model-tag and expected CAS row version.
+  ;; Changeset constructors, error queries, validators, and canonical RFC 8259 error JSON.
+  (def (cs-new a) ((d a)) -> (mvcc/Changeset a) (mvcs/cs-for-create 'mobile d))
+  (def (cs-for-create a) ((model-tag sym) (d a)) -> (mvcc/Changeset a) (mvcs/cs-for-create model-tag d))
   (def (cs-for-update a) ((model-tag sym) (expected-ver i64) (d a)) -> (mvcc/Changeset a)
     (mvcs/cs-for-update model-tag expected-ver d))
-
-  ;; Append a validation error to cs and mark it invalid.
   (def (cs-add-error a) ((cs (mvcc/Changeset a)) (field str) (code str) (msg str)) -> (mvcc/Changeset a)
     (mvcs/cs-add-error cs field code msg))
-
-  ;; Return true iff cs has zero validation errors.
-  (def (cs-valid-p a) ((cs (mvcc/Changeset a))) -> bool
-    (mvcs/cs-valid-p cs))
-
-  ;; Return all validation error messages targeting field in insertion order.
-  (def (cs-errors-for a) ((cs (mvcc/Changeset a)) (field str)) -> (list str)
-    (mvcs/cs-errors-for cs field))
-
-  ;; Return true iff field has an error with code.
+  (def (cs-valid-p a) ((cs (mvcc/Changeset a))) -> bool (mvcs/cs-valid-p cs))
+  (def (cs-errors-for a) ((cs (mvcc/Changeset a)) (field str)) -> (list str) (mvcs/cs-errors-for cs field))
   (def (cs-has-error-p a) ((cs (mvcc/Changeset a)) (field str) (code str)) -> bool
     (mvcs/cs-has-error-p cs field code))
-
-  ;; Validate that trimmed string val is non-empty.
   (def (validate-required a) ((cs (mvcc/Changeset a)) (field str) (val str)) -> (mvcc/Changeset a)
     (mvcs/validate-required cs field val))
-
-  ;; Validate that byte length of val lies within [min-len, max-len].
-  (def (validate-length a) ((cs (mvcc/Changeset a)) (field str) (val str)
-                            (min-len i64) (max-len i64)) -> (mvcc/Changeset a)
+  (def (validate-length a) ((cs (mvcc/Changeset a)) (field str) (val str) (min-len i64) (max-len i64))
+      -> (mvcc/Changeset a)
     (mvcs/validate-length cs field val min-len max-len))
-
-  ;; Validate that Unicode scalar length of val lies within [min-len, max-len].
-  (def (validate-utf8-length a) ((cs (mvcc/Changeset a)) (field str) (val str)
-                                 (min-len i64) (max-len i64)) -> (mvcc/Changeset a)
+  (def (validate-utf8-length a) ((cs (mvcc/Changeset a)) (field str) (val str) (min-len i64) (max-len i64))
+      -> (mvcc/Changeset a)
     (mvcs/validate-utf8-length cs field val min-len max-len))
-
-  ;; Validate that integer val lies within inclusive range [lo, hi].
-  (def (validate-range-i64 a) ((cs (mvcc/Changeset a)) (field str) (val i64)
-                               (lo i64) (hi i64)) -> (mvcc/Changeset a)
+  (def (validate-range-i64 a) ((cs (mvcc/Changeset a)) (field str) (val i64) (lo i64) (hi i64))
+      -> (mvcc/Changeset a)
     (mvcs/validate-range-i64 cs field val lo hi))
-
-  ;; Validate that val is a member of closed allowlist allowed.
-  (def (validate-inclusion a) ((cs (mvcc/Changeset a)) (field str) (val str)
-                               (allowed (list str))) -> (mvcc/Changeset a)
+  (def (validate-inclusion a) ((cs (mvcc/Changeset a)) (field str) (val str) (allowed (list str)))
+      -> (mvcc/Changeset a)
     (mvcs/validate-inclusion cs field val allowed))
-
-  ;; Validate that val matches bounded linear-time regex pattern.
   (def (validate-format a) ((cs (mvcc/Changeset a)) (field str) (val str) (pattern str)) -> (mvcc/Changeset a)
     (mvcs/validate-format cs field val pattern))
-
-  ;; Record error code/msg on field unless pred accepts candidate data.
   (def (validate-custom a !e) ((cs (mvcc/Changeset a)) (field str) (code str) (msg str)
                                (pred (fn (a) bool !e))) -> (mvcc/Changeset a) !e
     (mvcs/validate-custom cs field code msg pred))
-
-  ;; Render canonical RFC 8259 {"errors":{"field":["msg",...]}} error document.
-  (def (cs-errors->json a) ((cs (mvcc/Changeset a))) -> str
-    (mvcs/cs-errors->json cs))
+  (def (cs-errors->json a) ((cs (mvcc/Changeset a))) -> str (mvcs/cs-errors->json cs))
 
   ;; Reverse a typed list in O(1) stack without pulling polymorphic rt_b_reverse into small callers.
   (def- (rev-list a) ((xs (list a)) (acc (list a))) -> (list a)
@@ -117,22 +72,18 @@
   (def- str-eq? ((a str) (b str)) -> bool
     (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
 
-  ;; Strong-params allowlist via mvc.schema/mvc__permit: rejects duplicate
-  ;; allowlisted keys fail-closed with Err ParamErr.
+  ;; Strong-params allowlist via mvc.schema/mvc__permit: rejects duplicate allowlisted keys fail-closed.
   (def permit-raw-params ((raw (list (pair str str))) (allowed (list str)))
       -> (res/Result mvcc/PermittedParams mvcc/ParamErr)
     (mvcsch/mvc__permit (mvcc/rawparams-from-pairs raw) allowed))
 
-  ;; Convenience strong-params filter returning permitted (key . val) pairs (or nil on ambiguous key).
+  ;; Collect permitted (key . val) pairs in allowlist order.
   (def- permitted-pairs ((p mvcc/PermittedParams) (keys (list str))
                          (acc (list (pair str str)))) -> (list (pair str str))
     (if (not (pairp keys))
       (rev-list acc nil)
-      (let* ((k (car keys))
-             (v (mvcc/permitted-get p k)))
-        (if (not v)
-          (permitted-pairs p (cdr keys) acc)
-          (permitted-pairs p (cdr keys) (cons (cons k v) acc))))))
+      (let* ((k (car keys)) (v (mvcc/permitted-get p k)))
+        (permitted-pairs p (cdr keys) (if (not v) acc (cons (cons k v) acc))))))
 
   ;; Filter raw key-value parameters through explicit allowlist (anti-mass-assignment).
   (def permit-params ((raw (list (pair str str))) (allowed (list str))) -> (list (pair str str))
@@ -140,38 +91,25 @@
       ((res/Err _) nil)
       ((res/Ok perm) (permitted-pairs perm allowed nil))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Generic Fail-Closed BeforeOutcome Pipeline (shared mvc.core/BeforeOutcome)
-  ;; ---------------------------------------------------------------------------
-
   ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
   (def (run-before-actions ctx resp !e) ((guards (list (fn (ctx) (mvcc/BeforeOutcome ctx resp) !e)))
-                                         (c ctx)
-                                         (action (fn (ctx) resp !e))) -> resp !e
+                                         (c ctx) (action (fn (ctx) resp !e))) -> resp !e
     (if (not (pairp guards))
       (funcall action c)
-      (let ((g (car guards)))
-        (match (funcall g c)
-          ((mvcc/BeforeHalt r) r)
-          ((mvcc/BeforeContinue c1) (run-before-actions (cdr guards) c1 action))))))
+      (match (funcall (car guards) c)
+        ((mvcc/BeforeHalt r) r)
+        ((mvcc/BeforeContinue c1) (run-before-actions (cdr guards) c1 action)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Pure Route & Deep-Link Matcher (shared seam with mvc.router + AM_EV_DEEP_LINK)
+  ;; 2. Pure Route & Deep-Link Matcher (shared seam with mvc.router + AM_EV_DEEP_LINK)
   ;; ---------------------------------------------------------------------------
 
   ;; Declarative mobile screen route mapped to AM_PRES_NAV / AM_EV_DEEP_LINK.
   (struct TouchRoute
-    (name str)
-    (pattern str)
-    (screen-id i64)
-    (pres-kind i64)
-    (nav-transition i64)
-    (title str))
+    (name str) (pattern str) (screen-id i64) (pres-kind i64) (nav-transition i64) (title str))
 
   ;; Matched mobile route with extracted named path parameters.
-  (struct RouteMatch
-    (route TouchRoute)
-    (params (list (pair str str))))
+  (struct RouteMatch (route TouchRoute) (params (list (pair str str))))
 
   ;; Parse strictly non-negative base-10 integer in src[i..end) within 61-bit fixnum max (2^60 - 1), or -1.
   (def- parse-uint-range ((src str) (i i64) (end i64) (acc i64)) -> i64
@@ -190,11 +128,8 @@
   ;; Sentinel index strictly larger than any valid route registration index.
   (def- ROUTE-IDX-INF () -> i64 1152921504606846975)
 
-  ;; Terminal leaf recording the first-registered route for a structural trie path.
-  (struct TouchTrieLeaf
-    (idx i64)
-    (route TouchRoute)
-    (param-names (list str)))
+  ;; Terminal leaf recording the first-registered route and reverse-accumulated parameter names.
+  (struct TouchTrieLeaf (idx i64) (route TouchRoute) (rev-names (list str)))
 
   ;; Compact 5-field prefix trie node storing subtree min-idx for O(S) branch-and-bound first-match lookup.
   (struct TouchTrieNode
@@ -204,105 +139,85 @@
     (param-i64 (? TouchTrieNode))
     (param-str (? TouchTrieNode)))
 
-  ;; Precompiled TouchRoute prefix trie supporting O(S) matching with exact declaration-order precedence.
-  ;; Raw constructor make-touchroutetable is unexported so trie invariants stay sealed.
-  (struct TouchRouteTable
-    (root TouchTrieNode))
+  ;; Sealed precompiled TouchRoute prefix trie (make-touchroutetable intentionally unexported).
+  (struct TouchRouteTable (root TouchTrieNode))
 
-  ;; Zipper frame for O(1)-stack bottom-up trie insertion (parent . (kind . lit); kind: 0=lit, 1=i64, 2=str).
+  ;; Zipper frame for bottom-up trie insertion (kind: 0=lit, 1=i64, 2=str) and search backtrack frame.
   (type TrieZip (pair TouchTrieNode (pair i64 str)))
-
-  ;; Backtracking frame for O(1)-stack branch-and-bound TouchTrieNode search over raw path offsets.
   (type TouchSearchFrame (pair TouchTrieNode (pair i64 (list str))))
 
-  ;; Empty TouchTrieNode (nil statics avoids empty HAMT map allocation at param/leaf nodes).
   (def- touch-trie-empty () -> TouchTrieNode
     (make-touchtrienode (ROUTE-IDX-INF) nil nil nil nil))
 
+  ;; Skip leading '/' delimiter bytes in s[pos..n).
+  (def- skip-slashes ((s str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (fx= (byte s pos) 47)) (skip-slashes s (fx+ pos 1) n) pos))
+
+  ;; End offset of segment starting at pos before next '/' (or n if none).
+  (def- seg-end ((s str) (pos i64) (n i64)) -> i64
+    (let ((sl (bytes-find-byte s pos 47))) (if (fx< sl 0) n sl)))
+
   ;; Extract (:name:i64 vs :name) parameter info for pattern segment pat[pos..end) where pat[pos] == ':'.
   (def- pat-param-info ((pat str) (pos i64) (end i64)) -> (values bool str)
-    (let* ((is-int (and (fx>= (fx- end pos) 5) (string-eq-at pat (fx- end 4) ":i64")))
-           (nm (sub pat (fx+ pos 1) (if is-int (fx- end 4) end))))
-      (values is-int nm)))
+    (let ((is-int (and (fx>= (fx- end pos) 5) (string-eq-at pat (fx- end 4) ":i64"))))
+      (values is-int (sub pat (fx+ pos 1) (if is-int (fx- end 4) end)))))
 
   ;; Rebuild TrieZip frames bottom-up around child, folding idx into each ancestor min-idx in O(1) stack.
   (def- touch-trie-up ((child TouchTrieNode) (idx i64) (frames (list TrieZip))) -> TouchTrieNode
     (if (not (pairp frames))
       child
-      (let* ((f (car frames))
-             (p (car f))
-             (rest (cdr f))
-             (kd (car rest))
+      (let* ((f (car frames)) (p (car f)) (rest (cdr f)) (kd (car rest))
              (st0 (touchtrienode-statics p))
-             (st1 (if (fx= kd 0)
-                    (put (if (not st0) (map) st0) (cdr rest) child)
-                    st0)))
+             (st1 (if (fx= kd 0) (put (if (not st0) (map) st0) (cdr rest) child) st0)))
         (touch-trie-up
-          (make-touchtrienode (_cu/imin (touchtrienode-min-idx p) idx)
-            (touchtrienode-leaf p) st1
+          (make-touchtrienode (_cu/imin (touchtrienode-min-idx p) idx) (touchtrienode-leaf p) st1
             (if (fx= kd 1) child (touchtrienode-param-i64 p))
             (if (fx= kd 2) child (touchtrienode-param-str p)))
           idx (cdr frames)))))
 
-  ;; Stream pattern bytes pat[pos..n) directly into TouchTrieNode without split-segs list allocation.
-  (def- touch-trie-down ((node TouchTrieNode) (pat str) (pos i64) (n i64) (idx i64) (rt TouchRoute)
-                         (names (list str)) (frames (list TrieZip))) -> TouchTrieNode
-    (cond
-      ((fx>= pos n)
-       (let* ((old (touchtrienode-leaf node))
-              (lf (if (and (not (not old)) (fx<= (touchtrieleaf-idx old) idx))
-                    old
-                    (make-touchtrieleaf idx rt (rev-list names nil)))))
-         (touch-trie-up
-           (make-touchtrienode (_cu/imin (touchtrienode-min-idx node) idx) lf
-             (touchtrienode-statics node) (touchtrienode-param-i64 node) (touchtrienode-param-str node))
-           idx frames)))
-      ((fx= (byte pat pos) 47)
-       (touch-trie-down node pat (fx+ pos 1) n idx rt names frames))
-      (t
-       (let* ((sl (bytes-find-byte pat pos 47))
-              (end (if (fx< sl 0) n sl))
-              (next (if (fx< sl 0) n (fx+ sl 1))))
-         (if (and (fx> (fx- end pos) 1) (fx= (byte pat pos) 58))
-           (bind ((is-int bool) (nm str)) (pat-param-info pat pos end)
-             (let* ((ch0 (if is-int (touchtrienode-param-i64 node) (touchtrienode-param-str node)))
-                    (ch1 (if (not ch0) (touch-trie-empty) ch0)))
-               (touch-trie-down ch1 pat next n idx rt (cons nm names)
-                                (cons (cons node (cons (if is-int 1 2) "")) frames))))
-           (let* ((lit (sub pat pos end))
-                  (st0 (touchtrienode-statics node))
-                  (ch0 (if (not st0) nil (get st0 lit)))
-                  (ch1 (if (not ch0) (touch-trie-empty) ch0)))
-             (touch-trie-down ch1 pat next n idx rt names
-                              (cons (cons node (cons 0 lit)) frames))))))))
+  ;; Stream pattern bytes pat[pos0..n) directly into TouchTrieNode without segment list allocation.
+  (def- touch-trie-down ((node TouchTrieNode) (pat str) (pos0 i64) (n i64) (idx i64) (rt TouchRoute)
+                         (rev-names (list str)) (frames (list TrieZip))) -> TouchTrieNode
+    (let ((pos (skip-slashes pat pos0 n)))
+      (if (fx>= pos n)
+        (let* ((old (touchtrienode-leaf node))
+               (lf (if (and (not (not old)) (fx<= (touchtrieleaf-idx old) idx))
+                     old (make-touchtrieleaf idx rt rev-names))))
+          (touch-trie-up
+            (make-touchtrienode (_cu/imin (touchtrienode-min-idx node) idx) lf
+              (touchtrienode-statics node) (touchtrienode-param-i64 node) (touchtrienode-param-str node))
+            idx frames))
+        (let* ((end (seg-end pat pos n))
+               (is-p (and (fx> (fx- end pos) 1) (fx= (byte pat pos) 58))))
+          (bind ((is-int bool) (key str))
+            (if is-p (pat-param-info pat pos end) (values nil (sub pat pos end)))
+            (let* ((kd (cond ((not is-p) 0) (is-int 1) (t 2)))
+                   (st0 (touchtrienode-statics node))
+                   (ch0 (cond ((not is-p) (if (not st0) nil (get st0 key)))
+                              (is-int (touchtrienode-param-i64 node))
+                              (t (touchtrienode-param-str node)))))
+              (touch-trie-down (if (not ch0) (touch-trie-empty) ch0) pat (fx+ end 1) n idx rt
+                               (if (fx= kd 0) rev-names (cons key rev-names))
+                               (cons (cons node (cons kd key)) frames))))))))
 
   ;; Fold all TouchRoutes into a TouchTrieNode assigning declaration indices 0, 1, 2, ...
   (def- compile-touch-loop ((routes (list TouchRoute)) (idx i64) (root TouchTrieNode)) -> TouchTrieNode
     (if (not (pairp routes))
       root
-      (let* ((rt (car routes))
-             (pat (touchroute-pattern rt))
-             (root1 (touch-trie-down root pat 0 (len pat) idx rt nil nil)))
-        (compile-touch-loop (cdr routes) (fx+ idx 1) root1))))
+      (let* ((rt (car routes)) (pat (touchroute-pattern rt)))
+        (compile-touch-loop (cdr routes) (fx+ idx 1)
+                            (touch-trie-down root pat 0 (len pat) idx rt nil nil)))))
 
   ;; Compile a TouchRoute declaration list once into an O(S) prefix trie preserving exact first-match precedence.
   (def compile-touch-routes ((routes (list TouchRoute))) -> TouchRouteTable
     (make-touchroutetable (compile-touch-loop routes 0 (touch-trie-empty))))
 
-  ;; Zip parameter names (forward) and captured values (reverse) without a separate reverse allocation.
-  (def- zip-rev-caps ((names (list str)) (rev-caps (list str))) -> (list (pair str str))
-    (cond
-      ((not (pairp names)) nil)
-      ((not (pairp (cdr names)))
-       (if (pairp rev-caps) (cons (cons (car names) (car rev-caps)) nil) nil))
-      (t (zip-touch-params names (rev-list rev-caps nil) nil))))
-
-  ;; Zip parameter names and forward captured values into left-to-right (name . value) pairs.
-  (def- zip-touch-params ((names (list str)) (vals (list str))
-                          (acc (list (pair str str)))) -> (list (pair str str))
-    (if (or (not (pairp names)) (not (pairp vals)))
-      (rev-list acc nil)
-      (zip-touch-params (cdr names) (cdr vals) (cons (cons (car names) (car vals)) acc))))
+  ;; Zip reverse-accumulated parameter names and captured values directly into forward (name . val) pairs.
+  (def- zip-rev-params ((rev-names (list str)) (rev-caps (list str))
+                        (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (not (pairp rev-names)) (not (pairp rev-caps)))
+      acc
+      (zip-rev-params (cdr rev-names) (cdr rev-caps) (cons (cons (car rev-names) (car rev-caps)) acc))))
 
   ;; Push child nd onto backtrack worklist unless absent or pruned, keeping smaller min-idx on top.
   (def- push-cand ((nd (? TouchTrieNode)) (pos i64) (caps (list str)) (best i64)
@@ -311,16 +226,9 @@
       work
       (let ((f (cons nd (cons pos caps))))
         (if (or (not (pairp work))
-                (fx<= (touchtrienode-min-idx nd)
-                      (touchtrienode-min-idx (car (car work)))))
+                (fx<= (touchtrienode-min-idx nd) (touchtrienode-min-idx (car (car work)))))
           (cons f work)
           (cons (car work) (cons f (cdr work)))))))
-
-  ;; Skip leading '/' delimiter bytes in canonical path[pos..n).
-  (def- skip-slashes ((path str) (pos i64) (n i64)) -> i64
-    (if (and (fx< pos n) (fx= (byte path pos) 47))
-      (skip-slashes path (fx+ pos 1) n)
-      pos))
 
   ;; Direct self-tail-recursive O(S) branch-and-bound trie search (cur=nil pops work; 1-cand steps stay in registers).
   (def- touch-trie-step ((cur (? TouchTrieNode)) (path str) (pos0 i64) (n i64) (caps (list str))
@@ -332,9 +240,8 @@
          (if (not best-leaf)
            (res/None)
            (res/Some (make-routematch (touchtrieleaf-route best-leaf)
-                       (zip-rev-caps (touchtrieleaf-param-names best-leaf) best-caps))))
-         (let* ((fr (car work))
-                (frest (cdr fr)))
+                       (zip-rev-params (touchtrieleaf-rev-names best-leaf) best-caps nil))))
+         (let* ((fr (car work)) (frest (cdr fr)))
            (touch-trie-step (car fr) path (car frest) n (cdr frest) (cdr work) best-idx best-leaf best-caps))))
       ((fx>= (touchtrienode-min-idx cur) best-idx)
        (touch-trie-step nil path 0 n nil work best-idx best-leaf best-caps))
@@ -345,9 +252,7 @@
              (if (and (not (not lf)) (fx< (touchtrieleaf-idx lf) best-idx))
                (touch-trie-step nil path 0 n nil work (touchtrieleaf-idx lf) lf caps)
                (touch-trie-step nil path 0 n nil work best-idx best-leaf best-caps)))
-           (let* ((sl (bytes-find-byte path pos 47))
-                  (end (if (fx< sl 0) n sl))
-                  (next (if (fx< sl 0) n (fx+ sl 1)))
+           (let* ((end (seg-end path pos n)) (next (fx+ end 1))
                   (st-map (touchtrienode-statics cur))
                   (pi0 (touchtrienode-param-i64 cur))
                   (ps0 (touchtrienode-param-str cur))
@@ -363,9 +268,9 @@
                    (touch-trie-step c-st path next n caps work best-idx best-leaf best-caps)
                    (let* ((caps1 (cons seg caps))
                           (w1 (push-cand c-ps next caps1 best-idx work))
-                          (w2 (push-cand c-pi next caps1 best-idx w1))
-                          (w3 (push-cand c-st next caps best-idx w2)))
-                     (touch-trie-step nil path 0 n nil w3 best-idx best-leaf best-caps)))))))))))
+                          (w2 (push-cand c-pi next caps1 best-idx w1)))
+                     (touch-trie-step nil path 0 n nil (push-cand c-st next caps best-idx w2)
+                                      best-idx best-leaf best-caps)))))))))))
 
   ;; Match an AM_EV_DEEP_LINK path against a precompiled TouchRouteTable in O(S) after canonical path validation.
   (def match-touch-route-table ((tbl TouchRouteTable) (path str)) -> (res/Option RouteMatch)
@@ -386,8 +291,7 @@
           ((fx> sl pos) (split-path-segs path (fx+ sl 1) n (cons (sub path pos sl) acc)))
           (t (split-path-segs path (fx+ sl 1) n acc))))))
 
-  ;; Zero-alloc streaming matcher comparing pattern against pre-split path segments: bare ":" stays a literal segment
-  ;; (only ":name" with len > 1 is a parameter), and literals reject in O(1) on 1st byte + delimiter before string-eq-at.
+  ;; Zero-alloc streaming matcher comparing pattern against pre-split path segments (bare ":" stays literal).
   (def- match-pat-segs ((pat str) (pos0 i64) (pn i64) (segs (list str))
                         (acc (list (pair str str)))) -> (values bool (list (pair str str)))
     (let ((pos (skip-slashes pat pos0 pn)))
@@ -395,21 +299,16 @@
         ((fx>= pos pn) (if (not (pairp segs)) (values t (rev-list acc nil)) (values nil nil)))
         ((not (pairp segs)) (values nil nil))
         (t
-         (let* ((pb (byte pat pos))
-                (seg (car segs)))
+         (let ((pb (byte pat pos)) (seg (car segs)))
            (if (and (fx= pb 58) (fx< (fx+ pos 1) pn) (not (fx= (byte pat (fx+ pos 1)) 47)))
-             (let* ((psl (bytes-find-byte pat (fx+ pos 1) 47))
-                    (pend (if (fx< psl 0) pn psl))
-                    (plen (fx- pend pos)))
+             (let* ((pend (seg-end pat (fx+ pos 1) pn)) (plen (fx- pend pos)))
                (if (and (fx>= plen 5) (string-eq-at pat (fx- pend 4) ":i64")
                         (fx< (parse-uint-span seg 0 (len seg)) 0))
                  (values nil nil)
                  (bind ((_is-int bool) (nm str)) (pat-param-info pat pos pend)
                    (match-pat-segs pat pend pn (cdr segs) (cons (cons nm seg) acc)))))
-             (let* ((slen (len seg))
-                    (pend (fx+ pos slen)))
-               (if (and (fx= pb (byte seg 0))
-                        (fx<= pend pn)
+             (let ((pend (fx+ pos (len seg))))
+               (if (and (fx= pb (byte seg 0)) (fx<= pend pn)
                         (or (fx= pend pn) (fx= (byte pat pend) 47))
                         (string-eq-at pat pos seg))
                  (match-pat-segs pat pend pn (cdr segs) acc)
@@ -419,16 +318,11 @@
   (def- match-routes-loop ((routes (list TouchRoute)) (segs (list str))) -> (res/Option RouteMatch)
     (if (not (pairp routes))
       (res/None)
-      (let* ((rt (car routes))
-             (pat (touchroute-pattern rt)))
-        (bind ((ok bool) (ps (list (pair str str))))
-          (match-pat-segs pat 0 (len pat) segs nil)
-          (if ok
-            (res/Some (make-routematch rt ps))
-            (match-routes-loop (cdr routes) segs))))))
+      (let* ((rt (car routes)) (pat (touchroute-pattern rt)))
+        (bind ((ok bool) (ps (list (pair str str)))) (match-pat-segs pat 0 (len pat) segs nil)
+          (if ok (res/Some (make-routematch rt ps)) (match-routes-loop (cdr routes) segs))))))
 
   ;; Match an AM_EV_DEEP_LINK path against routes after enforcing canonical dot-free route grammar.
-  ;; For repeated matching against a fixed route table, compile once with compile-touch-routes and call match-touch-route-table.
   (def match-touch-route ((routes (list TouchRoute)) (path str)) -> (res/Option RouteMatch)
     (if (or (not (pairp routes)) (not (cod/deep-link-route-valid? path)))
       (res/None)
@@ -441,12 +335,10 @@
       (let ((h (car ps)))
         (if (str-eq? (car h) name) (cdr h) (lookup-param (cdr ps) name)))))
 
-  ;; Extract string route parameter or fallback.
+  ;; Extract string or i64 route parameter with fallback.
   (def route-param-str ((rm RouteMatch) (name str) (fallback str)) -> str
-    (let ((v (lookup-param (routematch-params rm) name)))
-      (if (not v) fallback v)))
+    (let ((v (lookup-param (routematch-params rm) name))) (if (not v) fallback v)))
 
-  ;; Extract i64 route parameter or fallback.
   (def route-param-i64 ((rm RouteMatch) (name str) (fallback i64)) -> i64
     (let* ((v (lookup-param (routematch-params rm) name))
            (n (if (not v) -1 (parse-uint-span v 0 (len v)))))
@@ -454,52 +346,41 @@
 
   ;; True iff s is a non-empty canonical route segment ([A-Za-z0-9_-]+, no '/' or '..').
   (def- valid-route-seg-loop? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57))
-                (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 97) (fx<= b 122))
-                (fx= b 95) (fx= b 45))
-          (valid-route-seg-loop? s (fx+ i 1) n)
-          nil))))
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (or (and (fx>= b 48) (fx<= b 57))
+                   (and (fx>= b 65) (fx<= b 90))
+                   (and (fx>= b 97) (fx<= b 122))
+                   (fx= b 95) (fx= b 45))
+               (valid-route-seg-loop? s (fx+ i 1) n)))))
 
-  ;; True iff s is a non-empty canonical route segment.
   (def- valid-route-seg? ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (valid-route-seg-loop? s 0 n))))
+    (let ((n (len s))) (and (fx> n 0) (valid-route-seg-loop? s 0 n))))
 
-  ;; Stream pattern segments directly into reversed chunk accumulator without split-segs or per-seg cat.
-  ;; Fails closed (returns "") if any required param is missing, invalid, or contains path injection chars.
-  (def- build-segs-stream ((pat str) (pos i64) (n i64) (params (list (pair str str)))
+  ;; Stream pattern segments directly into reversed chunk accumulator; fails closed ("") on missing/invalid param.
+  (def- build-segs-stream ((pat str) (pos0 i64) (n i64) (params (list (pair str str)))
                            (acc (list str))) -> str
-    (cond
-      ((fx>= pos n)
-       (if (not (pairp acc)) "/" (bytes-concat (rev-list acc nil))))
-      ((fx= (byte pat pos) 47)
-       (build-segs-stream pat (fx+ pos 1) n params acc))
-      (t
-       (let* ((sl (bytes-find-byte pat pos 47))
-              (end (if (fx< sl 0) n sl))
-              (plen (fx- end pos))
-              (next (if (fx< sl 0) n (fx+ sl 1)))
-              (seg (if (and (fx> plen 1) (fx= (byte pat pos) 58))
-                     (bind ((is-int bool) (nm str)) (pat-param-info pat pos end)
-                       (let ((v (lookup-param params nm)))
-                         (if (and (not (not v))
-                                  (if is-int (fx>= (parse-uint-span v 0 (len v)) 0) (valid-route-seg? v)))
-                           v "")))
-                     (sub pat pos end))))
-         (if (fx= (len seg) 0)
-           ""
-           (build-segs-stream pat next n params (cons seg (cons "/" acc))))))))
+    (let ((pos (skip-slashes pat pos0 n)))
+      (if (fx>= pos n)
+        (if (not (pairp acc)) "/" (bytes-concat (rev-list acc nil)))
+        (let* ((end (seg-end pat pos n))
+               (seg (if (and (fx> (fx- end pos) 1) (fx= (byte pat pos) 58))
+                      (bind ((is-int bool) (nm str)) (pat-param-info pat pos end)
+                        (let ((v (lookup-param params nm)))
+                          (if (and (not (not v))
+                                   (if is-int (fx>= (parse-uint-span v 0 (len v)) 0) (valid-route-seg? v)))
+                            v "")))
+                      (sub pat pos end))))
+          (if (fx= (len seg) 0)
+            ""
+            (build-segs-stream pat (fx+ end 1) n params (cons seg (cons "/" acc))))))))
 
   ;; Build a canonical route path string from pattern and named params.
   (def build-route-path ((pattern str) (params (list (pair str str)))) -> str
     (build-segs-stream pattern 0 (len pattern) params nil))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Pure AlienMVC StreamBroker SSE & Delta Sync (mvc.stream wire-exact)
+  ;; 3. Pure AlienMVC StreamBroker SSE & Delta Sync (mvc.stream wire-exact)
   ;; ---------------------------------------------------------------------------
 
   ;; Typed live stream event parsed from mvc.stream SSE wire frames.
@@ -511,27 +392,17 @@
     (SyncInvalid (reason str)))
 
   ;; Monotonic subscriber cursor enforcing Lean M6 SubSyncInv gap detection.
-  (struct TouchSyncCursor
-    (channel str)
-    (last-seq i64)
-    (db-gen i64)
-    (needs-resync bool))
+  (struct TouchSyncCursor (channel str) (last-seq i64) (db-gen i64) (needs-resync bool))
 
   ;; Canonical real-time AlienPic domain delta shared across iOS, Android & Web.
-  (struct AlienPicDelta
-    (kind str)
-    (photo-id i64)
-    (user-id i64)
-    (value i64)
-    (body str))
+  (struct AlienPicDelta (kind str) (photo-id i64) (user-id i64) (value i64) (body str))
 
   ;; Initialize a clean mobile sync cursor at (channel, after-seq, db-gen).
   (def sync-cursor-init ((channel str) (after-seq i64) (db-gen i64)) -> TouchSyncCursor
     (make-touchsynccursor channel after-seq db-gen nil))
 
   ;; Advance cursor with one incoming TouchSyncEvent: contiguous seq == last + 1 on matching channel & egen >= gen
-  ;; applies (t); duplicate seq <= last drops idempotently; gap seq > last + 1 (overflow-safe: last < seq <= 2^60 - 1
-  ;; once the duplicate check declines), db-gen regression, SyncResync, or SyncRevoked marks resync fail-closed (nil).
+  ;; applies (t); duplicate seq <= last drops idempotently; gap, gen regression, resync, or revoke marks resync (nil).
   (def sync-cursor-advance ((cur TouchSyncCursor) (ev TouchSyncEvent)) -> (pair TouchSyncCursor bool)
     (let ((ch (touchsynccursor-channel cur))
           (last (touchsynccursor-last-seq cur))
@@ -549,18 +420,13 @@
                    (make-touchsynccursor ch last gen t)
                    cur) nil)))))
 
-  ;; True iff s contains an embedded NUL byte (0x00), via SIMD byte scan.
-  (def- has-nul? ((s str)) -> bool
-    (fx>= (bytes-find-byte s 0 0) 0))
-
   ;; Compute trimmed [start, end) of SSE field value raw[v0..e1) matching double-CR + 1-space SSE rules.
   (def- trim-sse-span ((raw str) (v0 i64) (e1 i64)) -> (values i64 i64)
     (let* ((e2 (if (and (fx> e1 v0) (fx= (byte raw (fx- e1 1)) 13)) (fx- e1 1) e1))
            (b2 (if (and (fx> e2 v0) (fx= (byte raw v0) 32)) (fx+ v0 1) v0)))
       (values b2 e2)))
 
-  ;; Zero-copy single-pass SSE line scanner: keeps single-line event/data as raw [start, end) spans in raw,
-  ;; allocating substrings only on rare multi-line data: blocks.
+  ;; Zero-copy single-pass SSE line scanner: keeps single-line event/data as raw [start, end) spans in raw.
   (def- scan-sse-raw ((raw str) (pos i64) (n i64) (ev-s i64) (ev-e i64)
                       (d-cnt i64) (ds i64) (de i64) (datas (list str))
                       (saw-cmt bool)) -> (values i64 i64 i64 i64 i64 (list str) bool)
@@ -577,18 +443,13 @@
              (scan-sse-raw raw next n eb ee d-cnt ds de datas saw-cmt)))
           ((and (fx>= llen 5) (string-eq-at raw pos "data:"))
            (bind ((db i64) (de2 i64)) (trim-sse-span raw (fx+ pos 5) e1)
-             (cond
-               ((fx= d-cnt 0)
-                (scan-sse-raw raw next n ev-s ev-e 1 db de2 nil saw-cmt))
-               ((fx= d-cnt 1)
-                (let ((l2 (cons (sub raw db de2) (cons "\n" (cons (sub raw ds de) nil)))))
-                  (scan-sse-raw raw next n ev-s ev-e 2 0 0 l2 saw-cmt)))
-               (t
-                (let ((l3 (cons (sub raw db de2) (cons "\n" datas))))
-                  (scan-sse-raw raw next n ev-s ev-e (fx+ d-cnt 1) 0 0 l3 saw-cmt))))))
-          (t
-           (scan-sse-raw raw next n ev-s ev-e d-cnt ds de datas
-                         (or saw-cmt (and (fx> llen 0) (fx= (byte raw pos) 58)))))))))
+             (if (fx= d-cnt 0)
+               (scan-sse-raw raw next n ev-s ev-e 1 db de2 nil saw-cmt)
+               (let ((base (if (fx= d-cnt 1) (cons (sub raw ds de) nil) datas)))
+                 (scan-sse-raw raw next n ev-s ev-e (fx+ d-cnt 1) 0 0
+                               (cons (sub raw db de2) (cons "\n" base)) saw-cmt)))))
+          (t (scan-sse-raw raw next n ev-s ev-e d-cnt ds de datas
+                           (or saw-cmt (and (fx> llen 0) (fx= (byte raw pos) 58)))))))))
 
   ;; Scan s[i..n) for the next JSON string special byte (< 0x20, '"', or '\\'), advancing inline across non-ASCII
   ;; bytes and handing off to SIMD bytes-find-json-special after 32 ASCII bytes.
@@ -617,7 +478,8 @@
             (cond
               ((fx= b 34) (fx+ j 1))
               ((fx< b 32) -1)
-              (t (if (fx< (fx+ j 1) n) (skip-json-str s (fx+ j 2) n) -1))))))))
+              ((fx< (fx+ j 1) n) (skip-json-str s (fx+ j 2) n))
+              (t -1)))))))
 
   ;; Skip ASCII JSON whitespace with 1-branch fast exit on non-whitespace (> 0x20).
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -626,12 +488,14 @@
       (let ((b (byte s i)))
         (cond
           ((fx> b 32) i)
-          ((or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9))
-           (skip-ws s (fx+ i 1) n))
+          ((or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (skip-ws s (fx+ i 1) n))
           (t i)))))
 
-  ;; Skip balanced nested JSON containers enforcing exact `{}` / `[]` delimiter matching (bit 0 = '}', bit 1 = ']',
-  ;; zero-allocation bitmask stack up to depth <= 32; invariant: 1 <= depth <= 32 on entry).
+  ;; Shared JSON atom/integer delimiter predicate (',', '}', ']', or JSON ASCII whitespace).
+  (def- json-delim? ((b i64)) -> bool
+    (or (fx= b 44) (fx= b 125) (fx= b 93) (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)))
+
+  ;; Skip balanced nested JSON containers enforcing exact `{}` / `[]` matching via 32-level bitmask stack.
   (def- skip-json-nested ((s str) (i i64) (n i64) (stk i64) (depth i64)) -> i64
     (if (fx>= i n)
       -1
@@ -651,18 +515,10 @@
              (t (skip-json-nested s (fx+ i 1) n (fxshr stk 1) (fx- depth 1)))))
           (t (skip-json-nested s (fx+ i 1) n stk depth))))))
 
-  ;; Skip a JSON atom up to the next delimiter or whitespace byte.
+  ;; Skip a JSON atom or flat/nested value.
   (def- skip-json-atom ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (or (fx= b 44) (fx= b 125) (fx= b 93) (fx<= b 32))
-          (if (or (fx>= b 44) (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9))
-            i
-            (skip-json-atom s (fx+ i 1) n))
-          (skip-json-atom s (fx+ i 1) n)))))
+    (if (or (fx>= i n) (json-delim? (byte s i))) i (skip-json-atom s (fx+ i 1) n)))
 
-  ;; Skip a flat JSON value (string, number, bool, null, or balanced nested object/array).
   (def- skip-json-val ((s str) (i i64) (n i64) (depth i64)) -> i64
     (if (or (fx>= i n) (fx> depth 32))
       -1
@@ -672,18 +528,13 @@
           ((or (fx= b 123) (fx= b 91)) (skip-json-nested s (fx+ i 1) n (if (fx= b 91) 1 0) (fx+ depth 1)))
           (t (skip-json-atom s i n))))))
 
-  ;; Value of the four hex digits at s[i..i+4), or -1 when one is missing or not a hex digit.
+  ;; Value of the four hex digits at s[i..i+4), or -1 on truncation or non-hex byte.
   (def- json-hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
     (cond
       ((fx= k 4) acc)
       ((fx>= (fx+ i k) n) -1)
-      (t
-       (let* ((b (byte s (fx+ i k)))
-              (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-                       ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-                       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-                       (t -1))))
-         (if (fx< d 0) -1 (json-hex4 s i n (fx+ k 1) (fx+ (fxshl acc 4) d)))))))
+      (t (let ((d (_cu/hex-val (byte s (fx+ i k)))))
+           (if (fx< d 0) -1 (json-hex4 s i n (fx+ k 1) (fx+ (fxshl acc 4) d)))))))
 
   ;; Push UTF-8 byte chunk(s) of Unicode scalar cp onto reverse acc (static literals for common ASCII escapes).
   (def- push-utf8 ((cp i64) (acc (list str))) -> (list str)
@@ -700,18 +551,13 @@
               (cons t6 (cons m6 (cons (bytes-byte (fx+ 128 (fxand (fxshr cp 12) 63)))
                                       (cons (bytes-byte (fx+ 240 (fxshr cp 18))) acc))))))))))
 
-  ;; Decodes the escape whose backslash is s[i] into scalar * 16 + escape length, joining surrogate pairs;
-  ;; -1 for an escape RFC 8259 lacks, U+0000, malformed hex, or lone surrogates, which fail closed as in mvc.sync.
+  ;; Decode escape at backslash s[i] into (scalar << 4) | esc-len, joining surrogate pairs; -1 on invalid/U+0000/lone surrogate.
   (def- json-escape ((s str) (i i64) (n i64)) -> i64
     (let* ((nx (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
            (cp (if (fx= nx 117) (json-hex4 s (fx+ i 2) n 0 0) -1)))
       (cond
         ((or (fx= nx 34) (fx= nx 92) (fx= nx 47)) (fx+ (fxshl nx 4) 2))
-        ((fx= nx 110) 162)
-        ((fx= nx 114) 210)
-        ((fx= nx 116) 146)
-        ((fx= nx 98) 130)
-        ((fx= nx 102) 194)
+        ((fx= nx 110) 162) ((fx= nx 114) 210) ((fx= nx 116) 146) ((fx= nx 98) 130) ((fx= nx 102) 194)
         ((or (fx< cp 1) (and (fx>= cp 56320) (fx<= cp 57343))) -1)
         ((and (fx>= cp 55296) (fx<= cp 56319))
          (let ((lo (if (and (fx< (fx+ i 7) n) (fx= (byte s (fx+ i 6)) 92) (fx= (byte s (fx+ i 7)) 117))
@@ -721,8 +567,7 @@
              -1)))
         (t (fx+ (fxshl cp 4) 6)))))
 
-  ;; Tight post-escape decoder: scans short runs inline in registers (zero SIMD call overhead on dense escapes)
-  ;; and promotes runs >= 8 plain bytes back to SIMD bytes-find-json-special.
+  ;; Post-escape JSON string decoder: scans short runs inline and promotes runs >= 8 plain bytes back to SIMD.
   (def- unescape-json-esc-loop ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> (values (? str) i64)
     (if (fx>= i n)
       (values nil -1)
@@ -731,52 +576,34 @@
         (cond
           ((fx< b 0) (values nil -1))
           ((fx= b 34)
-           (let ((a1 (if (fx> j start) (cons (sub s start j) acc) acc)))
-             (values (bytes-concat (rev-list a1 nil)) (fx+ j 1))))
+           (values (bytes-concat (rev-list (if (fx> j start) (cons (sub s start j) acc) acc) nil)) (fx+ j 1)))
           ((fx< b 32) (values nil -1))
           ((fx= b 92)
-           (let* ((e (json-escape s j n))
-                  (nx (fx+ j (fxand e 15))))
+           (let* ((e (json-escape s j n)) (nx (fx+ j (fxand e 15))))
              (if (fx< e 0)
                (values nil -1)
-               (let ((a1 (if (fx> j start) (cons (sub s start j) acc) acc)))
-                 (unescape-json-esc-loop s nx nx n (push-utf8 (fxshr e 4) a1))))))
+               (unescape-json-esc-loop s nx nx n
+                 (push-utf8 (fxshr e 4) (if (fx> j start) (cons (sub s start j) acc) acc))))))
           (t (unescape-json-esc-loop s start (fx+ j 1) n acc))))))
 
-  ;; Extract a JSON string value starting after its opening quote (zero-alloc fast path on unescaped strings).
+  ;; Extract a JSON string value after opening quote (zero-list fast path on unescaped strings).
   (def- unescape-json-str-end ((s str) (start i64) (n i64)) -> (values (? str) i64)
     (let ((j (scan-json-special s start n 32)))
-      (if (fx>= j n)
-        (values nil -1)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34) (values (if (fx= start j) "" (sub s start j)) (fx+ j 1)))
-            ((fx< b 32) (values nil -1))
-            (t
-             (let* ((e (json-escape s j n))
-                    (nx (fx+ j (fxand e 15))))
-               (if (fx< e 0)
-                 (values nil -1)
-                 (let ((a1 (if (fx> j start) (cons (sub s start j) nil) nil)))
-                   (unescape-json-esc-loop s nx nx n (push-utf8 (fxshr e 4) a1)))))))))))
+      (if (and (fx< j n) (fx= (byte s j) 34))
+        (values (if (fx= start j) "" (sub s start j)) (fx+ j 1))
+        (unescape-json-esc-loop s start j n nil))))
 
-  ;; Parse a JSON string value at vpos returning (values decoded next-pos); falls back to skip-json-str on escape error.
+  ;; Parse JSON string value at vpos returning (values decoded next-pos); falls back to skip-json-str on escape error.
   (def- parse-jstr-step ((s str) (vpos i64) (n i64)) -> (values (? str) i64)
     (if (and (fx< vpos n) (fx= (byte s vpos) 34))
       (bind ((sv (? str)) (nx i64)) (unescape-json-str-end s (fx+ vpos 1) n)
-        (if (fx>= nx 0)
-          (values sv nx)
-          (values nil (skip-json-str s (fx+ vpos 1) n))))
+        (if (fx>= nx 0) (values sv nx) (values nil (skip-json-str s (fx+ vpos 1) n))))
       (values nil (skip-json-val s vpos n 0))))
 
-  ;; Strict JSON integer terminator predicate.
-  (def- json-int-term? ((b i64)) -> bool
-    (or (fx= b 44) (fx= b 125) (fx= b 93) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-  ;; Result of a missing or malformed integer field, above every 15-digit value.
+  ;; Sentinel for missing or malformed integer field, above every 15-digit value.
   (def- NO-INT () -> i64 1000000000000000)
 
-  ;; Read bounded base-10 integer (<= 15 digits, strict JSON terminator, no leading zero), returning (values val end-pos).
+  ;; Read bounded base-10 integer (<= 15 digits, strict JSON terminator, no leading zero).
   (def- parse-json-i64-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (values i64 i64)
     (let ((b (if (fx< i n) (byte s i) 44)))
       (cond
@@ -785,48 +612,41 @@
          (if (and (fx= digits 1) (fx= acc 0))
            (values (NO-INT) -1)
            (parse-json-i64-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digits 1))))
-        ((and (fx> digits 0) (json-int-term? b)) (values acc i))
+        ((and (fx> digits 0) (json-delim? b)) (values acc i))
         (t (values (NO-INT) -1)))))
 
   ;; Parse signed base-10 integer starting at vpos returning (values val next-pos) without re-scanning valid ints.
   (def- parse-ji64-step ((s str) (vpos i64) (n i64)) -> (values i64 i64)
-    (cond
-      ((or (fx< vpos 0) (fx>= vpos n)) (values (NO-INT) -1))
-      ((fx= (byte s vpos) 45)
-       (bind ((x i64) (ep i64)) (parse-json-i64-loop s (fx+ vpos 1) n 0 0)
-         (if (fx>= ep 0) (values (fx- 0 x) ep) (values (NO-INT) (skip-json-val s vpos n 0)))))
-      (t
-       (bind ((x i64) (ep i64)) (parse-json-i64-loop s vpos n 0 0)
-         (if (fx>= ep 0) (values x ep) (values (NO-INT) (skip-json-val s vpos n 0)))))))
+    (if (or (fx< vpos 0) (fx>= vpos n))
+      (values (NO-INT) -1)
+      (let ((neg (fx= (byte s vpos) 45)))
+        (bind ((x i64) (ep i64)) (parse-json-i64-loop s (if neg (fx+ vpos 1) vpos) n 0 0)
+          (if (fx>= ep 0)
+            (values (if neg (fx- 0 x) x) ep)
+            (values (NO-INT) (skip-json-val s vpos n 0)))))))
 
   ;; Map raw key bytes s[ks..ke) to slot 0..6 for mode (0=resync, 1=op, 2=delta), or -1 if ignored.
-  ;; Slots: 0=s0(ch/k), 1=n0(min_seq/seq/p), 2=n1(gen/u), 3=s1(a/b), 4=s2(t), 5=s3(h), 6=n2(v).
   (def- match-json-slot ((mode i64) (s str) (ks i64) (ke i64)) -> i64
-    (let* ((klen (fx- ke ks))
-           (b0 (if (fx> klen 0) (byte s ks) 0)))
+    (let* ((klen (fx- ke ks)) (b0 (if (fx> klen 0) (byte s ks) 0)))
       (cond
         ((fx= mode 2)
          (if (fx= klen 1)
            (cond ((fx= b0 107) 0) ((fx= b0 112) 1) ((fx= b0 117) 2) ((fx= b0 118) 6) ((fx= b0 98) 3) (t -1))
            -1))
         ((and (fx= klen 2) (fx= b0 99) (fx= (byte s (fx+ ks 1)) 104)) 0)
-        ((fx= mode 0)
-         (if (and (fx= klen 7) (fx= b0 109) (string-eq-at s ks "min_seq")) 1 -1))
+        ((fx= mode 0) (if (and (fx= klen 7) (fx= b0 109) (string-eq-at s ks "min_seq")) 1 -1))
         ((fx= klen 3)
-         (cond
-           ((and (fx= b0 115) (string-eq-at s ks "seq")) 1)
-           ((and (fx= b0 103) (string-eq-at s ks "gen")) 2)
-           (t -1)))
-        ((fx= klen 1)
-         (cond ((fx= b0 97) 3) ((fx= b0 116) 4) ((fx= b0 104) 5) (t -1)))
+         (cond ((and (fx= b0 115) (string-eq-at s ks "seq")) 1)
+               ((and (fx= b0 103) (string-eq-at s ks "gen")) 2)
+               (t -1)))
+        ((fx= klen 1) (cond ((fx= b0 97) 3) ((fx= b0 116) 4) ((fx= b0 104) 5) (t -1)))
         (t -1))))
 
   ;; Zero-allocation register-state JSON object scanner shared by mvc-resync, mvc-op, and AlienPicDelta.
-  ;; Single recursive tail site and single multi-value epilogue keep code compact across -Os/-O1/-O2.
   (def- scan-json-obj-loop ((mode i64) (mask i64) (s str) (i i64) (n i64)
                             (seen i64) (s0 (? str)) (n0 i64) (n1 i64) (n2 i64)
                             (s1 (? str)) (s2 (? str)) (s3 (? str)))
-    -> (values (? str) i64 i64 i64 (? str) (? str) (? str))
+      -> (values (? str) i64 i64 i64 (? str) (? str) (? str))
     (let ((p (if (fx= seen mask) n (skip-ws s i n))))
       (if (or (fx>= p n) (not (fx= (byte s p) 34)))
         (values s0 n0 n1 n2 s1 s2 s3)
@@ -841,8 +661,7 @@
               (bind ((ve i64) (ns0 (? str)) (nn0 i64) (nn1 i64) (nn2 i64)
                      (ns1 (? str)) (ns2 (? str)) (ns3 (? str)))
                 (cond
-                  (dup
-                   (values (skip-json-val s vp n 0) s0 n0 n1 n2 s1 s2 s3))
+                  (dup (values (skip-json-val s vp n 0) s0 n0 n1 n2 s1 s2 s3))
                   ((or (fx= slot 1) (fx= slot 2) (fx= slot 6))
                    (bind ((iv i64) (ve1 i64)) (parse-ji64-step s vp n)
                      (values ve1 s0 (if (fx= slot 1) iv n0) (if (fx= slot 2) iv n1)
@@ -856,63 +675,51 @@
                     (scan-json-obj-loop mode mask s (fx+ nx 1) n seen1 ns0 nn0 nn1 nn2 ns1 ns2 ns3)
                     (values ns0 nn0 nn1 nn2 ns1 ns2 ns3))))))))))
 
-  ;; Enter a top-level JSON object within raw[start..end) and scan its fields once (clamping end <= len enables -O2 BCE).
+  ;; Enter top-level JSON object within raw[start..end0) and scan fields once (inline clamping enables -O2 BCE).
   (def- scan-json-obj-range ((mode i64) (mask i64) (raw str) (start i64) (end0 i64))
-    -> (values (? str) i64 i64 i64 (? str) (? str) (? str))
+      -> (values (? str) i64 i64 i64 (? str) (? str) (? str))
     (let* ((end (if (fx< end0 (len raw)) end0 (len raw)))
            (p0 (skip-ws raw start end)))
       (if (and (fx< p0 end) (fx= (byte raw p0) 123))
         (scan-json-obj-loop mode mask raw (fx+ p0 1) end 0 nil (NO-INT) (NO-INT) (NO-INT) nil nil nil)
         (values nil (NO-INT) (NO-INT) (NO-INT) nil nil nil))))
 
-  ;; Largest legacy frame mvc.stream emits: a SafeHtmlFragment of at most 262,144 bytes that json/quote-str expands
-  ;; at most sixfold, plus the bounded channel, target, id and envelope.
-  (def- sse-frame-cap () -> i64 1576960)
-
   ;; Parse one SSE frame produced by mvc.stream (mvc-op, mvc-resync, mvc-revoked, keepalive).
-  ;; Hardened against oversized frames (> sse-frame-cap), embedded NULs, invalid escapes, and negative seq/gen.
+  ;; Hardened against oversized frames (> 1,576,960 B), embedded NULs, invalid escapes, and negative seq/gen.
   (def parse-mvc-sse-frame ((raw str)) -> TouchSyncEvent
     (let ((rlen (len raw)))
       (cond
-        ((fx> rlen (sse-frame-cap)) (SyncInvalid "sse frame too large"))
-        ((has-nul? raw) (SyncInvalid "embedded nul byte"))
+        ((fx> rlen 1576960) (SyncInvalid "sse frame too large"))
+        ((fx>= (bytes-find-byte raw 0 0) 0) (SyncInvalid "embedded nul byte"))
         (t
          (bind ((ev-s i64) (ev-e i64) (d-cnt i64) (ds i64) (de i64) (datas (list str)) (saw-cmt bool))
            (scan-sse-raw raw 0 rlen 0 0 0 0 0 nil nil)
            (let* ((ev-len (fx- ev-e ev-s))
                   (dsrc (if (fx<= d-cnt 1) raw (bytes-concat (rev-list datas nil))))
                   (dbeg (if (fx= d-cnt 1) ds 0))
-                  (dend
-                    (cond
-                      ((fx= d-cnt 1) de)
-                      ((fx= d-cnt 0) 0)
-                      (t (len dsrc)))))
+                  (dend (cond ((fx= d-cnt 1) de) ((fx= d-cnt 0) 0) (t (len dsrc)))))
              (cond
-               ((and (fx= ev-len 0) (fx= dbeg dend) saw-cmt)
-                (SyncKeepalive))
-               ((and (fx= ev-len 11) (string-eq-at raw ev-s "mvc-revoked"))
-                (SyncRevoked))
+               ((and (fx= ev-len 0) (fx= dbeg dend) saw-cmt) (SyncKeepalive))
+               ((and (fx= ev-len 11) (string-eq-at raw ev-s "mvc-revoked")) (SyncRevoked))
                ((and (fx= ev-len 10) (string-eq-at raw ev-s "mvc-resync"))
                 (bind ((ch (? str)) (ms i64) (_n1 i64) (_n2 i64) (_s1 (? str)) (_s2 (? str)) (_s3 (? str)))
                   (scan-json-obj-range 0 3 dsrc dbeg dend)
-                  (cond
-                    ((not ch) (SyncInvalid "missing ch"))
-                    ((fx= ms (NO-INT)) (SyncInvalid "missing min_seq"))
-                    ((fx< ms 0) (SyncInvalid "negative min_seq"))
-                    (t (SyncResync ch ms)))))
+                  (cond ((not ch) (SyncInvalid "missing ch"))
+                        ((fx= ms (NO-INT)) (SyncInvalid "missing min_seq"))
+                        ((fx< ms 0) (SyncInvalid "negative min_seq"))
+                        (t (SyncResync ch ms)))))
                ((and (fx= ev-len 6) (string-eq-at raw ev-s "mvc-op"))
                 (bind ((ch (? str)) (sq i64) (gn i64) (_n2 i64) (act (? str)) (tgt (? str)) (pl (? str)))
                   (scan-json-obj-range 1 63 dsrc dbeg dend)
-                  (cond
-                    ((not ch) (SyncInvalid "missing ch"))
-                    ((fx= sq (NO-INT)) (SyncInvalid "missing seq"))
-                    ((fx< sq 0) (SyncInvalid "negative seq"))
-                    ((fx= gn (NO-INT)) (SyncInvalid "missing gen"))
-                    ((fx< gn 0) (SyncInvalid "negative gen"))
-                    ((not act) (SyncInvalid "missing a"))
-                    ((not tgt) (SyncInvalid "missing t"))
-                    ((not pl) (SyncInvalid "missing h"))
-                    (t (SyncOp ch sq gn act tgt pl)))))
+                  (cond ((not ch) (SyncInvalid "missing ch"))
+                        ((fx= sq (NO-INT)) (SyncInvalid "missing seq"))
+                        ((fx< sq 0) (SyncInvalid "negative seq"))
+                        ((fx= gn (NO-INT)) (SyncInvalid "missing gen"))
+                        ((fx< gn 0) (SyncInvalid "negative gen"))
+                        ((not act) (SyncInvalid "missing a"))
+                        ((not tgt) (SyncInvalid "missing t"))
+                        ((not pl) (SyncInvalid "missing h"))
+                        (t (SyncOp ch sq gn act tgt pl)))))
                (t (SyncInvalid (cat "unknown sse event " (if (fx= ev-len 0) "" (sub raw ev-s ev-e))))))))))))
 
   ;; Encode one canonical AlienPic real-time domain delta JSON payload.
@@ -936,31 +743,20 @@
           ((and (fx= b1 35) (string-eq-at s amp "&#39;")) 629)
           (t 0)))))
 
-  ;; Accumulate HTML-unescaped chunks via SIMD '&' scan for bytes-concat (avoids strbuf runtime bloat).
-  (def- unescape-html-chunks ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> str
+  ;; Unescape HTML entities (&quot;, &amp;, &lt;, &gt;, &#39;) via SIMD '&' scan; returns nil without alloc when absent.
+  (def- unescape-html-loop ((s str) (start i64) (i i64) (n i64) (acc (list str))) -> (? str)
     (let ((amp (if (fx>= i n) -1 (bytes-find-byte s i 38))))
       (if (fx< amp 0)
-        (bytes-concat (rev-list (if (fx> n start) (cons (sub s start n) acc) acc) nil))
+        (if (not (pairp acc))
+          nil
+          (bytes-concat (rev-list (if (fx> n start) (cons (sub s start n) acc) acc) nil)))
         (let ((m (match-html-ent s amp n)))
           (if (fx= m 0)
-            (unescape-html-chunks s start (fx+ amp 1) n acc)
+            (unescape-html-loop s start (fx+ amp 1) n acc)
             (let* ((nx (fx+ amp (fxand m 15)))
                    (ent (bytes-byte (fxshr m 4)))
-                   (acc1 (if (fx> amp start) (cons ent (cons (sub s start amp) acc)) (cons ent acc))))
-              (unescape-html-chunks s nx nx n acc1)))))))
-
-  ;; Unescape HTML entities (&quot;, &amp;, &lt;, &gt;, &#39;), returning nil without allocating when none are present.
-  (def- unescape-html-loop ((s str) (i i64) (n i64)) -> (? str)
-    (let ((amp (if (fx>= i n) -1 (bytes-find-byte s i 38))))
-      (if (fx< amp 0)
-        nil
-        (let ((m (match-html-ent s amp n)))
-          (if (fx= m 0)
-            (unescape-html-loop s (fx+ amp 1) n)
-            (let* ((nx (fx+ amp (fxand m 15)))
-                   (ent (bytes-byte (fxshr m 4)))
-                   (acc1 (if (fx> amp 0) (cons ent (cons (sub s 0 amp) nil)) (cons ent nil))))
-              (unescape-html-chunks s nx nx n acc1)))))))
+                   (a1 (if (fx> amp start) (cons (sub s start amp) acc) acc)))
+              (unescape-html-loop s nx nx n (cons ent a1))))))))
 
   ;; Parse raw JSON object starting at first '{' in s into an AlienPicDelta without outer substring allocation.
   (def- parse-alienpic-delta-json ((s str)) -> (res/Option AlienPicDelta)
@@ -973,17 +769,16 @@
             (res/None)
             (res/Some (make-alienpicdelta k pid uid v body)))))))
 
-  ;; Decode one AlienPic domain delta payload: tries raw JSON first (handling any legal leading/internal JSON
-  ;; whitespace while preserving literal HTML entities like "&amp;" / "&quot;"), falling back to SafeHtmlFragment.
+  ;; Decode one AlienPic domain delta payload: tries raw JSON first, falling back to SafeHtmlFragment unescaping.
   (def decode-alienpic-delta ((payload str)) -> (res/Option AlienPicDelta)
     (match (parse-alienpic-delta-json payload)
       ((res/Some d) (res/Some d))
       ((res/None)
-       (let ((u (unescape-html-loop payload 0 (len payload))))
+       (let ((u (unescape-html-loop payload 0 0 (len payload) nil)))
          (if (not u) (res/None) (parse-alienpic-delta-json u))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 5. Flat :keyword S-Expression View Macro (aligned with mvc.view sec 3.1)
+  ;; 4. Flat :keyword S-Expression View Macro (aligned with mvc.view sec 3.1)
   ;; ---------------------------------------------------------------------------
 
   ;; Exported macro-support node constructor invoked by expanded (mvc-node ...) forms.
@@ -992,65 +787,44 @@
                         (kids (list ui/VNode))) -> ui/VNode
     (ui/make-vnode kind key st pi ps bs kids (res/None) (res/None)))
 
-  ;; True iff form is a keyword symbol starting with ":".
   (def- kw-sym? (x)
     (and (symbolp x) (let ((s (str x))) (and (fx> (len s) 1) (fx= (byte s 0) 58)))))
 
-  ;; Numeric id of keyword k in an alternating (k id ...) list, or nil.
   (def- kw-id (k xs)
     (cond ((not (pairp xs)) nil) ((equal k (car xs)) (car (cdr xs))) (t (kw-id k (cdr (cdr xs))))))
 
-  ;; Map leading element tag keyword to AM_VIEW_* numeric constant.
   (def- tag->view-kind (kw)
     (let ((id (kw-id kw '(":box" 0 ":vstack" 1 ":hstack" 2 ":zstack" 3 ":text" 4 ":button" 5 ":text-field" 6 ":image" 7
                           ":scroll-view" 8 ":toggle" 10 ":spacer" 11 ":native" 12))))
       (if (not id) (error (cat "mvc-node: unknown mobile view tag " kw)) id)))
 
-  ;; Split flat (:kw val ...) attribute pairs from trailing child forms.
-  (def- split-attrs (xs attrs)
+  ;; Single-pass attribute parser/folder: converts logical-point geometry (:w, :h, :pad, :gap, :radius, :size) to Q4
+  ;; (* 16) at compile time and returns (key-e st-e pi-e ps-e bs-e trailing-kids).
+  (def- fold-view-attrs (xs key-e st-e pi-e ps-e bs-e)
     (cond
-      ((not (pairp xs)) (cons (reverse attrs) nil))
-      ((kw-sym? (car xs))
-       (if (not (pairp (cdr xs)))
-         (error (cat "mvc-node: attribute missing value: " (str (car xs))))
-         (split-attrs (cdr (cdr xs))
-                      (cons (cons (str (car xs)) (car (cdr xs))) attrs))))
-      (t (cons (reverse attrs) xs))))
+      ((not (and (pairp xs) (kw-sym? (car xs)))) (list key-e st-e pi-e ps-e bs-e xs))
+      ((not (pairp (cdr xs))) (error (cat "mvc-node: attribute missing value: " (str (car xs)))))
+      (t
+       (let* ((k (str (car xs))) (v (car (cdr xs))) (tl (cdr (cdr xs))) (q4 (list '* v 16))
+              (q4-id (kw-id k '(":size" 3 ":radius" 5)))
+              (i32-id (kw-id k '(":bg" 1 ":fg" 2 ":weight" 4 ":clip" 12 ":fit" 18 ":nav-tx" 21 ":anim-ms" 27 ":anim-curve" 28)))
+              (str-id (kw-id k '(":text" 100 ":placeholder" 101 ":asset" 102 ":label" 103 ":role" 104
+                                 ":native-kind" 108 ":native-config" 109)))
+              (ev-id (kw-id k '(":on-tap" 2 ":on-change" 4 ":on-swipe" 11 ":on-refresh" 12 ":on-pinch" 15 ":on-pan" 16
+                                ":on-double-tap" 17 ":on-native" 18))))
+         (cond
+           ((equal k ":key") (fold-view-attrs tl v st-e pi-e ps-e bs-e))
+           ((equal k ":w") (fold-view-attrs tl key-e (list 'touch.dsl/st-size st-e q4 -1) pi-e ps-e bs-e))
+           ((equal k ":h") (fold-view-attrs tl key-e (list 'touch.dsl/st-size st-e -1 q4) pi-e ps-e bs-e))
+           ((equal k ":pad") (fold-view-attrs tl key-e (list 'touch.dsl/st-pad-xy st-e q4 q4) pi-e ps-e bs-e))
+           ((equal k ":gap") (fold-view-attrs tl key-e (list 'touch.dsl/st-gap st-e q4) pi-e ps-e bs-e))
+           ((equal k ":grow") (fold-view-attrs tl key-e (list 'touch.dsl/st-flex st-e v 1 -1) pi-e ps-e bs-e))
+           (q4-id (fold-view-attrs tl key-e st-e (list 'cons (list 'touch.ui/make-propi32 q4-id q4) pi-e) ps-e bs-e))
+           (i32-id (fold-view-attrs tl key-e st-e (list 'cons (list 'touch.ui/make-propi32 i32-id v) pi-e) ps-e bs-e))
+           (str-id (fold-view-attrs tl key-e st-e pi-e (list 'cons (list 'touch.ui/make-propstr str-id v) ps-e) bs-e))
+           (ev-id (fold-view-attrs tl key-e st-e pi-e ps-e (list 'cons (list 'touch.ui/make-eventbind ev-id v) bs-e)))
+           (t (error (cat "mvc-node: unknown attribute " k))))))))
 
-  ;; Fold one (:attr . val-expr) into accumulated builder expressions; logical-point geometry attributes
-  ;; (:w, :h, :pad, :gap, :radius, :size) convert pt -> Q4 (* 16) at compile time.
-  (def- fold-attr (k v key-e st-e pi-e ps-e bs-e)
-    (let* ((q4 (list '* v 16))
-           (q4-id (kw-id k '(":size" 3 ":radius" 5)))
-           (i32-id (kw-id k '(":bg" 1 ":fg" 2 ":weight" 4 ":clip" 12 ":fit" 18 ":nav-tx" 21 ":anim-ms" 27 ":anim-curve" 28)))
-           (str-id (kw-id k '(":text" 100 ":placeholder" 101 ":asset" 102 ":label" 103 ":role" 104
-                              ":native-kind" 108 ":native-config" 109)))
-           (ev-id (kw-id k '(":on-tap" 2 ":on-change" 4 ":on-swipe" 11 ":on-refresh" 12 ":on-pinch" 15 ":on-pan" 16
-                             ":on-double-tap" 17 ":on-native" 18))))
-      (cond
-        ((equal k ":key") (list v st-e pi-e ps-e bs-e))
-        ((equal k ":w") (list key-e (list 'touch.dsl/st-size st-e q4 -1) pi-e ps-e bs-e))
-        ((equal k ":h") (list key-e (list 'touch.dsl/st-size st-e -1 q4) pi-e ps-e bs-e))
-        ((equal k ":pad") (list key-e (list 'touch.dsl/st-pad-xy st-e q4 q4) pi-e ps-e bs-e))
-        ((equal k ":gap") (list key-e (list 'touch.dsl/st-gap st-e q4) pi-e ps-e bs-e))
-        ((equal k ":grow") (list key-e (list 'touch.dsl/st-flex st-e v 1 -1) pi-e ps-e bs-e))
-        (q4-id (list key-e st-e (list 'cons (list 'touch.ui/make-propi32 q4-id q4) pi-e) ps-e bs-e))
-        (i32-id (list key-e st-e (list 'cons (list 'touch.ui/make-propi32 i32-id v) pi-e) ps-e bs-e))
-        (str-id (list key-e st-e pi-e (list 'cons (list 'touch.ui/make-propstr str-id v) ps-e) bs-e))
-        (ev-id (list key-e st-e pi-e ps-e (list 'cons (list 'touch.ui/make-eventbind ev-id v) bs-e)))
-        (t (error (cat "mvc-node: unknown attribute " k))))))
-
-  ;; Fold all parsed attributes into (key st pi ps bs) expression tuple.
-  (def- fold-attrs (attrs state)
-    (if (not (pairp attrs))
-      state
-      (let ((kv (car attrs)))
-        (fold-attrs (cdr attrs)
-                    (fold-attr (car kv) (cdr kv)
-                               (nth 0 state) (nth 1 state) (nth 2 state)
-                               (nth 3 state) (nth 4 state))))))
-
-  ;; Expand a list of child forms recursively into a (list ...) expression.
   (def- expand-kids (kids acc)
     (if (not (pairp kids))
       (cons 'list (reverse acc))
@@ -1058,42 +832,26 @@
 
   ;; Expand one declarative flat :keyword mobile view form at compile time.
   (def- expand-view-form (form)
-    (cond
-      ((not (pairp form)) form)
-      ((not (kw-sym? (car form))) form)
-      (t
-       (let ((kw (str (car form))))
-         (cond
-           ((equal kw ":if")
-            (list 'if (nth 1 form) (expand-view-form (nth 2 form)) (expand-view-form (nth 3 form))))
-           ((equal kw ":let")
-            (list 'let (nth 1 form) (expand-view-form (nth 2 form))))
-           (t
-            (let* ((kind (tag->view-kind kw))
-                   (split (split-attrs (cdr form) nil))
-                   (attrs (car split))
-                   (kids (cdr split))
-                   (st0 (list 1 (list 'touch.dsl/st-default) 'nil 'nil 'nil))
-                   (st1 (fold-attrs attrs st0))
-                   (key-e (nth 0 st1))
-                   (sty-e (nth 1 st1))
-                   (pi-e (nth 2 st1))
-                   (ps-e (nth 3 st1))
-                   (bs-e (nth 4 st1))
-                   ;; Allow bare string/expr child on :text and :button as shorthand for :text prop.
-                   (is-leaf-str (and (or (fx= kind 4) (fx= kind 5))
-                                     (pairp kids) (not (pairp (cdr kids)))
-                                     (not (and (pairp (car kids)) (kw-sym? (car (car kids)))))))
-                   (ps-final (if is-leaf-str
-                               (list 'cons (list 'touch.ui/make-propstr 100 (car kids)) ps-e)
-                               ps-e))
-                   (kids-final (if is-leaf-str 'nil (expand-kids kids nil))))
-              (list 'touch.mvc/mvc__build-node kind key-e sty-e pi-e ps-final bs-e kids-final))))))))
+    (if (not (and (pairp form) (kw-sym? (car form))))
+      form
+      (let ((kw (str (car form))))
+        (cond
+          ((equal kw ":if")
+           (list 'if (nth 1 form) (expand-view-form (nth 2 form)) (expand-view-form (nth 3 form))))
+          ((equal kw ":let")
+           (list 'let (nth 1 form) (expand-view-form (nth 2 form))))
+          (t
+           (let* ((kind (tag->view-kind kw))
+                  (r (fold-view-attrs (cdr form) 1 '(touch.dsl/st-default) 'nil 'nil 'nil))
+                  (ps-e (nth 3 r)) (kids (nth 5 r))
+                  (leaf? (and (or (fx= kind 4) (fx= kind 5)) (pairp kids) (not (pairp (cdr kids)))
+                              (not (and (pairp (car kids)) (kw-sym? (car (car kids)))))))
+                  (ps1 (if leaf? (list 'cons (list 'touch.ui/make-propstr 100 (car kids)) ps-e) ps-e)))
+             (list 'touch.mvc/mvc__build-node kind (nth 0 r) (nth 1 r) (nth 2 r) ps1 (nth 4 r)
+                   (if leaf? 'nil (expand-kids kids nil)))))))))
 
-  ;; Compile-time flat :keyword S-expr view macro (mirrors mvc.view sec 3.1 syntax).
-  (defmacro mvc-node (form)
-    (expand-view-form form))
+  ;; Compile-time flat :keyword S-expr view macro and typed view definer.
+  (defmacro mvc-node (form) (expand-view-form form))
 
-  ;; Define a typed mobile view function whose body uses flat :keyword mvc-node syntax.
   (defmacro deftouch-view (name params body)
     (list 'def name params '-> 'touch.ui/VNode (expand-view-form body))))
