@@ -1687,12 +1687,71 @@
 ;; R6 mutant killers wrapper.
 (def- test-r6-mutants ((q Mock)) -> bool !ffi
   (test-r6-mutant-plan q) (test-r6-mutant-optim q) (test-r6-mutant-dw q) (test-r6-mutant-row q))
+
+;; Captured uploads, caller buffers and repeat tables at their exact edges.
+;; The state carries nonzero registry counters, and every refusal returns
+;; that same state without sending the engine operation.
+(def- test-plan-limits ((q Mock)) -> bool !ffi
+  (let ((z (make-opsstate nil nil 7 nil 9)))
+    (let ((d (plan-mock)))
+      (ten! d 28 0 256 300000) (ten! d 29 0 257 400000)
+      (setf! d "capturing" (yes))
+      (let ((r (ffi-plan-sync-io d z 777 7 (ints (list 29 12))
+                                 (ints (list 100000 0)) (ints (list 1028 0)) 2
+                                 (ints nil) (no-ints) (no-ints) nil 2 t 0)))
+        (eq! q "capture upload 1028 refused" (rc r) -9)
+        (eq! q "capture upload 1028 text" (msg r)
+             "ERR_CAPTURE upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)")
+        (eq! q "capture upload 1028 count" (opsresult-values (car r)) (list 0))
+        (chk q "capture upload 1028 state untouched" (equal (cdr r) z))
+        (eq! q "capture upload 1028 not sent" (log-count d "exec plan_sync_io") 0))
+      (let ((r (ffi-plan-sync-io d z 777 7 (ints (list 28 12))
+                                 (ints (list 100000 0)) (ints (list 1024 0)) 2
+                                 (ints nil) (no-ints) (no-ints) nil 2 t 0)))
+        (eq! q "capture upload 1024 accepted" (rc r) 0)
+        (eq! q "capture upload 1024 values" (opsresult-values (car r)) (list 2 16 16))
+        (eq! q "capture upload 1024 sent once" (log-count d "exec plan_sync_io") 1))
+      (ffi-handle-free (mock-h d)))
+    (let ((d (plan-mock)))
+      (let ((r (ffi-plan-run-ptrs d z 777 7 0 2
+                                  (make-opsptrs t (list (make-opsptr 65536 17179869185 0 0)
+                                                        (make-opsptr 137438953472 4 0 0)))
+                                  2
+                                  (make-opsptrs t (list (make-opsptr 137439019008 4 0 0)
+                                                        (make-opsptr 137439084544 4 0 0))) 0)))
+        (eq! q "caller buffer past 64 GiB refused" (rc r) -1)
+        (eq! q "caller buffer past 64 GiB text" (msg r)
+             "ERR_INVALID_ARG input[0] byte size overflow")
+        (chk q "caller buffer past 64 GiB state untouched" (equal (cdr r) z))
+        (eq! q "caller buffer past 64 GiB not sent" (log-count d "exec plan_run_ptrs") 0))
+      (let ((r (ffi-plan-run-ptrs d z 777 7 0 2
+                                  (make-opsptrs t (list (make-opsptr 65536 17179869184 0 0)
+                                                        (make-opsptr 137438953472 4 0 0)))
+                                  2
+                                  (make-opsptrs t (list (make-opsptr 137439019008 4 0 0)
+                                                        (make-opsptr 137439084544 4 0 0))) 0)))
+        (eq! q "caller buffer of 64 GiB accepted" (rc r) 0)
+        (eq! q "caller buffer of 64 GiB sent once" (log-count d "exec plan_run_ptrs") 1))
+      (ffi-handle-free (mock-h d)))
+    (let ((d (plan-mock)))
+      (let ((r (ffi-plan-run-repeat d z 777 7 2 (ints (list 11 12)) 2 2
+                                    (ints nil) 2 t 0)))
+        (eq! q "repeat per-step flag 2 refused" (rc r) -1)
+        (eq! q "repeat per-step flag 2 text" (msg r)
+             "ERR_INVALID_ARG bad plan_run_repeat arguments")
+        (chk q "repeat per-step flag 2 state untouched" (equal (cdr r) z))
+        (eq! q "repeat per-step flag 2 made no driver call" (getf d "calls") 0))
+      (let ((r (ffi-plan-run-repeat d z 777 7 2 (ints (list 11 12 11 12)) 2 1
+                                    (ints nil) 2 t 0)))
+        (eq! q "repeat per-step flag 1 accepted" (rc r) 0)
+        (eq! q "repeat per-step flag 1 steps" (log-count d "exec plan_run_repeat") 2))
+      (progn (ffi-handle-free (mock-h d)) t))))
 ;; Runs the suite and prints one result.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((t (new-mock nil)))
 (test-plans t) (test-repeat-io t) (test-ptrs t) (test-ext t)
     (test-optim t) (test-infer t) (test-dw t) (test-poison t) (test-review t)
-    (test-r2-fixes t) (test-r4-fixes t) (test-r5-a t) (test-r5-b t) (test-r5-c t) (test-r5-d t) (test-r5-f t) (test-r5-g t) (test-r5-h t) (test-r5-i t)  (test-r6-close-table t) (test-r7-close-m2 t) (test-r6-create-table t) (test-r6-open-table t) (test-r6-h1 t) (test-r6-mutants t) (test-mutation-sweep t) (test-mmap-scale t) (test-performance t)
+    (test-r2-fixes t) (test-r4-fixes t) (test-r5-a t) (test-r5-b t) (test-r5-c t) (test-r5-d t) (test-r5-f t) (test-r5-g t) (test-r5-h t) (test-r5-i t)  (test-r6-close-table t) (test-r7-close-m2 t) (test-r6-create-table t) (test-r6-open-table t) (test-r6-h1 t) (test-r6-mutants t) (test-mutation-sweep t) (test-plan-limits t) (test-mmap-scale t) (test-performance t)
     (if (null (getf t "bad"))
       (progn (print (cat "PASS cuda_ffi_ops_bridge_test ("
                          (str (getf t "n")) " checks)")) 0)

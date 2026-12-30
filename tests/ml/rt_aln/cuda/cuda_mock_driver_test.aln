@@ -1482,6 +1482,48 @@
   (+ (capture-tests) (capture-fork-tests prefix) (capture-isolation-tests prefix)
      (capture-mode-tests prefix) (independent-capture-tests prefix) (capture-launch-tests prefix)))
 
+;; Transpose, work budget and reduction limits. Each refusal reads its
+;; nonzero output back before the neighbouring call that should work, so a
+;; queued-but-hidden write cannot masquerade as a clean refusal.
+(def- library-limit-tests ((prefix (list any))) -> i64
+  (+ (scenario 9223372036854775808 prefix
+       '((bl 0 "cublasCreate_v2" () 0 any)
+         (set-stream 0 "cublasSetStream_v2" (bl a) 0 nil)
+         (operands 0 "mockHostWrite" (h (bytes 0 0 0 64 0 0 64 64 0 0 0 0 0 0 0 0 0 0 224 64)) 0 nil)
+         (upload 0 "cuMemcpyHtoD_v2" (x h 20) 0 nil)
+         (transpose-3-refused 0 "cublasSgemm_v2" (bl 3 0 1 1 1 1 (x 1 0 0) ((+ x 4) 1 0 0) 0 ((+ x 16) 1 0 0) 1 68) 7 "invalid GEMM transpose")
+         (down-refused 0 "cuMemcpyDtoH_v2" (h (+ x 16) 4) 0 nil)
+         (transpose-3-output-untouched 0 "mockHostRead" (h 4) 0 (bytes 0 0 224 64))
+         (transpose-2-accepted 0 "cublasSgemm_v2" (bl 2 0 1 1 1 1 (x 1 0 0) ((+ x 4) 1 0 0) 0 ((+ x 16) 1 0 0) 1 68) 0 nil)
+         (drain 0 "cuStreamSynchronize" (a) 0 nil)
+         (down 0 "cuMemcpyDtoH_v2" (h (+ x 16) 4) 0 nil)
+         (transpose-2-product-six 0 "mockHostRead" (h 4) 0 (bytes 0 0 192 64))))
+     (scenario 9223372036854775808 prefix
+       '((bl 0 "cublasCreate_v2" () 0 any)
+         (set-stream 0 "cublasSetStream_v2" (bl a) 0 nil)
+         (ones 0 "cuMemsetD32_v2" (x 1065353216 16) 0 nil)
+         (sentinel 0 "cuMemsetD32_v2" ((+ x 64) 1088421888 9) 0 nil)
+         (budget 0 "configure" ("math-budget" 8) 0 nil)
+         (math-budget-nine-refused 0 "cublasSgemm_v2" (bl 0 0 3 3 1 1 (x 3 0 0) ((+ x 32) 1 0 0) 0 ((+ x 64) 3 0 0) 1 68) 15 "mock math budget")
+         (down-refused 0 "cuMemcpyDtoH_v2" (h (+ x 64) 4) 0 nil)
+         (math-budget-output-untouched 0 "mockHostRead" (h 4) 0 (bytes 0 0 224 64))
+         (math-budget-eight-accepted 0 "cublasSgemm_v2" (bl 0 0 2 2 2 1 (x 2 0 0) ((+ x 32) 2 0 0) 0 ((+ x 64) 2 0 0) 1 68) 0 nil)
+         (drain 0 "cuStreamSynchronize" (a) 0 nil)
+         (down 0 "cuMemcpyDtoH_v2" (h (+ x 64) 16) 0 nil)
+         (math-budget-product-twos 0 "mockHostRead" (h 16) 0 (bytes 0 0 0 64 0 0 0 64 0 0 0 64 0 0 0 64))))
+     (scenario 9223372036854775808 prefix
+       '((uid 0 "ncclGetUniqueId" () 0 any)
+         (c 0 "ncclCommInitRank" (2 uid 1) 0 any)
+         (src 0 "cuMemsetD16_v2" (x 15360 1) 0 nil)
+         (sentinel 0 "cuMemsetD16_v2" ((+ x 100) 16384 1) 0 nil)
+         (nccl-reduction-5-refused 0 "ncclAllReduce" (x (+ x 100) 1 6 5 c a) 4 "invalid NCCL count, datatype, reduction or root")
+         (down-refused 0 "cuMemcpyDtoH_v2" (h (+ x 100) 2) 0 nil)
+         (nccl-reduction-5-output-untouched 0 "mockHostRead" (h 2) 0 (bytes 0 64))
+         (nccl-reduction-4-accepted 0 "ncclAllReduce" (x (+ x 100) 1 6 4 c a) 0 nil)
+         (drain 0 "cuStreamSynchronize" (a) 0 nil)
+         (down 0 "cuMemcpyDtoH_v2" (h (+ x 100) 2) 0 nil)
+         (nccl-reduction-4-average-one 0 "mockHostRead" (h 2) 0 (bytes 0 60))))))
+
 ;; Shared entry for alien-run and standalone ELF variants; failures never print a pass marker.
 (def xa-cli-main () -> i64 !io
   (let* ((p (append (bound) (buffer-prefix))) (rules (policy/rules))
@@ -1494,6 +1536,6 @@
                (batch-fault-tests p) (batch-fault-library-tests p) (work-fault-tests p) (capture-rerecord-tests p) (graph-event-tests p)
                (graph-internal-only-tests p) (graph-order-tests p) (graph-refused-replay-tests p) (graph-abort-order-tests p)
                (graph-event-owner-tests p) (poll-tests p) (event-poll-tests p) (event-timing-flag-tests p) (kernel-race-tests p)
-               (gemm-race-tests p) (gemm-batched-race-tests p) (nccl-race-tests p) (gather-race-tests p) (batch-copy-race-tests p))))
+               (gemm-race-tests p) (gemm-batched-race-tests p) (nccl-race-tests p) (gather-race-tests p) (batch-copy-race-tests p) (library-limit-tests p))))
     (print (cat "[PASS] strict CUDA mock driver: " (str n) " checks"))
     0))
