@@ -71,7 +71,7 @@
     (if (!= (call-leaf al_cmp2 700) 11) (return -2000000))
     (return n)))
 
-;; Thread-agnostic CLOCK_MONOTONIC nanoseconds for TR host + actor threads.
+;; Linux CLOCK_THREAD_CPUTIME_ID (3) nanoseconds on the calling host or actor thread.
 (static-buf g_ts_main 16 :align 8)
 (static-buf g_ts_act 16 :align 8)
 (static-data g_ts_ptrs (array u64 2) ((static-addr g_ts_main) (static-addr g_ts_act)) :ro)
@@ -82,11 +82,11 @@
     (let ((_z i64 0)) (set! _z 0)))
   (put-u64! g_ts_main 0 0)
   (put-u64! g_ts_main 8 0)
-  (let ((_r i64 (call-leaf clock_gettime 1 (at g_ts_ptrs 0)))
+  (let ((r i64 (call-leaf clock_gettime 3 (at g_ts_ptrs 0)))
         (sec i64 (load-i64 g_ts_main 0))
         (ns i64 (load-i64 g_ts_main 8))
         (_u i64 (static-atomic-xchg! g_ts_lock 0 :release)))
-    (return (+ (* sec 1000000000) ns))))
+    (return (if (= r 0) (+ (* sec 1000000000) ns) -1))))
 
 ;; Thread-agnostic VmRSS (kB) reader over /proc/self/status for TR host + actor threads.
 (static-i64 g_rss_lock 0 :atomic)
