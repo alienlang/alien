@@ -2187,23 +2187,15 @@
          (bad-ctl (cat "{\"x\":\"" (s/hex-to-bytes "01") "\"}")) (nul-m (put (map) "bench/sysid/results.json" late-nul))
          (u8-m (put (map) "bench/sysid/results.json" bad-utf8)) (ctl-m (put (map) "bench/sysid/results.json" bad-ctl))
          (ok-m (put (map) "bench/sysid/results.json" pad8k)))
-    (st-chk (and (not (code-path-p "bench/results.json")) (not (code-path-p "bench/sysid/results.json"))
-                 (not (code-path-p "bench/ml/results.json")) (not (code-path-p "bench/specfn/results.json"))
-                 (not (code-path-p "bench/jsonschema/results.json")) (not (code-path-p "bench/stdlib_summary.json"))
-                 (not (code-path-p "bench/touch/iteration_timings_ios.json")) (not (code-path-p "bench/touch/head_to_head_report.json"))
-                 (not (code-path-p "bench/ml_mobile/w7_kernel_measurements.json"))
-                 (not (code-path-p "bench/sysid/README.md")) (not (code-path-p "bench/charts/x.svg"))
-                 (code-path-p "bench/SPEC.md") (code-path-p "bench/alien_os/metal_boot_gif_meta.json")
-                 (code-path-p "bench/foo/results_config.json") (code-path-p "bench/x/oracle_summary.json")
-                 (code-path-p "bench/x/fixtures/results.json") (code-path-p "bench/x/spec/results.json")
-                 (code-path-p "bench/json_web/goldens.json") (code-path-p "bench/xlang/results_goldens.json")
-                 (code-path-p "bench/browser/results_fixtures.json") (code-path-p "bench/ml/results_a100_w4a16_llama3_8b_oss.json")
-                 (code-path-p "bench/ml/results_msl_4gpu_70b_grpo_oss.json")
-                 (code-path-p "bench/ml_mobile/models.json") (code-path-p "bench/ml_mobile/corpus.json")
-                 (code-path-p "bench/browser/macos/v18_fixtures.json") (code-path-p "bench/node/package.json")
-                 (code-path-p "bench/perf_guard/budgets.json") (code-path-p "bench/perf_guard/README.md")
-                 (code-path-p "bench/PERF_GUARD/results.json") (code-path-p "bench/verify/results.json")
-                 (code-path-p "bench/sysid/sysid.aln") (symlink-forbidden-p "bench/sysid/results.json")
+    (st-chk (and (pgv/none-p code-path-p (list "bench/results.json" "bench/sysid/results.json" "bench/ml/results.json" "bench/specfn/results.json"
+                     "bench/jsonschema/results.json" "bench/stdlib_summary.json" "bench/touch/iteration_timings_ios.json"
+                     "bench/touch/head_to_head_report.json" "bench/ml_mobile/w7_kernel_measurements.json" "bench/sysid/README.md" "bench/charts/x.svg"))
+                 (pgv/all-p code-path-p (list "bench/SPEC.md" "bench/alien_os/metal_boot_gif_meta.json" "bench/foo/results_config.json"
+                     "bench/x/oracle_summary.json" "bench/x/fixtures/results.json" "bench/x/spec/results.json" "bench/json_web/goldens.json"
+                     "bench/xlang/results_goldens.json" "bench/browser/results_fixtures.json" "bench/ml/results_a100_w4a16_llama3_8b_oss.json"
+                     "bench/ml/results_msl_4gpu_70b_grpo_oss.json" "bench/ml_mobile/models.json" "bench/ml_mobile/corpus.json"
+                     "bench/browser/macos/v18_fixtures.json" "bench/node/package.json" "bench/perf_guard/budgets.json" "bench/perf_guard/README.md"
+                     "bench/PERF_GUARD/results.json" "bench/verify/results.json" "bench/sysid/sysid.aln")) (symlink-forbidden-p "bench/sysid/results.json")
                  (pairp (check-commit-binary-z "abc" (list (cat "-\t-\tbench/sysid/results.json")) nil))
                  (pairp (check-commit-binary-z "abc" (list (cat "-\t-\tbench/charts/x.svg")) nil))
                  (pairp (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) nul-m nil))
@@ -2362,43 +2354,28 @@
 (def- st-chk-non-aln-freeze ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((exts (nas/non-aln-code-exts))
          (par-ok (and (fx= (len exts) 93) (st-all-exts-ok-p exts)
-                      (not (nas/non-aln-code-ext-p "src/a.aln")) (not (nas/non-aln-code-ext-p "src/A.ALN"))
-                      (not (nas/non-aln-code-ext-p "docs/a.md")) (not (nas/non-aln-code-ext-p "bench/x.json"))
-                      (not (nas/non-aln-code-ext-p "examples/app/style.css")) (not (nas/non-aln-code-ext-p "ext/README"))))
-         (cls-ok (and par-ok (frozen-convertible-non-aln-p "ext/ml/new.CU") (frozen-convertible-non-aln-p "tools/r3_fixture.go")
-                      (frozen-convertible-non-aln-p "bench/awfy/report.py") (frozen-convertible-non-aln-p "bench/awfy/report.go")
-                      (frozen-convertible-non-aln-p "bench/audio_rt/bench_wasm.mjs") (frozen-convertible-non-aln-p "bench/playground/run_bench.mjs")
-                      (frozen-convertible-non-aln-p "bench/perf_guard/helper.py")
+                      (pgv/none-p nas/non-aln-code-ext-p (list "src/a.aln" "src/A.ALN" "docs/a.md" "bench/x.json" "examples/app/style.css"
+                          "ext/README"))))
+         (cls-ok (and par-ok (pgv/all-p frozen-convertible-non-aln-p (list "ext/ml/new.CU" "tools/r3_fixture.go" "bench/awfy/report.py"
+                                 "bench/awfy/report.go" "bench/audio_rt/bench_wasm.mjs" "bench/playground/run_bench.mjs" "bench/perf_guard/helper.py"))
                       ;; Comprehensive 93-extension coverage (incl. .htm, .xhtml, .wat, .ll, .svelte, .cmake, .f90, .inc, .s, .html, .cxx)
-                      (frozen-convertible-non-aln-p "examples/alien_os/data.inc") (frozen-convertible-non-aln-p "examples/alien_os/boot.s")
-                      (frozen-convertible-non-aln-p "examples/alien_os/boot.S") (frozen-convertible-non-aln-p "examples/alienpic/playground/web/index.html")
-                      (frozen-convertible-non-aln-p "examples/alienpic/web/index.htm") (frozen-convertible-non-aln-p "examples/web/page.xhtml")
-                      (frozen-convertible-non-aln-p "examples/web/App.svelte") (frozen-convertible-non-aln-p "examples/wasm/mod.wat")
-                      (frozen-convertible-non-aln-p "tools/build.cmake") (frozen-convertible-non-aln-p "ext/touch/helper.CXX")
-                      (frozen-convertible-non-aln-p "ext/ml/kern.ptx") (frozen-convertible-non-aln-p "ext/game/shader.wgsl")
-                      (frozen-convertible-non-aln-p "ext/game/shader.glsl") (frozen-convertible-non-aln-p "tools/run.bash")
-                      (frozen-convertible-non-aln-p "examples/web/App.tsx") (frozen-convertible-non-aln-p "ext/touch/shim.m")
-                      (frozen-convertible-non-aln-p "ext/touch_kit/web/ui.mjs") (frozen-convertible-non-aln-p "ext/db_mobile/android/adm_jni.c")
-                      (frozen-convertible-non-aln-p "ext/ml_mobile/ampk.metal") (frozen-convertible-non-aln-p "ext/media_mobile/core/amm_core.c")
-                      (frozen-convertible-non-aln-p "ext/audio_rt/native/adsp_fifo.c") (frozen-convertible-non-aln-p "ext/game/web/game.mjs")
-                      (frozen-convertible-non-aln-p "examples/alienpic/ios/App.swift") (frozen-convertible-non-aln-p "examples/mvc/alienmvc_saas_client.ts")
-                      (frozen-convertible-non-aln-p "tests/multi_target/android/Host.java") (frozen-convertible-non-aln-p "tests/touch/test_core.c")
-                      (frozen-convertible-non-aln-p "tests/db/fixtures/fixture.c") (frozen-convertible-non-aln-p "tests/crypto/diff_ref.c")
-                      (frozen-convertible-non-aln-p "tests/ml/helpers/not_a_parity_ref.py") (frozen-convertible-non-aln-p "tests/ml/m11_llama4_ref.py")
-                      (frozen-convertible-non-aln-p "lib/helper.py")
+                      (pgv/all-p frozen-convertible-non-aln-p (list "examples/alien_os/data.inc" "examples/alien_os/boot.s" "examples/alien_os/boot.S"
+                          "examples/alienpic/playground/web/index.html" "examples/alienpic/web/index.htm" "examples/web/page.xhtml"
+                          "examples/web/App.svelte" "examples/wasm/mod.wat" "tools/build.cmake" "ext/touch/helper.CXX" "ext/ml/kern.ptx"
+                          "ext/game/shader.wgsl" "ext/game/shader.glsl" "tools/run.bash" "examples/web/App.tsx" "ext/touch/shim.m"
+                          "ext/touch_kit/web/ui.mjs" "ext/db_mobile/android/adm_jni.c" "ext/ml_mobile/ampk.metal" "ext/media_mobile/core/amm_core.c"
+                          "ext/audio_rt/native/adsp_fifo.c" "ext/game/web/game.mjs" "examples/alienpic/ios/App.swift"
+                          "examples/mvc/alienmvc_saas_client.ts" "tests/multi_target/android/Host.java" "tests/touch/test_core.c"
+                          "tests/db/fixtures/fixture.c" "tests/crypto/diff_ref.c" "tests/ml/helpers/not_a_parity_ref.py" "tests/ml/m11_llama4_ref.py"
+                          "lib/helper.py"))
                       ;; Strictly preserved narrow exemptions & non-code assets
-                      (not (frozen-convertible-non-aln-p "bench/crypto/tls_baseline_openssl.c")) (not (frozen-convertible-non-aln-p "bench/sat/cdcl.rs"))
-                      (not (frozen-convertible-non-aln-p "bench/ml/llamacpp_greedy.c")) (not (frozen-convertible-non-aln-p "bench/ml/llm_pretrain_ref_pt.py"))
-                      (not (frozen-convertible-non-aln-p "bench/mini_alien.py")) (not (frozen-convertible-non-aln-p "bench/acoust_room/baseline.py"))
-                      (not (frozen-convertible-non-aln-p "bench/awfy/c/sieve.c")) (not (frozen-convertible-non-aln-p "docs/rendered/demo.cpp"))
-                      (not (frozen-convertible-non-aln-p ".githooks/helper.sh")) (not (frozen-convertible-non-aln-p "tests/node_auth_check.sh"))
-                      (not (frozen-convertible-non-aln-p "tools/bootstrap/stage0_vm.c")) (not (frozen-convertible-non-aln-p "tools/scripts/setup-deps.sh"))
-                      (not (frozen-convertible-non-aln-p "tools/scripts/git-merge-derived.sh"))
-                      (not (frozen-convertible-non-aln-p "install.sh")) (not (frozen-convertible-non-aln-p "install.ps1"))
-                      (not (frozen-convertible-non-aln-p "packaging/npm/cli/bin/alien.js"))
-                      (frozen-convertible-non-aln-p "tools/install.sh") (frozen-convertible-non-aln-p "reinstall.ps1")
-                      (frozen-convertible-non-aln-p "packaging/npm/cli/bin/stage.js") (frozen-convertible-non-aln-p "Install.sh")
-                      (frozen-convertible-non-aln-p "packaging/npm/cli/bin/Alien.js") (frozen-convertible-non-aln-p "packaging/npm/cli/postinstall.js")
+                      (pgv/none-p frozen-convertible-non-aln-p (list "bench/crypto/tls_baseline_openssl.c" "bench/sat/cdcl.rs"
+                          "bench/ml/llamacpp_greedy.c" "bench/ml/llm_pretrain_ref_pt.py" "bench/mini_alien.py" "bench/acoust_room/baseline.py"
+                          "bench/awfy/c/sieve.c" "docs/rendered/demo.cpp" ".githooks/helper.sh" "tests/node_auth_check.sh"
+                          "tools/bootstrap/stage0_vm.c" "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh" "install.sh" "install.ps1"
+                          "packaging/npm/cli/bin/alien.js"))
+                      (pgv/all-p frozen-convertible-non-aln-p (list "tools/install.sh" "reinstall.ps1" "packaging/npm/cli/bin/stage.js" "Install.sh"
+                          "packaging/npm/cli/bin/Alien.js" "packaging/npm/cli/postinstall.js"))
                       (nas/frozen-vendor-build-path-p "packaging/npm/cli/node_modules/x/package.json") (nas/frozen-vendor-build-path-p "packaging/build/log")
                       (release-guarded-p "install.sh") (release-guarded-p "install.ps1") (release-guarded-p "packaging/npm/cli/bin/alien.js")
                       (release-guarded-p "packaging/npm/cli/package.json") (release-guarded-p "packaging/test.aln") (release-guarded-p "tools/repo-template/.githooks/pre-commit") (release-guarded-p "tools/repo-template/.githooks/pre-push") (not (shebang-watch-path-p "tools/repo-template/.githooks/pre-commit")) (shebang-watch-path-p "tools/repo-template/.githooks/other")
@@ -2425,24 +2402,14 @@
 (def- st-chk-shebang-hardening ((fails i64)) -> i64 !io
   (let* ((z40 "0000000000000000000000000000000000000000") (o1 "1111111111111111111111111111111111111111")
          (o2 "2222222222222222222222222222222222222222")
-         (env-ok (and (nas/shebang-non-aln-p "#!/usr/bin/env -Spython3\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env -iSpython3\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=python3 -u\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=FOO=1 python3\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env -P /tmp/evil alien-run\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env --bogus alien-run\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env -- -S alien-run\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env -S -u\\ alien-run python3\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env -S 'python3'\n")
-                      (nas/shebang-non-aln-p "#!/usr/bin/env python3 # alien-run\n")
-                      (not (nas/shebang-non-aln-p "#!/usr/bin/env alien-run\n"))
-                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -S alien-run --lib-dir lib\n"))
-                      (not (nas/shebang-non-aln-p "#!/usr/bin/env --split-string=-i alien-run\n"))
-                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -uPATH --chdir=/tmp FOO=1 alien-run\n"))
-                      (not (nas/shebang-non-aln-p "#!/usr/bin/env -- FOO=1 alien-run\n"))
-                      (not (nas/shebang-non-aln-p "(module ok)\n"))))
-         (watch-ok (and (shebang-watch-path-p "src/poly.ALN") (shebang-watch-path-p "src/poly.aln")
-                        (shebang-watch-path-p "bench/perf_guard/run") (shebang-watch-path-p "root_helper")))
+         (env-ok (and (pgv/all-p nas/shebang-non-aln-p (list "#!/usr/bin/env -Spython3\n" "#!/usr/bin/env -iSpython3\n"
+                          "#!/usr/bin/env --split-string=python3 -u\n" "#!/usr/bin/env --split-string=FOO=1 python3\n"
+                          "#!/usr/bin/env -P /tmp/evil alien-run\n" "#!/usr/bin/env --bogus alien-run\n" "#!/usr/bin/env -- -S alien-run\n"
+                          "#!/usr/bin/env -S -u\\ alien-run python3\n" "#!/usr/bin/env -S 'python3'\n" "#!/usr/bin/env python3 # alien-run\n"))
+                      (pgv/none-p nas/shebang-non-aln-p (list "#!/usr/bin/env alien-run\n" "#!/usr/bin/env -S alien-run --lib-dir lib\n"
+                          "#!/usr/bin/env --split-string=-i alien-run\n" "#!/usr/bin/env -uPATH --chdir=/tmp FOO=1 alien-run\n"
+                          "#!/usr/bin/env -- FOO=1 alien-run\n" "(module ok)\n"))))
+         (watch-ok (and (pgv/all-p shebang-watch-path-p (list "src/poly.ALN" "src/poly.aln" "bench/perf_guard/run" "root_helper"))))
          (rep-s (lambda ((n i64) (tok str)) -> str
                   (let ((lp (lambda ((self any) (sb any) (k i64)) -> str
                               (if (fx<= k 0) (strbuf-to-str sb) (self self (strbuf-push-str! sb tok) (fx- k 1))))))
@@ -2494,9 +2461,8 @@
                 (check-freeze-core ns rw sz (make-map) (make-map) (make-map) c-blb nil)))
          (gl-err (check-blob-paths-loop "h" (list "ext/submod") (map "ext/submod" "160000") (map) 'flat nil))
          (sym-err (check-blob-paths-loop "h" (list "ext/touch/linked_dir") (map "ext/touch/linked_dir" "120000") (map) 'flat nil))
-         (sym-ok (and (pairp gl-err) (pairp sym-err) (symlink-forbidden-p "ext/touch/linked_dir")
-                      (symlink-forbidden-p "examples/app/link") (symlink-forbidden-p "tests/sub/link")
-                      (symlink-forbidden-p "lib/link") (symlink-forbidden-p "tools/link") (symlink-forbidden-p "src/link")))
+         (sym-ok (and (pairp gl-err) (pairp sym-err) (pgv/all-p symlink-forbidden-p (list "ext/touch/linked_dir" "examples/app/link" "tests/sub/link"
+                                                         "lib/link" "tools/link" "src/link"))))
          (pack-e (frz (list "10\t13\ttests/game/a.c") (list (vec "tests/game/a.c" "100644" "100644" o1 o2 "M")) (map o1 1000 o2 1130)))
          (ms-loc-e (frz (list "35\t0\ttests/touch/s1.c" "35\t0\ttests/touch/s2.c" "0\t500\ttests/touch/old.c")
                      (list (vec "tests/touch/s1.c" "000000" "100644" z40 o1 "A") (vec "tests/touch/s2.c" "000000" "100644" z40 o2 "A")
@@ -2706,12 +2672,11 @@
                           (fx= (pgt/review-tier-for-path "bench/verify/P.lean") 2) (fx= (pgt/review-tier-for-path "bench/verify/lean_gate.aln") 3)
                           (fx= (pgt/review-tier-for-path "lib/web/html.aln") 2) (fx= (pgt/review-tier-for-path "lib/web/auth.aln") 3)
                           (fx= (pgt/review-tier-for-path "bench/foo/golden.svg") 2) (fx= (pgt/review-tier-for-path "docs/diagram.svg") 1)
-                          (three-llm-path-p "lib/crypto/aead.aln") (three-llm-path-p "lib/net/tls.aln") (three-llm-path-p "lib/db_mobile/seal.aln")
-                          (three-llm-path-p "lib/os/svc_mods/keychain.aln") (three-llm-path-p "lib/os/rng.aln") (three-llm-path-p "tools/alienkey.aln")
-                          (three-llm-path-p "bench/perf_guard/budgets.json") (three-llm-path-p "bench/history/perf_guard.jsonl")
-                          (three-llm-path-p "tools/scripts/history/bench_history_debt.aln") (three-llm-path-p "tools/scripts/ml_guard/ptx_scan.aln")
-                          (three-llm-path-p "tools/scripts/check-pure-aln-gpu.aln") (three-llm-path-p "tools/scripts/deploy_oss_playground.aln")
-                          (three-llm-path-p "Makefile") (three-llm-path-p "GNUmakefile") (three-llm-path-p "tools/scripts/check_pre_push.aln")
+                          (pgv/all-p three-llm-path-p (list "lib/crypto/aead.aln" "lib/net/tls.aln" "lib/db_mobile/seal.aln"
+                              "lib/os/svc_mods/keychain.aln" "lib/os/rng.aln" "tools/alienkey.aln" "bench/perf_guard/budgets.json"
+                              "bench/history/perf_guard.jsonl" "tools/scripts/history/bench_history_debt.aln" "tools/scripts/ml_guard/ptx_scan.aln"
+                              "tools/scripts/check-pure-aln-gpu.aln" "tools/scripts/deploy_oss_playground.aln" "Makefile" "GNUmakefile"
+                              "tools/scripts/check_pre_push.aln"))
                           (range-modifies-existing-p (list (vec "lib/a.aln" "100644" "100644" "1111" "2222" "M")))
                           (not (range-modifies-existing-p (list (vec "lib/a.aln" "100644" "000000" "1111" "0000" "D")
                                                                 (vec "lib/b.aln" "000000" "100644" "0000" "1111" "A")))))
@@ -2730,10 +2695,8 @@
                  (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.3-astra (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-6 (0C/0H/0M)") t t)) 0)
                  (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" t t) "")
                  (equal (pgt/check-review-tier "a" "Reviewed-By: muse (0C/0H/0M)" 1 "docs/guide.md") "")
-                 (fx> (len (pgt/check-review-tier "a" "Reviewed-By: MUSE (0C/0H/0M)" 1 "docs/guide.md")) 0)
-                 (fx> (len (pgt/check-review-tier "a" "Reviewed-By: muse(0C/0H/0M)" 1 "docs/guide.md")) 0)
-                 (fx> (len (pgt/check-review-tier "a" "Reviewed-By: muse, (0C/0H/0M)" 1 "docs/guide.md")) 0)
-                 (fx> (len (pgt/check-review-tier "a" "Reviewed-By: muse ( 0C/0H/0M )" 1 "docs/guide.md")) 0)
+                 (pgv/all-p (lambda ((x str)) -> bool (fx> (len (pgt/check-review-tier "a" x 1 "docs/guide.md")) 0)) (list
+                     "Reviewed-By: MUSE (0C/0H/0M)" "Reviewed-By: muse(0C/0H/0M)" "Reviewed-By: muse, (0C/0H/0M)" "Reviewed-By: muse ( 0C/0H/0M )"))
                  (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
                  (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
                  (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
@@ -2745,10 +2708,8 @@
          (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
                           (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln"))
                           (not (generated-aln-p "src/xa_compiler_all.aln" 'flat))
-                          (forbidden-build-artifact-p "src/xa_compiler_all.aln")
-                          (forbidden-build-artifact-p "build/xa_compiler_all.aln")
-                          (forbidden-build-artifact-p ".build_cache/Hidden.lean") (forbidden-build-artifact-p "lib/.build_cache/x")
-                          (forbidden-build-artifact-p "ext/ml/build/x.so") (not (forbidden-build-artifact-p "ext/ml/builder.aln"))
+                          (pgv/all-p forbidden-build-artifact-p (list "src/xa_compiler_all.aln" "build/xa_compiler_all.aln" ".build_cache/Hidden.lean"
+                              "lib/.build_cache/x" "ext/ml/build/x.so")) (not (forbidden-build-artifact-p "ext/ml/builder.aln"))
                           (not (forbidden-build-artifact-p "src/xa_comp_mod.aln"))
                           (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'flat) (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln" 'flat))
                           (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md") (symlink-forbidden-p "root.als") (text-source-p "root.ALS") (fx= (file-loc-cap "src/a.als" 'none) 3000) (fx= (file-loc-cap "tools/a.als" 'none) 3000) (fx= (file-loc-cap "lib/a.ALS" 'none) 2000) (equal (filter-fmt-aln (list "a.als" "b.ALS" "c.txt") 'none nil) (list "a.als" "b.ALS")) (fx= (len (collect-needed-blob-pairs (list "a.als") (map "a.als" "100644") (map "a.als" "1111") 'none nil)) 1))
@@ -2790,10 +2751,8 @@
          (cm-tr (parse-commit-meta-lines (pgt/split-byte-tf "p1 p2\ntree2\ndev@open.example\n\nReviewed-By: neon (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
          (cm-trunc (parse-commit-meta-lines (list "p1" "tree3" "dev@open.example")))
          (em-err1 (check-commit-emails "c" "1+dev@users.noreply.github.com" "bad@blocked.example" pats em-blk nil))
-         (f4b (st-chk (and (fx> (len (email-hit-reason "alice@eng.internal" pats em-open)) 0)
-                           (fx> (len (email-hit-reason "alice@acme.corp" pats em-open)) 0) (fx> (len (email-hit-reason "alice@dev.local" pats em-open)) 0)
-                           (fx> (len (email-hit-reason "alice@dev.local." pats em-open)) 0) (fx> (len (email-hit-reason "alice@host.intranet" pats em-open)) 0)
-                           (fx> (len (email-hit-reason "alice@localhost" pats em-open)) 0) (fx> (len (email-hit-reason (cat "alice@svc." "internal.example") pats em-open)) 0)
+         (f4b (st-chk (and (pgv/all-p (lambda ((x str)) -> bool (fx> (len (email-hit-reason x pats em-open)) 0)) (list "alice@eng.internal"
+                               "alice@acme.corp" "alice@dev.local" "alice@dev.local." "alice@host.intranet" "alice@localhost")) (fx> (len (email-hit-reason (cat "alice@svc." "internal.example") pats em-open)) 0)
                            (fx> (len (email-hit-reason "alice@secret-corp.example" pats em-open)) 0) (equal (email-hit-reason "alice@blocked.example" pats em-blk) "blocked email domain")
                            (equal (email-hit-reason "alice@blocked.example." pats em-blk) "malformed email") (equal (email-hit-reason "alice@eng.blocked.example" pats em-blk) "blocked email domain")
                            (equal (email-hit-reason "alice@team.sub.org" pats em-blk) "blocked email domain") (equal (email-hit-reason "1+alice@users.noreply.github.com" pats em-blk) "")
@@ -2841,15 +2800,10 @@
                      "O(1)/line hunk scanner (C-quoted/TAB headers) & SHA-verified cat-file --batch parser (newline-safe) pass" f5))
          (ns (parse-name-status-z (list "A" "a\tb.o" "D" "docs/old.md" "M" "src/x.aln") nil nil nil nil))
          (f8 (st-chk-review-policy ns rs f6))
-         (f8b (st-chk (and (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil)
-                           (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil)
-                           (md-table-line-p "<table><tr><td>x</td></tr></table>" nil)
-                           (md-table-line-p "<table border=1>" nil)
-                           (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil)
-                           (md-table-line-p "``a`b`` <table border=1>" nil)
-                           (md-table-line-p "see `x` then ` <table>" nil)
-                           (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil)
-                           (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil)
+         (f8b (st-chk (and (pgv/all-p (lambda ((x str)) -> bool (md-table-line-p x nil)) (list "note \\` <table><tr><td>x</td></tr></table> `"
+                               "<div>` <table><tr><td>x</td></tr></table> `</div>" "<table><tr><td>x</td></tr></table>" "<table border=1>"
+                               "note ` <table><tr><td>x</td></tr></table>" "``a`b`` <table border=1>" "see `x` then ` <table>"
+                               "`<table><tr><td>x</td></tr></table>`" "a <span title=x> <table><tr><td>x</td></tr></table> `"))
                            (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil)))
                      "HTML table tag check fails closed on unclosed, escaped and code-span lookalikes" f8))
          (t1-err (pgt/tier1-self-test (if (sh/file-p (pgt/tier1-list-path)) (read-file (pgt/tier1-list-path)) "")))
