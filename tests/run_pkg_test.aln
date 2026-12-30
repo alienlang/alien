@@ -10177,7 +10177,9 @@
         ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/formats/markup/html5_tok_fuel_test.aln" "--" alien (tmp "html5_tok_fuel")) nil
         "REGRESS_FUEL_OK")
       (rat run-html5-group-r72)
-      (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")
+      (rat run-a64-file t "[SKIP] html5_r72_regress aarch64 -O2: qemu-aarch64 not found" "html5_r72_regress_a64"
+        "html5_r72_regress build aarch64 -O2" ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try")
+        "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "html5_r72_regress aarch64 -O2 (qemu-aarch64)" "main-qemu" "ALL_TESTS_PASSED")
       (rat run-html5-group-w8m)
       (rat run-pure-a64 "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
       (rat run-pure-wasm32-compact "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
