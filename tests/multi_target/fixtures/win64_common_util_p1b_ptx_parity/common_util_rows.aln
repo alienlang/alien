@@ -1,0 +1,433 @@
+;;; Print common_util rows for comparison with the fixed transcript.
+(import common_util :as cu)
+(import observe :as o)
+
+;; Check a whole float string, with a leading sign allowed.
+(def- vf ((s str)) -> bool
+  (cu/valid-f64-str-p s 0 (len s) nil nil nil nil t))
+
+;; Show both halves of an integer pair, keeping an empty half visible.
+(def- int-pair ((p (pair (list i64) (list i64)))) -> str
+  (cat (o/ints (car p)) ";" (o/ints (cdr p))))
+
+;; Collect run fragments in reverse, then join them once, so the whole
+;; rendering stays linear instead of copying a growing string each step.
+(def- runs-loop ((xs (list (list i64))) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "/")
+    (runs-loop (cdr xs) (cons (o/ints (car xs)) acc))))
+
+;; Show runs of integers, one run per field.
+(def- runs ((xs (list (list i64)))) -> str (runs-loop xs nil))
+
+;; Collect pair fragments in reverse, then join them once.
+(def- pairs-loop ((xs (list (pair str str))) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ";")
+    (pairs-loop (cdr xs) (cons (cat (car (car xs)) ":" (cdr (car xs))) acc))))
+
+;; Show string pairs in order, key first.
+(def- pairs ((xs (list (pair str str)))) -> str (pairs-loop xs nil))
+
+;; Pin scalar, hex and range helpers at their boundaries.
+(def- scalar-rows () -> nil !io
+  (o/row "hex-val" (o/ints (list (cu/hex-val 47) (cu/hex-val 48) (cu/hex-val 57) (cu/hex-val 58)
+    (cu/hex-val 64) (cu/hex-val 65) (cu/hex-val 70) (cu/hex-val 71) (cu/hex-val 96) (cu/hex-val 97)
+    (cu/hex-val 102) (cu/hex-val 103))))
+  (o/row "hexv" (o/ints (list (cu/hexv 47) (cu/hexv 48) (cu/hexv 70) (cu/hexv 97) (cu/hexv 103))))
+  (o/row "hex-val-2" (o/ints (list (cu/hex-val-2 57) (cu/hex-val-2 65) (cu/hex-val-2 71) (cu/hex-val-2 102)
+    (cu/hex-val-2 103))))
+  (o/row "hexdig" (o/ints (list (cu/hexdig 48) (cu/hexdig 57) (cu/hexdig 65) (cu/hexdig 70) (cu/hexdig 97)
+    (cu/hexdig 102))))
+  (o/row "imin" (o/ints (list (cu/imin 3 3) (cu/imin 2 3) (cu/imin 3 2) (cu/imin -5 -6) (cu/imin 0 -1))))
+  (o/row "imax" (o/ints (list (cu/imax 3 3) (cu/imax 2 3) (cu/imax 3 2) (cu/imax -5 -6) (cu/imax 0 -1))))
+  (o/row "max-i64" (o/ints (list (cu/max-i64 3 3) (cu/max-i64 2 3) (cu/max-i64 3 2) (cu/max-i64 -5 -6)
+    (cu/max-i64 0 -1))))
+  (o/row "clampi" (o/ints (list (cu/clampi 2 3 9) (cu/clampi 3 3 9) (cu/clampi 5 3 9) (cu/clampi 9 3 9)
+    (cu/clampi 10 3 9))))
+  (o/row "clamp-cap" (o/ints (list (cu/clamp-cap -1 9) (cu/clamp-cap 0 9) (cu/clamp-cap 9 9) (cu/clamp-cap
+    10 9) (cu/clamp-cap 5 -1))))
+  (o/row "iabs" (o/ints (list (cu/iabs -1152921504606846976) (cu/iabs -1152921504606846975) (cu/iabs -1)
+    (cu/iabs 0) (cu/iabs 1) (cu/iabs 1152921504606846975))))
+  (o/row "hex-nib" (o/ints (list (cu/hex-nib 0) (cu/hex-nib 9) (cu/hex-nib 10) (cu/hex-nib 15))))
+  (o/row "hex-hi" (o/ints (list (cu/hex-hi 0) (cu/hex-hi 9) (cu/hex-hi 10) (cu/hex-hi 15))))
+  (o/row "hex-digit-2" (o/ints (list (cu/hex-digit-2 0) (cu/hex-digit-2 9) (cu/hex-digit-2 10)
+    (cu/hex-digit-2 15))))
+  (o/row "elem-mask" (o/ints (list (cu/elem-mask 'f32) (cu/elem-mask 'f64) (cu/elem-mask 'bf16)
+    (cu/elem-mask 'f16) (cu/elem-mask 'i32))))
+  (o/row "elem-shift" (o/ints (list (cu/elem-shift 'f32) (cu/elem-shift 'f64) (cu/elem-shift 'bf16)
+    (cu/elem-shift 'f16) (cu/elem-shift 'i32))))
+  (o/row "dt-esz" (o/ints (list (cu/dt-esz 'f32) (cu/dt-esz 'f64) (cu/dt-esz 'bf16) (cu/dt-esz 'f16)
+    (cu/dt-esz 'i32))))
+  (o/row "vec-w" (o/ints (list (cu/vec-w 'f32) (cu/vec-w 'f64) (cu/vec-w 'bf16) (cu/vec-w 'f16) (cu/vec-w
+    'i32))))
+  (o/row "i32-range-p" (o/ints (list (o/bit (cu/i32-range-p -2147483649)) (o/bit (cu/i32-range-p
+    -2147483648)) (o/bit (cu/i32-range-p 0)) (o/bit (cu/i32-range-p 2147483647)) (o/bit (cu/i32-range-p
+    2147483648)))))
+  (o/row "utf8-cont-p" (o/ints (list (o/bit (cu/utf8-cont-p 127)) (o/bit (cu/utf8-cont-p 128)) (o/bit
+    (cu/utf8-cont-p 191)) (o/bit (cu/utf8-cont-p 192)) (o/bit (cu/utf8-cont-p 255)))))
+  (o/row "pow2-p" (o/ints (list (o/bit (cu/pow2-p -2)) (o/bit (cu/pow2-p 0)) (o/bit (cu/pow2-p 1)) (o/bit
+    (cu/pow2-p 2)) (o/bit (cu/pow2-p 3)) (o/bit (cu/pow2-p 4)) (o/bit (cu/pow2-p 6)) (o/bit (cu/pow2-p 8))
+    (o/bit (cu/pow2-p 576460752303423488)) (o/bit (cu/pow2-p 576460752303423487)))))
+  (o/row "wrap-s32" (o/ints (list (cu/wrap-s32 0) (cu/wrap-s32 2147483647) (cu/wrap-s32 2147483648)
+    (cu/wrap-s32 -2147483648) (cu/wrap-s32 -2147483649) (cu/wrap-s32 4294967295) (cu/wrap-s32 4294967296))))
+  (o/row "lcg-next" (o/ints (list (cu/lcg-next 0) (cu/lcg-next 1) (cu/lcg-next 12345) (cu/lcg-next
+    999999937))))
+  (o/row "ilog2-i64" (o/ints (list (cu/ilog2-i64 0 7) (cu/ilog2-i64 1 7) (cu/ilog2-i64 2 0) (cu/ilog2-i64 3
+    0) (cu/ilog2-i64 4 5) (cu/ilog2-i64 255 0) (cu/ilog2-i64 256 0))))
+  (o/row "next-pow2" (o/ints (list (cu/next-pow2 0 1) (cu/next-pow2 1 1) (cu/next-pow2 16 1) (cu/next-pow2
+    17 1) (cu/next-pow2 96 3) (cu/next-pow2 97 3) (cu/next-pow2 112 7) (cu/next-pow2 113 7) (cu/next-pow2 5
+    0) (cu/next-pow2 5 -3) (cu/next-pow2 576460752303423489 1) (cu/next-pow2 10 576460752303423488))))
+  (o/row "next-pow2-2" (o/ints (list (cu/next-pow2-2 0 1) (cu/next-pow2-2 1 1) (cu/next-pow2-2 16 1)
+    (cu/next-pow2-2 17 1) (cu/next-pow2-2 96 3) (cu/next-pow2-2 97 3) (cu/next-pow2-2 112 7)
+    (cu/next-pow2-2 113 7) (cu/next-pow2-2 5 0) (cu/next-pow2-2 5 -3) (cu/next-pow2-2 576460752303423489 1)
+    (cu/next-pow2-2 10 576460752303423488))))
+  (o/row "next-pow2-3" (o/ints (list (cu/next-pow2-3 0 1) (cu/next-pow2-3 1 1) (cu/next-pow2-3 16 1)
+    (cu/next-pow2-3 17 1) (cu/next-pow2-3 96 3) (cu/next-pow2-3 97 3) (cu/next-pow2-3 112 7)
+    (cu/next-pow2-3 113 7) (cu/next-pow2-3 5 0) (cu/next-pow2-3 5 -3) (cu/next-pow2-3 576460752303423489 1)
+    (cu/next-pow2-3 10 576460752303423488))))
+  (o/row "power2" (cat (str (cu/power2 0 2 3)) ":" (str (cu/power2 -1 2 3)) ":" (str (cu/power2 1 2 3)) ":"
+    (str (cu/power2 10 2 3)) ":" (str (cu/power2 13 3 1)) ":" (str (cu/power2 64 2 1)) ":" (str (cu/power2
+    5 -3 2))))
+  (o/row "narrow" (o/ints (list (cu/narrow 7) (cu/narrow -7) (cu/narrow 1152921504606846975) (cu/narrow
+    1152921504606846976) (cu/narrow -1152921504606846976) (cu/narrow -1152921504606846977) (cu/narrow 0))))
+  (o/row "swt-mod" (o/ints (list (cu/swt-mod 7 3) (cu/swt-mod -7 3) (cu/swt-mod 6 3) (cu/swt-mod -6 3)
+    (cu/swt-mod 7 -3) (cu/swt-mod -7 -3))))
+  (o/row "hash-bag-idx" (o/ints (list (cu/hash-bag-idx 0 0 0 1000003) (cu/hash-bag-idx 3 5 7 1000003)
+    (cu/hash-bag-idx 3 5 7 11) (cu/hash-bag-idx 100 200 13 97) (cu/hash-bag-idx -4 9 2 1000)))))
+
+;; Walk byte and dtype predicates across each boundary.
+(def- char-rows () -> nil !io
+  (o/row "digit?" (o/ints (list (o/bit (cu/digit? 46)) (o/bit (cu/digit? 47)) (o/bit (cu/digit? 48)) (o/bit
+    (cu/digit? 57)) (o/bit (cu/digit? 58)) (o/bit (cu/digit? 59)))))
+  (o/row "lower" (o/ints (list (cu/lower 64) (cu/lower 65) (cu/lower 90) (cu/lower 91) (cu/lower 97)
+    (cu/lower 32))))
+  (o/row "ws?" (o/ints (list (o/bit (cu/ws? 8)) (o/bit (cu/ws? 9)) (o/bit (cu/ws? 10)) (o/bit (cu/ws? 11))
+    (o/bit (cu/ws? 12)) (o/bit (cu/ws? 13)) (o/bit (cu/ws? 14)) (o/bit (cu/ws? 31)) (o/bit (cu/ws? 32))
+    (o/bit (cu/ws? 33)))))
+  (o/row "ws-byte-p" (o/ints (list (o/bit (cu/ws-byte-p 8)) (o/bit (cu/ws-byte-p 9)) (o/bit (cu/ws-byte-p
+    10)) (o/bit (cu/ws-byte-p 11)) (o/bit (cu/ws-byte-p 12)) (o/bit (cu/ws-byte-p 13)) (o/bit (cu/ws-byte-p
+    14)) (o/bit (cu/ws-byte-p 31)) (o/bit (cu/ws-byte-p 32)) (o/bit (cu/ws-byte-p 33)))))
+  (o/row "ws?-2" (o/ints (list (o/bit (cu/ws?-2 8)) (o/bit (cu/ws?-2 9)) (o/bit (cu/ws?-2 10)) (o/bit
+    (cu/ws?-2 11)) (o/bit (cu/ws?-2 12)) (o/bit (cu/ws?-2 13)) (o/bit (cu/ws?-2 14)) (o/bit (cu/ws?-2 31))
+    (o/bit (cu/ws?-2 32)) (o/bit (cu/ws?-2 33)))))
+  (o/row "ws?-3" (o/ints (list (o/bit (cu/ws?-3 8)) (o/bit (cu/ws?-3 9)) (o/bit (cu/ws?-3 10)) (o/bit
+    (cu/ws?-3 11)) (o/bit (cu/ws?-3 12)) (o/bit (cu/ws?-3 13)) (o/bit (cu/ws?-3 14)) (o/bit (cu/ws?-3 31))
+    (o/bit (cu/ws?-3 32)) (o/bit (cu/ws?-3 33)))))
+  (o/row "html-ws?" (o/ints (list (o/bit (cu/html-ws? 8)) (o/bit (cu/html-ws? 9)) (o/bit (cu/html-ws? 10))
+    (o/bit (cu/html-ws? 11)) (o/bit (cu/html-ws? 12)) (o/bit (cu/html-ws? 13)) (o/bit (cu/html-ws? 14))
+    (o/bit (cu/html-ws? 31)) (o/bit (cu/html-ws? 32)) (o/bit (cu/html-ws? 33)))))
+  (o/row "space?" (o/ints (list (o/bit (cu/space? 8)) (o/bit (cu/space? 9)) (o/bit (cu/space? 10)) (o/bit
+    (cu/space? 11)) (o/bit (cu/space? 12)) (o/bit (cu/space? 13)) (o/bit (cu/space? 14)) (o/bit (cu/space?
+    31)) (o/bit (cu/space? 32)) (o/bit (cu/space? 33)))))
+  (o/row "dimacs-eol" (o/ints (list (o/bit (cu/dimacs-eol 8)) (o/bit (cu/dimacs-eol 9)) (o/bit
+    (cu/dimacs-eol 10)) (o/bit (cu/dimacs-eol 11)) (o/bit (cu/dimacs-eol 12)) (o/bit (cu/dimacs-eol 13))
+    (o/bit (cu/dimacs-eol 14)) (o/bit (cu/dimacs-eol 31)) (o/bit (cu/dimacs-eol 32)) (o/bit (cu/dimacs-eol
+    33)))))
+  (o/row "ascii-alpha?" (o/ints (list (o/bit (cu/ascii-alpha? 44)) (o/bit (cu/ascii-alpha? 45)) (o/bit
+    (cu/ascii-alpha? 47)) (o/bit (cu/ascii-alpha? 48)) (o/bit (cu/ascii-alpha? 57)) (o/bit (cu/ascii-alpha?
+    58)) (o/bit (cu/ascii-alpha? 64)) (o/bit (cu/ascii-alpha? 65)) (o/bit (cu/ascii-alpha? 90)) (o/bit
+    (cu/ascii-alpha? 91)) (o/bit (cu/ascii-alpha? 94)) (o/bit (cu/ascii-alpha? 95)) (o/bit (cu/ascii-alpha?
+    96)) (o/bit (cu/ascii-alpha? 97)) (o/bit (cu/ascii-alpha? 122)) (o/bit (cu/ascii-alpha? 123)) (o/bit
+    (cu/ascii-alpha? 127)) (o/bit (cu/ascii-alpha? 128)) (o/bit (cu/ascii-alpha? 200)))))
+  (o/row "alpha?" (o/ints (list (o/bit (cu/alpha? 44)) (o/bit (cu/alpha? 45)) (o/bit (cu/alpha? 47)) (o/bit
+    (cu/alpha? 48)) (o/bit (cu/alpha? 57)) (o/bit (cu/alpha? 58)) (o/bit (cu/alpha? 64)) (o/bit (cu/alpha?
+    65)) (o/bit (cu/alpha? 90)) (o/bit (cu/alpha? 91)) (o/bit (cu/alpha? 94)) (o/bit (cu/alpha? 95)) (o/bit
+    (cu/alpha? 96)) (o/bit (cu/alpha? 97)) (o/bit (cu/alpha? 122)) (o/bit (cu/alpha? 123)) (o/bit
+    (cu/alpha? 127)) (o/bit (cu/alpha? 128)) (o/bit (cu/alpha? 200)))))
+  (o/row "id-start?" (o/ints (list (o/bit (cu/id-start? 44)) (o/bit (cu/id-start? 45)) (o/bit (cu/id-start?
+    47)) (o/bit (cu/id-start? 48)) (o/bit (cu/id-start? 57)) (o/bit (cu/id-start? 58)) (o/bit (cu/id-start?
+    64)) (o/bit (cu/id-start? 65)) (o/bit (cu/id-start? 90)) (o/bit (cu/id-start? 91)) (o/bit (cu/id-start?
+    94)) (o/bit (cu/id-start? 95)) (o/bit (cu/id-start? 96)) (o/bit (cu/id-start? 97)) (o/bit (cu/id-start?
+    122)) (o/bit (cu/id-start? 123)) (o/bit (cu/id-start? 127)) (o/bit (cu/id-start? 128)) (o/bit
+    (cu/id-start? 200)))))
+  (o/row "ds-char-ok?" (o/ints (list (o/bit (cu/ds-char-ok? 44)) (o/bit (cu/ds-char-ok? 45)) (o/bit
+    (cu/ds-char-ok? 47)) (o/bit (cu/ds-char-ok? 48)) (o/bit (cu/ds-char-ok? 57)) (o/bit (cu/ds-char-ok?
+    58)) (o/bit (cu/ds-char-ok? 64)) (o/bit (cu/ds-char-ok? 65)) (o/bit (cu/ds-char-ok? 90)) (o/bit
+    (cu/ds-char-ok? 91)) (o/bit (cu/ds-char-ok? 94)) (o/bit (cu/ds-char-ok? 95)) (o/bit (cu/ds-char-ok?
+    96)) (o/bit (cu/ds-char-ok? 97)) (o/bit (cu/ds-char-ok? 122)) (o/bit (cu/ds-char-ok? 123)) (o/bit
+    (cu/ds-char-ok? 127)) (o/bit (cu/ds-char-ok? 128)) (o/bit (cu/ds-char-ok? 200)))))
+  (o/row "name-start?" (o/ints (list (o/bit (cu/name-start? 44)) (o/bit (cu/name-start? 45)) (o/bit
+    (cu/name-start? 47)) (o/bit (cu/name-start? 48)) (o/bit (cu/name-start? 57)) (o/bit (cu/name-start?
+    58)) (o/bit (cu/name-start? 64)) (o/bit (cu/name-start? 65)) (o/bit (cu/name-start? 90)) (o/bit
+    (cu/name-start? 91)) (o/bit (cu/name-start? 94)) (o/bit (cu/name-start? 95)) (o/bit (cu/name-start?
+    96)) (o/bit (cu/name-start? 97)) (o/bit (cu/name-start? 122)) (o/bit (cu/name-start? 123)) (o/bit
+    (cu/name-start? 127)) (o/bit (cu/name-start? 128)) (o/bit (cu/name-start? 200)))))
+  (o/row "ident-byte?" (o/ints (list (o/bit (cu/ident-byte? 44)) (o/bit (cu/ident-byte? 45)) (o/bit
+    (cu/ident-byte? 47)) (o/bit (cu/ident-byte? 48)) (o/bit (cu/ident-byte? 57)) (o/bit (cu/ident-byte?
+    58)) (o/bit (cu/ident-byte? 64)) (o/bit (cu/ident-byte? 65)) (o/bit (cu/ident-byte? 90)) (o/bit
+    (cu/ident-byte? 91)) (o/bit (cu/ident-byte? 94)) (o/bit (cu/ident-byte? 95)) (o/bit (cu/ident-byte?
+    96)) (o/bit (cu/ident-byte? 97)) (o/bit (cu/ident-byte? 122)) (o/bit (cu/ident-byte? 123)) (o/bit
+    (cu/ident-byte? 127)) (o/bit (cu/ident-byte? 128)) (o/bit (cu/ident-byte? 200)))))
+  (o/row "half-dt-p" (o/ints (list (o/bit (cu/half-dt-p 'f32)) (o/bit (cu/half-dt-p 'f64)) (o/bit
+    (cu/half-dt-p 'bf16)) (o/bit (cu/half-dt-p 'f16)) (o/bit (cu/half-dt-p 'i32)))))
+  (o/row "float-dtype-p" (o/ints (list (o/bit (cu/float-dtype-p 'f32)) (o/bit (cu/float-dtype-p 'f64))
+    (o/bit (cu/float-dtype-p 'bf16)) (o/bit (cu/float-dtype-p 'f16)) (o/bit (cu/float-dtype-p 'i32)))))
+  (o/row "fp-dt-p" (o/ints (list (o/bit (cu/fp-dt-p 'f32)) (o/bit (cu/fp-dt-p 'f64)) (o/bit (cu/fp-dt-p
+    'bf16)) (o/bit (cu/fp-dt-p 'f16)) (o/bit (cu/fp-dt-p 'i32)))))
+  (o/row "dt-ok-p" (o/ints (list (o/bit (cu/dt-ok-p 'f32)) (o/bit (cu/dt-ok-p 'f64)) (o/bit (cu/dt-ok-p
+    'bf16)) (o/bit (cu/dt-ok-p 'f16)) (o/bit (cu/dt-ok-p 'i32)))))
+  (o/row "gs-forbidden-trailer-p" (o/ints (list (o/bit (cu/gs-forbidden-trailer-p "content-length")) (o/bit
+    (cu/gs-forbidden-trailer-p "host")) (o/bit (cu/gs-forbidden-trailer-p "te")) (o/bit
+    (cu/gs-forbidden-trailer-p "trailer")) (o/bit (cu/gs-forbidden-trailer-p ""))))))
+
+;; Cover list, map and merge helpers, including empty inputs.
+(def- list-rows () -> nil !io
+  (o/row "rev-onto" (cat (o/ints (cu/rev-onto (list 1 2 3) (list 9 8))) "/" (o/ints (cu/rev-onto nil (list
+    9))) "/" (o/ints (cu/rev-onto (list 5) nil))))
+  (o/row "join-ints-loop" (cat (o/parts (cu/join-ints-loop (list 1 -2 30) (list "x"))) "/" (o/parts
+    (cu/join-ints-loop nil nil))))
+  (o/row "bt-row" (cat (o/ints (cu/bt-row (list 1 2) 4 nil)) "/" (o/ints (cu/bt-row (list 1 2 3) 2 nil))
+    "/" (o/ints (cu/bt-row (list 7) 0 (list 9))) "/" (o/ints (cu/bt-row (list 7) -1 nil)) "/" (o/ints
+    (cu/bt-row nil 3 nil))))
+  (o/row "rep-go" (cat (o/ints (cu/rep-go 4 3 (list 9))) "/" (o/ints (cu/rep-go 4 0 (list 9))) "/" (o/ints
+    (cu/rep-go 4 -2 nil))))
+  (o/row "stop-p" (o/ints (list (o/bit (cu/stop-p 3 (list 3 7 7))) (o/bit (cu/stop-p 7 (list 3 7 7)))
+    (o/bit (cu/stop-p 4 (list 3 7 7))) (o/bit (cu/stop-p 3 nil)))))
+  (o/row "str-in-list?" (o/ints (list (o/bit (cu/str-in-list? "a" (list "a" "bb"))) (o/bit (cu/str-in-list?
+    "bb" (list "a" "bb"))) (o/bit (cu/str-in-list? "b" (list "a" "bb"))) (o/bit (cu/str-in-list? "" (list
+    "a" "bb"))))))
+  (o/row "str-in-p" (o/ints (list (o/bit (cu/str-in-p (list "a" "bb") "bb")) (o/bit (cu/str-in-p (list "a"
+    "bb") "c")) (o/bit (cu/str-in-p nil "a")))))
+  (o/row "drop-n" (cat (o/ints (cu/drop-n (list 1 2 3) -1)) "/" (o/ints (cu/drop-n (list 1 2 3) 0)) "/"
+    (o/ints (cu/drop-n (list 1 2 3) 1)) "/" (o/ints (cu/drop-n (list 1 2 3) 3)) "/" (o/ints (cu/drop-n
+    (list 1 2 3) 4))))
+  (o/row "drop-n-2" (cat (o/ints (cu/drop-n-2 (list 1 2 3) -1)) "/" (o/ints (cu/drop-n-2 (list 1 2 3) 0))
+    "/" (o/ints (cu/drop-n-2 (list 1 2 3) 1)) "/" (o/ints (cu/drop-n-2 (list 1 2 3) 3)) "/" (o/ints
+    (cu/drop-n-2 (list 1 2 3) 4))))
+  (o/row "drop-n-list" (cat (o/parts (cu/drop-n-list (list "a" "b" "c") -1)) "/" (o/parts (cu/drop-n-list
+    (list "a" "b" "c") 0)) "/" (o/parts (cu/drop-n-list (list "a" "b" "c") 2)) "/" (o/parts (cu/drop-n-list
+    (list "a" "b" "c") 3)) "/" (o/parts (cu/drop-n-list (list "a" "b" "c") 9))))
+  (o/row "last-i64" (o/ints (list (cu/last-i64 (list 1 2 3)) (cu/last-i64 (list 7)))))
+  (o/row "rev-prepend" (cat (o/parts (cu/rev-prepend (list "a" "b") (list "z"))) "/" (o/parts
+    (cu/rev-prepend nil (list "z")))))
+  (o/row "list-take-i64-loop" (cat (o/ints (cu/list-take-i64-loop (list 1 2 3) -1 nil)) "/" (o/ints
+    (cu/list-take-i64-loop (list 1 2 3) 0 nil)) "/" (o/ints (cu/list-take-i64-loop (list 1 2 3) 2 nil)) "/"
+    (o/ints (cu/list-take-i64-loop (list 1 2 3) 3 nil)) "/" (o/ints (cu/list-take-i64-loop (list 1 2 3) 9
+    nil)) "/" (o/ints (cu/list-take-i64-loop (list 1 2) 1 (list 9)))))
+  (o/row "remove-int" (cat (o/ints (cu/remove-int (list 1 2 2 3 2) 2 (list 9))) "/" (o/ints (cu/remove-int
+    nil 2 nil))))
+  (o/row "last-idx" (cat (o/ints (cu/last-idx 3 10 0 nil)) "/" (o/ints (cu/last-idx 0 10 0 nil)) "/"
+    (o/ints (cu/last-idx 3 10 1 (list 9)))))
+  (o/row "nth-i64" (o/ints (list (cu/nth-i64 (list 10 20 30) -1) (cu/nth-i64 (list 10 20 30) 0) (cu/nth-i64
+    (list 10 20 30) 2) (cu/nth-i64 (list 10 20 30) 3) (cu/nth-i64 (list 10 20 30) 99) (cu/nth-i64 nil 0))))
+  (o/row "list-index" (o/ints (list (cu/list-index (list 5 7 7 9) 5 10) (cu/list-index (list 5 7 7 9) 7 10)
+    (cu/list-index (list 5 7 7 9) 9 10) (cu/list-index (list 5 7 7 9) 6 10))))
+  (o/row "prod" (o/ints (list (cu/prod (list 2 3 -4)) (cu/prod nil) (cu/prod (list 0 9)))))
+  (o/row "prod-2" (o/ints (list (cu/prod-2 (list 2 3) 5) (cu/prod-2 nil 5))))
+  (o/row "sum-i64" (o/ints (list (cu/sum-i64 (list 1 -2 30) 100) (cu/sum-i64 nil 100))))
+  (o/row "list-max" (o/ints (list (cu/list-max (list 1 9 3) 0) (cu/list-max (list -5 -2) 0) (cu/list-max
+    nil 7))))
+  (o/row "qos-merge" (cat (o/ints (cu/qos-merge (list 1 3 3) (list 2 3 8) nil)) "/" (o/ints (cu/qos-merge
+    nil (list 2) (list 9))) "/" (o/ints (cu/qos-merge (list 1) nil nil))))
+  (o/row "cpu-shape-eq" (o/ints (list (o/bit (cu/cpu-shape-eq (list 1 2) (list 1 2))) (o/bit
+    (cu/cpu-shape-eq (list 1 2) (list 1 3))) (o/bit (cu/cpu-shape-eq (list 1) (list 1 2))) (o/bit
+    (cu/cpu-shape-eq nil nil)) (o/bit (cu/cpu-shape-eq nil (list 1))))))
+  (o/row "take-split" (cat (int-pair (cu/take-split (list 1 2 3 4) -1 nil)) "/" (int-pair (cu/take-split
+    (list 1 2 3 4) 0 nil)) "/" (int-pair (cu/take-split (list 1 2 3 4) 2 nil)) "/" (int-pair (cu/take-split
+    (list 1 2 3 4) 4 nil)) "/" (int-pair (cu/take-split (list 1 2 3 4) 9 nil))))
+  (o/row "in-list-i" (o/ints (list (o/bit (cu/in-list-i 3 (list 3 7))) (o/bit (cu/in-list-i 7 (list 3 7)))
+    (o/bit (cu/in-list-i 4 (list 3 7))))))
+  (o/row "has-int-p" (o/ints (list (o/bit (cu/has-int-p (list 3 7) 7)) (o/bit (cu/has-int-p (list 3 7) 4))
+    (o/bit (cu/has-int-p nil 7)))))
+  (o/row "range-go" (cat (o/ints (cu/range-go 2 6 nil)) "/" (o/ints (cu/range-go 6 6 (list 9))) "/" (o/ints
+    (cu/range-go 6 2 nil)) "/" (o/ints (cu/range-go -2 1 nil))))
+  (o/row "strs" (o/parts (cu/strs (list 1 -2 30))))
+  (o/row "all-ids" (cat (o/ints (cu/all-ids 4 (list 9))) "/" (o/ints (cu/all-ids 0 nil)) "/" (o/ints
+    (cu/all-ids -1 (list 9)))))
+  (o/row "iota" (cat (o/ints (cu/iota 2 6 nil)) "/" (o/ints (cu/iota 6 6 nil)) "/" (o/ints (cu/iota 0 3
+    (list 9)))))
+  (o/row "iota-2" (cat (o/ints (cu/iota-2 4 (list 9))) "/" (o/ints (cu/iota-2 0 nil)) "/" (o/ints
+    (cu/iota-2 -1 (list 9)))))
+  (o/row "zeros" (cat (o/ints (cu/zeros 3 (list 9))) "/" (o/ints (cu/zeros 0 nil))))
+  (o/row "split-tids" (cat (int-pair (cu/split-tids (list 1 2 3 4 5) nil nil)) "/" (int-pair (cu/split-tids
+    nil (list 9) (list 8)))))
+  (o/row "i64-to-runs" (runs (cu/i64-to-runs (list 1 2 3) (list (list 9 9)))))
+  (o/row "info-del" (pairs (cu/info-del (list (cons "a" "1") (cons "b" "2") (cons "a" "3")) "a" (list (cons
+    "z" "0")))))
+  (o/row "seen-p" (o/ints (list (o/bit (cu/seen-p (list "a" "b") (list (list "x") (list "a" "b")))) (o/bit
+    (cu/seen-p (list "b" "a") (list (list "a" "b")))) (o/bit (cu/seen-p (list "a") nil)))))
+  (o/row "cat-acc" (cat (o/parts (cu/cat-acc (list (list "a" "b") (list "c")) (list "z"))) "/" (o/parts
+    (cu/cat-acc nil (list "z")))))
+  (o/row "first-missing-ref" (cat (cu/first-missing-ref (list "a" "b" "c") (map "a" "1" "b" "")) "/"
+    (cu/first-missing-ref (list "a") (map "a" "1")) "/" (cu/first-missing-ref nil (map "a" "1"))))
+  (o/row "zip-reg-map" (let ((m (cu/zip-reg-map (list "a" "b" "c") (list 10 20) (map "z" 9)))) (o/ints
+    (list (map-get-or m "a" -1) (map-get-or m "b" -1) (map-get-or m "c" -1) (map-get-or m "z" -1)))))
+  (o/row "bm-owned-map-go" (let ((m (cu/bm-owned-map-go (list 3 7 3) (map 9 t)))) (o/ints (list (o/bit (has
+    m 3)) (o/bit (has m 7)) (o/bit (has m 4)) (o/bit (has m 9))))))
+  (o/row "set-from-list" (let ((m (cu/set-from-list (list "a" "b" "a") (map "z" t)))) (o/ints (list (o/bit
+    (has m "a")) (o/bit (has m "b")) (o/bit (has m "c")) (o/bit (has m "z")))))))
+
+;; Scan strings at spans, refusals and byte boundaries.
+(def- scan-rows () -> nil !io
+  (o/row "valid-f64-str-p" (o/ints (list (o/bit (vf "")) (o/bit (vf "1")) (o/bit (vf "+1")) (o/bit (vf
+    "-1.")) (o/bit (vf ".5")) (o/bit (vf ".")) (o/bit (vf "1e")) (o/bit (vf "1e2")) (o/bit (vf "1E+2"))
+    (o/bit (vf "1e-2")) (o/bit (vf "1.2.3")) (o/bit (vf "1e2.3")) (o/bit (vf "e2")) (o/bit (vf "1a"))
+    (o/bit (vf "++1")) (o/bit (vf "1e++2")) (o/bit (vf "0.0e0")) (o/bit (vf "1e+")) (o/bit (vf "-.5e-3")))))
+  (o/row "md-left" (o/ints (list (cu/md-left " \tab  c" 0 7) (cu/md-left " \tab  c" 0 2) (cu/md-left
+    " \tab  c" 4 7) (cu/md-left " \tab  c" 7 7) (cu/md-left " \tab  c" 2 7))))
+  (o/row "find-char" (o/ints (list (cu/find-char "abca" 0 4 97) (cu/find-char "abca" 1 4 97) (cu/find-char
+    "abca" 1 3 97) (cu/find-char "abca" 4 4 97) (cu/find-char "abca" 5 4 97))))
+  (o/row "last-slash" (o/ints (list (cu/last-slash "/a/b/" 4) (cu/last-slash "/a/b/" 3) (cu/last-slash
+    "/a/b/" 0) (cu/last-slash "/a/b/" -1) (cu/last-slash "abc" 2))))
+  (o/row "tok-end" (o/ints (list (cu/tok-end (bytes-concat (list (bytes-byte 97) (bytes-byte 98)
+    (bytes-byte 32) (bytes-byte 99) (bytes-byte 100))) 0 5) (cu/tok-end (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 98) (bytes-byte 9) (bytes-byte 99))) 0 4) (cu/tok-end (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 8) (bytes-byte 98) (bytes-byte 32))) 0 4) (cu/tok-end (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 14) (bytes-byte 98))) 0 3) (cu/tok-end (bytes-concat (list (bytes-byte 97) (bytes-byte 13)
+    (bytes-byte 98))) 0 3) (cu/tok-end "abc" 3 3))))
+  (o/row "has-ctrl-byte?" (o/ints (list (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 31) (bytes-byte 98))) 0 3)) (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 32) (bytes-byte 98))) 0 3)) (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 126) (bytes-byte 98))) 0 3)) (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 127) (bytes-byte 98))) 0 3)) (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 128))) 0 2)) (o/bit (cu/has-ctrl-byte? (bytes-concat (list (bytes-byte 1) (bytes-byte 97)))
+    1 2)))))
+  (o/row "float-exp-loop" (o/ints (list (o/bit (cu/float-exp-loop "123" 0 3 nil)) (o/bit (cu/float-exp-loop
+    "" 0 0 nil)) (o/bit (cu/float-exp-loop "" 0 0 t)) (o/bit (cu/float-exp-loop "12a" 0 3 nil)) (o/bit
+    (cu/float-exp-loop "/1" 0 2 nil)) (o/bit (cu/float-exp-loop "1:" 0 2 nil)))))
+  (o/row "starts-with-p" (o/ints (list (o/bit (cu/starts-with-p "abc" "ab")) (o/bit (cu/starts-with-p "abc"
+    "abc")) (o/bit (cu/starts-with-p "abc" "abcd")) (o/bit (cu/starts-with-p "abc" "")) (o/bit
+    (cu/starts-with-p "" "a")) (o/bit (cu/starts-with-p "abc" "bc")))))
+  (o/row "c-ident-at" (o/ints (list (o/bit (cu/c-ident-at "" 0)) (o/bit (cu/c-ident-at "a1_" 0)) (o/bit
+    (cu/c-ident-at "1a" 0)) (o/bit (cu/c-ident-at "_a" 0)) (o/bit (cu/c-ident-at "a-" 0)) (o/bit
+    (cu/c-ident-at "Zz9" 0)) (o/bit (cu/c-ident-at "1a" 1)) (o/bit (cu/c-ident-at "a" 1)))))
+  (o/row "fetch-norm-host" (cat (cu/fetch-norm-host "[AbC]") "/" (cu/fetch-norm-host "AbC") "/"
+    (cu/fetch-norm-host "[]") "/" (cu/fetch-norm-host "[a") "/" (cu/fetch-norm-host "a]") "/"
+    (cu/fetch-norm-host "") "/" (cu/fetch-norm-host "[A]B")))
+  (o/row "path-ok-loop" (o/ints (list (o/bit (cu/path-ok-loop (bytes-concat (list (bytes-byte 33)
+    (bytes-byte 126))) 0 2)) (o/bit (cu/path-ok-loop (bytes-concat (list (bytes-byte 32) (bytes-byte 97)))
+    0 2)) (o/bit (cu/path-ok-loop (bytes-concat (list (bytes-byte 97) (bytes-byte 127))) 0 2)) (o/bit
+    (cu/path-ok-loop (bytes-concat (list (bytes-byte 97))) 0 1)) (o/bit (cu/path-ok-loop "" 0 0)))))
+  (o/row "check-nul-pad" (o/ints (list (o/bit (cu/check-nul-pad (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 0) (bytes-byte 0))) 1 3)) (o/bit (cu/check-nul-pad (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 0) (bytes-byte 1))) 1 3)) (o/bit (cu/check-nul-pad (bytes-concat (list (bytes-byte 97))) 1
+    1)) (o/bit (cu/check-nul-pad (bytes-concat (list (bytes-byte 0))) 0 1)))))
+  (o/row "digits-loop" (o/ints (list (cu/digits-loop "" 0 0 5) (cu/digits-loop "/" 0 1 5) (cu/digits-loop
+    "0" 0 1 5) (cu/digits-loop "9" 0 1 5) (cu/digits-loop ":" 0 1 5) (cu/digits-loop "12" 0 2 5)
+    (cu/digits-loop "1a" 0 2 5) (cu/digits-loop "a1" 0 2 5) (cu/digits-loop "x123y" 1 4 0) (cu/digits-loop
+    "x123y" 5 4 5))))
+  (o/row "ci-match?" (o/ints (list (o/bit (cu/ci-match? "xAbC" 1 "abc" 0 3)) (o/bit (cu/ci-match? "xAbC" 1
+    "abd" 0 3)) (o/bit (cu/ci-match? "ABC" 0 "abc" 0 0)) (o/bit (cu/ci-match? "@AZ[" 0 "@az[" 0 4)) (o/bit
+    (cu/ci-match? "abc" 0 "ABC" 0 3)))))
+  (o/row "has-upper?" (o/ints (list (o/bit (cu/has-upper? "abc" 0 3)) (o/bit (cu/has-upper? "abC" 0 3))
+    (o/bit (cu/has-upper? "Ab" 1 2)) (o/bit (cu/has-upper? "@Z[" 0 3)) (o/bit (cu/has-upper? "@[" 0 2)))))
+  (o/row "find-sse-eol" (o/ints (list (cu/find-sse-eol "ab\ncd" 0 5) (cu/find-sse-eol "ab\rcd" 0 5)
+    (cu/find-sse-eol "abc" 0 3) (cu/find-sse-eol "a\n" 2 2) (cu/find-sse-eol "\n" 0 1))))
+  (o/row "sri-skip-ws" (o/ints (list (cu/sri-skip-ws " \t\n\rab " 0 7) (cu/sri-skip-ws " \t\n\rab " 0 2)
+    (cu/sri-skip-ws " \t\n\rab " 4 7) (cu/sri-skip-ws " \t\n\rab " 6 7) (cu/sri-skip-ws " \t\n\rab " 7 7))))
+  (o/row "trim-enc-hi" (o/ints (list (cu/trim-enc-hi "ab \t" 0 4) (cu/trim-enc-hi "ab \t" 2 4)
+    (cu/trim-enc-hi "ab \t" 4 4) (cu/trim-enc-hi "ab \t" 0 2) (cu/trim-enc-hi "   " 0 3))))
+  (o/row "g-clip-at" (o/ints (list (cu/g-clip-at (bytes-concat (list (bytes-byte 97) (bytes-byte 195)
+    (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 0) (cu/g-clip-at
+    (bytes-concat (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169) (bytes-byte 98) (bytes-byte 226)
+    (bytes-byte 130) (bytes-byte 172))) 1) (cu/g-clip-at (bytes-concat (list (bytes-byte 97) (bytes-byte
+    195) (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 2)
+    (cu/g-clip-at (bytes-concat (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169) (bytes-byte 98)
+    (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 3) (cu/g-clip-at (bytes-concat (list (bytes-byte
+    97) (bytes-byte 195) (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte
+    172))) 5) (cu/g-clip-at (bytes-concat (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169)
+    (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 6))))
+  (o/row "g-cont?" (o/ints (list (o/bit (cu/g-cont? (bytes-concat (list (bytes-byte 97) (bytes-byte 195)
+    (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 0 3 128 191))
+    (o/bit (cu/g-cont? (bytes-concat (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169) (bytes-byte
+    98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 2 3 128 191)) (o/bit (cu/g-cont? (bytes-concat
+    (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte
+    130) (bytes-byte 172))) 3 3 128 191)) (o/bit (cu/g-cont? (bytes-concat (list (bytes-byte 97)
+    (bytes-byte 195) (bytes-byte 169) (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+    1 3 194 195)) (o/bit (cu/g-cont? (bytes-concat (list (bytes-byte 97) (bytes-byte 195) (bytes-byte 169)
+    (bytes-byte 98) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) 1 3 196 200)))))
+  (o/row "digit-end" (o/ints (list (cu/digit-end "x123y" 1 5) (cu/digit-end "x123y" 1 3) (cu/digit-end
+    "x123y" 0 5) (cu/digit-end "x123y" 4 5) (cu/digit-end "x123y" 5 5))))
+  (o/row "digits-val" (o/ints (list (cu/digits-val "x123y" 1 4 5) (cu/digits-val "x123y" 1 1 5)
+    (cu/digits-val "x123y" 1 2 0))))
+  (o/row "skip-zeros" (o/ints (list (cu/skip-zeros "00010" 0 5) (cu/skip-zeros "00010" 0 2) (cu/skip-zeros
+    "00010" 3 5) (cu/skip-zeros "00010" 5 5)))))
+
+;; Continue the scan-rows rows.
+(def- scan-rows-2 () -> nil !io
+  (o/row "count-sub-lp" (o/ints (list (cu/count-sub-lp "aaaa" "aa" 0 0) (cu/count-sub-lp "aaa" "aa" 0 0)
+    (cu/count-sub-lp "abc" "" 0 7) (cu/count-sub-lp "abcabc" "bc" 1 10) (cu/count-sub-lp "abc" "z" 0 3))))
+  (o/row "hex-digit" (o/parts (list (cu/hex-digit 0) (cu/hex-digit 9) (cu/hex-digit 10) (cu/hex-digit 15))))
+  (o/row "hex-nibble" (o/parts (list (cu/hex-nibble 0) (cu/hex-nibble 9) (cu/hex-nibble 10) (cu/hex-nibble
+    15) (cu/hex-nibble 16) (cu/hex-nibble 31) (cu/hex-nibble -1))))
+  (o/row "hex-char" (o/parts (list (cu/hex-char 0) (cu/hex-char 9) (cu/hex-char 10) (cu/hex-char 15))))
+  (o/row "ptx-version" (o/parts (list (cu/ptx-version "sm_100") (cu/ptx-version "sm_90") (cu/ptx-version
+    "sm_80") (cu/ptx-version "")))))
+
+;; Read packed bytes and probe hash slots, wraparound included.
+(def- byte-rows () -> nil !io
+  (o/row "i32-list" (cat (o/ints (cu/i32-list (i32-vec-from-list (list -2 3 2147483647 -2147483648)) 0 4
+    nil)) "/" (o/ints (cu/i32-list (i32-vec-from-list (list 1 2)) 2 2 (list 9)))))
+  (o/row "dl-i32-go" (cat (o/ints (cu/dl-i32-go (i32-vec-from-list (list -2 3 2147483647)) 1 3 nil)) "/"
+    (o/ints (cu/dl-i32-go (i32-vec-from-list (list 1)) 1 1 (list 9)))))
+  (o/row "rd-u32" (o/ints (list (cu/rd-u32 (bytes-concat (list (bytes-byte 10) (bytes-byte 1) (bytes-byte
+    2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 20) (bytes-byte 30) (bytes-byte 40))) 1) (cu/rd-u32
+    (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255))) 0) (cu/rd-u32
+    (bytes-concat (list (bytes-byte 10) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+    (bytes-byte 20) (bytes-byte 30) (bytes-byte 40))) 0) (cu/rd-u32 (bytes-concat (list (bytes-byte 10)
+    (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 20) (bytes-byte 30) (bytes-byte
+    40))) 2))))
+  (o/row "rd-u16" (o/ints (list (cu/rd-u16 (bytes-concat (list (bytes-byte 10) (bytes-byte 1) (bytes-byte
+    2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 20) (bytes-byte 30) (bytes-byte 40))) 0) (cu/rd-u16
+    (bytes-concat (list (bytes-byte 10) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+    (bytes-byte 20) (bytes-byte 30) (bytes-byte 40))) 1) (cu/rd-u16 (bytes-concat (list (bytes-byte 10)
+    (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 20) (bytes-byte 30) (bytes-byte
+    40))) 4))))
+  (o/row "i32-bytes" (cat (o/hex (cu/i32-bytes (list 1 -1 258) nil)) "/" (o/hex (cu/i32-bytes nil nil))))
+  (o/row "pack-u32-span" (cat (o/hex (cu/pack-u32-span (i64-vec-from-list (list 1 258 3 4)) 1 3 nil)) "/"
+    (o/hex (cu/pack-u32-span (i64-vec-from-list (list 1)) 1 1 nil))))
+  (o/row "ivec-fx" (o/ints (list (cu/ivec-fx (i64-vec-from-list (list 7 -8 0)) 0) (cu/ivec-fx
+    (i64-vec-from-list (list 7 -8 0)) 1) (cu/ivec-fx (i64-vec-from-list (list 7 -8 0)) 2))))
+  (o/row "grp-hash-probe-i64" (o/ints (list (cu/grp-hash-probe-i64 (i64-vec-from-list (list 10 20 30 40 0
+    60 70 80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 20 0 7) (cu/grp-hash-probe-i64 (i64-vec-from-list
+    (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 99 0 7) (cu/grp-hash-probe-i64
+    (i64-vec-from-list (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 80 6 7)
+    (cu/grp-hash-probe-i64 (i64-vec-from-list (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1
+    1 0 1 1 1)) 99 6 7) (cu/grp-hash-probe-i64 (i64-vec-from-list (list 10 20 30 40 0 60 70 80))
+    (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 10 0 7))))
+  (o/row "hset-find-slot" (o/ints (list (cu/hset-find-slot (i64-vec-from-list (list 10 20 30 40 0 60 70
+    80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 20 0 7) (cu/hset-find-slot (i64-vec-from-list (list 10
+    20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 99 0 7) (cu/hset-find-slot
+    (i64-vec-from-list (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 80 6 7)
+    (cu/hset-find-slot (i64-vec-from-list (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list (list 1 1 1 1 0
+    1 1 1)) 99 6 7) (cu/hset-find-slot (i64-vec-from-list (list 10 20 30 40 0 60 70 80)) (u8-vec-from-list
+    (list 1 1 1 1 0 1 1 1)) 10 0 7))))
+  (o/row "grp-hash-find-empty" (o/ints (list (cu/grp-hash-find-empty (u8-vec-from-list (list 1 1 1 1 0 1 1
+    1)) 0 7) (cu/grp-hash-find-empty (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 4 7) (cu/grp-hash-find-empty
+    (u8-vec-from-list (list 1 1 1 1 0 1 1 1)) 5 7) (cu/grp-hash-find-empty (u8-vec-from-list (list 1 1 1 1
+    0 1 1 1)) 7 7))))
+  (o/row "lfor" (cat (o/parts (cu/lfor 1 4 (lambda ((i i64)) -> (list str) (list (cat "x" (str i)) (str
+    (fx* i 10)))))) "/" (o/parts (cu/lfor 4 4 (lambda ((i i64)) -> (list str) (list (str i))))))))
+
+;; Show the short emitted names and instruction lines.
+(def- emit-rows () -> nil !io
+  (o/row "u32a" (cu/u32a 42))
+  (o/row "wr" (cat (cu/wr 'f32 "%r1") "/" (cu/wr 'bf16 "x")))
+  (o/row "rd" (cu/rd 'f16 "%r2"))
+  (o/row "rref" (cu/rref 7))
+  (o/row "rg" (cu/rg "rd" 12))
+  (o/row "rg-2" (cu/rg-2 3))
+  (o/row "lname" (cu/lname 5 "attn.q"))
+  (o/row "ins" (cu/ins "mov.u32 %r1, 0"))
+  (o/row "bool-s" (cat (cu/bool-s t) "/" (cu/bool-s nil)))
+  (o/row "dt-tag" (o/parts (list (cu/dt-tag 'f32) (cu/dt-tag 'f64) (cu/dt-tag 'bf16) (cu/dt-tag 'f16)
+    (cu/dt-tag 'i32))))
+  (o/row "nm" (str (cu/nm "abc" 12)))
+  (o/row "peft-key" (cu/peft-key 5 "q_proj" "A"))
+  (o/row "st-elem-f32" (o/parts (cu/st-elem 'f32 "%rd1" "%f2")))
+  (o/row "st-elem-bf16" (o/parts (cu/st-elem 'bf16 "%rd1" "%f2")))
+  (o/row "st-elem-f16" (o/parts (cu/st-elem 'f16 "%rd1" "%f2")))
+  (o/row "st-elem-i32" (o/parts (cu/st-elem 'i32 "%rd1" "%f2")))
+  (o/row "ld-elem-f32" (o/parts (cu/ld-elem 'f32 "%rd1" "%f2")))
+  (o/row "ld-elem-bf16" (o/parts (cu/ld-elem 'bf16 "%rd1" "%f2")))
+  (o/row "ld-elem-f16" (o/parts (cu/ld-elem 'f16 "%rd1" "%f2")))
+  (o/row "ld-elem-i32" (o/parts (cu/ld-elem 'i32 "%rd1" "%f2")))
+  (o/row "ptr-params" (cat (o/parts (cu/ptr-params (list "x" "y"))) "/" (o/parts (cu/ptr-params nil))))
+  (o/row "chk-len" (o/parts (cu/chk-len "%rd1" "%rd2")))
+  (o/row "null-ptr-min-lines" (cat (o/parts (cu/null-ptr-min-lines (list "%rd1" "%rd2" "%rd3") t)) "/"
+    (o/parts (cu/null-ptr-min-lines (list "%rd1" "%rd2") nil)) "/" (o/parts (cu/null-ptr-min-lines nil t))))
+  (o/row "chk-buf" (o/parts (cu/chk-buf "%rd1" "%rd2" "%rd3" 15)))
+  (o/row "ld-sl" (o/parts (cu/ld-sl 3 "%rd1" "%rd2"))))
+
+;; Run the common_util rows in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn (scalar-rows) (char-rows) (list-rows) (scan-rows) (scan-rows-2) (byte-rows) (emit-rows) (print "complete") 0))

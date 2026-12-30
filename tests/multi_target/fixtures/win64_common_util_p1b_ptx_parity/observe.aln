@@ -1,0 +1,92 @@
+;;; Shared printers and text locks for the common_util and PTX parity fixtures.
+(module observe
+  (export row bit ints parts hex digest count-of count-byte between line-with escaped)
+
+  (import str :as s)
+
+  ;; Print one labeled transcript row.
+  (def row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+  ;; Give a boolean a fixed byte representation.
+  (def bit ((ok bool)) -> i64 (if ok 1 0))
+
+  ;; Collect integer fragments in reverse, then join them once. Building the
+  ;; list and the single join are both linear, unlike repeated concatenation.
+  (def- ints-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) ":")
+      (ints-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Join integers with colons, in order, so an empty list stays visible as an empty field.
+  (def ints ((xs (list i64))) -> str (ints-loop xs nil))
+
+  ;; Join text fields with bars, in order, in one linear join.
+  (def parts ((xs (list str))) -> str (string-join xs "|"))
+
+  ;; Show packed bytes as lowercase hex, so byte order stays visible.
+  (def hex ((text str)) -> str (s/bytes-to-hex text))
+
+  ;; Walk the bytes once, counting line feeds beside two polynomial digests.
+  (def- digest-loop ((text str) (i i64) (n i64) (lines i64) (h1 i64) (h2 i64)) -> (list i64)
+    (if (fx>= i n) (list n lines h1 h2)
+      (let ((b (byte text i)))
+        (digest-loop text (fx+ i 1) n (if (fx= b 10) (fx+ lines 1) lines)
+          (fxmod (fx+ (fx* h1 257) (fx+ b 1)) 1000000007)
+          (fxmod (fx+ (fx* h2 131) (fx+ b 7)) 998244353)))))
+
+  ;; Show byte count, line-feed count and the two digests of a text.
+  (def digest ((text str)) -> str (ints (digest-loop text 0 (len text) 0 0 0)))
+
+  ;; Count non-overlapping copies of a needle from a position onward.
+  (def- count-loop ((text str) (needle str) (pos i64) (n i64)) -> i64
+    (let ((i (string-find text needle pos)))
+      (if (fx< i 0) n (count-loop text needle (fx+ i (len needle)) (fx+ n 1)))))
+
+  ;; Count non-overlapping copies of a nonempty needle.
+  (def count-of ((text str) (needle str)) -> i64
+    (if (fx= (len needle) 0) 0 (count-loop text needle 0 0)))
+
+  ;; Count copies of one byte from a position onward.
+  (def- byte-loop ((text str) (i i64) (b i64) (n i64)) -> i64
+    (cond ((fx>= i (len text)) n)
+          ((fx= (byte text i) b) (byte-loop text (fx+ i 1) b (fx+ n 1)))
+          (t (byte-loop text (fx+ i 1) b n))))
+
+  ;; Count copies of one byte in a text.
+  (def count-byte ((text str) (b i64)) -> i64 (byte-loop text 0 b 0))
+
+  ;; Take the text from the start marker up to the end marker, or nothing when either is absent.
+  (def between ((text str) (start str) (end str)) -> str
+    (let ((a (string-find text start 0)))
+      (if (fx< a 0) ""
+        (let ((b (string-find text end (fx+ a (len start)))))
+          (if (fx< b 0) "" (sub text a b))))))
+
+  ;; Find the start of the line holding a marker.
+  (def- line-start ((text str) (i i64)) -> i64
+    (cond ((fx<= i 0) 0)
+          ((fx= (byte text (fx- i 1)) 10) i)
+          (t (line-start text (fx- i 1)))))
+
+  ;; Show the whole first line holding a marker, or nothing when the marker is absent.
+  (def line-with ((text str) (needle str)) -> str
+    (let ((i (string-find text needle 0)))
+      (if (fx< i 0) ""
+        (let* ((a (line-start text i)) (b (string-find text "\n" i)))
+          (sub text a (if (fx< b 0) (len text) b))))))
+
+  ;; Append one byte, keeping control bytes and backslashes readable on one row.
+  (def- escape-byte ((b i64) (out !strbuf)) -> !strbuf
+    (cond ((fx= b 10) (strbuf-push-str! out "\\n"))
+          ((fx= b 13) (strbuf-push-str! out "\\r"))
+          ((fx= b 9) (strbuf-push-str! out "\\t"))
+          ((fx= b 92) (strbuf-push-str! out "\\\\"))
+          ((and (fx>= b 32) (fx< b 127)) (strbuf-push-byte! out b))
+          (t (strbuf-push-str! out (cat "\\x" (s/bytes-to-hex (bytes-byte b)))))))
+
+  ;; Escape bytes from a position onward into the buffer.
+  (def- escape-loop ((text str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len text)) (strbuf-to-str out)
+      (escape-loop text (fx+ i 1) (escape-byte (byte text i) out))))
+
+  ;; Show a short text on one transcript row without losing its line breaks.
+  (def escaped ((text str)) -> str (escape-loop text 0 (strbuf-new (len text)))))

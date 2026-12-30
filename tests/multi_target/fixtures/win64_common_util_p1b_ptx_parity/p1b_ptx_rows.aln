@@ -1,0 +1,86 @@
+;;; Print sm_80 attention PTX locks for comparison with the fixed transcript.
+(import p1b_frontier_ptx_attn_sm80 :as pa)
+(import observe :as o)
+
+;; Entry name after the marker, up to the parameter list.
+(def- entry-name ((ptx str) (at i64)) -> str
+  (let* ((a (fx+ at 16)) (b (string-find ptx "(" a)))
+    (if (fx< b 0) "" (sub ptx a b))))
+
+;; Print each entry in order, with the digest of the text up to the next entry.
+(def- entry-rows ((ptx str) (pos i64) (i i64)) -> nil !io
+  (let ((a (string-find ptx ".visible .entry " pos)))
+    (if (fx< a 0) nil
+      (let* ((next (string-find ptx ".visible .entry " (fx+ a 16)))
+             (b (if (fx< next 0) (len ptx) next)))
+        (progn
+          (o/row (cat "entry-" (str i))
+            (cat (entry-name ptx a) ":" (str a) ":" (o/digest (sub ptx a b))))
+          (entry-rows ptx b (fx+ i 1)))))))
+
+;; Show the header, the whole bundle, its tail and its control bytes.
+(def- bundle-rows ((ptx str)) -> nil !io
+  (let ((first (string-find ptx ".visible .entry " 0)))
+    (o/row "header" (o/escaped (sub ptx 0 first)))
+    (o/row "header-digest" (o/digest (sub ptx 0 first)))
+    (o/row "whole" (o/digest ptx))
+    (o/row "tail" (o/escaped (sub ptx (fx- (len ptx) 80) (len ptx))))
+    (o/row "bytes" (o/ints (list (o/count-byte ptx 0) (o/count-byte ptx 9)
+      (o/count-byte ptx 13) (o/count-byte ptx 127) (o/count-byte ptx 32)
+      (o/count-byte ptx 10))))))
+
+;; Digest the GQA decode path that each head dimension selects.
+(def- gqa-rows ((ptx str)) -> nil !io
+  (o/row "gqa-64" (o/digest (o/between ptx "\nL_GD64:" "\nL_GD128:")))
+  (o/row "gqa-128" (o/digest (o/between ptx "\nL_GD128:" "\nL_GD256:")))
+  (o/row "gqa-256" (o/digest (o/between ptx "\nL_GD256:" "\nL_GD512:")))
+  (o/row "gqa-512" (o/digest (o/between ptx "\nL_GD512:" "\nL_GQ_ML:"))))
+
+;; Print one marker count.
+(def- count-row ((ptx str) (tag str) (marker str)) -> nil !io
+  (o/row (cat "count-" tag) (str (o/count-of ptx marker))))
+
+;; Count directives, memory operations and absences the bundle promises.
+(def- count-rows ((ptx str)) -> nil !io
+  (count-row ptx "entries" ".visible .entry ")
+  (count-row ptx "shared" ".shared")
+  (count-row ptx "reg" ".reg")
+  (count-row ptx "param" ".param")
+  (count-row ptx "bar-sync" "bar.sync")
+  (count-row ptx "mma" "mma.sync.aligned.m16n8k16")
+  (count-row ptx "shfl" "shfl.sync.bfly.b32")
+  (count-row ptx "ld-global" "ld.global")
+  (count-row ptx "st-global" "st.global")
+  (count-row ptx "ld-shared" "ld.shared")
+  (count-row ptx "st-shared" "st.shared")
+  (count-row ptx "ld-param" "ld.param")
+  (count-row ptx "ex2" "ex2.approx.f32")
+  (count-row ptx "rsqrt" "rsqrt.approx.f32")
+  (count-row ptx "bf16x2" "cvt.rn.bf16x2.f32")
+  (count-row ptx "pred" "@%p")
+  (count-row ptx "ffff" "0xFFFF0000")
+  (count-row ptx "ret" "ret; }")
+  (count-row ptx "trap" "trap;")
+  (count-row ptx "bra-uni" "bra.uni")
+  (count-row ptx "local" ".local")
+  (count-row ptx "version" ".version ")
+  (count-row ptx "target" ".target ")
+  (count-row ptx "v4" "v4.u32")
+  (count-row ptx "fp8" "0f3B000000"))
+
+;; Keep readable lines beside the digests, so drift names its kernel.
+(def- line-rows ((ptx str)) -> nil !io
+  (o/row "line-gd64" (o/line-with ptx "L_GD64:"))
+  (o/row "line-gd512" (o/line-with ptx "L_GD512:"))
+  (o/row "line-mla192" (o/line-with ptx "mov.u32 %Dq, 192"))
+  (o/row "line-rope" (o/line-with ptx "k_p1b_rope_kv_bf16"))
+  (o/row "line-argmax" (o/line-with ptx "k_p1b_softcap_argmax_finite"))
+  (o/row "line-fill" (o/line-with ptx "L_FKV_8:"))
+  (o/row "line-warp" (o/line-with ptx "shfl.sync.bfly.b32"))
+  (o/row "line-mma" (o/line-with ptx "mma.sync")))
+
+;; Emit the bundle once and run its rows in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (let ((ptx (pa/p1b-attn-sm80-ptx-str)))
+    (progn (bundle-rows ptx) (entry-rows ptx 0 0) (gqa-rows ptx)
+      (count-rows ptx) (line-rows ptx) (print "complete") 0)))
