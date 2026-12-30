@@ -104,23 +104,33 @@
   ;; ASCII decimal syntax has no signs, whitespace or non-ASCII digits.
   (defmacro digit? (b)
     `(let ((b# ,b)) (and (fx>= b# 48) (fx<= b# 57))))
-  ;; Decimal scanner uses slots 2/8 as scalar scratch and checks before multiply.
-  (def- number-loop ((buf &u8-vec) (p i64) (end i64) (n i64) (meta !i64-vec)) -> !i64-vec
+  ;; Decimal scanner as (code, cursor, value) values. It takes up to four more digits from one load when they
+  ;; can't overflow, and otherwise checks one digit before it multiplies, so overflow still names the first
+  ;; digit past the bound.
+  (def- number-rest ((buf &u8-vec) (p i64) (end i64) (n i64)) -> (values i64 i64 i64)
     (requires (and (fx>= p 0) (fx<= p end) (small? n)))
     (decreases (fx- end p))
     (let ((b (at-byte buf p end)))
-      (if (not (digit? b)) (i64-vec-set (i64-vec-set meta 2 n) 8 p)
-        (let ((d (fx- b 48)))
-          (if (or (fx> n 115292150460684697)
-                  (and (fx= n 115292150460684697) (fx> d 5)))
-            (fail meta -4 p)
-            (number-loop buf (fx+ p 1) end (fx+ (fx* n 10) d) meta))))))
-  ;; Reject leading zeros at their second digit, before any numeric scan.
-  (def- number ((buf &u8-vec) (p i64) (end i64) (meta !i64-vec)) -> !i64-vec
-    (cond ((not (digit? (at-byte buf p end))) (fail meta -3 p))
-          ((and (fx= (at-byte buf p end) 48) (digit? (at-byte buf (fx+ p 1) end)))
-           (fail meta -3 (fx+ p 1)))
-          (t (number-loop buf p end 0 meta))))
+      (cond ((not (digit? b)) (values 0 p n))
+        ((and (fx<= n 115292150460683) (fx<= (fx+ p 4) end))
+          (let* ((w (u8-vec-u32-at buf p)) (n1 (fx+ (fx* n 10) (fx- b 48))) (c1 (fxand (fxshr w 8) 255)))
+            (cond ((not (digit? c1)) (values 0 (fx+ p 1) n1))
+              (t (let* ((n2 (fx+ (fx* n1 10) (fx- c1 48))) (c2 (fxand (fxshr w 16) 255)))
+                  (cond ((not (digit? c2)) (values 0 (fx+ p 2) n2))
+                    (t (let* ((n3 (fx+ (fx* n2 10) (fx- c2 48))) (c3 (fxshr w 24)))
+                        (if (digit? c3)
+                          (number-rest buf (fx+ p 4) end (fx+ (fx* n3 10) (fx- c3 48)))
+                          (values 0 (fx+ p 3) n3))))))))))
+        (t (let ((d (fx- b 48)))
+            (if (or (fx> n 115292150460684697) (and (fx= n 115292150460684697) (fx> d 5)))
+              (values -4 p 0)
+              (number-rest buf (fx+ p 1) end (fx+ (fx* n 10) d))))))))
+  ;; Reject leading zeros at their second digit, before any numeric scan. A lone zero needs no scan at all.
+  (def- number ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
+    (let ((b (at-byte buf p end)))
+      (cond ((not (digit? b)) (values -3 p 0))
+            ((fx= b 48) (if (digit? (at-byte buf (fx+ p 1) end)) (values -3 (fx+ p 1) 0) (values 0 (fx+ p 1) 0)))
+            (t (number-rest buf (fx+ p 1) end (fx- b 48))))))
   ;; Recognize an RFC token without allocating a lowercase string.
   (def- token? ((b i64)) -> bool
     (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
@@ -156,30 +166,27 @@
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta 0 1) 1 kind)
         2 first) 3 last) 6 total) 7 flags) 8 wire-end) 9 wire-end)))
-  ;; Unknown total is allowed only in the satisfied branch. Numeric scratch slots
-  ;; are freshly written by number, so these internal raw loads are bounded.
+  ;; Unknown total is allowed only in the satisfied branch.
   (def- total ((buf &u8-vec) (p i64) (end i64) (wire-end i64) (kind i64)
               (first i64) (last i64) (flags i64) (meta !i64-vec)) -> !i64-vec
     (if (and (fx= kind 0) (fx= (at-byte buf p end) 42))
       (done (fx+ p 1) end wire-end kind first last -1 flags meta)
-      (let* (((m !i64-vec) (number buf p end meta)) (q (i64-vec-ref m 8))
-             (n (i64-vec-ref m 2)))
-        (cond ((fx< q 0) m) ((and (fx= kind 0) (fx>= last n)) (fail m -5 p))
-              (t (done q end wire-end kind first last n flags m))))))
+      (mv-let (rc q n) (number buf p end)
+        (cond ((fx< rc 0) (fail meta rc q)) ((and (fx= kind 0) (fx>= last n)) (fail meta -5 p))
+              (t (done q end wire-end kind first last n flags meta))))))
   ;; Parse satisfied endpoints or the unsatisfied */total branch.
   (def- body ((buf &u8-vec) (p i64) (end i64) (wire-end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
     (if (fx= (at-byte buf p end) 42)
       (if (fx= (at-byte buf (fx+ p 1) end) 47)
         (total buf (fx+ p 2) end wire-end 3 -1 -1 flags meta)
         (fail meta -3 (fx+ p 1)))
-      (let* (((m !i64-vec) (number buf p end meta)) (q (i64-vec-ref m 8))
-             (first (i64-vec-ref m 2)))
-        (cond ((fx< q 0) m) ((not (fx= (at-byte buf q end) 45)) (fail m -3 q))
-          (t (let* ((lp (fx+ q 1)) ((z !i64-vec) (number buf lp end m))
-                    (r (i64-vec-ref z 8)) (last (i64-vec-ref z 2)))
-               (cond ((fx< r 0) z) ((fx> first last) (fail z -5 lp))
-                 ((not (fx= (at-byte buf r end) 47)) (fail z -3 r))
-                 (t (total buf (fx+ r 1) end wire-end 0 first last flags z)))))))))
+      (mv-let (rc q first) (number buf p end)
+        (cond ((fx< rc 0) (fail meta rc q)) ((not (fx= (at-byte buf q end) 45)) (fail meta -3 q))
+          (t (let ((lp (fx+ q 1)))
+               (mv-let (rc2 r last) (number buf lp end)
+                 (cond ((fx< rc2 0) (fail meta rc2 r)) ((fx> first last) (fail meta -5 lp))
+                   ((not (fx= (at-byte buf r end) 47)) (fail meta -3 r))
+                   (t (total buf (fx+ r 1) end wire-end 0 first last flags meta))))))))))
   ;; Preflight all arguments and the original wire budget before reading bytes.
   (def- validate-core ((buf &u8-vec) (start i64) (end i64) (max-len i64)
                            (flags i64) (meta !i64-vec)) -> !i64-vec
@@ -190,8 +197,12 @@
       ((fx> (fx- end start) max-len) (fail meta -2 start))
       (t (let* ((p (if (fx= (fxand flags 1) 0) start (skip-ws buf start end)))
                 (e (if (fx= (fxand flags 1) 0) end (trim-end buf p end)))
-                (q (unit-end buf p e))
-                (bytes? (bytes-unit? buf p q)))
+                ;; One masked word settles the usual `bytes ` in any case; other units take the token scan.
+                (fast (and (fx<= (fx+ p 7) e)
+                           (fx= (fxand (fxor (u8-vec-u56-at buf p) 9042521604759584) 281474976710655)
+                                35679995459938)))
+                (q (if fast (fx+ p 5) (unit-end buf p e)))
+                (bytes? (or fast (bytes-unit? buf p q))))
            (cond ((or (fx= p q) (not (fx= (at-byte buf q e) 32))) (fail meta -3 q))
              ((and (not bytes?) (fx= (fxand flags 2) 0)) (fail meta -3 p))
              (t (let* (((m !i64-vec) (i64-vec-set (i64-vec-set meta 4 p) 5 q)) (b (fx+ q 1)))
@@ -200,11 +211,11 @@
   ;; Convenience predicate allocates metadata; prefer -into in hot paths.
   (def crange-valid? ((buf &u8-vec) (start int) (end int) (max-len int) (flags int)) -> bool
     (fx>= (crange-meta-rc (crange-validate-into buf start end max-len flags (i64-vec-make 10 0))) 0))
-  ;; Count canonical digits, including zero as one digit.
+  ;; Add the canonical digits of `n`, including zero as one digit, to `acc`.
   (def- digits ((n i64) (acc i64)) -> i64
     (requires (small? n))
     (decreases n)
-    (if (fx< n 10) (fx+ acc 1) (digits (fx/ n 10) (fx+ acc 1))))
+    (cond ((fx< n 10) (fx+ acc 1)) ((fx< n 100) (fx+ acc 2)) (t (digits (fx/ n 100) (fx+ acc 2)))))
   ;; Valid satisfied intervals and the single unknown-total sentinel.
   (def- satisfied? ((first i64) (last i64) (n i64)) -> bool
     (and (small? first) (small? last) (fx<= first last) (fixnump n)
@@ -212,24 +223,26 @@
   ;; Exact satisfied size, rejecting invalid numbers before digit counting.
   (def- satisfied-size-core ((first i64) (last i64) (n i64)) -> i64
     (if (satisfied? first last n)
-      (fx+ 8 (fx+ (digits first 0) (fx+ (digits last 0) (if (fx= n -1) 1 (digits n 0))))) -1))
+      (digits first (digits last (fx+ 8 (if (fx= n -1) 1 (digits n 0))))) -1))
   ;; Exact 416 size includes total=0 but never unknown total.
   (def- unsatisfied-size-core ((n i64)) -> i64
-    (if (small? n) (fx+ 8 (digits n 0)) -1))
+    (if (small? n) (digits n 8) -1))
   ;; Check room by subtraction only after proving 0<=wp<=dlen.
   (def- room? ((dst &u8-vec) (wp i64) (size i64)) -> bool
     (and (small? wp) (fx>= size 0) (fx<= wp (u8-vec-len dst))
          (fx<= size (fx- (u8-vec-len dst) wp))))
   ;; Literal lowercase bytes unit is stored only after all preflight checks.
   (def- emit-unit ((dst !u8-vec) (wp i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst
-      wp 98) (fx+ wp 1) 121) (fx+ wp 2) 116) (fx+ wp 3) 101) (fx+ wp 4) 115) (fx+ wp 5) 32))
-  ;; Store decimal right to left without temporary strings or heap objects.
+    (u8-vec-set-u16 (u8-vec-set-u32 dst wp 1702132066) (fx+ wp 4) 8307))
+  ;; Store decimal right to left, two digits and one store at a time, without temporary strings.
   (def- emit-number ((dst !u8-vec) (end i64) (n i64)) -> !u8-vec
     (requires (and (small? n) (fx> end 0)))
     (decreases n)
-    (let (((z !u8-vec) (u8-vec-set dst (fx- end 1) (fx+ 48 (fxmod n 10)))))
-      (if (fx< n 10) z (emit-number z (fx- end 1) (fx/ n 10)))))
+    (if (fx< n 10) (u8-vec-set dst (fx- end 1) (fx+ 48 n))
+      (let* ((q (fx/ n 100)) (r (fx- n (fx* q 100))) (tens (fx/ r 10))
+             ((z !u8-vec) (u8-vec-set-u16 dst (fx- end 2)
+                             (fx+ (fx+ 48 tens) (fxshl (fx+ 48 (fx- r (fx* tens 10))) 8)))))
+        (if (fx= q 0) z (emit-number z (fx- end 2) q)))))
   ;; Transactional satisfied writer supports known and unknown complete lengths.
   (def- emit-satisfied-core ((dst !u8-vec) (wp i64) (first i64) (last i64) (n i64)) -> !u8-vec
     (let ((size (crange-satisfied-size first last n)))

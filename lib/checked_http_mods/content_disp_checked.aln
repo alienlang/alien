@@ -222,12 +222,12 @@
   (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; Optional whitespace: SP or HTAB.
   (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; RFC 9110 `tchar`. Bits 0..24 of the constant stand for `!` to `9`; all of `^` to `z` are token bytes.
+  (def- tchar? ((b i64)) -> bool
+    (cond ((fx>= b 94) (or (fx<= b 122) (fx= b 124) (fx= b 126))) ((fx>= b 58) (and (fx>= b 65) (fx<= b 90)))
+      ((fx>= b 33) (fx= (fxand (fxshr 33535613 (fx- b 33)) 1) 1)) (t nil)))
   ;; RFC 8187 `attr-char`: `tchar` without "*", "'" and "%".
-  (def- attr-char? ((b i64)) -> bool
-    (or (alpha? b) (digit? b) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 38) (fx= b 43) (fx= b 45) (fx= b 46)
-      (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
-  ;; RFC 9110 `tchar`.
-  (def- tchar? ((b i64)) -> bool (or (attr-char? b) (fx= b 42) (fx= b 39) (fx= b 37)))
+  (def- attr-char? ((b i64)) -> bool (and (tchar? b) (not (fx= b 42)) (not (fx= b 39)) (not (fx= b 37))))
   ;; Byte allowed raw or after "\" in a quoted-string: HTAB, SP, VCHAR or obs-text.
   (def- text? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
   ;; End of input, ";" or OWS: what may follow an unquoted value.
@@ -257,7 +257,8 @@
       (cond ((fx= w 1) (u8-vec-ref buf p)) ((fx= w 2) (u8-vec-ref buf (fx+ p 1))) (t (pct-byte buf p end)))))
   ;; Decoded length of the checked content `buf[p..end)`.
   (def- decoded-len ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64 (requires (fx<= p end))
-    (decreases (fx- end p)) (if (fx>= p end) n (decoded-len buf (fx+ p (elem-width buf p mode)) end mode (fx+ n 1))))
+    (decreases (fx- end p)) (cond ((fx= mode 0) (fx+ n (fx- end p))) ((fx>= p end) n)
+      (t (decoded-len buf (fx+ p (elem-width buf p mode)) end mode (fx+ n 1)))))
   ;; True when the checked content decodes to "", "." or ".."; looks at three elements at most.
   (def- dot-name? ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> bool (requires (fx<= p end))
     (decreases (fx- end p)) (cond ((fx>= p end) t) ((or (fx= n 2) (not (fx= (elem-byte buf p end mode) 46))) nil)
@@ -266,22 +267,52 @@
   ;; 5. Scanners (index after the element, or a packed error)
   ;; First non-OWS index at or after `p`.
   (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64 (requires (fx<= p end)) (decreases (fx- end p))
-    (if (ows? (peek buf p end)) (skip-ows buf (fx+ p 1) end) p))
+    (if (and (fx< p end) (ows? (u8-vec-ref buf p))) (skip-ows buf (fx+ p 1) end) p))
   ;; First index at or after `p` that is not a `tchar`.
   (def- skip-token ((buf &u8-vec) (p i64) (end i64)) -> i64 (requires (fx<= p end)) (decreases (fx- end p))
-    (if (tchar? (peek buf p end)) (skip-token buf (fx+ p 1) end) p))
+    (cond ((fx<= (fx+ p 4) end)
+        (let ((w (u8-vec-u32-at buf p)))
+          (cond ((not (tchar? (fxand w 255))) p)
+            ((not (tchar? (fxand (fxshr w 8) 255))) (fx+ p 1))
+            ((not (tchar? (fxand (fxshr w 16) 255))) (fx+ p 2))
+            ((not (tchar? (fxshr w 24))) (fx+ p 3))
+            (t (skip-token buf (fx+ p 4) end)))))
+      ((and (fx< p end) (tchar? (u8-vec-ref buf p))) (skip-token buf (fx+ p 1) end)) (t p)))
+  ;; Lane masks over four bytes. Each sets bit 7+8k exactly when lane k matches, with no borrow from a
+  ;; neighbour. The constants repeat one byte per lane, and 2155905152 is 128 in each lane.
+  (def- z4 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 2139062143) 2139062143) x) -1) 2155905152))
+  ;; Lanes below the splat `n`; setting each top bit first stops the subtraction borrowing.
+  (def- lt4 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 2155905152) n) 2155905152) 2155905152) (fxxor (fxand w 2155905152) -1)))
+  ;; Four bytes at `p` that are letters, digits, `-`, `.` or `_`, plus space inside quotes. Those bytes copy
+  ;; through unchanged and need no decision in either mode. This is deliberately narrower than the grammar, so
+  ;; escapes, percent triples and every less common byte still go to an element step that judges them exactly.
+  (def- plain4? ((buf &u8-vec) (p i64) (mode i64)) -> bool
+    (let* ((w (u8-vec-u32-at buf p)) (y (fxor w 538976288))
+        (alnum (fxor (fxand (fxand (fx- (fxor w 2155905152) 808464432) 2155905152) (lt4 w 976894522))
+            (fxand (fxand (fx- (fxor y 2155905152) 1633771873) 2155905152) (lt4 y 2071690107)))))
+      (fx= (fxor alnum
+          (fxor (z4 (fxxor w 757935405))
+            (fxor (z4 (fxxor w 774778414))
+              (fxor (z4 (fxxor w 1600085855)) (if (fx= mode 1) (z4 (fxxor w 538976288)) 0)))))
+        2155905152)))
   ;; Scan a quoted-string body; returns the index of the closing quote.
   (def- scan-quoted ((buf &u8-vec) (p i64) (end i64) (safe bool)) -> i64 (requires (fx<= p end))
-    (decreases (fx- end p)) (let ((b (peek buf p end))) (cond ((fx= b 34) p) ((not (text? b)) (fail -8 p))
+    (decreases (fx- end p)) (if (and (fx<= (fx+ p 4) end) (plain4? buf p 1))
+        (scan-quoted buf (fx+ p 4) end safe)
+        (let ((b (peek buf p end))) (cond ((fx= b 34) p) ((not (text? b)) (fail -8 p))
         ((fx= b 92) (let ((c (peek buf (fx+ p 1) end))) (cond ((not (text? c)) (fail -8 (fx+ p 1)))
               ((and safe (not (fx= c 34))) (fail -12 p)) (t (scan-quoted buf (fx+ p 2) end safe)))))
-        ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-quoted buf (fx+ p 1) end safe)))))
+        ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-quoted buf (fx+ p 1) end safe))))))
   ;; Scan extended value characters up to a delimiter, stepping UTF-8 state `st` if `utf8`.
   (def- scan-ext ((buf &u8-vec) (p i64) (end i64) (utf8 bool) (safe bool) (st i64)) -> i64 (requires (fx<= p end))
-    (decreases (fx- end p)) (let ((c (peek buf p end))) (if (delim? c) (if (fx= st 0) p (fail -10 p))
+    (decreases (fx- end p)) (if (and (fx= st 0) (fx<= (fx+ p 4) end) (plain4? buf p 2))
+        (scan-ext buf (fx+ p 4) end utf8 safe 0)
+        (let ((c (peek buf p end))) (if (delim? c) (if (fx= st 0) p (fail -10 p))
         (let* ((pct (fx= c 37)) (b (cond (pct (pct-byte buf p end)) ((attr-char? c) c) (t -1)))
             (nst (if utf8 (utf8-step st b) 0))) (cond ((fx< b 0) (fail -9 p)) ((fx< nst 0) (fail -10 p))
-            ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-ext buf (fx+ p (if pct 3 1)) end utf8 safe nst)))))))
+            ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-ext buf (fx+ p (if pct 3 1)) end utf8 safe nst))))))))
   ;; Scan the content that starts at `p` in one mode; returns its end (a closing quote or a delimiter). A safe name is
   ;; also refused here when it is empty, "." or "..".
   (def- scan-content ((buf &u8-vec) (p i64) (end i64) (mode i64) (utf8 bool) (safe bool)) -> i64
@@ -323,8 +354,9 @@
   ;; Scan `*( OWS ";" OWS )` up to the next parameter name; returns `end` at end of input.
   (def- key-start ((buf &u8-vec) (p i64) (end i64) (allow-ows bool)) -> i64 (let ((s (skip-ows buf p end))) (cond
         ((fx= s end) (if (or allow-ows (fx= s p)) end (fail -3 p))) ((not (fx= (u8-vec-ref buf s) 59)) (fail -5 s))
-        (t (let* ((k (skip-ows buf (fx+ s 1) end)) (n (fx- (skip-token buf k end) k)))
-            (if (or (fx= n 0) (and (fx= n 1) (fx= (u8-vec-ref buf k) 42))) (fail -6 k) k))))))
+        ;; The first two bytes settle a missing or lone-star name; callers scan the whole name themselves.
+        (t (let* ((k (skip-ows buf (fx+ s 1) end)) (b (peek buf k end)))
+            (if (or (not (tchar? b)) (and (fx= b 42) (not (tchar? (peek buf (fx+ k 1) end))))) (fail -6 k) k))))))
   ;; Check the value of the parameter `buf[k..ke)`; returns the index after the value.
   (def- scan-value ((buf &u8-vec) (k i64) (ke i64) (end i64) (safe-flag bool)) -> i64
     (if (not (fx= (peek buf ke end) 61))
@@ -463,16 +495,21 @@
       ((or (fx= b 34) (fx= b 92)) 2) (t 1)))
   ;; Canonical size of the checked content `buf[p..end)`.
   (def- canon-content ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64 (requires (fx<= p end))
-    (decreases (fx- end p)) (if (fx>= p end) n (canon-content buf (fx+ p (elem-width buf p mode)) end mode
-        (fx+ n (canon-width (elem-byte buf p end mode) mode)))))
-  ;; Canonical size of the parameters from cursor `p` on, added to `n`. Two quotes count 2 bytes and UTF-8'language'
-  ;; counts 6 plus the raw language and its quote.
+    (decreases (fx- end p)) (cond ((fx= mode 0) (fx+ n (fx- end p))) ((fx>= p end) n)
+      ((and (fx<= (fx+ p 4) end) (plain4? buf p mode)) (canon-content buf (fx+ p 4) end mode (fx+ n 4)))
+      (t (canon-content buf (fx+ p (elem-width buf p mode)) end mode
+          (fx+ n (canon-width (elem-byte buf p end mode) mode))))))
+  ;; Canonical size of the checked value whose "=" is at `ke` and whose raw text ends at `e`. Two quotes count 2
+  ;; bytes and UTF-8'language' counts 6 plus the raw language and its quote.
+  (def- value-size ((buf &u8-vec) (ke i64) (e i64) (end i64)) -> i64
+    (let* ((mode (val-mode buf ke end)) (c (content-start buf ke end mode))
+        (wrap (if (fx= mode 2) (fx+ 6 (fx- c (lang-start buf (fx+ ke 1) end))) 2)))
+      (canon-content buf c (if (fx= mode 1) (fx- e 1) e) (canon-mode buf ke mode) wrap)))
+  ;; Canonical size of the parameters from cursor `p` on, added to `n`.
   (def- canon-params ((buf &u8-vec) (p i64) (end i64) (n i64)) -> i64
     (let ((k (key-start buf p end t))) (if (fx= k end) n
-        (let* ((ke (skip-token buf k end)) (mode (val-mode buf ke end)) (c (content-start buf ke end mode))
-            (e (value-end buf ke end)) (wrap (if (fx= mode 2) (fx+ 6 (fx- c (lang-start buf (fx+ ke 1) end))) 2)))
-          (canon-params buf e end (fx+ n (fx+ (fx+ 3 (fx- ke k))
-                (canon-content buf c (if (fx= mode 1) (fx- e 1) e) (canon-mode buf ke mode) wrap))))))))
+        (let* ((ke (skip-token buf k end)) (e (value-end buf ke end)))
+          (canon-params buf e end (fx+ n (fx+ (fx+ 3 (fx- ke k)) (value-size buf ke e end))))))))
   ;; Validate `src[start..end)` and return its canonical size, or an error code (0 B).
   (def cdisp-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-params i64)) -> i64
     (let ((r (check-all src start end flags max-len max-params))) (if (fx< r 0) (fail-rc r)
@@ -514,7 +551,7 @@
   ;; Write "; name=value" for every parameter from cursor `p` on.
   (def- emit-params ((dst !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
     (let ((k (key-start src p end t))) (if (fx= k end) dst (let* ((ke (skip-token src k end))
-            (e (value-end src ke end)) (size (fx- (canon-params src p e 0) (fx+ 3 (fx- ke k)))) (kp (fx+ wp 2))
+            (e (value-end src ke end)) (size (value-size src ke e end)) (kp (fx+ wp 2))
             (vp (fx+ (fx+ kp (fx- ke k)) 1)) ((d0 !u8-vec) (u8-vec-set (u8-vec-set dst wp 59) (fx+ wp 1) 32))
             ((d1 !u8-vec) (u8-vec-set (emit-lower d0 kp src k ke) (fx- vp 1) 61)))
           (emit-params (emit-value d1 vp src ke e end size) (fx+ vp size) src e end)))))

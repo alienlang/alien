@@ -362,11 +362,67 @@
            (start (if (fx= (fxmod i 2) 0) 0 4))
            ((m !i64-vec) (c/crange-validate-into (wire text start 57 45) start (fx+ start 12) 200 0 (i64-vec-make 12 77))))
       (progn (ck (eq (fx>= (c/crange-meta-rc m) 0) (ref-valid? text))) (byte-oracle (fx+ i 1))))))
+
+;; Word unit, grouped digits and two-digit stores. A terminator or bad byte
+;; sits in each lane of a digit group, because a group that jumped one lane
+;; too far would still refuse some of these, just at the wrong byte.
+(def- word-paths () -> i64
+  (progn
+    ;; The masked unit word, including a NUL that folds onto space and must
+    ;; still fail at the space it pretended to be.
+    (good "bYtEs 1048576-5242879/67108864" 0)
+    (cs (cat "bytes" (bytes-byte 0) "0-9/10") -3 5)
+    (cs "bytesx 0-9/10" -3 0)
+    (cs "bytes 0-9/10x" -3 12)
+    (good "bytes */67108864" 0)
+    (good "items 1048576-5242879" 2)
+    ;; Digit lengths around the group size, in each numeric position.
+    (good "bytes 1-2/3" 0)
+    (good "bytes 12-34/56" 0)
+    (good "bytes 123-456/789" 0)
+    (good "bytes 1234-5678/9012" 0)
+    (good "bytes 12345-67890/99999" 0)
+    (good "bytes 123456-789012/999999" 0)
+    (good "bytes 1234567-8901234/9999999" 0)
+    (good "bytes 12345678-90123456/99999999" 0)
+    (good "bytes 123456789-234567890/987654321" 0)
+    (cs "bytes 123x-1/2" -3 9)
+    (cs "bytes 1234x-1/2" -3 10)
+    (cs "bytes 12345x-1/2" -3 11)
+    (cs "bytes 123456x-1/2" -3 12)
+    (cs "bytes 1234567x-1/2" -3 13)
+    (cs "bytes 1-123456x/2" -3 14)
+    (cs "bytes 1-2/123456x" -3 16)
+    ;; Huge prefixes leave the group for the digit step, which names the
+    ;; exact overflowing digit rather than the end of a group.
+    (cs "bytes 1152921504606846976-1/*" -4 24)
+    (cs "bytes 9999999999999999999-1/*" -4 24)
+    (cs "bytes 0-1152921504606846976/*" -4 26)
+    (cs "bytes */1152921504606846976" -4 26)
+    (good "bytes 1152921504606846975-1152921504606846975/*" 0)
+    (cs "bytes 0-00/2" -3 9)
+    (good "bytes 0-0/1" 0)
+    ;; Two digits per division and per store, at each power boundary.
+    (ck (fx= (c/crange-satisfied-size 9 10 99) 13))
+    (ck (fx= (c/crange-satisfied-size 99 100 999) 16))
+    (ck (fx= (c/crange-satisfied-size 9999 10000 99999) 22))
+    (ck (fx= (c/crange-unsatisfied-size 9) 9))
+    (ck (fx= (c/crange-unsatisfied-size 10) 10))
+    (ck (fx= (c/crange-unsatisfied-size 99) 10))
+    (ck (fx= (c/crange-unsatisfied-size 100) 11))
+    (ck (fx= (c/crange-unsatisfied-size 999999999) 17))
+    (emit-case 0 9 10 99 "bytes 9-10/99" 0)
+    (emit-case 0 99 100 999 "bytes 99-100/999" 0)
+    (emit-case 0 1048576 5242879 67108864 "bytes 1048576-5242879/67108864" 0)
+    (emit-case 0 123456789 234567890 987654321 "bytes 123456789-234567890/987654321" 0)
+    (emit-case 1 0 0 67108864 "bytes */67108864" 0)
+    (emit-case 1 0 0 10 "bytes */10" 0)
+    (emit-case 1 0 0 100 "bytes */100" 0) 0))
 ;; Pure conformance entry is shared by native, AArch64 and Wasm runners.
 (def main () -> str
   (progn
     (grammar) (policies) (unit-bytes 0) (info-bytes 0)
-    (metadata) (bounds 0) (bounds 4) (shorts 0) (emitters)
+    (metadata) (bounds 0) (bounds 4) (shorts 0) (emitters) (word-paths)
     (canonical " \tByTeS 0-9/10 \t" 1 "bytes 0-9/10" 206 10)
     (canonical "bytes 0-9/*" 0 "bytes 0-9/*" 206 10)
     (canonical "bytes 5-9/10" 0 "bytes 5-9/10" 206 5)

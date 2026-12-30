@@ -975,10 +975,57 @@
 (def gc-probe-2000 () -> str
   (if (fx= (run-probe 2000) (fx* 2000 (probe-sum))) "CONTENT_DISP_GC_OK" "CONTENT_DISP_GC_BAD"))
 
+
+;; Word scans and the one value-size walk. Bad bytes sit in each position a
+;; four-byte group can put them in, because a mask that let one through would
+;; still refuse some of these rows, just at a later byte or not at all.
+(def- word-paths () -> bool
+  (let* ((safe (cat (alnum) " !#$%&'()*+,-.:;<=>?@[]^_`{|}~"))
+         (tchar (cat (alnum) "!#$%&'*+-.^_`|~"))
+         (multi "attachment; filename=\"quarterly report.pdf\"; filename*=UTF-8''quarterly%20report.pdf; size=12345678")
+         (canon "attachment; filename=\"quarterly report.pdf\"; filename*=UTF-8''quarterly%20report.pdf; size=\"12345678\"")
+         (b (wire multi)))
+    (and
+      ;; Every byte value in a quoted group, a token group and their seams.
+      (sweep "inline;filename=\"abcdXefgh\"" 21 8 safe t 0)
+      (sweep "inline;filename=\"abcXefgh\"" 20 8 safe t 0)
+      (sweep "inline;abcdXefgh=d" 11 0 tchar nil 0)
+      ;; Unsafe and control bytes keep their exact offsets around a group.
+      (bad -12 21 8 "inline;filename=\"abcd/efgh\"")
+      (bad -12 20 8 "inline;filename=\"abc/defgh\"")
+      (bad -12 25 8 "inline;filename=\"abcdefgh/ij\"")
+      (bad -8 21 8 "inline;filename=\"abcd{01}efgh\"")
+      (bad -8 13 0 "inline;a=\"abc{7f}efgh\"")
+      (bad -12 28 8 "inline;filename*=UTF-8''abcd%2Fefgh")
+      (bad -9 21 0 "inline;a*=UTF-8''abcd@efgh")
+      (bad -9 20 0 "inline;a*=UTF-8''abc@efgh")
+      (bad -9 21 0 "inline;a*=UTF-8''abcd:efgh")
+      (bad -5 22 0 "inline;a*=UTF-8''abcd efgh")
+      ;; A missing or lone-star name is settled by its first two bytes, while
+      ;; a longer name that starts with a star is an ordinary parameter.
+      (bad -6 7 0 "inline;*=x")
+      (bad -6 7 0 "inline;*")
+      (bad -6 7 0 "inline;*;a=b")
+      (fx= (status "inline;*a=b" 0) 0)
+      (fx= (status "inline;**=UTF-8''x" 0) 0)
+      ;; Plain runs, escapes and percent triples in one canonical size, with
+      ;; exact room and canaries from emit-ok?. Token content counts by length.
+      (emit-ok? b 0 (u8-vec-len b) 8 canon)
+      (emit-ok? (wire "inline;filename=\"abcd efgh-ij_kl.mn\"") 0 36 8
+        "inline; filename=\"abcd efgh-ij_kl.mn\"")
+      (emit-ok? (wire "inline;filename=\"abcd\\\"efgh\\\\ij\"") 0 32 0
+        "inline; filename=\"abcd\\\"efgh\\\\ij\"")
+      (emit-ok? (wire "inline;filename*=UTF-8''abcd%20efgh%2Fij") 0 40 0
+        "inline; filename*=UTF-8''abcd%20efgh%2Fij")
+      (emit-ok? (wire "inline;filename=abcdefghijklmnopqrstuv") 0 38 8
+        "inline; filename=\"abcdefghijklmnopqrstuv\"")
+      (fx= (status "inline;filename*=UTF-8''abcdefghij" 8) 0)
+      (fx= (status "inline;filename=\"abcdefghij\"" 8) 0))))
+
 ;; Run every group and print the pass marker.
 (def main () -> str
   (if (and (valid-1) (valid-2) (valid-3) (valid-4) (errors-1) (errors-2) (errors-3) (byte-classes) (latin1-bytes 0) (output-over-max-len)
            (utf8-pairs (wire "inline;a*=UTF-8''%00%00%80%80") 0 0) (arguments) (records) (iterator)
-           (decoder-guards) (decoder-contract) (windows) (stress) (messages 0 (message-texts)) (messages 1 (list "unknown status")) (need (fx= (run-probe 1) (probe-sum)) (cat "probe sum " (str (run-probe 1)))) (fx= (status "inline" 0) 0))
+           (decoder-guards) (decoder-contract) (windows) (word-paths) (stress) (messages 0 (message-texts)) (messages 1 (list "unknown status")) (need (fx= (run-probe 1) (probe-sum)) (cat "probe sum " (str (run-probe 1)))) (fx= (status "inline" 0) 0))
     "CONTENT_DISP_CHECKED_OK ALL_TESTS_PASSED"
     (error "content_disp_checked_test: a group returned nil")))

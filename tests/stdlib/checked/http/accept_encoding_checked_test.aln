@@ -1787,6 +1787,76 @@
          (hmeta (i64-vec-make 14 9223372036854775807)))
     (spin 0 n buf meta dst out hmeta 0)))
 
+;; ----------------------------------------------------------------------------
+;; Word scans, coding literals and the comma the item step consumes
+;; ----------------------------------------------------------------------------
+
+;; A delimiter or bad byte in every lane of a token word, then in the word
+;; after it and in the scalar tail. Exact offsets matter here: a scan that
+;; jumped one lane too far would still refuse these headers, just at the
+;; wrong byte, and a scan that stopped early would invent a shorter token.
+(def- test-word-paths () -> bool
+  (and
+    (cfail "/abcdefg" 0 -4 0)
+    (cfail "a/bcdefg" 0 -12 1)
+    (cfail "ab/cdefg" 0 -12 2)
+    (cfail "abc/defg" 0 -12 3)
+    (cfail "abcd/efg" 0 -12 4)
+    (cfail "abcde/fg" 0 -12 5)
+    (cfail "abcdef/g" 0 -12 6)
+    (cfail "abcdefg/h" 0 -12 7)
+    (cfail "abcdefgh/i" 0 -12 8)
+    (cfail "abcdefghi/jk" 0 -12 9)
+    ;; Four to six bytes left take the shorter word, and under four the tail.
+    (cfail "a/bc" 0 -12 1)
+    (cfail "ab/cd" 0 -12 2)
+    (cfail "abc/d" 0 -12 3)
+    (cfail "abcd/e" 0 -12 4)
+    (cfail "a/b" 0 -12 1)
+    (cfail "ab/" 0 -12 2)
+    ;; Every punctuation tchar stays inside a long token, in both words.
+    (fx= (val "!#$%&'*+-.^_`|~" 0) 0)
+    (fx= (val "0123456789" 0) 0)
+    (fx= (val "ABCDEFGHIJ" 0) 0)
+    ;; Coding literals by length, with case folded in each lane and a near
+    ;; miss in the last lane of every exact-width load.
+    (mismatch-loop "DeFlAtE" 1 0)
+    (mismatch-loop "X-gZiP" 0 0)
+    (mismatch-loop "zStD" 3 0)
+    (mismatch-loop "iDeNtItY" 4 0)
+    (mismatch-loop "gziq" 7 0)
+    (mismatch-loop "bq" 7 0)
+    (mismatch-loop "x-gziq" 7 0)
+    (mismatch-loop "deflatf" 7 0)
+    (mismatch-loop "identitz" 7 0)
+    (mismatch-loop "comprest" 7 0)
+    (mismatch-loop "x-comprest" 7 0)
+    (emit-eq? "DeFlAtE" 1 250 "deflate;q=0.25")
+    (emit-eq? "iDeNtItY" 4 1000 "identity")
+    ;; The scan's own canonical length, for each qvalue width and an alias.
+    (fx= (aenc/aenc-meta-canon-len (val-m "x-gzip;q=0, br;q=0.1" 0)) 17)
+    (fx= (aenc/aenc-meta-canon-len (val-m "gzip;q=0.12, zstd;q=0.123" 0)) 24)
+    (fx= (aenc/aenc-meta-canon-len (val-m "gzip, br, zstd" 0)) 12)
+    ;; Weights after a word-length token keep their codes and offsets.
+    (cfail "deflate;q=1.001" 0 -11 10)
+    (cfail "deflate; x=1" 0 -10 9)
+    (cfail "deflate;q=0.5;" 0 -12 13)
+    (cfail "deflate;q=0.5 x" 0 -12 14)
+    ;; Consuming the comma in the item step must not change empty elements,
+    ;; a trailing comma, or which element a count budget refuses.
+    (cfail "gzip," 0 -6 5)
+    (cfail "gzip, " 0 -6 6)
+    (cfail "gzip,,br" 0 -6 5)
+    (fx= (val "gzip,,br," 2) 0)
+    (fx= (val-c "gzip,br,zstd" 0 100 3) 0)
+    (fx= (val-c "gzip,br,zstd" 0 100 2) -3)
+    (let ((m (let ((b (u8-str "gzip,br,zstd")))
+               (aenc/aenc-validate-into b 0 12 0 100 2 (aenc/aenc-meta-new)))))
+      (and (fx= (aenc/aenc-meta-rc m) -3) (fx= (aenc/aenc-meta-err-off m) 8)))
+    (fx= (val-c "gzip,,br" 2 100 1) -3)
+    (fx= (val "gzip\t,\tbr" 0) 0)
+    (fx= (val ",,," 3) 0)))
+
 (def main () -> str
   (cond
     ((not (test-args)) (error "accept_encoding_checked_test: args/caps/meta failed"))
@@ -1813,6 +1883,7 @@
     ((not (test-large-offsets)) (error "accept_encoding_checked_test: large offsets failed"))
     ((not (test-trailing-ows)) (error "accept_encoding_checked_test: trailing whitespace failed"))
     ((not (test-mutation-gaps)) (error "accept_encoding_checked_test: mutation gaps failed"))
+    ((not (test-word-paths)) (error "accept_encoding_checked_test: word paths failed"))
     ((not (test-stress)) (error "accept_encoding_checked_test: stress failed"))
     ((not (fx= (gc-probe 0) 0)) (error "accept_encoding_checked_test: gc-probe 0 failed"))
     ((not (fx= (gc-probe 2000) -8000)) (error "accept_encoding_checked_test: zero-alloc spin failed"))

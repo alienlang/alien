@@ -244,12 +244,11 @@
     (meta-write meta rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
 
   ;; 2. RFC 9110 Tokens, OWS and Case Folding
-  ;; True iff `b` is an RFC 9110 `tchar`, spelled out byte by byte so no delimiter or control can slip in through a
-  ;; range shortcut.
+  ;; True iff `b` is an RFC 9110 `tchar`. Bits 0..24 of the constant stand for `!` to `9`; all of `^` to `z` are
+  ;; token bytes, so the common lowercase case settles in two comparisons.
   (def- is-tchar? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 33)
-      (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94)
-      (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+    (cond ((fx>= b 94) (or (fx<= b 122) (fx= b 124) (fx= b 126))) ((fx>= b 58) (and (fx>= b 65) (fx<= b 90)))
+      ((fx>= b 33) (fx= (fxand (fxshr 33535613 (fx- b 33)) 1) 1)) (t nil)))
   ;; True iff `b` is optional whitespace, which is SP or HTAB only.
   (def- is-ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; Fold an ASCII letter to lowercase and leave every other byte alone.
@@ -260,35 +259,49 @@
     (cond ((fx>= i end) end) ((fx<= rem 0) i) ((is-ows? (get-u8 buf i)) (skip-ows-loop buf (fx+ i 1) end (fx- rem 1)))
       (t i)))
   ;; Skip OWS from a position the caller has already clamped to the span.
-  (def- skip-ows ((buf &u8-vec) (pos i64) (end i64)) -> i64 (skip-ows-loop buf pos end (fx- end pos)))
+  (def- skip-ows ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (and (fx< pos end) (is-ows? (get-u8 buf pos))) (skip-ows-loop buf (fx+ pos 1) end (fx- (fx- end pos) 1)) pos))
   ;; End of the token at `i`: the first index in `[i,end)` that is not a `tchar`, or `end` itself when the token runs
   ;; to the span boundary.
   (def- token-end-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
     (cond ((fx>= i end) end) ((fx<= rem 0) i)
+      ((and (fx>= rem 7) (fx<= (fx+ i 7) end))
+        (let ((w (u8-vec-u56-at buf i)))
+          (cond ((not (is-tchar? (fxand w 255))) i)
+            ((not (is-tchar? (fxand (fxshr w 8) 255))) (fx+ i 1))
+            ((not (is-tchar? (fxand (fxshr w 16) 255))) (fx+ i 2))
+            ((not (is-tchar? (fxand (fxshr w 24) 255))) (fx+ i 3))
+            ((not (is-tchar? (fxand (fxshr w 32) 255))) (fx+ i 4))
+            ((not (is-tchar? (fxand (fxshr w 40) 255))) (fx+ i 5))
+            ((not (is-tchar? (fxshr w 48))) (fx+ i 6))
+            (t (token-end-loop buf (fx+ i 7) end (fx- rem 7))))))
+      ((and (fx>= rem 4) (fx<= (fx+ i 4) end))
+        (let ((w (u8-vec-u32-at buf i)))
+          (cond ((not (is-tchar? (fxand w 255))) i)
+            ((not (is-tchar? (fxand (fxshr w 8) 255))) (fx+ i 1))
+            ((not (is-tchar? (fxand (fxshr w 16) 255))) (fx+ i 2))
+            ((not (is-tchar? (fxshr w 24))) (fx+ i 3))
+            (t (token-end-loop buf (fx+ i 4) end (fx- rem 4))))))
       ((is-tchar? (get-u8 buf i)) (token-end-loop buf (fx+ i 1) end (fx- rem 1))) (t i)))
-  ;; True iff the lowercased byte at `s+k` equals `e`. Callers only ask about offsets inside a token they have already
-  ;; measured.
-  (def- lb-eq? ((buf &u8-vec) (s i64) (k i64) (e i64)) -> bool (fx= (lower-byte (get-u8 buf (fx+ s k))) e))
   ;; Coding id for the token `buf[s..s+len)`: 0 gzip, 1 deflate, 2 br, 3 zstd, 4 identity, 5 `*`, 6 compress, 7
-  ;; unknown, aliases included.
+  ;; unknown, aliases included. Exact-width word loads stay inside the measured token. Setting bit 5 in each lane
+  ;; folds letters to lowercase, and no other token byte can fold onto a letter or onto `-`, so a word can only
+  ;; match a literal when every byte already matched it in some case.
   (def- coding-id-of ((buf &u8-vec) (s i64) (len i64)) -> i64
     (cond ((fx= len 1) (if (fx= (get-u8 buf s) 42) 5 7))
-      ((fx= len 2) (if (and (lb-eq? buf s 0 98) (lb-eq? buf s 1 114)) 2 7))
-      ((fx= len 4) (cond ((and (lb-eq? buf s 0 103) (lb-eq? buf s 1 122) (lb-eq? buf s 2 105) (lb-eq? buf s 3 112)) 0)
-          ((and (lb-eq? buf s 0 122) (lb-eq? buf s 1 115) (lb-eq? buf s 2 116) (lb-eq? buf s 3 100)) 3) (t 7)))
-      ((fx= len 6) (if
-          (and (lb-eq? buf s 0 120) (lb-eq? buf s 1 45) (lb-eq? buf s 2 103) (lb-eq? buf s 3 122) (lb-eq? buf s 4 105)
-            (lb-eq? buf s 5 112)) 0 7)) ((fx= len 7) (if
-          (and (lb-eq? buf s 0 100) (lb-eq? buf s 1 101) (lb-eq? buf s 2 102) (lb-eq? buf s 3 108) (lb-eq? buf s 4 97)
-            (lb-eq? buf s 5 116) (lb-eq? buf s 6 101)) 1 7))
-      ((fx= len 8) (cond ((and (lb-eq? buf s 0 105) (lb-eq? buf s 1 100) (lb-eq? buf s 2 101) (lb-eq? buf s 3 110)
-              (lb-eq? buf s 4 116) (lb-eq? buf s 5 105) (lb-eq? buf s 6 116) (lb-eq? buf s 7 121)) 4)
-          ((and (lb-eq? buf s 0 99) (lb-eq? buf s 1 111) (lb-eq? buf s 2 109) (lb-eq? buf s 3 112)
-              (lb-eq? buf s 4 114) (lb-eq? buf s 5 101) (lb-eq? buf s 6 115) (lb-eq? buf s 7 115)) 6) (t 7)))
-      ((fx= len 10) (if
-          (and (lb-eq? buf s 0 120) (lb-eq? buf s 1 45) (lb-eq? buf s 2 99) (lb-eq? buf s 3 111) (lb-eq? buf s 4 109)
-            (lb-eq? buf s 5 112) (lb-eq? buf s 6 114) (lb-eq? buf s 7 101) (lb-eq? buf s 8 115) (lb-eq? buf s 9 115))
-          6 7)) (t 7)))
+      ((fx= len 2) (if (fx= (fxor (u8-vec-u16-at buf s) 8224) 29282) 2 7))
+      ((fx= len 4) (let ((w (fxor (u8-vec-u32-at buf s) 538976288)))
+          (cond ((fx= w 1885960807) 0) ((fx= w 1685353338) 3) (t 7))))
+      ((fx= len 6) (if (and (fx= (fxor (u8-vec-u32-at buf s) 538976288) 2053582200)
+              (fx= (fxor (u8-vec-u16-at buf (fx+ s 4)) 8224) 28777)) 0 7))
+      ((fx= len 7) (if (fx= (fxor (u8-vec-u56-at buf s) 9042521604759584) 28556934427075940) 1 7))
+      ((fx= len 8) (let ((w (fxor (u8-vec-u56-at buf s) 9042521604759584)) (c (fxor (get-u8 buf (fx+ s 7)) 32)))
+          (cond ((and (fx= w 32767046087697513) (fx= c 121)) 4)
+            ((and (fx= w 32481164508622691) (fx= c 115)) 6) (t 7))))
+      ((fx= len 10) (if (and (fx= (fxor (u8-vec-u56-at buf s) 9042521604759584) 32211762667531640)
+              (fx= (fxor (u8-vec-u16-at buf (fx+ s 7)) 8224) 29541)
+              (fx= (fxor (get-u8 buf (fx+ s 9)) 32) 115)) 6 7))
+      (t 7)))
   ;; Canonical token length for a coding id, which rewrites both aliases to their modern names and keeps an unknown
   ;; token's own length.
   (def- canon-token-len ((cid i64) (cod-len i64)) -> i64
@@ -303,7 +316,10 @@
   ;; Trimmed canonical q-string length for `q` in `0..999` (`0`, `0.1`, `0.12`, `0.123`). Callers omit the weight
   ;; entirely at `1000`.
   (def- q-str-len ((q i64)) -> i64
-    (cond ((fx= q 0) 1) ((fx= (mod q 10) 0) (if (fx= (mod (fx/ q 10) 10) 0) 3 4)) (t 5)))
+    (cond ((fx= q 0) 1) ((fx= (fxmod q 10) 0) (if (fx= (fxmod (fx/ q 10) 10) 0) 3 4)) (t 5)))
+  ;; Canonical size of an item the scan has already proved, without rechecking its coding or limits.
+  (def- proven-wire-size ((cid i64) (q i64) (cod-len i64)) -> i64
+    (fx+ (canon-token-len cid cod-len) (if (fx= q 1000) 0 (fx+ 3 (q-str-len q)))))
   ;; Exact canonical item wire size, or `-1` when the coding, qvalue or token length is impossible or the size would
   ;; leave the fixnum range.
   (def aenc-item-wire-size ((coding-id i64) (qval i64) (cod-len i64)) -> i64
@@ -312,23 +328,19 @@
       (t (let* ((tok (canon-token-len coding-id cod-len)) (suffix (if (fx= qval 1000) 0 (fx+ 3 (q-str-len qval)))))
           (if (fx> tok (fx- (max-fixnum) suffix)) -1 (fx+ tok suffix))))))
 
-  ;; 3. Qvalue and Weight Parsing in Separate Slots
+  ;; 3. Qvalue and Weight Parsing as Separate Values
   ;; True iff `b` is an ASCII digit.
   (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; True iff the byte at `i` exists inside the span and is a digit.
   (def- digit-at? ((buf &u8-vec) (i i64) (end i64)) -> bool (if (fx< i end) (is-digit? (get-u8 buf i)) nil))
-  ;; Write a parse outcome as separate code, absolute offset and qvalue slots. Nothing is packed, so no offset can
-  ;; corrupt another field.
-  (def- scratch-write ((s !i64-vec) (rc i64) (pos i64) (q i64)) -> !i64-vec
-    (put-i64 (put-i64 (put-i64 s 0 rc) 1 pos) 2 q))
   ;; Parse the qvalue whose first byte should be at `qs`. A missing qvalue fails `-11` at `end` without loading the
   ;; byte behind the span, and a digit straight after `0` or `1` is part of the bad qvalue.
-  (def- parse-q-into ((buf &u8-vec) (qs i64) (end i64) (s !i64-vec)) -> !i64-vec
-    (cond ((fx>= qs end) (scratch-write s -11 end 0)) (t (let ((b0 (get-u8 buf qs)))
-          (cond ((not (or (fx= b0 48) (fx= b0 49))) (scratch-write s -11 qs 0))
-            ((fx>= (fx+ qs 1) end) (scratch-write s 0 end (if (fx= b0 49) 1000 0)))
-            ((is-digit? (get-u8 buf (fx+ qs 1))) (scratch-write s -11 qs 0))
-            ((not (fx= (get-u8 buf (fx+ qs 1)) 46)) (scratch-write s 0 (fx+ qs 1) (if (fx= b0 49) 1000 0)))
+  (def- parse-q ((buf &u8-vec) (qs i64) (end i64)) -> (values i64 i64 i64)
+    (cond ((fx>= qs end) (values -11 end 0)) (t (let ((b0 (get-u8 buf qs)))
+          (cond ((not (or (fx= b0 48) (fx= b0 49))) (values -11 qs 0))
+            ((fx>= (fx+ qs 1) end) (values 0 end (if (fx= b0 49) 1000 0)))
+            ((is-digit? (get-u8 buf (fx+ qs 1))) (values -11 qs 0))
+            ((not (fx= (get-u8 buf (fx+ qs 1)) 46)) (values 0 (fx+ qs 1) (if (fx= b0 49) 1000 0)))
             (t (let* ((p1 (fx+ qs 2)) (dig1 (digit-at? buf p1 end)) (v1 (if dig1 (fx- (get-u8 buf p1) 48) 0))
                   (p2 (fx+ p1 1)) (dig2 (and dig1 (digit-at? buf p2 end))) (v2 (if dig2 (fx- (get-u8 buf p2) 48) 0))
                   (p3 (fx+ p2 1)) (dig3 (and dig2 (digit-at? buf p3 end))) (v3 (if dig3 (fx- (get-u8 buf p3) 48) 0))
@@ -336,28 +348,27 @@
                       (and (fx= b0 49) (or (and dig1 (fx> v1 0)) (and dig2 (fx> v2 0)) (and dig3 (fx> v3 0))))))
                   (n (cond (dig3 3) (dig2 2) (dig1 1) (t 0)))
                   (q (if (fx= b0 49) 1000 (fx+ (fx+ (fx* v1 100) (fx* v2 10)) v3))))
-                (if bad (scratch-write s -11 qs 0) (scratch-write s 0 (fx+ p1 n) q)))))))))
+                (if bad (values -11 qs 0) (values 0 (fx+ p1 n) q)))))))))
   ;; Finish a parsed weight by skipping OWS to the comma or span end that must follow it, and refusing anything else
-  ;; at that exact byte.
-  (def- weight-finish ((buf &u8-vec) (end i64) (s !i64-vec)) -> !i64-vec
-    (let* ((rc (i64-vec-ref s 0)) (qe (i64-vec-ref s 1)) (q (i64-vec-ref s 2)))
-      (cond ((not (fx= rc 0)) s) (t (let ((after (skip-ows buf qe end)))
-            (cond ((fx>= after end) (scratch-write s 0 end q))
-              ((fx= (get-u8 buf after) 44) (scratch-write s 0 after q)) (t (scratch-write s -12 after 0))))))))
+  ;; at that exact byte. Outcomes stay as separate code, offset and qvalue values, so nothing is packed and no
+  ;; scratch slots are written for an ordinary item.
+  (def- weight-finish ((buf &u8-vec) (end i64) (rc i64) (qe i64) (q i64)) -> (values i64 i64 i64)
+    (if (not (fx= rc 0)) (values rc qe q)
+      (let ((after (skip-ows buf qe end)))
+        (cond ((fx>= after end) (values 0 end q)) ((fx= (get-u8 buf after) 44) (values 0 after q))
+          (t (values -12 after 0))))))
   ;; Parse the optional weight at `wp0`, the first non-OWS byte after a token. Success lands exactly on the following
   ;; comma or on `end`.
-  (def- parse-weight-into ((buf &u8-vec) (wp0 i64) (end i64) (s !i64-vec)) -> !i64-vec
-    (cond ((fx>= wp0 end) (scratch-write s 0 end 1000)) ((fx= (get-u8 buf wp0) 44) (scratch-write s 0 wp0 1000))
-      ((not (fx= (get-u8 buf wp0) 59)) (scratch-write s -12 wp0 0)) (t (let ((qpos (skip-ows buf (fx+ wp0 1) end)))
-          (cond ((fx>= qpos end) (scratch-write s -10 end 0))
-            ((not (or (fx= (get-u8 buf qpos) 113) (fx= (get-u8 buf qpos) 81))) (scratch-write s -10 qpos 0))
-            ((fx>= (fx+ qpos 1) end) (scratch-write s -10 end 0))
-            ((not (fx= (get-u8 buf (fx+ qpos 1)) 61)) (scratch-write s -10 (fx+ qpos 1) 0))
-            (t (weight-finish buf end (parse-q-into buf (fx+ qpos 2) end s))))))))
+  (def- parse-weight ((buf &u8-vec) (wp0 i64) (end i64)) -> (values i64 i64 i64)
+    (cond ((fx>= wp0 end) (values 0 end 1000)) ((fx= (get-u8 buf wp0) 44) (values 0 wp0 1000))
+      ((not (fx= (get-u8 buf wp0) 59)) (values -12 wp0 0)) (t (let ((qpos (skip-ows buf (fx+ wp0 1) end)))
+          (cond ((fx>= qpos end) (values -10 end 0))
+            ((not (or (fx= (get-u8 buf qpos) 113) (fx= (get-u8 buf qpos) 81))) (values -10 qpos 0))
+            ((fx>= (fx+ qpos 1) end) (values -10 end 0))
+            ((not (fx= (get-u8 buf (fx+ qpos 1)) 61)) (values -10 (fx+ qpos 1) 0))
+            (t (mv-let (rc qe q) (parse-q buf (fx+ qpos 2) end) (weight-finish buf end rc qe q))))))))
   ;; Bit for coding `cid` in the seen and known masks, `0` when unknown.
-  (def- seen-bit ((cid i64)) -> i64
-    (cond ((fx= cid 0) 1) ((fx= cid 1) 2) ((fx= cid 2) 4) ((fx= cid 3) 8) ((fx= cid 4) 16) ((fx= cid 5) 32)
-      ((fx= cid 6) 64) (t 0)))
+  (def- seen-bit ((cid i64)) -> i64 (if (fx<= cid 6) (fxshl 1 cid) 0))
   ;; Known-mask after a coding, where compress and unknown set no bit and a repeat keeps the bit it already set.
   (def- next-known-mask ((mask i64) (cid i64)) -> i64 (if (fx<= cid 5) (fxor mask (seen-bit cid)) mask))
   ;; Fold `q` into the slot for `cid`, keeping the largest occurrence.
@@ -373,21 +384,20 @@
     (and (aenc-flags-valid? flags) (fx>= start 0) (fx<= start end) (fx<= end (u8-vec-len buf))))
 
   ;; 4. Single-Pass Validator
-  ;; One left-to-right list sweep that carries every metadata field in its parameters. `need-comma` separates the
-  ;; position after an item from an element start, and this loop is the only recursion in the scan.
+  ;; One left-to-right list sweep that carries every metadata field in its parameters. An item lands on its comma or
+  ;; on `end`, so the item step consumes that comma itself; `finished?` then only marks the finished end position,
+  ;; and this loop is the only recursion in the scan.
   (def- scan-loop
-    ((buf &u8-vec) (end i64) (flags i64) (max-items i64) (meta !i64-vec) (pos i64) (start i64) (need-comma bool)
+    ((buf &u8-vec) (end i64) (flags i64) (max-items i64) (meta !i64-vec) (pos i64) (start i64) (finished? bool)
       (item-count i64) (known-mask i64) (unknown-count i64) (qg i64) (qd i64) (qbr i64) (qz i64) (qi i64) (qs i64)
       (max-q i64) (canon-len i64) (seen-mask i64) (rem i64)) -> !i64-vec (requires (fx>= rem 0)) (decreases rem)
     (let ((p (skip-ows buf pos end)))
-      (cond ((fx<= rem 0) (meta-fail meta -1 pos)) ((fx>= p end) (cond ((eq need-comma t)
+      (cond ((fx<= rem 0) (meta-fail meta -1 pos)) ((fx>= p end) (cond ((eq finished? t)
               (scan-finish meta item-count known-mask unknown-count qg qd qbr qz qi qs max-q flags canon-len))
             ((fx= item-count 0) (if (flag-set? flags 1) (scan-finish meta 0 0 0 -1 -1 -1 -1 -1 -1 -1 flags 0)
                 (meta-fail meta -5 start))) ((flag-set? flags 2)
               (scan-finish meta item-count known-mask unknown-count qg qd qbr qz qi qs max-q flags canon-len))
-            (t (meta-fail meta -6 end)))) ((eq need-comma t)
-          (scan-loop buf end flags max-items meta (fx+ p 1) start nil item-count known-mask unknown-count qg qd qbr qz
-            qi qs max-q canon-len seen-mask (fx- rem 1))) ((fx= (get-u8 buf p) 44) (if (flag-set? flags 2)
+            (t (meta-fail meta -6 end)))) ((fx= (get-u8 buf p) 44) (if (flag-set? flags 2)
             (scan-loop buf end flags max-items meta (fx+ p 1) start nil item-count known-mask unknown-count qg qd qbr
               qz qi qs max-q canon-len seen-mask (fx- rem 1)) (meta-fail meta -6 p)))
         ((fx>= item-count max-items) (meta-fail meta -3 p))
@@ -396,18 +406,17 @@
                   (cond ((and (fx= cid 5) (flag-set? flags 4)) (meta-fail meta -9 p))
                     ((and (fx= cid 7) (flag-set? flags 16)) (meta-fail meta -8 p))
                     ((and (flag-set? flags 8) (fx> (seen-bit cid) 0) (fx> (fxand seen-mask (seen-bit cid)) 0))
-                      (meta-fail meta -7 p)) (t (let*
-                        (((s !i64-vec) (parse-weight-into buf (skip-ows buf te end) end meta)) (rc (i64-vec-ref s 0))
-                          (next-pos (i64-vec-ref s 1)) (q (i64-vec-ref s 2)))
-                        (if (not (fx= rc 0)) (meta-fail s rc next-pos)
-                          (scan-loop buf end flags max-items s next-pos start t (fx+ item-count 1)
+                      (meta-fail meta -7 p)) (t (mv-let (rc next-pos q) (parse-weight buf (skip-ows buf te end) end)
+                        (if (not (fx= rc 0)) (meta-fail meta rc next-pos)
+                          (scan-loop buf end flags max-items meta (if (fx< next-pos end) (fx+ next-pos 1) next-pos) start
+                            (fx>= next-pos end) (fx+ item-count 1)
                             (next-known-mask known-mask cid) (fx+ unknown-count (if (or (fx= cid 6) (fx= cid 7)) 1 0))
                             (fold-q qg q cid 0) (fold-q qd q cid 1) (fold-q qbr q cid 2) (fold-q qz q cid 3)
                             (fold-q qi q cid 4) (fold-q qs q cid 5) (if (fx< max-q q) q max-q)
-                            (fx+ canon-len (fx+ (aenc-item-wire-size cid q tlen) (if (fx> item-count 0) 1 0)))
+                            (fx+ canon-len (fx+ (proven-wire-size cid q tlen) (if (fx> item-count 0) 1 0)))
                             (fxor seen-mask (seen-bit cid)) (fx- rem 1))))))))))))))
   ;; Zero-alloc validator writing all 14 slots into caller-owned meta. Because an item always lands on its comma or on
-  ;; `end`, the `need-comma` step above can consume that comma without re-reading it.
+  ;; `end`, the scan can consume that comma without re-reading it or spending a step on it.
   (def aenc-validate-into
     ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-items i64) (meta !i64-vec)) -> !i64-vec
     (cond ((fx< (i64-vec-len meta) 14) meta)
@@ -446,10 +455,9 @@
       (cond ((fx= tlen 0) (iter-fail out -4 p)) (t (let ((cid (coding-id-of buf p tlen)))
             (cond ((and (fx= cid 5) (flag-set? flags 4)) (iter-fail out -9 p))
               ((and (fx= cid 7) (flag-set? flags 16)) (iter-fail out -8 p))
-              (t (let* (((s !i64-vec) (parse-weight-into buf (skip-ows buf te end) end out)) (rc (i64-vec-ref s 0))
-                    (next-pos (i64-vec-ref s 1)) (q (i64-vec-ref s 2)))
-                  (if (not (fx= rc 0)) (iter-fail s rc next-pos)
-                    (iter-write s p tlen q cid (if (fx< next-pos end) (fx+ next-pos 1) (fx+ end 1)) 0))))))))))
+              (t (mv-let (rc next-pos q) (parse-weight buf (skip-ows buf te end) end)
+                  (if (not (fx= rc 0)) (iter-fail out rc next-pos)
+                    (iter-write out p tlen q cid (if (fx< next-pos end) (fx+ next-pos 1) (fx+ end 1)) 0))))))))))
   ;; Advance to the next item, skipping empty elements only when flag `2` allows them. `first` stays true across those
   ;; skips, so a header of nothing but commas still answers like an empty header.
   (def- iter-loop ((buf &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (out !i64-vec) (first bool) (rem i64))
@@ -556,9 +564,9 @@
     (cond ((fx= q 0) (put-u8 dst wp 48))
       ((fx= qlen 3) (put-u8 (put-u8 (put-u8 dst wp 48) (fx+ wp 1) 46) (fx+ wp 2) (fx+ 48 (fx/ q 100)))) ((fx= qlen 4)
         (put-u8 (put-u8 (put-u8 (put-u8 dst wp 48) (fx+ wp 1) 46) (fx+ wp 2) (fx+ 48 (fx/ q 100))) (fx+ wp 3)
-          (fx+ 48 (mod (fx/ q 10) 10))))
+          (fx+ 48 (fxmod (fx/ q 10) 10))))
       (t (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 48) (fx+ wp 1) 46) (fx+ wp 2) (fx+ 48 (fx/ q 100))) (fx+ wp 3)
-            (fx+ 48 (mod (fx/ q 10) 10))) (fx+ wp 4) (fx+ 48 (mod q 10))))))
+            (fx+ 48 (fxmod (fx/ q 10) 10))) (fx+ wp 4) (fx+ 48 (fxmod q 10))))))
   ;; Copy a lowercased unknown token into the destination, one byte per tail step and only inside the span the check
   ;; already approved.
   (def- copy-lower-loop ((src &u8-vec) (sp i64) (len i64) (dst !u8-vec) (wp i64) (i i64) (rem i64)) -> !u8-vec
@@ -567,18 +575,12 @@
       (t (copy-lower-loop src sp len (put-u8 dst (fx+ wp i) (lower-byte (get-u8 src (fx+ sp i)))) wp (fx+ i 1)
           (fx- rem 1)))))
   ;; Canonical spelling of a known coding, which is where `x-gzip` and `x-compress` lose their historical prefix.
+  ;; Each literal travels as exact-width little-endian words, so no store touches room the check didn't approve.
   (def- write-canon-token ((dst !u8-vec) (wp i64) (cid i64)) -> !u8-vec
-    (case cid (0 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 103) (fx+ wp 1) 122) (fx+ wp 2) 105) (fx+ wp 3) 112))
-      (1 (put-u8
-          (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 100) (fx+ wp 1) 101) (fx+ wp 2) 102) (fx+ wp 3) 108)
-              (fx+ wp 4) 97) (fx+ wp 5) 116) (fx+ wp 6) 101)) (2 (put-u8 (put-u8 dst wp 98) (fx+ wp 1) 114))
-      (3 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 122) (fx+ wp 1) 115) (fx+ wp 2) 116) (fx+ wp 3) 100))
-      (4 (put-u8 (put-u8 (put-u8
-              (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 105) (fx+ wp 1) 100) (fx+ wp 2) 101) (fx+ wp 3) 110)
-                (fx+ wp 4) 116) (fx+ wp 5) 105) (fx+ wp 6) 116) (fx+ wp 7) 121)) (5 (put-u8 dst wp 42))
-      (6 (put-u8 (put-u8
-            (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 99) (fx+ wp 1) 111) (fx+ wp 2) 109) (fx+ wp 3) 112)
-                (fx+ wp 4) 114) (fx+ wp 5) 101) (fx+ wp 6) 115) (fx+ wp 7) 115)) (else dst)))
+    (case cid (0 (u8-vec-set-u32 dst wp 1885960807)) (1 (u8-vec-set-u56 dst wp 28556934427075940))
+      (2 (u8-vec-set-u16 dst wp 29282)) (3 (u8-vec-set-u32 dst wp 1685353338))
+      (4 (put-u8 (u8-vec-set-u56 dst wp 32767046087697513) (fx+ wp 7) 121)) (5 (put-u8 dst wp 42))
+      (6 (put-u8 (u8-vec-set-u56 dst wp 32481164508622691) (fx+ wp 7) 115)) (else dst)))
   ;; Dispatch to the copy or canonical writer, keeping one linear use of the destination at the call site.
   (def- emit-token-dispatch ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (cod-len i64) (cid i64)) -> !u8-vec
     (if (fx= cid 7) (copy-lower-loop src sp cod-len dst wp 0 cod-len) (write-canon-token dst wp cid)))
