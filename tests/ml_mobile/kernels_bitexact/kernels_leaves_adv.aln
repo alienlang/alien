@@ -1,0 +1,324 @@
+;;; Direct compiled-leaf adversarial boundary oracle for four Alien-S leaves:
+;;;   1. ext/ml_mobile/metal/ampk_metal_quant_s.als  (ampk_scalar_quant)
+;;;   2. ext/ml_mobile/runtime/ampk_fenv_x64_s.als   (ampk_fenv_enter/leave/read)
+;;;   3. ext/ml_mobile/text/ampk_half_s.als          (ampk_tx_dot_f16)
+;;;   4. ext/ml_mobile/wasm/ampk_wasm_fp_s.als       (via --wasm-js emitted driver)
+;;; Usage: kernels_leaves_adv            runs native x86-64 checks (metal_quant, fenv_x64, half_s)
+;;;        kernels_leaves_adv --wasm-js  prints the Node.js driver for ampk_wasm_fp_s.wasm
+;;; Untouched output regions hold 0xA5 sentinels and are verified byte-for-byte after every call.
+
+(import rt_io :only (x-guarded x-guarded-free))
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c mq-quant "ampk_scalar_quant" ((x c-ptr) (n i64) (o c-ptr) (ol i64) (ne i64)) -> i64)
+(extern-c fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
+(extern-c fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
+(extern-c fenv-read "ampk_fenv_read" ((ctrl c-ptr) (stat c-ptr)) -> void)
+(extern-c hx-fenv-set "hx_fenv_set" ((control u64) (status u64)) -> u64)
+(extern-c tx-dot-f16 "ampk_tx_dot_f16" ((w c-ptr) (xs c-ptr) (n i64) (tp c-ptr)) -> f32)
+
+;; Report one named check failure while letting later checks run.
+(def- expect ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] kernels leaves adv: " label)) 1)))
+
+;; Verify every byte in [off, off + count) equals val.
+(def- filled-p ((p int) (off i64) (count i64) (val i64)) -> bool !ffi
+  (or (fx<= count 0)
+      (and (fx= (ffi-read-u8 p off) val)
+           (filled-p p (fx+ off 1) (fx- count 1) val))))
+
+;; Compare a single u32 output slot against want.
+(def- eq-u32 ((label str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0
+    (progn (print-err (cat "[FAIL] kernels leaves adv: " label " got " (str got) " want " (str want))) 1)))
+
+;; Compare a single u64 output slot against want.
+(def- eq-u64 ((label str) (got int) (want int)) -> i64 !io
+  (if (= got want) 0
+    (progn (print-err (cat "[FAIL] kernels leaves adv: " label " got " (str got) " want " (str want))) 1)))
+
+;; ---- Part 1: ext/ml_mobile/metal/ampk_metal_quant_s.als ----
+
+;; Run one ampk_scalar_quant case with a single nonzero input lane and 0xA5 output sentinels.
+(def- mq-case ((label str) (n i64) (ne i64) (lane i64) (bits i64) (want-rc i64) (want-scale i64) (want-q i64)) -> i64 (!io !ffi)
+  (let* ((xbytes (if (fx> n 0) (fx* n 4) 4))
+         (x (x-guarded xbytes))
+         (o (x-guarded 592)))
+    (if (or (= x 0) (= o 0))
+      (progn (x-guarded-free x xbytes 0) (x-guarded-free o 592 0) (expect (cat label " alloc") nil))
+      (progn
+        (ffi-memset x 0 xbytes)
+        (if (and (fx> n 0) (fx>= lane 0)) (ffi-write-i32 x (fx* lane 4) bits) nil)
+        (ffi-memset o 165 592)
+        (let* ((sz (if (fx= ne 256) 276 36))
+               (head (if (fx= ne 256) 20 4))
+               (rc (mq-quant x n o 592 ne))
+               (ok-bytes
+                 (cond
+                   ((or (not (fx= want-rc 0)) (fx= n 0)) (filled-p o 0 592 165))
+                   ((fx= want-scale 0) (and (filled-p o 0 sz 0) (filled-p o sz (fx- 592 sz) 165)))
+                   (t (and (fx= (if (fx= ne 256) (ffi-read-u32 o 0) (ffi-read-u16 o 0)) want-scale)
+                           (fx= (ffi-read-u16 o (if (fx= ne 256) (fx+ 4 (fx* (fxshr lane 5) 2)) 2)) (fxand want-q 65535))
+                           (fx= (ffi-read-u8 o (fx+ head lane)) (fxand want-q 255))
+                           (filled-p o sz (fx- 592 sz) 165))))))
+          (x-guarded-free x xbytes 0)
+          (x-guarded-free o 592 0)
+          (fx+ (eq-u32 (cat label " rc") rc want-rc)
+               (expect (cat label " bytes/sentinel") ok-bytes)))))))
+
+;; Run a 2-block A8_32 case where block 0 is finite and block 1 has a signaling NaN at lane 33.
+(def- mq-multi-block-err () -> i64 (!io !ffi)
+  (let ((x (x-guarded 256)) (o (x-guarded 96)))
+    (if (or (= x 0) (= o 0))
+      (progn (x-guarded-free x 256 0) (x-guarded-free o 96 0) (expect "mq multi alloc" nil))
+      (progn
+        (ffi-memset x 0 256)
+        (ffi-write-f32 x 0 127.0)
+        (ffi-write-i32 x (fx* 33 4) 2139095041)
+        (ffi-memset o 165 96)
+        (let* ((rc (mq-quant x 64 o 96 32))
+               (b1-untouched (filled-p o 36 60 165)))
+          (x-guarded-free x 256 0)
+          (x-guarded-free o 96 0)
+          (fx+ (eq-u32 "mq multi-block sNaN rc" rc 5)
+               (expect "mq multi-block sNaN leaves block 1 untouched" b1-untouched)))))))
+
+;; Exercise every boundary of ampk_scalar_quant (block width, len, nonfinite, scale_half, A8_256 range, scan_amax).
+(def- run-metal-quant () -> i64 (!io !ffi)
+  (+ (mq-case "mq ne=0" 32 0 0 0 1 0 0)
+     (mq-case "mq ne=16" 32 16 0 0 1 0 0)
+     (mq-case "mq ne=64" 64 64 0 0 1 0 0)
+     (mq-case "mq ne=128" 128 128 0 0 1 0 0)
+     (mq-case "mq len=1 ne=32" 1 32 0 1065353216 1 0 0)
+     (mq-case "mq len=31 ne=32" 31 32 0 1065353216 1 0 0)
+     (mq-case "mq len=32 ne=256" 32 256 0 1065353216 1 0 0)
+     (mq-case "mq len=255 ne=256" 255 256 0 1065353216 1 0 0)
+     (mq-case "mq empty ne=32" 0 32 -1 0 0 0 0)
+     (mq-case "mq empty ne=256" 0 256 -1 0 0 0 0)
+     (mq-case "mq +Inf even lane" 32 32 0 2139095040 5 0 0)
+     (mq-case "mq +Inf odd lane" 32 32 31 2139095040 5 0 0)
+     (mq-case "mq -Inf odd lane" 256 256 255 4286578688 5 0 0)
+     (mq-case "mq sNaN even lane" 32 32 2 2139095041 5 0 0)
+     (mq-case "mq sNaN odd lane" 32 32 3 2139095041 5 0 0)
+     (mq-case "mq qNaN odd lane" 256 256 1 2143289344 5 0 0)
+     (mq-case "mq underflow zero" 32 32 0 914227199 0 0 0)
+     (mq-case "mq sub tie pred" 32 32 0 1006477503 0 1022 127)
+     (mq-case "mq sub tie even" 32 32 0 1006477504 0 1022 127)
+     (mq-case "mq sub tie succ" 32 32 0 1006477505 0 1023 127)
+     (mq-case "mq norm tie pred" 32 32 0 1123950527 0 15360 127)
+     (mq-case "mq norm tie even" 32 32 0 1123950528 0 15360 127)
+     (mq-case "mq norm tie succ" 32 32 0 1123950529 0 15361 127)
+     (mq-case "mq norm odd tie" 32 32 0 1123966784 0 15362 127)
+     (mq-case "mq max finite half" 32 32 0 1258152000 0 31743 127)
+     (mq-case "mq max half tie pred" 32 32 0 1258156063 0 31743 127)
+     (mq-case "mq half overflow" 32 32 0 1258156064 6 0 0)
+     (mq-case "mq wide underflow" 256 256 0 394264575 0 0 0)
+     (mq-case "mq wide min exact" 256 256 255 394264576 0 335610372 127)
+     (mq-case "mq wide max exact" 256 256 0 1602224128 0 1543569924 127)
+     (mq-case "mq wide max exceeded" 256 256 0 1602224129 6 0 0)
+     (mq-case "mq neg odd lane peak" 32 32 31 3271426048 0 15360 -127)
+     (mq-case "mq neg even lane peak" 32 32 30 3271426048 0 15360 -127)
+     (mq-multi-block-err)))
+
+;; ---- Part 2: ext/ml_mobile/runtime/ampk_fenv_x64_s.als ----
+
+;; Verify enter/leave/read handle sticky-only MXCSR, non-default rounding, zeroed second word and sentinels.
+(def- run-fenv-x64 () -> i64 (!io !ffi)
+  (let ((saved (c-calloc 1 32)) (ctrl (c-calloc 1 16)) (stat (c-calloc 1 16)))
+    (if (or (= saved 0) (= ctrl 0) (= stat 0))
+      (progn (c-free saved) (c-free ctrl) (c-free stat) (expect "fenv alloc" nil))
+      (let* ((f0 (progn
+                   (ffi-memset saved 165 32)
+                   (ffi-memset ctrl 165 16)
+                   (ffi-memset stat 165 16)
+                   (hx-fenv-set 8064 37)
+                   (fenv-enter saved)
+                   (fenv-read ctrl stat)
+                   (+ (eq-u64 "fenv sticky saved[0]" (ffi-read-u64 saved 0) 8101)
+                      (eq-u64 "fenv sticky saved[1]" (ffi-read-u64 saved 8) 0)
+                      (expect "fenv sticky saved sentinel" (filled-p saved 16 16 165))
+                      (eq-u64 "fenv sticky live cleared" (ffi-read-u64 ctrl 0) 8064)
+                      (eq-u64 "fenv sticky read status" (ffi-read-u64 stat 0) 0)
+                      (expect "fenv ctrl sentinel" (filled-p ctrl 8 8 165))
+                      (expect "fenv stat sentinel" (filled-p stat 8 8 165)))))
+             (f1 (progn (fenv-leave saved) (fenv-read ctrl stat)
+                        (eq-u64 "fenv sticky restored" (ffi-read-u64 ctrl 0) 8101)))
+             (c1 (progn (hx-fenv-set 32640 56) (fenv-read ctrl stat) (ffi-read-u64 ctrl 0)))
+             (f2 (progn (fenv-read ctrl stat)
+                        (+ (eq-u64 "fenv read nondefault" c1 32696)
+                           (eq-u64 "fenv read preserves nondefault" (ffi-read-u64 ctrl 0) 32696))))
+             (f3 (progn (fenv-enter saved) (fenv-read ctrl stat)
+                        (+ (eq-u64 "fenv rtz saved[0]" (ffi-read-u64 saved 0) 32696)
+                           (eq-u64 "fenv rtz saved[1]" (ffi-read-u64 saved 8) 0)
+                           (eq-u64 "fenv rtz live cleared" (ffi-read-u64 ctrl 0) 8064))))
+             (f4 (progn (fenv-leave saved) (fenv-read ctrl stat)
+                        (eq-u64 "fenv rtz restored" (ffi-read-u64 ctrl 0) 32696))))
+        (hx-fenv-set 8064 0)
+        (c-free saved)
+        (c-free ctrl)
+        (c-free stat)
+        (+ f0 (+ f1 (+ f2 (+ f3 f4))))))))
+
+;; ---- Part 3: ext/ml_mobile/text/ampk_half_s.als (ampk_tx_dot_f16) ----
+
+;; Fill a binary16 weight vector with val for n lanes.
+(def- fill-u16 ((p int) (i i64) (n i64) (val i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u16 p (fx* i 2) val) (fill-u16 p (fx+ i 1) n val))))
+
+;; Fill a binary32 activation vector with val for n lanes.
+(def- fill-f32 ((p int) (i i64) (n i64) (val f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) val) (fill-f32 p (fx+ i 1) n val))))
+
+;; Run one ampk_tx_dot_f16 case with 0xA5 trailing sentinel on tp (valid area is 36 bytes).
+(def- half-case ((label str) (n i64) (w-fill i64) (w-edits (list (pair i64 i64)))
+                 (x-fill f64) (x-edits (list (pair i64 f64))) (want-bits i64) (want-nan bool)) -> i64 (!io !ffi)
+  (let* ((wbytes (if (fx> n 0) (fx* n 2) 2))
+         (xbytes (if (fx> n 0) (fx* n 4) 4))
+         (w (x-guarded wbytes)) (x (x-guarded xbytes)) (xs (c-calloc 1 8)) (tp (x-guarded 64)))
+    (if (or (= w 0) (= x 0) (= xs 0) (= tp 0))
+      (progn (x-guarded-free w wbytes 0) (x-guarded-free x xbytes 0) (c-free xs) (x-guarded-free tp 64 0)
+             (expect (cat label " alloc") nil))
+      (progn
+        (fill-u16 w 0 n w-fill)
+        (apply-u16 w w-edits)
+        (fill-f32 x 0 n x-fill)
+        (apply-f32 x x-edits)
+        (ffi-write-ptr xs 0 x)
+        (ffi-memset tp 165 64)
+        (let* ((got (f64->f32-bits (tx-dot-f16 w xs n tp)))
+               (mag (fxand got 2147483647))
+               (ok-val (if want-nan (fx> mag 2139095040) (fx= got want-bits)))
+               (ok-sent (filled-p tp 36 28 165)))
+          (x-guarded-free w wbytes 0)
+          (x-guarded-free x xbytes 0)
+          (c-free xs)
+          (x-guarded-free tp 64 0)
+          (fx+ (if ok-val 0 (progn (print-err (cat "[FAIL] kernels leaves adv: " label " got bits " (str got)
+                                                 (if want-nan " want NaN" (cat " want " (str want-bits))))) 1))
+               (expect (cat label " tp sentinel") ok-sent)))))))
+
+;; Apply (lane . half-bits) edits to a binary16 buffer.
+(def- apply-u16 ((p int) (es (list (pair i64 i64)))) -> i64 !ffi
+  (if (null es) 0 (progn (ffi-write-u16 p (fx* (car (car es)) 2) (cdr (car es))) (apply-u16 p (cdr es)))))
+
+;; Apply (lane . f64) edits to a binary32 buffer.
+(def- apply-f32 ((p int) (es (list (pair i64 f64)))) -> i64 !ffi
+  (if (null es) 0 (progn (ffi-write-f32 p (fx* (car (car es)) 4) (cdr (car es))) (apply-f32 p (cdr es)))))
+
+;; Exercise ampk_tx_dot_f16 boundaries: n=0, -0.0, max finite 0x7bff, Inf*0 NaN, -Inf, subnormals, tail order.
+(def- run-half-s () -> i64 (!io !ffi)
+  (+ (half-case "half n=0" 0 0 nil 0.0 nil 0 nil)
+     (half-case "half neg zero n=1" 1 32768 nil 1.0 nil 0 nil)
+     (half-case "half neg zero n=8" 8 32768 nil 1.0 nil 0 nil)
+     (half-case "half max finite 8x0x7bff" 8 31743 nil 1.0 nil 1224728576 nil)
+     (half-case "half +Inf * 0.0 lane 7" 8 0 (list (cons 7 31744)) 0.0 nil 0 t)
+     (half-case "half -Inf lane 0" 8 0 (list (cons 0 64512)) 1.0 nil 4286578688 nil)
+     (half-case "half subnormal sum" 8 0 (list (cons 0 1) (cons 1 32769) (cons 2 1023)) 1.0 nil 947896320 nil)
+     (half-case "half tail n=9" 9 0 (list (cons 0 31743) (cons 8 15360)) 1.0 nil 1199563008 nil)
+     (half-case "half sNaN * 0.0 lane 0" 8 0 (list (cons 0 31745)) 0.0 nil 0 t)
+     (half-case "half two blocks n=16" 16 0 (list (cons 0 15360) (cons 15 15360)) 1.0 nil 1073741824 nil)
+     (half-case "half tail lane 4 cancel n=13" 13 0
+                (list (cons 0 15360) (cons 4 15360) (cons 12 15360))
+                0.0 (list (cons 0 1.0) (cons 4 33554432.0) (cons 12 -33554432.0))
+                1065353216 nil)))
+
+;; ---- Part 4: Node.js driver for ext/ml_mobile/wasm/ampk_wasm_fp_s.als ----
+
+;; Emit the standalone JS driver that replays all boundary checks on ampk_wasm_fp_s.wasm.
+(def- wasm-js-lines () -> (list str)
+  (list
+    "const fs = require('fs');"
+    "const wasm = fs.readFileSync(process.argv[2]);"
+    "const mem = new WebAssembly.Memory({ initial: 4, maximum: 4 });"
+    "const mod = new WebAssembly.Module(wasm);"
+    "const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });"
+    "const ex = inst.exports;"
+    "const u8 = new Uint8Array(mem.buffer);"
+    "const u16 = new Uint16Array(mem.buffer);"
+    "const u32 = new Uint32Array(mem.buffer);"
+    "const f32 = new Float32Array(mem.buffer);"
+    "const X = 1024, Y = 4096, O = 8192;"
+    "let fails = 0;"
+    "function chk(name, ok, detail) { if (!ok) { console.error('[FAIL] kernels leaves adv wasm: ' + name + ' ' + detail); fails++; } }"
+    "function filled(off, n, v) { for (let i = 0; i < n; i++) if (u8[off + i] !== v) return false; return true; }"
+    "function qcase(name, fn, k, edits, wantRc, sz, wantScale, wantSum, wantQ) {"
+    "  u8.fill(0, X, X + Math.max(k, 256) * 4);"
+    "  for (const [i, b] of edits) u32[(X >> 2) + i] = b >>> 0;"
+    "  u8.fill(0xa5, O, O + 600);"
+    "  const rc = fn(X, k, O);"
+    "  chk(name + ' rc', rc === wantRc, 'got=' + rc + ' want=' + wantRc);"
+    "  if (wantRc !== 0 || k === 0) { chk(name + ' untouched', filled(O, 600, 0xa5), 'wrote output'); return; }"
+    "  if (wantScale === 0) { chk(name + ' zeroed', filled(O, sz, 0) && filled(O + sz, 600 - sz, 0xa5), 'bad zero/sentinel'); return; }"
+    "  const sc = sz === 276 ? u32[O >> 2] : u16[O >> 1];"
+    "  chk(name + ' scale', sc === (wantScale >>> 0), 'got=' + sc + ' want=' + wantScale);"
+    "  chk(name + ' sentinel', filled(O + sz, 600 - sz, 0xa5), 'overwrote sentinel');"
+    "  if (wantSum !== null) { const gi = (sz === 276 && wantQ !== null) ? (wantQ[0] >> 5) : 0; const so = sz === 276 ? (O >> 1) + 2 + gi : (O >> 1) + 1; chk(name + ' sum', u16[so] === (wantSum & 0xffff), 'got=' + u16[so] + ' want=' + (wantSum & 0xffff)); }"
+    "  if (wantQ !== null) { const [qi, qv] = wantQ; const qo = sz === 276 ? O + 20 + qi : O + 4 + qi; chk(name + ' q', u8[qo] === (qv & 0xff), 'got=' + u8[qo] + ' want=' + (qv & 0xff)); }"
+    "}"
+    "const q32 = ex.ampk_quant_a8_32_wasm, q256 = ex.ampk_quant_a8_256_wasm, df32 = ex.ampk_dot_f32_wasm;"
+    "const dv = new DataView(mem.buffer);"
+    "function fbits(v) { dv.setFloat32(0, v, true); return dv.getUint32(0, true); }"
+    "function dcase(name, n, xs, ys, wantBits) {"
+    "  u8.fill(0, X, X + 256); u8.fill(0, Y, Y + 256);"
+    "  for (const [i, v] of xs) u32[(X >> 2) + i] = v >>> 0;"
+    "  for (const [i, v] of ys) u32[(Y >> 2) + i] = v >>> 0;"
+    "  const got = fbits(df32(X, Y, n));"
+    "  chk(name, got === (wantBits >>> 0), 'got=0x' + got.toString(16) + ' want=0x' + (wantBits >>> 0).toString(16));"
+    "}"
+    "qcase('q32 k=1', q32, 1, [], 1, 36, 0, null, null);"
+    "qcase('q32 k=31', q32, 31, [], 1, 36, 0, null, null);"
+    "qcase('q32 k=33', q32, 33, [], 1, 36, 0, null, null);"
+    "qcase('q32 k=0', q32, 0, [], 0, 36, 0, null, null);"
+    "qcase('q256 k=32', q256, 32, [], 1, 276, 0, null, null);"
+    "qcase('q256 k=255', q256, 255, [], 1, 276, 0, null, null);"
+    "qcase('q256 k=257', q256, 257, [], 1, 276, 0, null, null);"
+    "qcase('q32 +Inf lane0', q32, 32, [[0, 0x7f800000]], 5, 36, 0, null, null);"
+    "qcase('q32 -Inf lane31', q32, 32, [[31, 0xff800000]], 5, 36, 0, null, null);"
+    "qcase('q32 sNaN lane0', q32, 32, [[0, 0x7f802000]], 5, 36, 0, null, null);"
+    "qcase('q32 -sNaN lane31', q32, 32, [[31, 0xff800001]], 5, 36, 0, null, null);"
+    "qcase('q256 sNaN lane255', q256, 256, [[255, 0x7f802000]], 5, 276, 0, null, null);"
+    "qcase('q32 half overflow', q32, 32, [[0, 1258156064]], 6, 36, 0, null, null);"
+    "qcase('q32 half max finite', q32, 32, [[0, 1258152000]], 0, 36, 31743, 127, [0, 127]);"
+    "qcase('q32 half tie pred', q32, 32, [[0, 1123950527]], 0, 36, 15360, 127, [0, 127]);"
+    "qcase('q32 half tie even', q32, 32, [[0, 1123950528]], 0, 36, 15360, 127, [0, 127]);"
+    "qcase('q32 half tie succ', q32, 32, [[0, 1123950529]], 0, 36, 15361, 127, [0, 127]);"
+    "qcase('q32 sub tie even', q32, 32, [[0, 1006477504]], 0, 36, 1022, 127, [0, 127]);"
+    "qcase('q32 sub tie succ', q32, 32, [[0, 1006477505]], 0, 36, 1023, 127, [0, 127]);"
+    "qcase('q32 sub underflow', q32, 32, [[0, 914227199]], 0, 36, 0, null, null);"
+    "qcase('q32 neg peak + ties', q32, 32, [[31, fbits(-127.0)], [30, fbits(1.5)], [29, fbits(-2.5)]], 0, 36, 15360, -127, [31, -127]);"
+    "qcase('q32 neg peak lane0', q32, 32, [[0, fbits(-127.0)]], 0, 36, 15360, -127, [0, -127]);"
+    "qcase('q256 min underflow', q256, 256, [[0, 0x177fffff]], 0, 276, 0, null, null);"
+    "qcase('q256 min exact', q256, 256, [[0, 0x17800000]], 0, 276, 335610372, 127, [0, 127]);"
+    "qcase('q256 max exact', q256, 256, [[0, 0x5f800000]], 0, 276, 1543569924, 127, [0, 127]);"
+    "qcase('q256 max lane255', q256, 256, [[255, 0x5f800000]], 0, 276, 1543569924, 127, [255, 127]);"
+    "qcase('q256 max exceeded', q256, 256, [[0, 0x5f800001]], 6, 276, 0, null, null);"
+    "u8.fill(0, X, X + 256); u32[(X >> 2)] = fbits(127.0); u32[(X >> 2) + 33] = 0x7f802000; u8.fill(0xa5, O, O + 96);"
+    "chk('q32 multi-block sNaN rc', q32(X, 64, O) === 5 && filled(O + 36, 60, 0xa5), 'corrupted block 1');"
+    "const F1 = fbits(1.0), F2 = fbits(2.0), F3 = fbits(3.0), F4 = fbits(4.0), F7 = fbits(7.0), BIG = fbits(33554432.0), NBIG = fbits(-33554432.0);"
+    "dcase('dot_f32 n=0', 0, [], [], 0);"
+    "dcase('dot_f32 n=1', 1, [[0, F3]], [[0, F4]], fbits(12.0));"
+    "dcase('dot_f32 n=3 cancel', 3, [[0, BIG], [1, NBIG], [2, F1]], [[0, F1], [1, F1], [2, F1]], F1);"
+    "dcase('dot_f32 n=8 lane7', 8, [[7, F7]], [[7, F1]], F7);"
+    "dcase('dot_f32 n=9 neg0', 9, [[8, 0x80000000]], [[8, F1]], 0);"
+    "dcase('dot_f32 n=12 tail j', 12, [[0, F1], [1, BIG], [9, NBIG]], [[0, F1], [1, F1], [9, F1]], F1);"
+    "dcase('dot_f32 n=15 lane6', 15, [[6, F2], [14, F3]], [[6, F1], [14, F1]], fbits(5.0));"
+    "if (fails === 0) { console.log('[PASS] kernels leaves adversarial wasm: 35 boundary checks'); process.exit(0); }"
+    "process.exit(1);"))
+
+;; Print every line of the JS driver.
+(def- print-lines ((ls (list str))) -> i64 !io
+  (if (null ls) 0 (progn (print (car ls)) (print-lines (cdr ls)))))
+
+;; Dispatch either --wasm-js or the native x86-64 leaf boundary checks.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--wasm-js"))
+      (print-lines (wasm-js-lines))
+      (let* ((f1 (run-metal-quant))
+             (f2 (run-fenv-x64))
+             (f3 (run-half-s))
+             (fails (+ f1 (+ f2 f3))))
+        (if (fx= fails 0)
+          (progn (print "[PASS] kernels leaves adversarial native: metal_quant, fenv_x64 and half_s boundary checks") 0)
+          1)))))

@@ -148,6 +148,15 @@
     (let ((kind (car check)) (tiers (Suite-tiers x)))
       (cond
         ((equal kind "layouts") (layouts dir))
+        ((equal kind "leaves-adv")
+         (cond
+           ((null (or (tc/find-clang) (sh/sys-which "gcc"))) (list "[SKIP] kernels leaves adversarial: no C compiler found"))
+           ((not (s/starts-with (tc/host-alien-target) "x86-64-")) (list "[SKIP] kernels leaves adversarial: non-x86-64 host"))
+           (t (list (pass "kernels leaves adversarial native:")
+                    (cond
+                      ((null (sh/which "node")) "[SKIP] kernels leaves adversarial wasm: node not found")
+                      ((null (tc/find-wasm-ld)) "[SKIP] kernels leaves adversarial wasm: wasm-ld not found")
+                      (t (pass "kernels leaves adversarial wasm:")))))))
         ((equal kind "reference")
          (append (passes (reference-checks))
                  (list (pass "kernel record coverage DL18: 7 shaped records, independent 2.0 cancellation and four negative controls")
