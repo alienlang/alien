@@ -105,9 +105,9 @@
 
   ;; True iff ids holds at most room IDs, each above the one before it (prev at first) and none above max-id.
   (def- ascending-p ((ids (list i64)) (prev i64) (room i64) (max-id i64)) -> bool
-    (or (null ids)
-        (and (fx> room 0) (fx> (car ids) prev) (fx<= (car ids) max-id)
-             (ascending-p (cdr ids) (car ids) (fx- room 1) max-id))))
+    (or (null ids) (let ((id (car ids)))
+          (and (fx> room 0) (fx> id prev) (fx<= id max-id)
+               (ascending-p (cdr ids) id (fx- room 1) max-id)))))
 
   ;; Insert the IDs into the zipper of the ascending IDs seen so far, whose left half is reversed. Repeats are dropped,
   ;; and the result is longer than room, but not complete, once more than room distinct IDs were seen.
@@ -129,11 +129,10 @@
 
   ;; True iff two sorted ascending lists share at least one element (100% tail-recursive).
   (def- sorted-intersects-p ((a (list i64)) (b (list i64))) -> bool
-    (cond
-      ((or (null a) (null b)) nil)
-      ((fx= (car a) (car b)) t)
-      ((fx< (car a) (car b)) (sorted-intersects-p (cdr a) b))
-      (t (sorted-intersects-p a (cdr b)))))
+    (if (or (null a) (null b))
+      nil
+      (let ((x (car a)) (y (car b)))
+        (cond ((fx= x y) t) ((fx< x y) (sorted-intersects-p (cdr a) b)) (t (sorted-intersects-p a (cdr b)))))))
 
   ;; Create an empty LiveRegistry capped at max-subs in [1, LIVE-MAX-SUBS].
   (def live-empty ((max-subs i64)) -> (res/Result LiveRegistry LiveErr)

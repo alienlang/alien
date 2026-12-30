@@ -366,31 +366,28 @@
                       (t (scan-mvs raw lim next depth rest after)))))))))))))
 
   ;; Materialize already pre-scanned list elements from off into items (no pair per element).
-  (def- dec-items-ok ((raw str) (off i64) (items (!vec Mv)) (i i64) (v-false Mv) (v-true Mv)) -> (values Mv i64)
-    (if (fx>= i (vec-len items))
+  (def- dec-items-ok ((raw str) (off i64) (items (!vec Mv)) (i i64) (end i64) (v-false Mv) (v-true Mv)) -> (values Mv i64)
+    (if (fx>= i end)
       (values (MvList items) off)
       (bind (item next) (dec-mv-ok raw off v-false v-true)
-        (dec-items-ok raw next (vec-set items i item) (fx+ i 1) v-false v-true))))
+        (dec-items-ok raw next (vec-set items i item) (fx+ i 1) end v-false v-true))))
 
   ;; Materialize the pre-scanned Mv at off (scan-mvs already proved bounds, UTF-8, finiteness and budget), sharing one
   ;; value per boolean. Return it and the next offset.
   (def- dec-mv-ok ((raw str) (off i64) (v-false Mv) (v-true Mv)) -> (values Mv i64)
     (let ((tag (byte raw off)) (p (fx+ off 1)))
       (cond
-        ((fx= tag 0) (values (MvNull) p))
-        ((fx= tag 1) (values v-false p))
-        ((fx= tag 2) (values v-true p))
+        ((fx<= tag 2) (values (cond ((fx= tag 0) (MvNull)) ((fx= tag 1) v-false) (t v-true)) p))
         ;; The pre-scan already checked that the signed word fits an i61.
         ((fx= tag 3) (values (MvInt (fx+ (bytes-i64-at raw p) 0)) (fx+ p 8)))
         ((fx= tag 4) (values (MvReal (bytes-f64-at raw p)) (fx+ p 8)))
         (t
          (let* ((n (u32-at raw p)) (start (fx+ p 4)) (end (fx+ start n)))
            (cond
-             ((fx= tag 5) (values (MvStr (sub raw start end)) end))
-             ((fx= tag 6) (values (MvBytes (sub raw start end)) end))
-             (t (dec-items-ok raw start (vec-make n (MvNull)) 0 v-false v-true))))))))
+             ((fx<= tag 6) (let ((b (sub raw start end))) (values (if (fx= tag 5) (MvStr b) (MvBytes b)) end)))
+             (t (dec-items-ok raw start (vec-make n (MvNull)) 0 n v-false v-true))))))))
 
-  ;; Decode one message with the given magic and size limit; request? selects the operation or status check.
+  ;; Decode one message (non-acyclic: requests and responses share one copy); request? picks the code check.
   (def- decode-msg ((raw str) (magic i64) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
     (let* ((n (len raw)) (end (fx- n 4))
            (herr (cond
@@ -401,7 +398,7 @@
                    ((not (fx= (bytes-crc32c raw 0 end) (u32-at raw end))) 5)
                    (t 0))))
       (if (not (fx= herr 0))
-        (res/Err (err-of-code herr))
+        (if (fx< n 0) (decode-msg raw magic limit request? budget) (res/Err (err-of-code herr)))
         (let* ((code (u32-at raw 12))
                (joint (fx- (ADMP-MAX-TOTAL-BYTES) n))
                (cap (if (fx> (ADMP-MAX-HEAP-BYTES) joint) joint (ADMP-MAX-HEAP-BYTES)))
