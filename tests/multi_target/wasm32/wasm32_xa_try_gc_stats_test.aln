@@ -4,6 +4,23 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_fs_helpers :only (no-skip-strict-mode-p))
+(import ml.cabi_harness :only (host-target))
+
+;; A missing tool skips its check, or fails the suite under --no-skip, ALIEN_NO_SKIP,
+;; ALIEN_STRICT_TESTS or CI (any value but "0", so CI=true counts too).
+(def- skip-or-fail ((msg str)) -> i64 (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (error (cat "[FAIL] " msg " (strict mode: skips are not allowed)"))
+    (progn (print (cat "[SKIP] " msg)) 0)))
+
+;; Links and runs the hand-written assembly host hosts/abi_host.aln for mode against objs, register
+;; guards and guard faults included. Status 3 means no compiler is installed; a set but broken CC is
+;; a failure there, not a skip.
+(def- abi-host ((tgt str) (mode str) (work str) (exe str) (objs (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
+                             "tests/multi_target/wasm32/hosts/abi_host.aln" tgt mode work exe)
+                       objs) ""))
 
 ;; Run `cmd` expecting exit code 0, failing with diagnostics otherwise.
 (def- run-ok ((label str) (cmd (list str))) -> str (!io !exec)
@@ -12,10 +29,12 @@
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) "\n" (nth 2 r)))
       (nth 1 r))))
 
-;; Probe 1: extern-c bool + i32/u32 inline fast path on BOTH x86-64 native and Wasm32 (--verify-ir).
-(def- test-extern-bool-and-int ((alien str) (node str) (bun str) (dir str)) -> i64 (!io !fs !exec)
+;; Probe 1: extern-c bool + i32/u32 inline fast path on BOTH native and Wasm32 (--verify-ir). The native
+;; side calls run_bool from assembly and answers its extern-c calls from assembly callees, so our
+;; compiler never makes both sides of a call.
+(def- test-extern-bool-and-int ((alien str) (node str) (bun str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/bool_ext.aln"))
-         (csrc (cat dir "/bool_host.c"))
+         (nsrc (cat dir "/bool_native.aln"))
          (xobj (cat dir "/bool_x64.o"))
          (xbin (cat dir "/bool_x64"))
          (w-eh (cat dir "/bool_eh.wasm"))
@@ -34,19 +53,11 @@
                   "         (u0 (h-u32 x)))\n"
                   "    (+ (+ (+ r0 r1) (+ r2 r3)) u0)))\n"
                   "(export-c \"run_bool\" run-bool ((x i64)) -> i64)\n")))
-         (_w2 (write-file csrc
-                (cat
-                  "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
-                  "int alien_lib_init(void); int64_t run_bool(int64_t);\n"
-                  "int32_t h_bool(bool a, int32_t b, uint32_t c) { return (a ? 1000 : 0) + b + (int32_t)(c & 0xff); }\n"
-                  "uint32_t h_u32(int32_t x) { return (uint32_t)(x + 4000000000u); }\n"
-                  "int main(void) {\n"
-                  "  if (alien_lib_init() != 0) return 1;\n"
-                  "  int64_t r = run_bool(123);\n"
-                  "  int64_t want = (0 - 10 + 20) + (1000 + 7 + 3) + (1000 + 5 + 1) + (1000 - 1 + 255) + 4000000123LL;\n"
-                  "  if (r != want) { fprintf(stderr, \"got=%ld want=%ld\\n\", (long)r, (long)want); return 2; }\n"
-                  "  puts(\"X64_BOOL_OK\"); return 0;\n"
-                  "}\n")))
+         ;; The native library is the same source with its two extern-c symbols pointed at their
+         ;; register guards, so a lost callee-saved register in a callee stops the run too.
+         (_w2 (write-file nsrc
+                (s/replace-all (s/replace-all (read-file src) "\"h_bool\"" "\"guard_h_bool\"")
+                               "\"h_u32\"" "\"guard_h_u32\"")))
          (_w3 (write-file js
                 (cat
                   "import fs from 'node:fs';\n"
@@ -61,10 +72,13 @@
                   "  if (r !== want) throw new Error(p + ': got=' + r + ' want=' + want);\n"
                   "}\n"
                   "console.log('WASM_BOOL_OK');\n")))
-         (_c1 (run-ok "x64 bool compile" (list alien "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" xobj)))
-         (_cc (run-ok "x64 bool link" (list "gcc" "-O2" csrc xobj "-lpthread" "-o" xbin)))
-         (rx (run-ok "x64 bool run" (list xbin)))
-         (_cx (if (s/contains rx "X64_BOOL_OK") 0 (error (cat "x64 bool bad out: " rx))))
+         (tgt (host-target))
+         (_c1 (run-ok "native bool compile" (list alien "--target" tgt "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" nsrc "--out-obj" xobj)))
+         (rh (abi-host tgt "bool" dir xbin (list xobj)))
+         (_cx (cond
+                ((fx= (at rh 0) 3) (skip-or-fail "native bool link/run: no C compiler to assemble and link it"))
+                ((fx= (at rh 0) 0) 0)
+                (t (error (cat "native bool assembly host failed (rc=" (str (at rh 0)) "): " (at rh 1) (at rh 2))))))
          (_c2 (run-ok "wasm eh bool compile" (list alien "--target" "wasm32-web" "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" w-eh)))
          (_c3 (run-ok "wasm emb bool compile" (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" w-em)))
          (rn (run-ok "node bool" (list node js w-eh w-em)))
@@ -73,7 +87,9 @@
                 (let ((rb (run-ok "bun bool" (list bun js w-eh w-em))))
                   (if (s/contains rb "WASM_BOOL_OK") 0 (error (cat "bun bool bad out: " rb))))
                 0)))
-    (print "[PASS] extern-c bool + i32/u32 fast path (x86-64 + wasm32 EH + --wasm-embedded)")
+    (print (cat "[PASS] extern-c bool + i32/u32 fast path ("
+                (if (fx= (at rh 0) 3) "native skipped, " "native assembly caller and callees + ")
+                "wasm32 EH + --wasm-embedded)"))
     0))
 
 ;; Probe 2: standalone module with extern-c preserving GC roots across host calls + host calling alien_wasm_alloc.

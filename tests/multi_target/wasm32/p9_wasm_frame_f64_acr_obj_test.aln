@@ -1,11 +1,26 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln -- Regression tests for Wasm32 nogc/cold-wrap
 ;;; shadow-frame elision, non-string (f64 x) specialization, --verify-ir with extern-c/ffi-callback, and
-;;; Linux x86-64 --acr --out-obj, and O(1)-stack ETS TTL remaps under --wasm-no-tail-call.
+;;; native --acr --out-obj, and O(1)-stack ETS TTL remaps under --wasm-no-tail-call.
 
 (import str :as s)
 (import sh :as sh)
-(import mt_test_helpers :only (report))
+(import mt_fs_helpers :only (no-skip-strict-mode-p))
+(import ml.cabi_harness :only (host-target))
+
+;; This suite runs with --lib-dir lib only, so it carries the one reporter it needs. Print PASS or
+;; FAIL with detail and return 0 on pass or 1 on fail.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; A missing tool skips its check, or fails it under --no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS or
+;; CI (any value but "0", so CI=true counts too).
+(def- skip-or-fail ((msg str)) -> i64 (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (progn (print-err (cat "[FAIL] " msg " (strict mode: skips are not allowed)")) 1)
+    (progn (print (cat "[SKIP] " msg)) 0)))
 
 ;; Verify Wasm32 cold-safepoint shrink-wrapping + nogc acyclic elision under Node (GC soak + recursion guard + parity).
 (def- test-wasm-frames ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
@@ -49,7 +64,7 @@
                           " err=" (vec-ref rc 2) " ntc=" (vec-ref rc-ntc 2))))
          (node (sh/which "node"))
          (f2 (if (null node)
-               (progn (print "[SKIP] wasm32 nogc/cold-wrap Node run: node not found") 0)
+               (skip-or-fail "wasm32 nogc/cold-wrap Node run: node not found")
                (let* ((js (cat "const fs=require('fs');"
                                "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
                                "const e=i.exports; if(e.alien_lib_init()!==0) process.exit(2);"
@@ -127,32 +142,29 @@
             "--verify-ir --lib --strict-c-abi accepts !ffi extern-c/ffi-callback and fails closed under --caps none"
             (cat "r1=" (str (vec-ref r1 0)) " e1=" (vec-ref r1 2) " r2=" (str (vec-ref r2 0))))))
 
-;; Verify Linux x86-64 --acr --out-obj links cleanly with host C extern-c and executes green actors.
-(def- test-linux-acr-out-obj ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+;; Verify native --acr --out-obj links cleanly with an extern-c callee and executes green actors. The
+;; callee is the hand-written assembly in hosts/abi_host.aln, reached through its register guard, so
+;; our compiler does not make both sides of the call an actor makes.
+(def- test-native-acr-out-obj ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "acr_obj.aln"))
-         (cp (sh/path-join tdir "acr_c.c"))
          (op (sh/path-join tdir "acr_obj.o"))
          (bp (sh/path-join tdir "acr_obj_bin"))
-         (_wa (write-file fp (cat "(extern-c c-dbl \"p9_c_dbl\" ((x i64)) -> i64)\n"
+         (_wa (write-file fp (cat "(extern-c c-dbl \"guard_p9_c_dbl\" ((x i64)) -> i64)\n"
                                   "(def worker ((me any) (v i64)) (!actors !ffi) (send me (c-dbl v)))\n"
                                   "(def main () (!io !actors !ffi)\n"
                                   "  (let* ((me (self)) (_ (spawn (lambda (x) (worker me x)) (list 21))) (r (recv)))\n"
                                   "    (print (cat \"ACR_OBJ:\" (str r))) 0))\n")))
-         (_wc (write-file cp "#include <stdint.h>\nint64_t p9_c_dbl(int64_t x) { return x * 2; }\n"))
-         (r1 (sh/exec-cmd (list alien "--acr" "-O2" "--file" fp "--out-obj" op) ""))
-         (cc (or (sh/which "gcc") (sh/which "cc"))))
-    (cond
-      ((or (not (fx= (vec-ref r1 0) 0)) (not (sh/file-p op)))
-       (report nil "Linux x86-64 --acr --out-obj emits ELF64 object" (vec-ref r1 2)))
-      ((null cc)
-       (progn (print "[SKIP] Linux x86-64 --acr --out-obj link/run: gcc/cc not found") 0))
-      (t
-       (let* ((r2 (sh/exec-cmd (list cc "-O2" op cp "-lpthread" "-lm" "-o" bp) ""))
-              (r3 (if (fx= (vec-ref r2 0) 0) (sh/exec-cmd (list bp) "") (vec 1 "" (vec-ref r2 2))))
-              (out (s/trim (vec-ref r3 1))))
-         (report (and (fx= (vec-ref r2 0) 0) (fx= (vec-ref r3 0) 0) (equal out "ACR_OBJ:42"))
-                 "Linux x86-64 --acr --out-obj links with C extern-c and executes green actors"
-                 (cat "r2=" (str (vec-ref r2 0)) " r3=" (str (vec-ref r3 0)) " out=" out " err=" (vec-ref r3 2))))))))
+         (tgt (host-target))
+         (r1 (sh/exec-cmd (list alien "--target" tgt "--acr" "-O2" "--file" fp "--out-obj" op) "")))
+    (if (or (not (fx= (vec-ref r1 0) 0)) (not (sh/file-p op)))
+      (report nil "native --acr --out-obj emits an object" (vec-ref r1 2))
+      (let ((rr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                   "tests/multi_target/wasm32/hosts/abi_host.aln" tgt "acr" tdir bp op) "")))
+        (cond
+          ((fx= (vec-ref rr 0) 3) (skip-or-fail "native --acr --out-obj link/run: no C compiler to assemble and link it"))
+          (t (report (fx= (vec-ref rr 0) 0)
+                     "native --acr --out-obj links with assembly extern-c callee and executes green actors"
+                     (cat "rc=" (str (vec-ref rr 0)) " " (vec-ref rr 1) (vec-ref rr 2)))))))))
 
 ;; Wasm32 program growing i64 and string ETS tables to 3,000 live TTL entries through every remap, printing how many
 ;; wheel nodes still point back at their slot.
@@ -206,7 +218,7 @@
            (name (cat "wasm32 ETS TTL remap keeps O(1) stack without tail calls " (car opts)))
            (f (cond
                 ((not (fx= (vec-ref rc 0) 0)) (report nil name (vec-ref rc 2)))
-                ((null node) (progn (print (cat "[SKIP] " name ": node not found")) 0))
+                ((null node) (skip-or-fail (cat name ": node not found")))
                 (t (let* ((js (cat "const {WASI}=require('wasi');const w=new WASI({version:'preview1',returnOnExit:true});"
                                    "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]),"
                                    "{wasi_snapshot_preview1:w.wasiImport}).then(r=>{process.exitCode=w.start(r.instance)||0;});"))
@@ -215,20 +227,24 @@
                              (cat "out=" (vec-ref r 1) " err=" (vec-ref r 2))))))))
       (test-ets-remap-no-tail-call alien tdir (cdr opts) (fx+ fails f)))))
 
-;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, Linux ACR .o,
-;; ETS remap stack).
+;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, native ACR .o,
+;; ETS remap stack). The temp directory goes away on every path, including a failure.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "./build/alien")
          (tdir (sh/mktemp-dir "p9_t1")))
     (if (not (sh/file-p alien))
-      (progn (print "[FAIL] p9_wasm_frame_f64_acr_obj_test requires ./build/alien") 1)
-      (let* ((f1 (test-wasm-frames alien tdir))
-             (f2 (test-f64-non-string alien tdir))
-             (f3 (test-verify-ir-extern-c alien tdir))
-             (f4 (test-linux-acr-out-obj alien tdir))
-             (f5 (test-ets-remap-no-tail-call alien tdir (list "-O1" "-O2") 0))
-             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
-        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
-        (print (cat "=== p9_wasm_frame_f64_acr_obj_test: " (if (fx= fails 0) "PASS" "FAIL")
-                    " (" (str fails) " failures) ==="))
-        (if (fx= fails 0) 0 1)))))
+      (progn (sh/rm-rf tdir) (print "[FAIL] p9_wasm_frame_f64_acr_obj_test requires ./build/alien") 1)
+      (let ((res (xa-try (lambda () -> i64
+                           (let* ((f1 (test-wasm-frames alien tdir))
+                                  (f2 (test-f64-non-string alien tdir))
+                                  (f3 (test-verify-ir-extern-c alien tdir))
+                                  (f4 (test-native-acr-out-obj alien tdir))
+                                  (f5 (test-ets-remap-no-tail-call alien tdir (list "-O1" "-O2") 0)))
+                             (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
+        (sh/rm-rf tdir)
+        (if (eq (at res 0) 'err)
+          (error (at res 1))
+          (let ((fails (at res 1)))
+            (print (cat "=== p9_wasm_frame_f64_acr_obj_test: " (if (fx= fails 0) "PASS" "FAIL")
+                        " (" (str fails) " failures) ==="))
+            (if (fx= fails 0) 0 1)))))))

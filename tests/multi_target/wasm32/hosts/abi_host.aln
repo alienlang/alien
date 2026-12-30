@@ -1,0 +1,304 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/multi_target/wasm32/hosts/abi_host.aln -- Hand-written assembly hosts for the native C-ABI
+;;; checks of the wasm32 suites. No suite here compiles C, and our compiler does not make the side of a
+;;; call that a suite is checking.
+;;;
+;;; A caller host is assembly text from a table below. It loads each argument into the exact System V
+;;; x86-64 or AAPCS64 register the ABI gives it, calls the function, and compares the full 64-bit
+;;; result, the low 32 bits of an int32_t result, or a pointer against null. Swapping two arguments in
+;;; our compiler therefore cannot cancel out, because the caller never came from it. The bool and acr
+;;; callees make the same point from the other side: they read a bool from the low byte and 32-bit
+;;; arguments from the low halves of their registers, and they return 32-bit results under upper bits
+;;; that are neither the sign nor zero, which the ABI leaves undefined.
+;;;
+;;; Every call of a function under test, and every call the library makes into a callee here, goes
+;;; through a register guard from lib/ml/cabi_callee_guard.aln. After the live run, check-guard-faults
+;;; loses each callee-saved register and the stack pointer in turn, so the run also proves that the
+;;; program reaches every guard. Run it as:
+;;;
+;;;   abi_host.aln <target> <embedded|leaf|bool|acr> <work> <exe> <object>...
+;;;
+;;; It exits 0 when the checks hold, 3 when CC is unset and no compiler is installed, and 1 otherwise.
+;;; A CC that is set but malformed, missing or failing is an error, never a skip. The C compiler only
+;;; assembles the hosts and drives the link.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :only (cc-command))
+(import ml.cabi_callee_guard :as cg)
+
+;; Table line shapes: "eq SYM ARG... WANT" (64-bit), "i32 SYM ARG... WANT" (low 32 bits only),
+;; "null SYM ARG...", "nonnull SYM ARG..." and "save SYM ARG..." (keeps the result for a later @).
+(def- mx () -> str "1152921504606846975")
+(def- mn () -> str "-1152921504606846976")
+
+;; One hostile out-of-range input b, as case i of the embedded fuzz: a bad call must return 0 and set
+;; last_error, and the next good call must return its value and clear it again.
+(def- hostile-case ((b str) (i i64)) -> (list str)
+  (let ((n (str i)))
+    (list (cat "eq dsp_clamp " b " 0 10 0") "nonnull k1_alien_last_error"
+          "eq dsp_clamp 5 0 10 5" "null k1_alien_last_error"
+          (cat "eq power_budget_admit " b " 0 100 0") "nonnull k4_alien_last_error"
+          "eq power_budget_admit 10 20 100 1" "null k4_alien_last_error"
+          (cat "eq replay_window_accept " b " 0 1 0") "nonnull k3_alien_last_error"
+          (cat "save frame_pack_hdr " n " " (str (fx* i 3)) " " (str (fx* i 7)))
+          "eq frame_verify_hdr @ 1" "null k3_alien_last_error")))
+
+;; The hostile cases for the out-of-range inputs from i on.
+(def- hostile-cases ((bads (list str)) (i i64)) -> (list str)
+  (if (null bads) nil
+    (append (hostile-case (car bads) i) (hostile-cases (cdr bads) (fx+ i 1)))))
+
+;; Checks of the four embedded --lib modules. mx and mn are the 61-bit fixnum edges, and the bads run
+;; from one past each edge to INT64_MAX and INT64_MIN. Each module detaches the calling thread and
+;; shuts down at the end, with both int32_t results checked.
+(def- embedded-checks () -> (list str)
+  (let ((h (str (- (string-to-number (mx)) 10))) (w (str (- (string-to-number (mx)) 32))))
+    (append
+      (list "i32 k1_alien_lib_init 0" "i32 k2_alien_lib_init 0"
+            "i32 k3_alien_lib_init 0" "i32 k4_alien_lib_init 0"
+            (cat "eq dsp_clamp " (mx) " " (mn) " " (mx) " " (mx)) "null k1_alien_last_error"
+            (cat "eq dsp_clamp " (mn) " " (mn) " " (mx) " " (mn)) "null k1_alien_last_error"
+            ;; mx has the therm bit set, so hardwareFault (act=7) latches flt beside it: 0b01100 = 12.
+            "eq interlock_sweep_two 0"
+            (cat "eq interlock_step " (mx) " 7 12") (cat "eq interlock_step " (mn) " 7 8")
+            "null k2_alien_last_error"
+            (cat "eq replay_window_accept " (mx) " 0 " h " 1")
+            (cat "eq replay_window_accept " (mx) " 1024 " h " 0")
+            (cat "eq replay_window_accept " (mx) " 0 " w " 0")
+            (cat "eq replay_window_accept " (mn) " 0 0 0")
+            (cat "eq replay_window_accept 0 0 " (mn) " 0")
+            (cat "eq power_duty_limit " (mx) " " (mn) " 0")
+            (cat "eq power_duty_limit " (mn) " " (mx) " 0")
+            "eq power_duty_limit 40 800 1000"
+            "eq power_duty_limit 70 2000 495"
+            (cat "eq power_duty_limit " (mn) " " (mn) " 1000")
+            (cat "eq power_budget_admit 576460752303423488 576460752303423488 " (mx) " 0")
+            "null k4_alien_last_error"
+            (cat "eq power_budget_admit 576460752303423488 576460752303423487 " (mx) " 1")
+            "null k4_alien_last_error")
+      (append
+        (hostile-cases (list "1152921504606846976" "-1152921504606846977" "4611686018427387904"
+                             "-4611686018427387904" "9223372036854775807" "-9223372036854775808") 0)
+        (list "i32 k1_alien_lib_thread_detach 0" "i32 k1_alien_lib_shutdown 0"
+              "i32 k2_alien_lib_thread_detach 0" "i32 k2_alien_lib_shutdown 0"
+              "i32 k3_alien_lib_thread_detach 0" "i32 k3_alien_lib_shutdown 0"
+              "i32 k4_alien_lib_thread_detach 0" "i32 k4_alien_lib_shutdown 0")))))
+
+;; Checks of the pure-leaf library: the live read-only values, between a checked init and a checked
+;; detach and shutdown.
+(def- leaf-checks () -> (list str)
+  (list "i32 alien_lib_init 0" "eq use_const 5 45" "eq hex_ch 10 97"
+        "i32 alien_lib_thread_detach 0" "i32 alien_lib_shutdown 0"))
+
+;; The bool/i32/u32 library on 123. Its callees below give (0-10+20), (1000+7+3), (1000+5+1),
+;; (1000-1+255) and 4000000123, which sum to 4000003403 only when each argument and result keeps the
+;; width the ABI gives it.
+(def- bool-checks () -> (list str)
+  (list "i32 alien_lib_init 0" "eq run_bool 123 4000003403"
+        "i32 alien_lib_thread_detach 0" "i32 alien_lib_shutdown 0"))
+
+;; Caller table of a mode. The acr program brings its own main, so it has no caller here.
+(def- checks ((mode str)) -> (list str)
+  (cond
+    ((equal mode "embedded") (embedded-checks))
+    ((equal mode "leaf") (leaf-checks))
+    ((equal mode "bool") (bool-checks))
+    ((equal mode "acr") nil)
+    (t (error (cat "abi_host: unknown mode " mode)))))
+
+;; Callees a mode links in, which the library under test calls through their guards.
+(def- callee-names ((mode str)) -> (list str)
+  (cond ((equal mode "bool") (list "h_bool" "h_u32")) ((equal mode "acr") (list "p9_c_dbl")) (t nil)))
+
+;; Last token of xs, and xs without it.
+(def- last-of ((xs (list str))) -> str (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+(def- drop-last ((xs (list str))) -> (list str) (if (null (cdr xs)) nil (cons (car xs) (drop-last (cdr xs)))))
+
+;; xs with x appended unless xs holds it already.
+(def- add-unique ((x str) (xs (list str))) -> (list str) (if (null (member x xs)) (append xs (list x)) xs))
+
+;; Each symbol a table calls, in call order, after the names already in acc.
+(def- symbols-of ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (symbols-of (cdr lines) (add-unique (nth 1 (s/split-ws (car lines))) acc))))
+
+;; x86-64 System V, or AArch64? The guards know the same three targets.
+(def- x64? ((target str)) -> bool (equal target "x86-64-linux"))
+;; Mach-O puts an underscore in front of every C symbol.
+(def- us ((target str)) -> str (if (equal target "aarch64-apple-darwin") "_" ""))
+
+;; AArch64 movz/movk sequence loading the 64-bit value of tok into reg.
+(def- a64-imm ((reg str) (tok str)) -> str
+  (let* ((v (string-to-number tok))
+         (u (if (< v 0) (+ v 18446744073709551616) v))
+         (c0 (mod u 65536)) (c1 (mod (/ u 65536) 65536))
+         (c2 (mod (/ u 4294967296) 65536)) (c3 (mod (/ u 281474976710656) 65536))
+         (k (lambda ((c int) (sh i64)) -> str
+              (if (= c 0) "" (cat "  movk " reg ", #" (str c) ", lsl #" (str sh) "\n")))))
+    (cat "  movz " reg ", #" (str c0) "\n" (k c1 16) (k c2 32) (k c3 48))))
+
+;; Loads arguments from i on into their ABI registers. @ is the result an earlier save kept on the
+;; stack, where no callee can reach it.
+(def- load-args ((target str) (args (list str)) (i i64)) -> str
+  (if (null args) ""
+    (let* ((a (car args))
+           (reg (nth i (if (x64? target) (list "rdi" "rsi" "rdx") (list "x0" "x1" "x2"))))
+           (one (cond
+                  ((and (x64? target) (equal a "@")) (cat "  movq -8(%rbp), %" reg "\n"))
+                  ((x64? target) (cat "  movabsq $" a ", %" reg "\n"))
+                  ((equal a "@") (cat "  ldr " reg ", [sp, #16]\n"))
+                  (t (a64-imm reg a)))))
+      (cat one (load-args target (cdr args) (fx+ i 1))))))
+
+;; Leaves main with status code unless the comparison just made jumped over this.
+(def- fail-if-not ((target str) (code i64)) -> str
+  (let ((c (if (fx> code 250) 250 code)))
+    (if (x64? target)
+      (cat "  movl $" (str c) ", %eax\n  jmp abi_host_done\n1:\n")
+      (cat "  mov w0, #" (str c) "\n  b abi_host_done\n1:\n"))))
+
+;; Checks a result. An int32_t comparison reads the 32-bit register, so the upper half a callee left
+;; behind cannot fail a result that C would accept, and cannot hide a nonzero low half either.
+(def- check-result ((target str) (kind str) (want str) (code i64)) -> str
+  (let ((_i32chk (if (equal kind "i32")
+                     (let ((n (string-to-number want)))
+                       (if (or (fx< n -2147483648) (fx> n 2147483647))
+                         (error (cat "abi_host: i32 expected value out of range [-2147483648, 2147483647]: " want))
+                         0))
+                     0)))
+    (cond
+      ((equal kind "save") (if (x64? target) "  movq %rax, -8(%rbp)\n" "  str x0, [sp, #16]\n"))
+      ((x64? target)
+       (cat (cond
+              ((equal kind "eq") (cat "  movabsq $" want ", %rcx\n  cmpq %rcx, %rax\n  je 1f\n"))
+              ((equal kind "i32") (cat "  movl $" want ", %ecx\n  cmpl %ecx, %eax\n  je 1f\n"))
+              ((equal kind "null") "  testq %rax, %rax\n  je 1f\n")
+              ((equal kind "nonnull") "  testq %rax, %rax\n  jne 1f\n")
+              (t (error (cat "abi_host: unknown check " kind))))
+            (fail-if-not target code)))
+      (t (cat (cond
+                ((equal kind "eq") (cat (a64-imm "x9" want) "  cmp x0, x9\n  b.eq 1f\n"))
+                ((equal kind "i32") (cat (a64-imm "x9" want) "  cmp w0, w9\n  b.eq 1f\n"))
+                ((equal kind "null") "  cbz x0, 1f\n")
+                ((equal kind "nonnull") "  cbnz x0, 1f\n")
+                (t (error (cat "abi_host: unknown check " kind))))
+              (fail-if-not target code))))))
+
+;; Assembly for one table line, whose failure status is code. The call goes to the symbol's guard,
+;; never to the symbol itself.
+(def- emit-line ((target str) (line str) (code i64)) -> str
+  (let* ((ws (s/split-ws line)) (kind (car ws))
+         (wants (or (equal kind "eq") (equal kind "i32")))
+         (args (if wants (drop-last (cdr (cdr ws))) (cdr (cdr ws)))))
+    (if (fx> (length args) 3) (error (cat "abi_host: too many arguments: " line))
+      (cat (load-args target args 0)
+           (if (x64? target)
+             (cat "  call guard_" (nth 1 ws) "\n")
+             (cat "  bl " (us target) "guard_" (nth 1 ws) "\n"))
+           (check-result target kind (if wants (last-of ws) "") code)))))
+
+;; Assembly for the table from code on.
+(def- emit-lines ((target str) (lines (list str)) (code i64)) -> str
+  (let ((c (if (fx> code 250) 250 code)))
+    (if (null lines) ""
+      (cat (emit-line target (car lines) c)
+           (emit-lines target (cdr lines) (fx+ c 1))))))
+
+;; A main with a frame of 16 bytes on x86-64 (32 bytes on AArch64) that gives the guards the
+;; readable stack bytes they copy, and room for a saved result, at the alignment each ABI wants before a call.
+(def- caller ((target str) (lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((x64? target)
+     (cat ".globl main\nmain:\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $16, %rsp\n"
+          (emit-lines target lines 10)
+          "  xorl %eax, %eax\nabi_host_done:\n  leave\n  ret\n"))
+    (t
+     (cat ".globl " (us target) "main\n.p2align 2\n" (us target)
+          "main:\n  stp x29, x30, [sp, #-32]!\n  mov x29, sp\n"
+          (emit-lines target lines 10)
+          "  mov w0, #0\nabi_host_done:\n  ldp x29, x30, [sp], #32\n  ret\n"))))
+
+;; The callees of a mode, in the assembly of target.
+(def- callees ((target str) (mode str)) -> str
+  (let ((u (us target)))
+    (cond
+      ((equal mode "bool")
+       (if (x64? target)
+         (cat ".globl h_bool\nh_bool:\n  cmpb $1, %dil\n  ja 2f\n  xorl %eax, %eax\n  testb %dil, %dil\n  je 1f\n"
+              "  movl $1000, %eax\n1:\n  addl %esi, %eax\n  movzbl %dl, %ecx\n  addl %ecx, %eax\n"
+              "  movabsq $0x5a5a5a5a00000000, %rcx\n  orq %rcx, %rax\n  ret\n"
+              "2:\n  movl $-1, %eax\n  movabsq $0x5a5a5a5a00000000, %rcx\n  orq %rcx, %rax\n  ret\n"
+              ".globl h_u32\nh_u32:\n  movl %edi, %eax\n  movl $4000000000, %ecx\n  addl %ecx, %eax\n"
+              "  movabsq $0xa5a5a5a500000000, %rcx\n  orq %rcx, %rax\n  ret\n")
+         (cat ".globl " u "h_bool\n.p2align 2\n" u "h_bool:\n  and w9, w0, #0xff\n  cmp w9, #1\n  b.hi 2f\n  mov w3, #0\n  tst w0, #255\n  b.eq 1f\n"
+              "  mov w3, #1000\n1:\n  add w3, w3, w1\n  and w2, w2, #255\n  add w0, w3, w2\n"
+              "  movk x0, #0x5a5a, lsl #32\n  movk x0, #0x5a5a, lsl #48\n  ret\n"
+              "2:\n  mvn w0, wzr\n  movk x0, #0x5a5a, lsl #32\n  movk x0, #0x5a5a, lsl #48\n  ret\n"
+              ".globl " u "h_u32\n.p2align 2\n" u "h_u32:\n  movz w1, #0x2800\n"
+              "  movk w1, #0xee6b, lsl #16\n  add w0, w0, w1\n"
+              "  movk x0, #0xa5a5, lsl #32\n  movk x0, #0xa5a5, lsl #48\n  ret\n")))
+      ((equal mode "acr")
+       (if (x64? target)
+         ".globl p9_c_dbl\np9_c_dbl:\n  leaq (%rdi,%rdi), %rax\n  ret\n"
+         (cat ".globl " u "p9_c_dbl\n.p2align 2\n" u "p9_c_dbl:\n  add x0, x0, x0\n  ret\n")))
+      (t ""))))
+
+;; Runs argv, raising with its output when it does not exit 0.
+(def- must ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The table line a status names, or "" for a status no line gives.
+(def- line-of ((lines (list str)) (status i64)) -> str
+  (let ((i (fx- status 10)))
+    (if (and (fx>= i 0) (fx< i (length lines))) (cat ": " (nth i lines)) "")))
+
+;; Assembles the host and its guards, links them with objs, runs the program, and then loses each
+;; callee-saved register in turn. 3 when no compiler is installed, 0 when everything holds.
+(def- run-host ((target str) (mode str) (work str) (exe str) (objs (list str)))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (cc-command)))
+    (if (null cc) 3
+      (let* ((lines (checks mode))
+             (names (symbols-of lines nil))
+             (all (append names (callee-names mode)))
+             (guards (cg/plain-guards all))
+             (asm (cat work "/" mode "_host.s")) (host-o (cat work "/" mode "_host.o"))
+             (guard-o (cat work "/" mode "_guards.o"))
+             (_w (write-file asm
+                   (cat ".text\n" (caller target lines) (callees target mode)
+                        (if (equal target "aarch64-apple-darwin") ""
+                          ".section .note.GNU-stack,\"\",%progbits\n"))))
+             (_g (if (cg/build-guards cc target guards guard-o) t
+                   (error (cat mode ": register guards do not assemble"))))
+             (_a (must (cat mode " host assembly") (append cc (list "-c" asm "-o" host-o))))
+             (link (append (list host-o) (append objs (list "-lpthread" "-lm"))))
+             (_l (must (cat mode " link") (append cc (append (list guard-o) (append link (list "-o" exe))))))
+             (r (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" exe) ""))
+             (status (car r)))
+        (cond
+          ((cg/guard-trapped? target status)
+           (error (cat mode ": a register guard trapped (SIGILL/SIGTRAP from ud2/brk): a callee-saved register or the stack pointer was lost, or the library itself trapped (ud2)")))
+          ((not (fx= status 0))
+           (error (cat mode " host check failed (status " (str status) ")" (line-of lines status)
+                       " " (cadr r) (nth 2 r))))
+          ((and (equal mode "acr") (not (equal (s/trim (cadr r)) "ACR_OBJ:42")))
+           (error (cat "acr actors printed " (s/trim (cadr r)) " instead of ACR_OBJ:42")))
+          (t (let ((missed (cg/check-guard-faults cc target guards link nil work)))
+               (if (equal missed "") 0 (error (cat mode " register guards: " missed))))))))))
+
+;; Entry point. A failure prints what went wrong and exits 1, so a suite can tell it from the 3 of a
+;; machine with no compiler.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (res (xa-try (lambda () -> i64
+                        (if (fx< (length args) 5)
+                          (error "usage: abi_host.aln <target> <mode> <work> <exe> <object>...")
+                          (run-host (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)
+                                    (cdr (cdr (cdr (cdr args))))))))))
+    (if (eq (at res 0) 'err)
+      (progn (print-err (cat "[FAIL] " (at res 1))) 1)
+      (at res 1))))
