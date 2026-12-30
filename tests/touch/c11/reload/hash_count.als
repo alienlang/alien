@@ -1,4 +1,4 @@
-;;; tests/touch/c11/reload/hash_count.als -- Counts the bytes that code compiled against am_test_sha256 hashes.
+;;; tests/touch/c11/reload/hash_count.als -- Counts the bytes that code compiled against its test hashes hashes.
 ;;; run_touch_tests.aln links this probe, joined with am_layouts.als, in one test program.
 
 (static-i64 hash_bytes 0)
@@ -11,6 +11,13 @@
                      (work (ptr u8 mut)) (work_n i64) (tail (ptr u8 mut)) (tail_n i64)) -> i64
   (static-set! hash_bytes (+ (static-get hash_bytes) n))
   (return (c_sha256 msg n prefix prefix_n out out_n work work_n tail tail_n)))
+
+;; The runtime's own image hash, which is a leaf of the codec rather than the reload's entry above.
+(extern-c c_image_sha256 ((msg (ptr u8)) (n u64) (out (ptr u8 mut))) -> void "am_sha256")
+(def am_test_image_sha256 ((msg (ptr u8)) (n u64) (out (ptr u8 mut))) -> void
+  (static-set! hash_bytes (+ (static-get hash_bytes) n))
+  (c_image_sha256 msg n out)
+  (return))
 
 ;; The bytes counted so far.
 (def am_test_hash_count () -> i64 (return (static-get hash_bytes)))

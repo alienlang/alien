@@ -1,6 +1,7 @@
-;;; Value runtime of AlienTouch: strings, pairs, vectors, structs, VNodes, effects, equality and freeze. These leaves are
-;;; the am_rt_* C ABI of am_aot_rt.h, which generated C11, the ARM64 emitter and Wasm app modules call. Every build links
-;;; them, and am_vm_leaf_s.als adds the bytecode VM where there is one.
+;;; Value runtime of AlienTouch: checked arithmetic, strings, pairs, vectors, structs, VNodes, effects, equality and
+;;; freeze. These leaves are the am_rt_* C ABI of am_aot_rt.h, which generated C11, the ARM64 emitter and Wasm app
+;;; modules call, along with the checked helpers generated C11 calls. Every build links them, and am_vm_leaf_s.als
+;;; adds the bytecode VM where there is one.
 ;;; Contexts, arenas and objects are reached through addresses that C stored in records. `views` turns such an address
 ;;; into typed pointers, and `object` is the check that a value really names an object of the context.
 ;;; With AM_VM_PINS, am_runtime.h compares every struct and constant here with C. build_wasm.aln compiles it so for
@@ -204,6 +205,59 @@
   (let ((left i64 (- (ptr-load-u64 c (/ (offsetof AmExecCtx fuel) 8)) (if (< units 0) 0 units))))
     (ptr-put-u64! c (/ (offsetof AmExecCtx fuel) 8) (if (<= left 0) 0 left))
     (return (if (<= left 0) (call-leaf fail c -5) 0))))
+
+;; ---- Checked arithmetic ----
+;; The helpers generated C11 calls for the signed 59-bit operations whose result can leave the range. Addition and
+;; subtraction, range, conversion and clamping stay inline in am_mem.h, because the compiler folds those into the
+;; surrounding checks. A value is in range exactly when the five bits above it are copies of its sign, as in the VM's
+;; evaluator. An error leaves the output word untouched, so the word travels as an address rather than a typed pointer
+;; that the leaf would check before it knows whether there is a result.
+
+;; Multiplication as a C bool: 1 with the product stored, or 0 when an operand or the product is out of range. The
+;; wrapping product divided back by a recovers b only when nothing wrapped, which is the VM's own test.
+(def am_mob_mul ((a i64) (b i64) (out c-ptr)) -> i32
+  (if (or (!= (sar (shl a 5) 5) a) (!= (sar (shl b 5) 5) b)) (return 0))
+  (if (= a 0) (progn (call-leaf poke out 0) (return 1)))
+  (let ((r i64 (* a b)))
+    (if (or (!= (/ r a) b) (!= (sar (shl r 5) 5) r)) (return 0))
+    (call-leaf poke out r)
+    (return 1)))
+
+;; Truncating division and remainder: 0, -3 for a zero divisor, or -2 when an operand or the quotient is out of range.
+;; The remainder of the smallest value by -1 is 0, so only division can lose its result that way.
+(def am_mob_div_trunc ((a i64) (b i64) (out c-ptr)) -> i32
+  (if (or (!= (sar (shl a 5) 5) a) (!= (sar (shl b 5) 5) b)) (return -2))
+  (if (= b 0) (return -3))
+  (let ((r i64 (/ a b)))
+    (if (!= (sar (shl r 5) 5) r) (return -2))
+    (call-leaf poke out r)
+    (return 0)))
+(def am_mob_mod_trunc ((a i64) (b i64) (out c-ptr)) -> i32
+  (if (or (!= (sar (shl a 5) 5) a) (!= (sar (shl b 5) 5) b)) (return -2))
+  (if (= b 0) (return -3))
+  (call-leaf poke out (mod a b))
+  (return 0))
+
+;; Shifts by 0 through 58: 0, -4 for any other count, or -2 for an operand or a left-shifted result out of range. The
+;; unsigned count test rejects negative and wide counts together, as the VM's does. A logical right shift works on the
+;; explicit 59-bit width, so shifting -1 by 1 gives the largest value and shifting by 0 gives the value itself.
+(def am_mob_shl ((a i64) (s i64) (out c-ptr)) -> i32
+  (if (!= (sar (shl a 5) 5) a) (return -2))
+  (if (u> s 58) (return -4))
+  (let ((k i64 (+ s 5)))
+    (if (!= (sar (shl a k) k) a) (return -2))
+    (call-leaf poke out (shl a s))
+    (return 0)))
+(def am_mob_shr_arith ((a i64) (s i64) (out c-ptr)) -> i32
+  (if (!= (sar (shl a 5) 5) a) (return -2))
+  (if (u> s 58) (return -4))
+  (call-leaf poke out (sar a s))
+  (return 0))
+(def am_mob_shr_log ((a i64) (s i64) (out c-ptr)) -> i32
+  (if (!= (sar (shl a 5) 5) a) (return -2))
+  (if (u> s 58) (return -4))
+  (call-leaf poke out (if (= s 0) a (shr (shl a 5) (+ s 5))))
+  (return 0))
 
 ;; ---- Objects ----
 ;; The header of an object is one word: kind, arena id << 8, flags << 16 and payload length << 32. Payloads start at

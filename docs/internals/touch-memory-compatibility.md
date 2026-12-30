@@ -2,7 +2,7 @@
 
 ## At a Glance
 
-- The memory, arena and AOT runtime headers retain only the C adapters, the emitted C11 dependencies, the records and declarations live hosts use, and the helpers exercised by the hosted and freestanding C contracts.
+- The memory, arena and AOT runtime headers retain only the C adapters, the emitted C11 dependencies, the records and declarations live hosts use, and the helpers exercised by the hosted and freestanding C contracts. `am_mem.h` is 167 lines, down 100 from 267, because the checked operations that can leave the range, the freestanding move, the wire readers outside the unaligned-load branch and the digest are Typed Alien-S leaves now.
 - `am_memmove` remains an outlined Wasm import. Native source references alone do not establish whether a helper can be removed.
 - Shared object records remain in `ext/touch/core/am_layouts.als`, checked against the live C headers by `tests/touch/unit/test_layout_offsets.aln`.
 
@@ -14,20 +14,19 @@ The emitted arithmetic dependency closure is:
 
 - `am_u64_to_i64` for unsigned-to-signed conversion without implementation-defined casts.
 - `am_i_mob_in_range` and `AM_I_MOB_MIN/MAX` for admitted scalar ranges.
-- `am_mob_mul` and its private dependency `am_abs_u64` for checked multiplication.
-- `am_mob_div_trunc` and `am_mob_mod_trunc` for division and remainder.
+- `am_mob_mul`, `am_mob_div_trunc` and `am_mob_mod_trunc` for checked multiplication, division and remainder.
 - `am_mob_shl`, `am_mob_shr_arith` and `am_mob_shr_log` for the three checked shift operations.
 - `am_clamp_i64` for clamping runtime operands.
 
-These declarations cannot be replaced with native-only wrappers: emitted Wasm C11 must continue compiling and linking too.
+The six checked operations are leaves of `am_rt_leaf_s.als`. Every build links that object for the `am_rt_*` calls generated apps already make, so generated apps need no new link input, and the AOT-only Wasm core stays byte-identical because the linker drops the unused leaves. Range, conversion and clamping stay inline, because the compiler folds scalar comparisons into the checks around them. These declarations cannot be replaced with native-only wrappers: emitted Wasm C11 must continue compiling and linking too.
 
 ## C adapters and included APIs
 
-- `am_memcpy` and `am_memset` support allocation, staging, publication and JNI copies.
-- `am_memmove` is imported by `am_wasm_bridge_s.als`, even though native C consumers do not call it.
-- `am_rd_u16`, `am_rd_u32`, `am_rd_u64` and `am_rd_i32` support bytecode and measurement decoding. The portable signed load now spells its conversion inline.
+- `am_memcpy` and `am_memset` support allocation, staging, publication and JNI copies. Their freestanding byte loops stay in C, because an opaque leaf copy costs the Wasm bytecode loader the aliasing it had, and a leaf fill costs the VM module bytes.
+- `am_memmove` is a leaf of `am_codec_leaf_s.als`, imported by `am_wasm_bridge_s.als`, even though native C consumers do not call it. Hosted native C and bulk-memory Wasm keep their inline builtin. The leaf compares addresses with the top byte dropped on 64-bit targets, so differently tagged AArch64 addresses naming one span still overlap, and a self-move or an empty move touches no memory.
+- `am_rd_u16`, `am_rd_u32`, `am_rd_u64` and `am_rd_i32` support bytecode and measurement decoding as unaligned loads on Wasm32 and on little-endian Clang or GCC at every optimization level. A compiler or byte order outside that branch assembles the bytes in standard C11 in the header itself, so Mach-O, ELF, Wasm32, non-GNU compilers and big-endian targets need no link symbol for a wire load.
 - `am_arena_alloc_raw`, `am_arena_contains`, `am_arena_reset`, `am_val_obj`, `am_val_get_str` and `am_val_get_vec` remain because the runtime calls them. `am_priv_am_val_obj` keeps its private size-build link name.
-- `am_ct_memeq`, `am_sha256`, `am_codec_s_sha256`, `am_utf8_valid` and `am_codec_s_utf8` support the bytecode verifier. The digest and UTF-8 implementations are already Typed Alien-S.
+- `am_ct_memeq`, `am_sha256`, `am_utf8_valid` and `am_codec_s_utf8` support the bytecode verifier. `am_sha256` is a codec leaf through the entry that owns its work buffer, so the release VM no longer carries `am_codec_s_sha256` for the verifier alone; the reload still calls that entry where a build has one. The constant-time compare stays inline, because outlining it grows the VM module.
 - `AM_OUT_LINK`, `AM_SHARED` and `AM_MEM_BULK` govern the supported outlined, size-build and bulk-memory linkage paths. Included protocol and arena helpers also consume them.
 - The include guard, standard integer/size/boolean types and C++ linkage guard remain necessary for repeated inclusion and supported language modes.
 
@@ -45,7 +44,7 @@ A later pass retired the helpers that no C, Objective-C, C++ or emitted C11 call
 - `am_align8`, `am_u32_to_i32`, `am_val_raw_ptr`, `am_vec_elems`, `am_vec_count` and `am_i64_to_u64`. Each had at most one caller inside the headers, which now spells the expression itself, so use `(n + 7U) & ~(size_t)7U`, `am_rd_i32`, `v & ~AM_TAG_MASK`, `am_val_get_vec`, or a plain `(uint64_t)` cast as appropriate.
 
 - `tests/touch/abi_s/phase0.als` adapts checked add/subtract, signed wire reads/writes, `am_wr_u32` and the arena object allocators to the shipped VM, value runtime and codec leaves. Its `am_val_is_fixnum`, `am_val_to_i59` and `am_val_get_i64` are standalone adapter witnesses for the core contracts instead, since no shipped leaf exports fixnum decoding to call; they spell the tag word the VM evaluator consumes, and the hosted lookup in `core_lookup.als` keeps its own private copy because the two links stay separate. The core contract tests retain their boundary and output-preservation assertions on that side, and the ABI check reads all eleven retired rows back from the compiler-emitted adapter header rather than dropping them.
-- Direct cases keep the freestanding byte loops covered now that no C arena object allocator reaches them. `am_memset` runs every offset from 0 through 7 at every length in 0 through 8, 16 and 24, once with zero and once with `0x5a`, and each case checks the poison on both sides of the fill. That matrix contains every fill the retired C arena padding cases reached, while `am_memcpy` and `am_memmove` keep their odd lengths and both overlap directions. The provenance cases run through `am_val_obj`, and the Typed Alien-S test helper keeps the unaligned-header case.
+- Direct cases keep the freestanding byte loops covered now that no C arena object allocator reaches them. `am_memset` runs every offset from 0 through 7 at every length in 0 through 8, 16 and 24, once with zero and once with `0x5a`, and each case checks the poison on both sides of the fill. That matrix contains every fill the retired C arena padding cases reached, while `am_memcpy` keeps its odd lengths and both the header move and the codec leaf keep both overlap directions. The leaf also takes a long move in each direction, past the words its forward copy and its backward bytes share, plus a null empty move. The core contracts link the value runtime and the codec, so their checked arithmetic, wire load and digest cases run against the shipped leaves rather than a header copy. The provenance cases run through `am_val_obj`, and the Typed Alien-S test helper keeps the unaligned-header case.
 - Don't read the padding cases as two spellings of one allocator. The uninitialized `phase0.als` adapter calls the shipped allocator, which clears the whole last word whenever the payload ends inside one, so that word's payload bytes don't survive; a word-aligned payload stays untouched. The native AArch64 test helper instead keeps the retired C helper's behavior and clears only the padding, so every payload byte keeps its poison. Both satisfy the contract, because an uninitialized caller has to write every payload byte, and each test pins the allocator it actually links.
 - `tests/touch/abi_s/core_codec.als` checks the original bytewise UTF-8 count semantics, distinct from execution-context string operations that charge work.
 - `tests/touch/abi_s/phase0_dev.als` supplies the development test HMAC using the shipped SHA-256 entry. Reload authentication stays in `ext/touch/core/am_reload_auth_s.als`.

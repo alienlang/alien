@@ -376,15 +376,19 @@
                             (phase-profile) (phase-name-source (append names (profile-names)))))
         '("--hidden" "--allow-extern-c" "--verify-ir"))))
 
-  ;; This profile replaces the caller's standalone codec; the size gates also use the selected optimization.
+  ;; This profile replaces the caller's standalone codec and value runtime, whose leaves the contracts call for
+  ;; the checked arithmetic, move, wire loads and digest the header declares. The size gates also use the
+  ;; selected optimization. The value runtime comes last, so the older positions keep their objects.
   (def- phase-zero ((modes (list str)) (target str) (opt str) (dir str)) -> (list str) (!exec !fs !fs-ro)
-    (let ((codec (sh/path-join dir "codec.o")))
+    (let ((codec (sh/path-join dir "codec.o")) (rt (sh/path-join dir "rt.o")))
       (append (list (phase0-object modes target opt dir "phase0" (source "phase0"))
                     (checked (layout/args (root) (list (in-root "build/alien") "--target" target "--hidden" opt "--verify-ir"
                                                        "--file" (in-root "ext/touch/core/am_codec_leaf_s.als") "--out-obj" codec)) codec))
               (if (member "release" modes) nil
                 (list (emit target opt dir "phase0_dev" (source "phase0_dev") '("--allow-extern-c" "--verify-ir"))))
-              (list (emit target opt dir "core_codec" (source "core_codec") '("--allow-extern-c" "--verify-ir"))))))
+              (list (emit target opt dir "core_codec" (source "core_codec") '("--allow-extern-c" "--verify-ir"))
+                    (checked (list (in-root "build/alien") "--target" target "--hidden" opt "--verify-ir"
+                                   "--file" (in-root "ext/touch/core/am_rt_leaf_s.als") "--out-obj" rt) rt)))))
 
   ;; The FE_OVERFLOW mask belongs to the platform, not to the animation algorithm.
   (def anim-source ((target str)) -> str !fs-ro

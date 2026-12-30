@@ -27,12 +27,13 @@
 ;; next to the other objects, using the same objcopy as the Phase 0 suite. The
 ;; one forced include is am_runtime.h, whose chain owns the memory, protocol,
 ;; AOT and arena helpers in whatever files they live.
-(def- c-helpers ((dir str) (cc str)) -> str (!fs-ro !exec)
-  (let* ((raw (cat dir "/c-helpers-raw.o")) (pref (cat dir "/c-helpers-pref.o")) (out (cat dir "/c-helpers.o"))
+(def- c-helpers-as ((dir str) (cc str) (stem str) (flags (list str))) -> str (!fs-ro !exec)
+  (let* ((raw (cat dir "/" stem "-raw.o")) (pref (cat dir "/" stem "-pref.o")) (out (cat dir "/" stem ".o"))
          (objcopy (or (find-objcopy cc) (error "objcopy is required for this port gate"))))
-    (must (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Dstatic=" "-Dinline=" "-Iext/touch/core"
-                   "-include" "am_runtime.h"
-                   "-x" "c" "-c" "/dev/null" "-o" raw))
+    (must (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2") flags
+                  (list "-Dstatic=" "-Dinline=" "-Iext/touch/core"
+                        "-include" "am_runtime.h"
+                        "-x" "c" "-c" "/dev/null" "-o" raw)))
     (must (list objcopy "--prefix-symbols=c_" raw pref))
     (must (list objcopy "--redefine-sym" "c_am_codec_s_sha256=am_codec_s_sha256"
                           "--redefine-sym" "c_am_codec_s_utf8=am_codec_s_utf8"
@@ -44,10 +45,12 @@
                           pref out))
     out))
 
+(def- c-helpers ((dir str) (cc str)) -> str (!fs-ro !exec) (c-helpers-as dir cc "c-helpers" nil))
+
 ;; Every executable has the same contracts and dependencies; only one adapter object changes.
 (def- phase-codec-bin ((dir str) (cc str) (name str) (abi str) (dev str) (codec str)) -> str (!fs-ro !exec)
   (let ((bin (cat dir "/" name)) (helpers (cat dir "/c-helpers.o")))
-    (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") codec abi helpers)
+    (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") (cat dir "/rt.o") codec abi helpers)
                   (if (equal dev "") nil (list dev)) (list "-o" bin)))
     bin))
 
@@ -134,8 +137,8 @@
             (must (list "build/alien" "--hidden" "--allow-fp-simd" "--allow-syscall" "--target" "aarch64-linux" "-O2"
                         "--verify-ir" "--file" src "--out-obj" obj)))
           (must (list ld "-static" "-e" "am_t_anim_probe_a64_entry" obj "-o" bin))
-          (must (list qemu bin))
-          (print "[PASS] AArch64 probe QEMU: FE_OVERFLOW=4 and runtime multiplication"))))
+          (must (list qemu "-cpu" "max" bin))
+          (print "[PASS] AArch64 probe QEMU -cpu max: FE_OVERFLOW=4 and runtime multiplication"))))
     0))
 
 ;; Only the isolated probe source changes; the native test's ABI expectation is independent.
@@ -184,8 +187,21 @@
          (abi (nth 0 objects)) (dev (nth 2 objects)))
     (must (list "cp" (nth 1 objects) (cat dir "/codec.o")))
     (must (list "cp" (nth 3 objects) (cat dir "/core_codec.o")))
+    (must (list "cp" (nth 4 objects) (cat dir "/rt.o")))
     (c-helpers dir cc)
     (controls dir cc abi dev)
+    ;; The same contracts against helpers compiled without a byte order, which is the branch a non-GNU compiler
+    ;; or a big-endian target takes: the wire loads assemble their bytes in standard C11 there. The Mach-O syntax
+    ;; check covers the other object format, where no ELF label could stand in for a declaration.
+    (let ((helpers (c-helpers-as dir cc "c-helpers-portable" (list "-U__BYTE_ORDER__")))
+          (bin (cat dir "/phase0-portable")))
+      (must (list cc "--target=arm64-apple-ios17.0" "-ffreestanding" "-nostdlibinc" "-std=c11" "-Wall" "-Wextra"
+                  "-Werror" "-U__BYTE_ORDER__" "-Dstatic=" "-Dinline=" "-Iext/touch/core"
+                  "-c" "-x" "c" "ext/touch/core/am_mem.h" "-o" (cat dir "/am-mem-macho.o")))
+      (must (list cc (cat dir "/test.o") (cat dir "/codec.o") (cat dir "/rt.o") (cat dir "/core_codec.o")
+                  abi helpers dev "-o" bin))
+      (must (list bin))
+      (print "[PASS] Phase 0 portable byte-assembly control and Mach-O header object"))
     (+ (phase-faults dir cc dev)
        (codec-faults dir cc abi dev
          (list (list "utf8-always-invalid" "(return (if (!= (utf8 p n) 0) 1 0))" "(return 0)")

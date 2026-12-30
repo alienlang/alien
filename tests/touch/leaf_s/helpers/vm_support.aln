@@ -35,11 +35,12 @@
           "am_rt_str_eq" "am_rt_str_starts_with" "am_rt_mk_pair" "am_rt_car" "am_rt_cdr" "am_rt_vec_get" "am_rt_struct_get"
           "am_rt_vec_len" "am_rt_mk_vec" "am_rt_vec_set" "am_rt_vec_push" "am_rt_vec_slice" "am_rt_mk_struct"
           "am_rt_struct_tag_of" "am_rt_mk_vnode" "am_rt_s_native" "am_rt_mk_effect" "am_rt_val_eq" "am_rt_freeze"
-          "am_rt_s_data"))
+          "am_rt_s_data" "am_mob_mul" "am_mob_div_trunc" "am_mob_mod_trunc" "am_mob_shl" "am_mob_shr_arith"
+          "am_mob_shr_log"))
 
   ;; Shared-audit compile job of the runtime leaf at tier `o`: source, object stem, exact hidden leaf set and flags.
   (def- rt-job ((root str) (o str)) -> (tuple str str (tuple str (list str)) (list str))
-    (vec (sh/path-join root "ext/touch/core/am_rt_leaf_s.als") "am_rt_leaf_s" (vec "am_rt_" (rt-names)) (list o "--emit-struct-defs")))
+    (vec (sh/path-join root "ext/touch/core/am_rt_leaf_s.als") "am_rt_leaf_s" (vec "am_" (rt-names)) (list o "--emit-struct-defs")))
 
   ;; Compile the runtime leaf for Wasm32 at tier `o`, whose shared audit admits no shadow stack, and require the strict
   ;; capability-free audit with room for the one buffer of equality; returns the failure count.

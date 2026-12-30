@@ -89,6 +89,26 @@
         (set! i (+ i 1)))))
   (return (+ dst n)))
 
+;; The freestanding move am_mem.h declares. Hosted native C and bulk-memory Wasm keep their inline compiler
+;; builtins, so this serves the builds that used to take the header's byte loops: the outlined Wasm engine, whose
+;; bridge also exports it as the compiler's own memmove, and freestanding native C.
+;;
+;; A move whose destination starts inside the source runs backwards by bytes. Every other case is `copy`, whose
+;; forward words cannot reach a source word they still need. The comparison drops the top byte of a 64-bit
+;; address first, because AArch64 ignores that byte and two differently tagged addresses can name one span; a
+;; Wasm32 address has no tag, so it compares exactly as it is. A move onto itself, tags apart, and a move of no
+;; bytes return before any memory is touched, which keeps a protected page and a null empty span valid.
+(def am_memmove ((dst c-ptr) (src c-ptr) (n usize)) -> c-ptr
+  (let ((d i64 (if (= (sizeof AmCodecWord) 8) (bit-and dst 72057594037927935) dst))
+        (s i64 (if (= (sizeof AmCodecWord) 8) (bit-and src 72057594037927935) src)))
+    (if (u>= (- d s) n) (progn (call-leaf copy dst src n) (return dst)))
+    (if (= d s) (return dst)))
+  (let ((i i64 n))
+    (while (> i 0)
+      (set! i (- i 1))
+      (let-mv ((d (ptr u8 mut)) (s (ptr u8 mut))) (call-leaf p8 (+ dst i) (+ src i) 0 0)
+        (ptr-put-u8! d 0 (ptr-load-u8 s 0)))))
+  (return dst))
 ;;; Byte grammars.
 
 ;; Find a byte in a span that is not null: its index plus one, or 0. On Wasm32, checking an address takes fewer bytes
@@ -825,14 +845,18 @@
 ;;
 ;; The parameters are addresses because the Wasm build sets up a frame before it widens pointers.
 (def am_codec_s_digest ((msg i64) (n i64) (prefix i64) (out i64) (out_len i64) (wipe i64)) -> i64
-  ;; 288 bytes, and 8 more for the verifier, which only sees that a masked offset is below 32.
-  (local-buf work 296)
-  (slice-sub state work 256 40)
   (if (or (!= (shr (bit-or n out_len) (if (= (sizeof ShaWord) 8) 59 32)) 0)
           (< (call-leaf sha-span out out_len) 0)
           (< (call-leaf sha-span msg n) 0)
           (< (call-leaf sha-span prefix (if (= prefix 0) 0 64)) 0))
     (return -1))
+  (return (call-leaf digest-body msg n prefix out out_len wipe)))
+
+;; The digest itself, for ranges a caller has already checked.
+(def- digest-body ((msg i64) (n i64) (prefix i64) (out i64) (out_len i64) (wipe i64)) -> i64
+  ;; 288 bytes, and 8 more for the verifier, which only sees that a masked offset is below 32.
+  (local-buf work 296)
+  (slice-sub state work 256 40)
   (if (= prefix 0) (call-leaf sha-msg work msg (+ msg 64) n) (call-leaf sha-msg work prefix msg (+ n 64)))
   (let ((x i64 0) (i i64 24))
     (while (>= i 0)
@@ -851,6 +875,18 @@
   (let ((h i64 (call-leaf am_codec_s_digest (ptr-addr desc) len 0 0 0 0)))
     (if (= h -1) (set! h (udiv 1 (+ h 1))))
     (return h)))
+
+;; The digest am_mem.h declares for the bytecode verifier, through the leaf above that owns its work buffer. A
+;; length or range that can't be traps before anything is read or written, as the header's wrapper did when
+;; am_codec_s_sha256 refused it. Checking the ranges here matters, because the digest itself says -1 both for a
+;; refusal and for one digest in 2^64, and this leaf has to write that digest like any other.
+(def am_sha256 ((data c-ptr) (n usize) (out c-ptr)) -> void
+  (if (or (!= (shr n (if (= (sizeof ShaWord) 8) 59 32)) 0)
+          (< (call-leaf sha-span out 32) 0)
+          (< (call-leaf sha-span data n) 0))
+    (let ((trap i64 (udiv 1 0))) (return)))
+  (call-leaf digest-body data n 0 out 32 0)
+  (return))
 
 ;;; AMSD descriptors: a u16 count of named types, those types, then the root type expression. Offsets are relative to
 ;;; the descriptor and fit 16 bits.

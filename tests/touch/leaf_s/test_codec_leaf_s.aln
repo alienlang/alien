@@ -236,7 +236,10 @@
         (vec "(if (= next 0)" "(if (<= next 0)")
         (vec "(if (= p 0) (set! rest" "(if (<= p 0) (set! rest")
         (vec "(if (= p 0) (set! at" "(if (<= p 0) (set! at")
-        (vec "\n                    (if (= q 0)" "\n                    (if (<= q 0)")))
+        (vec "\n                    (if (= q 0)" "\n                    (if (<= q 0)")
+        ;; The move comparing a tagged destination as it stands, which makes an aliasing span look disjoint.
+        (vec "(bit-and dst 72057594037927935)" "dst")
+        (vec "(bit-and src 72057594037927935)" "src")))
 
 ;; What codec_edges.als has to notice: a header or a table that is read before its length is known, a signed comparison of
 ;; a size, a budget or an address, another order of loads and stores, and a limit that is one too high. The exit status is
@@ -495,10 +498,12 @@
                     (str (len (wasm-mutants))) " hash mutants killed"))
         0))))
 
-;; The prototypes of an emitted header, one to a line.
+;; The prototypes of an emitted header, one to a line. A leaf that returns a pointer spells its name against the
+;; star, so that form counts too.
 (def- protos ((lines (list str))) -> (list str)
   (cond ((null lines) nil)
-        ((and (s/contains (car lines) " am_") (s/contains (car lines) ");")) (cons (car lines) (protos (cdr lines))))
+        ((and (or (s/contains (car lines) " am_") (s/contains (car lines) "*am_")) (s/contains (car lines) ");"))
+         (cons (car lines) (protos (cdr lines))))
         (t (protos (cdr lines)))))
 
 ;; True if text mentions one of the leaves.
@@ -546,7 +551,7 @@
 (def- tagged-calls () -> str
   (cat "am_amst_decode_direct,am_amst_decode_amstval,am_amst_encode,am_state_conforms,am_sd_index,am_schema_hash,"
        "am_amst_header,am_eff_native_validate_payload,am_amef_begin,am_amef_add,am_amef_finish,am_amef_parse_header,"
-       "am_pw_begin,am_pw_set_str,am_pw_finish,am_amev_decode_profile"))
+       "am_pw_begin,am_pw_set_str,am_pw_finish,am_amev_decode_profile,am_memmove"))
 
 ;; Android's heap addresses have a tag in the top byte. Repeat calls with one, and plant each mistake that only a tag shows.
 (def- tagged-check ((out str) (source str) (obj str) (linker (list str)) (launcher (list str))) -> i64
@@ -556,7 +561,7 @@
     (driver "native" "native/tagged_driver.aln" (list "--target" "aarch64-linux") drv)
     (link-run linker (list calls drv) obj (cat out "/tagged-test") launcher 0 "tagged addresses")
     (check-mutants "aarch64-linux" out (read-file source) linker (list calls drv) launcher cases 1)
-    (print (cat "[PASS] codec tagged addresses; " (str (len cases)) " exact-exit mutants"))
+    (print (cat "[PASS] codec tagged addresses under qemu -cpu max; " (str (len cases)) " exact-exit mutants"))
     0))
 
 ;; Join the leaves to codec_edges.als in a file of its own directory. Return the job that compiles it for sh/run-parallel,
@@ -635,7 +640,7 @@
           (print (cat "[PASS] codec QEMU AArch64 pinned parity, no secret in registers or on the dead stack; "
                       (str (len (residue-mutants "aarch64"))) " exact-exit mutants"))
           (edge-check linker (list qemu) nil out "aarch64-linux" nil nil)
-          (tagged-check out source obj linker (list qemu)))))))
+          (tagged-check out source obj linker (list qemu "-cpu" "max")))))))
 
 ;; A clang without a working sanitizer runtime is a missing optional tool, so report a counted skip. An empty program,
 ;; which must link and run, shows whether it works.
@@ -697,11 +702,11 @@
         "am_amev_decode_profile" "am_amev_write_header" "am_amev_write_record" "am_ammq_write_header"
         "am_ammr_parse_header" "am_ammr_write_header" "am_amst_decode_amstval" "am_amst_decode_direct"
         "am_amst_encode" "am_amst_header" "am_ascii_id_valid" "am_bytes_have_nul" "am_codec_s_digest" "am_codec_s_sd_expr"
-        "am_codec_s_sha256" "am_codec_s_utf8" "am_deep_link_route_valid" "am_eff_native_validate_payload" "am_pw_begin" "am_pw_bind"
+        "am_codec_s_sha256" "am_codec_s_utf8" "am_deep_link_route_valid" "am_eff_native_validate_payload" "am_memmove" "am_pw_begin" "am_pw_bind"
         "am_pw_create" "am_pw_destroy" "am_pw_finish" "am_pw_frame" "am_pw_insert_child" "am_pw_list_window"
         "am_pw_move_child" "am_pw_present_begin" "am_pw_present_entry" "am_pw_remove_child" "am_pw_scroll_restore"
         "am_pw_scroll_to" "am_pw_set_i32" "am_pw_set_root" "am_pw_set_str" "am_pw_unset" "am_schema_check"
-        "am_schema_hash" "am_sd_index" "am_state_conforms"))
+        "am_schema_hash" "am_sd_index" "am_sha256" "am_state_conforms"))
 
 ;; Prefix each name, matching Mach-O's leading underscore.
 (def- prefixed ((pre str) (names (list str))) -> (list str)

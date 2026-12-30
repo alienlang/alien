@@ -184,8 +184,9 @@
                (t 1)))
          ;; Run the same cases with the C helpers compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0,
          ;; and -fno-builtin keeps the loops): the hosted build above takes the compiler-builtin path of the memory helpers, so
-         ;; only this leg exercises the real freestanding byte loops. The direct am_memset, am_memcpy and
-         ;; am_memmove cases reach them, because the arena cases call the Typed Alien-S adapters in both legs.
+         ;; only this leg exercises the real freestanding copy and fill byte loops. The direct am_memset and
+         ;; am_memcpy cases reach them, because the arena cases call the Typed Alien-S adapters in both legs, and the
+         ;; move cases reach the codec leaf in both.
          (free-bin (cat dir "/phase0-c-free"))
          (f8 (cond
                ((not c?) 0)
@@ -193,8 +194,11 @@
                (t (let ((hf (build-c-helpers cc dir t)))
                     (cond ((null hf) 1)
                           (t (run "Phase 0 C11 freestanding contract compile"
+                               ;; The freestanding header declares the codec leaf's move rather than defining one, so
+                               ;; the header side of the cases names that leaf in this ELF link.
                                (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-ffreestanding" "-fno-builtin"
+                                             "-Wl,--defsym=c_am_memmove=am_memmove"
                                              p0-o auth stub hf)
                                        (test-abi dir '("phase0")) (list "-o" free-bin)))))))))
          (f9 (cond
@@ -1752,7 +1756,7 @@
   (let ((out (cat dir "/counted_am_runtime.o")))
     (run "Counted runtime compile"
       (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-            "-Dam_codec_s_sha256=am_test_sha256" "-c" "ext/touch/core/am_runtime.c" "-o" out))
+            "-Dam_sha256=am_test_image_sha256" "-c" "ext/touch/core/am_runtime.c" "-o" out))
     out))
 
 ;; Rename the hash call for this test object, as we did for am_runtime.c.

@@ -25,6 +25,8 @@
 (extern-leaf am_amev_decode_profile ((profile u32) (buf (ptr u32)) (len usize) (hdr (ptr u32 mut)) (recs (ptr u8 mut))
                                      (max_recs u32)) -> i32)
 
+(extern-leaf am_memmove ((dst c-ptr) (src c-ptr) (n usize)) -> c-ptr)
+
 ;; Typed views of two addresses, and the calls above with plain ones.
 (def- p32-32 ((a i64) (b i64)) -> (values (ptr u32 mut) (ptr u32 mut)) (return (values a b)))
 (def- p32-64 ((a i64) (b i64)) -> (values (ptr u32 mut) (ptr u64 mut)) (return (values a b)))
@@ -242,10 +244,45 @@
   (let ((x i64 (call-leaf snapshots b a 0)) (y i64 (call-leaf snapshots b a 9)) (z i64 (call-leaf others b a)))
     (return (if (or (= x 0) (= y 0) (= z 0)) 0 (call-leaf mix (call-leaf mix x y) z)))))
 
+;; One overlapping move against the bytes the standard slice move produces. The buffer starts as a counting
+;; pattern in its first 128 bytes and a copy of it at 256, the leaf moves one span with the given tags, and every
+;; byte of both spans must then agree. Differently tagged addresses naming one span are the point: a comparison
+;; that keeps the top byte takes the forward copy and corrupts the overlap.
+(def- move-case ((b (slice u8 mut)) (a i64) (dtag i64) (stag i64) (doff i64) (soff i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 128)
+      (put! b i (bit-and (+ (* i 37) 11) 255))
+      (set! i (+ i 1))))
+  (slice-memmove! b 256 b 0 128)
+  (slice-memmove! b (+ 256 doff) b (+ 256 soff) n)
+  (if (!= (call-leaf am_memmove (bit-or (+ a doff) dtag) (bit-or (+ a soff) stag) n) (bit-or (+ a doff) dtag))
+    (return 0))
+  (let ((i i64 0) (same i64 1))
+    (while (< i 128)
+      (if (!= (at b i) (at b (+ 256 i))) (set! same 0))
+      (set! i (+ i 1)))
+    (return same)))
+
+;; Every overlap direction with the tag on either side, on both, and on neither, plus a self-move whose two
+;; addresses differ only in their tags.
+(def- moves ((b (slice u8 mut)) (a i64)) -> i64
+  (let ((tag i64 0xb400000000000000))
+    (return
+      (if (and (= (call-leaf move-case b a tag 0 3 0 61) 1)
+               (= (call-leaf move-case b a 0 tag 3 0 61) 1)
+               (= (call-leaf move-case b a tag tag 3 0 61) 1)
+               (= (call-leaf move-case b a 0 0 3 0 61) 1)
+               (= (call-leaf move-case b a tag 0 0 3 61) 1)
+               (= (call-leaf move-case b a 0 tag 0 3 61) 1)
+               (= (call-leaf move-case b a tag 0 1 0 127) 1)
+               (= (call-leaf move-case b a 0 tag 0 1 127) 1)
+               (= (call-leaf move-case b a tag 0 0 0 128) 1)) 1 0))))
+
 ;; Everything with the buffer's plain address, then with the tag of Android's heap and two others.
 (def am_probe_tagged ((b (slice u8 mut))) -> i64
   (let* ((a i64 (slice-addr b)) (plain i64 (call-leaf all b a)))
     (return
       (if (and (!= plain 0) (= (call-leaf all b (bit-or a 0xb400000000000000)) plain)
                (= (call-leaf all b (bit-or a 0x8000000000000000)) plain)
-               (= (call-leaf all b (bit-or a 0xff00000000000000)) plain)) 0 42))))
+               (= (call-leaf all b (bit-or a 0xff00000000000000)) plain)
+               (= (call-leaf moves b a) 1)) 0 42))))
