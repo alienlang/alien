@@ -1,0 +1,522 @@
+;;; Print recsys overlap-schedule rows for comparison with the fixed transcript.
+(import ml.recsys_overlap_sched :as ov)
+(import observe :as obs)
+
+;; Build an overlapped, unfused spec from its eight varying fields.
+(def- sp ((arch sym) (w i64) (bg i64) (ts (list i64)) (d i64) (dp (list i64))
+          (cap i64) (wp sym)) -> ov/OverlapSpec
+  (ov/make-overlapspec arch w bg ts d dp cap wp t nil))
+
+;; Copy a spec with new overlap and fused-optimizer flags.
+(def- flags ((s ov/OverlapSpec) (overlapped bool) (fused bool)) -> ov/OverlapSpec
+  (ov/make-overlapspec (ov/overlapspec-arch s) (ov/overlapspec-world-size s)
+    (ov/overlapspec-b-global s) (ov/overlapspec-table-sizes s) (ov/overlapspec-emb-dim s)
+    (ov/overlapspec-dense-param-counts s) (ov/overlapspec-bucket-cap-elems s)
+    (ov/overlapspec-wire-prec s) overlapped fused))
+
+;; Build a list of n copies of x.
+(def- repeat-i64 ((n i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 (fx- n 1) x (cons x acc))))
+
+;; The maximum signed 61-bit fixnum the checked arithmetic guards.
+(def- max-fix () -> i64 1152921504606846975)
+
+;; Show an f64 by its exact IEEE-754 bits.
+(def- bits ((x f64)) -> str (str (f64->bits x)))
+
+;; Show the spec-validation message for one spec.
+(def- spec-row ((tag str) (s ov/OverlapSpec)) -> nil !io
+  (print (cat tag "=" (obs/shown (ov/overlap-spec-validate s)))))
+
+;; Render table shards as bracketed comma lists joined by semicolons.
+(def- shards-text ((xs (list (list i64)))) -> str
+  (cond
+    ((null xs) "-")
+    ((null (cdr xs)) (cat "[" (obs/ints (car xs)) "]"))
+    (t (cat "[" (obs/ints (car xs)) "];" (shards-text (cdr xs))))))
+
+;; Show one sharding result, error text or shards included.
+(def- shard-row ((tag str) (ts (list i64)) (w i64)) -> nil !io
+  (let ((r (ov/overlap-table-shard-splits ts w)))
+    (print (cat tag "=" (str (car r)) ":"
+                (if (eq (car r) 'err) (str (cdr r)) (shards-text (cdr r)))))))
+
+;; Render one bucket with its layer list, offset, element count and bytes.
+(def- bucket-text ((b ov/GradBucket)) -> str
+  (cat (str (ov/gradbucket-bucket-id b)) ":[" (obs/ints (ov/gradbucket-layer-indices b))
+       "]:" (str (ov/gradbucket-offset b)) ":" (str (ov/gradbucket-numel b))
+       ":" (str (ov/gradbucket-bytes b))))
+
+;; Render buckets in order, joined by semicolons.
+(def- buckets-text ((bs (list ov/GradBucket))) -> str
+  (cond
+    ((null bs) "-")
+    ((null (cdr bs)) (bucket-text (car bs)))
+    (t (cat (bucket-text (car bs)) ";" (buckets-text (cdr bs))))))
+
+;; Show one gradient-bucketing result.
+(def- bucket-row ((tag str) (dp (list i64)) (cap i64) (wp sym)) -> nil !io
+  (let ((r (ov/overlap-bucket-grads dp cap wp)))
+    (print (cat tag "=" (str (car r)) ":"
+                (if (eq (car r) 'err) (str (cdr r)) (buckets-text (cdr r)))))))
+
+;; Show the per-rank AllToAll and AllReduce byte counts for one spec.
+(def- comm-row ((tag str) (s ov/OverlapSpec)) -> nil !io
+  (let ((r (ov/overlap-comm-bytes s)))
+    (print (cat tag "=" (str (car r)) ":" (str (cdr r))))))
+
+;; A distinctive cost model: round compute times, 1 GB/s, 5 us latency.
+(def- cm () -> ov/CostModel (ov/make-costmodel 10.0 20.0 30.0 40.0 50.0 60.0 70.0 1.0 5.0))
+
+;; A cost model whose single-GPU compute times sum to 1000.
+(def- cm1000 () -> ov/CostModel (ov/make-costmodel 100.0 200.0 300.0 100.0 100.0 100.0 100.0 1.0 0.0))
+
+;; A cost model with no time anywhere, keeping a positive bandwidth.
+(def- cm0 () -> ov/CostModel (ov/make-costmodel 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0))
+
+;; The single-rank spec shared by the build rows.
+(def- s1 () -> ov/OverlapSpec (sp 'dlrm-v2 1 8 '(10) 8 '(10 20) 15 'f32))
+
+;; The two-rank spec shared by the build rows; its gradients make three buckets.
+(def- s2 () -> ov/OverlapSpec (sp 'dlrm-v2 2 8 '(10 20) 8 '(10 20 30) 25 'f32))
+
+;; A four-rank HSTU spec with bf16 wire precision and one bucket.
+(def- s4 () -> ov/OverlapSpec (sp 'sharded-hstu 4 16 '(5 6 7 8) 4 '(7 11 13) 100 'bf16))
+
+;; Show the default cost model and the exported predicates.
+(def- defaults () -> nil !io
+  (let ((m (ov/default-cost-model)))
+    (progn
+      (print (cat "default-cm=" (bits (ov/costmodel-tbe-fwd-us m)) ":"
+                  (bits (ov/costmodel-bottom-fwd-us m)) ":" (bits (ov/costmodel-top-fwd-us m))
+                  ":" (bits (ov/costmodel-top-bwd-us m)) ":"
+                  (bits (ov/costmodel-bottom-bwd-us m)) ":" (bits (ov/costmodel-tbe-bwd-us m))
+                  ":" (bits (ov/costmodel-opt-us m)) ":" (bits (ov/costmodel-nccl-bw-gbps m))
+                  ":" (bits (ov/costmodel-nccl-lat-us m))))
+      (print (cat "predicates=" (obs/flag (ov/costmodel-p m)) (obs/flag (ov/overlapspec-p (s1)))
+                  (obs/flag (ov/schedop-p m)) (obs/flag (ov/gradbucket-p (s1))))))))
+
+;; Spec checks: one refusal at a time where the check order allows it, beside passing neighbors.
+(def- specs () -> nil !io
+  (progn
+    (spec-row "spec-ok" (s2))
+    (spec-row "spec-ok-hstu" (s4))
+    (spec-row "spec-arch" (sp 'bogus 2 8 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-w-neg" (sp 'dlrm-v2 -1 8 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-w0" (sp 'dlrm-v2 0 8 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-w1" (sp 'dlrm-v2 1 1 '(10) 1 '(1) 1 'bf16))
+    (spec-row "spec-w63" (sp 'dlrm-v2 63 63 (repeat-i64 63 1 nil) 1 '(1) 1 'bf16))
+    (spec-row "spec-w64" (sp 'dlrm-v2 64 64 (repeat-i64 64 1 nil) 1 '(1) 1 'bf16))
+    (spec-row "spec-w65" (sp 'dlrm-v2 65 65 (repeat-i64 65 1 nil) 1 '(1) 1 'bf16))
+    (spec-row "spec-bg0" (sp 'dlrm-v2 2 0 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-bg-neg" (sp 'dlrm-v2 2 -2 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-bg7" (sp 'dlrm-v2 2 7 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-bg2" (sp 'dlrm-v2 2 2 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-bg6" (sp 'dlrm-v2 2 6 '(10 20) 8 '(10) 15 'f32))
+    (spec-row "spec-ts-empty" (sp 'dlrm-v2 2 8 nil 8 '(10) 15 'f32))
+    (spec-row "spec-ts-zero" (sp 'dlrm-v2 2 8 '(10 0) 8 '(10) 15 'f32))
+    (spec-row "spec-ts-neg" (sp 'dlrm-v2 2 8 '(10 -1) 8 '(10) 15 'f32))
+    (spec-row "spec-ts3" (sp 'dlrm-v2 2 8 '(10 20 30) 8 '(10) 15 'f32))
+    (spec-row "spec-ts4" (sp 'dlrm-v2 2 8 '(10 20 30 40) 8 '(10) 15 'f32))
+    (spec-row "spec-d0" (sp 'dlrm-v2 2 8 '(10 20) 0 '(10) 15 'f32))
+    (spec-row "spec-d-neg" (sp 'dlrm-v2 2 8 '(10 20) -1 '(10) 15 'f32))
+    (spec-row "spec-d1" (sp 'dlrm-v2 2 8 '(10 20) 1 '(10) 15 'f32))
+    (spec-row "spec-dp-empty" (sp 'dlrm-v2 2 8 '(10 20) 8 nil 15 'f32))
+    (spec-row "spec-cap0" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) 0 'f32))
+    (spec-row "spec-cap-neg" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) -1 'f32))
+    (spec-row "spec-cap1" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) 1 'f32))
+    (spec-row "spec-wp-f16" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) 15 'f16))
+    (spec-row "spec-wp-none" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) 15 'none))
+    (spec-row "spec-dp-zero" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10 0) 15 'f32))
+    (spec-row "spec-dp-neg" (sp 'dlrm-v2 2 8 '(10 20) 8 '(0 10) 15 'f32))))
+
+;; Spec checks at the 61-bit byte-arithmetic boundaries, plus check-order samples.
+(def- spec-limits () -> nil !io
+  (progn
+    (spec-row "spec-a2a-big" (sp 'dlrm-v2 2 1152921504606846974 '(10 20) 32768 '(1) 15 'f32))
+    (spec-row "spec-a2a-fits" (sp 'dlrm-v2 2 32768 '(10 20) 32768 '(1) 15 'f32))
+    (spec-row "spec-sum-max" (sp 'dlrm-v2 1 1 '(10) 1 (list (fx- (max-fix) 1) 1) 1 'bf16))
+    (spec-row "spec-sum-over" (sp 'dlrm-v2 1 1 '(10) 1 (list (fx- (max-fix) 1) 2) 1 'bf16))
+    (spec-row "spec-sum-under" (sp 'dlrm-v2 1 1 '(10) 1 (list (fx- (max-fix) 2) 1) 1 'bf16))
+    (spec-row "spec-dense-fits" (sp 'dlrm-v2 1 1 '(10) 1 '(288230376151711743) 1 'f32))
+    (spec-row "spec-dense-over" (sp 'dlrm-v2 1 1 '(10) 1 '(288230376151711744) 1 'f32))
+    (spec-row "spec-dense-bf16-fits" (sp 'dlrm-v2 1 1 '(10) 1 '(576460752303423487) 1 'bf16))
+    (spec-row "spec-dense-bf16-over" (sp 'dlrm-v2 1 1 '(10) 1 '(576460752303423488) 1 'bf16))
+    (spec-row "spec-dense-ring" (sp 'dlrm-v2 2 2 '(10 20) 1 '(288230376151711743) 1 'f32))
+    (spec-row "spec-order-arch" (sp 'bogus 0 0 nil 0 nil 0 'f16))
+    (spec-row "spec-order-w" (sp 'dlrm-v2 0 0 nil 0 nil 0 'f16))
+    (spec-row "spec-order-ts" (sp 'dlrm-v2 2 8 nil 0 nil 0 'f16))
+    (spec-row "spec-order-cap" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10) 0 'f16))))
+
+;; Sharding across ranks, refusals included.
+(def- shards () -> nil !io
+  (progn
+    (shard-row "shard-6-3" '(10 20 30 40 50 60) 3)
+    (shard-row "shard-6-1" '(10 20 30 40 50 60) 1)
+    (shard-row "shard-6-6" '(10 20 30 40 50 60) 6)
+    (shard-row "shard-6-2" '(10 20 30 40 50 60) 2)
+    (shard-row "shard-6-4" '(10 20 30 40 50 60) 4)
+    (shard-row "shard-w0" '(10 20) 0)
+    (shard-row "shard-w65" (repeat-i64 65 1 nil) 65)
+    (shard-row "shard-w64" (repeat-i64 64 3 nil) 64)
+    (shard-row "shard-empty" nil 1)
+    (shard-row "shard-zero" '(5 0) 1)
+    (shard-row "shard-neg" '(5 -1) 2)
+    (shard-row "shard-1-1" '(7) 1)
+    (shard-row "shard-3-3" '(7 8 9) 3)
+    (shard-row "shard-order" nil 0)))
+
+;; Gradient bucketing around the capacity, in backward layer order.
+(def- buckets () -> nil !io
+  (progn
+    (bucket-row "bucket-exact" '(5 5) 10 'f32)
+    (bucket-row "bucket-over1" '(6 5) 10 'f32)
+    (bucket-row "bucket-under1" '(4 5) 10 'f32)
+    (bucket-row "bucket-full-then1" '(1 10) 10 'f32)
+    (bucket-row "bucket-9-then1" '(1 9) 10 'f32)
+    (bucket-row "bucket-oversize" '(11) 10 'f32)
+    (bucket-row "bucket-oversize2" '(11 11) 10 'f32)
+    (bucket-row "bucket-threes" '(3 3 3 3) 10 'f32)
+    (bucket-row "bucket-bf16" '(10 20 30) 25 'bf16)
+    (bucket-row "bucket-f32" '(10 20 30) 25 'f32)
+    (bucket-row "bucket-one" '(1) 1 'f32)
+    (bucket-row "bucket-ones-cap1" '(1 1) 1 'f32)
+    (bucket-row "bucket-mixed" '(2 8 3 7 1) 10 'bf16)
+    (bucket-row "bucket-roomy" '(2 8 3 7 1) 1000 'f32)
+    (bucket-row "bucket-empty" nil 10 'f32)
+    (bucket-row "bucket-cap0" '(5) 0 'f32)
+    (bucket-row "bucket-cap-neg" '(5) -1 'f32)
+    (bucket-row "bucket-f16" '(5) 10 'f16)
+    (bucket-row "bucket-zero" '(5 0) 10 'f32)
+    (bucket-row "bucket-sum-over" (list (fx- (max-fix) 1) 2) 10 'f32)
+    (bucket-row "bucket-sum-max" (list (fx- (max-fix) 1) 1) 10 'f32)
+    (bucket-row "bucket-bytes-fits" '(288230376151711743) 10 'f32)
+    (bucket-row "bucket-bytes-over" '(288230376151711744) 10 'f32)))
+
+;; Communication byte counts; this entry point does not validate its spec.
+(def- comms () -> nil !io
+  (progn
+    (comm-row "comm-w0" (sp 'dlrm-v2 0 8 '(10 20) 8 '(10) 15 'f32))
+    (comm-row "comm-w1" (sp 'dlrm-v2 1 8 '(10) 8 '(10 20) 15 'f32))
+    (comm-row "comm-w2" (s2))
+    (comm-row "comm-w3" (sp 'dlrm-v2 3 12 '(1 2 3 4 5 6) 5 '(7 11) 15 'f32))
+    (comm-row "comm-w4" (s4))
+    (comm-row "comm-trunc-tables" (sp 'dlrm-v2 2 9 '(1 2 3 4 5) 3 '(7) 15 'f32))
+    (comm-row "comm-bf16" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10 20 30) 25 'bf16))
+    (comm-row "comm-f16" (sp 'dlrm-v2 2 8 '(10 20) 8 '(10 20 30) 25 'f16))
+    (comm-row "comm-w64" (sp 'dlrm-v2 64 128 (repeat-i64 64 1 nil) 2 '(100) 15 'f32))))
+
+;; One hand-built op for the critical-path rows.
+(def- op ((id sym) (kind sym) (stream sym) (deps (list sym)) (ev sym) (cost f64))
+  -> ov/SchedOp
+  (ov/make-schedop id kind stream 'fwd deps ev cost 0))
+
+;; Wrap hand-built ops in a schedule; the solver reads only the ops.
+(def- hand ((ops (list ov/SchedOp))) -> ov/OverlapSchedule
+  (ov/make-overlapschedule (s1) ops nil nil 0.0 0.0 1.0))
+
+;; Show the critical path of one hand-built graph, by exact bits.
+(def- cp-row ((tag str) (ops (list ov/SchedOp))) -> nil !io
+  (print (cat tag "=" (bits (ov/overlap-critical-path-us (hand ops))))))
+
+;; A diamond whose second branch carries the given cost.
+(def- diamond ((b-cost f64) (c-cost f64)) -> (list ov/SchedOp)
+  (list (op 'a 'compute 'compute nil 'none 2.0)
+        (op 'b 'compute 'compute '(a) 'none b-cost)
+        (op 'c 'compute 'compute '(a) 'none c-cost)
+        (op 'd 'compute 'compute '(b c) 'none 1.0)))
+
+;; Critical paths: diamonds, order, events and refused graphs.
+(def- criticals () -> nil !io
+  (progn
+    (cp-row "cp-empty" nil)
+    (cp-row "cp-single" (list (op 'a 'compute 'compute nil 'none 5.0)))
+    (cp-row "cp-diamond-c" (diamond 3.0 7.0))
+    (cp-row "cp-diamond-b" (diamond 7.0 3.0))
+    (cp-row "cp-diamond-tie" (diamond 4.0 4.0))
+    (cp-row "cp-reversed" (reverse (diamond 3.0 7.0)))
+    (cp-row "cp-chain" (list (op 'a 'compute 'compute nil 'none 1.5)
+                              (op 'b 'compute 'compute '(a) 'none 2.25)
+                              (op 'c 'compute 'compute '(b) 'none 0.125)))
+    (cp-row "cp-disconnected" (list (op 'a 'compute 'compute nil 'none 4.0)
+                                     (op 'b 'compute 'compute nil 'none 9.0)))
+    (cp-row "cp-cycle" (list (op 'a 'compute 'compute '(b) 'none 1.0)
+                               (op 'b 'compute 'compute '(a) 'none 1.0)))
+    (cp-row "cp-self" (list (op 'a 'compute 'compute '(a) 'none 1.0)))
+    (cp-row "cp-missing-dep" (list (op 'a 'compute 'compute '(nope) 'none 1.0)))
+    (cp-row "cp-event" (list (op 'r 'event-record 'compute nil 'e1 5.0)
+                               (op 'w 'event-wait 'comm nil 'e1 0.0)
+                               (op 'x 'compute 'comm '(w) 'none 2.0)))
+    (cp-row "cp-event-listed" (list (op 'r 'event-record 'compute nil 'e1 5.0)
+                                      (op 'w 'event-wait 'comm '(r) 'e1 0.0)
+                                      (op 'x 'compute 'comm '(w) 'none 2.0)))
+    (cp-row "cp-unrecorded" (list (op 'w 'event-wait 'comm nil 'e1 0.0)))
+    (cp-row "cp-dup-record" (list (op 'r 'event-record 'compute nil 'e1 1.0)
+                                    (op 'q 'event-record 'compute nil 'e1 1.0)))
+    (cp-row "cp-record-none" (list (op 'r 'event-record 'compute nil 'none 1.0)))
+    (cp-row "cp-zero" (list (op 'a 'compute 'compute nil 'none 0.0)
+                              (op 'b 'compute 'compute '(a) 'none 0.0)))
+    (cp-row "cp-wide" (list (op 'a 'compute 'compute nil 'none 1.0)
+                              (op 'b 'compute 'compute '(a) 'none 10.0)
+                              (op 'c 'compute 'compute '(a) 'none 2.0)
+                              (op 'd 'compute 'compute '(c) 'none 2.0)
+                              (op 'e 'compute 'compute '(d) 'none 2.0)
+                              (op 'f 'compute 'compute '(b e) 'none 1.0)))
+    (cp-row "cp-diamond-abdc" (list (op 'a 'compute 'compute nil 'none 2.0)
+                                    (op 'b 'compute 'compute '(a) 'none 3.0)
+                                    (op 'd 'compute 'compute '(b c) 'none 1.0)
+                                    (op 'c 'compute 'compute '(a) 'none 7.0)))
+    (cp-row "cp-cycle-second" (list (op 'a 'compute 'compute nil 'none 1.0)
+                                    (op 'b 'compute 'compute '(a c) 'none 1.0)
+                                    (op 'c 'compute 'compute '(b) 'none 1.0)))
+    (cp-row "cp-self-second" (list (op 'a 'compute 'compute nil 'none 1.0)
+                                   (op 'b 'compute 'compute '(a b) 'none 1.0)))
+    (cp-row "cp-missing-second" (list (op 'a 'compute 'compute nil 'none 1.0)
+                                      (op 'b 'compute 'compute '(a nope) 'none 1.0)))))
+
+;; Render one op field by field.
+(def- op-text ((o ov/SchedOp)) -> str
+  (cat (str (ov/schedop-id o)) ":" (str (ov/schedop-kind o)) ":"
+       (str (ov/schedop-stream o)) ":" (str (ov/schedop-phase o)) ":["
+       (obs/syms (ov/schedop-deps o)) "]:" (str (ov/schedop-event-id o)) ":"
+       (bits (ov/schedop-cost-us o)) ":" (str (ov/schedop-bytes o))))
+
+;; Print schedule ops one per row, in order.
+(def- ops-rows ((tag str) (ops (list ov/SchedOp)) (i i64)) -> nil !io
+  (if (null ops) nil
+    (progn (print (cat tag "-op" (str i) "=" (op-text (car ops))))
+           (ops-rows tag (cdr ops) (fx+ i 1)))))
+
+;; Print a built schedule in full, or its error.
+(def- build-row ((tag str) (s ov/OverlapSpec) (m ov/CostModel)) -> nil !io
+  (let ((r (ov/overlap-schedule-build s m)))
+    (if (eq (car r) 'err)
+      (print (cat tag "=err:" (str (cdr r))))
+      (let ((sc (cdr r)))
+        (progn
+          (print (cat tag "=ok ops=" (str (length (ov/overlapschedule-ops sc)))
+                      " events=[" (obs/syms (ov/overlapschedule-events sc)) "]"
+                      " serial=" (bits (ov/overlapschedule-serial-us sc))
+                      " cp=" (bits (ov/overlapschedule-critical-path-us sc))
+                      " spd=" (bits (ov/overlapschedule-expected-speedup sc))
+                      " check=" (obs/shown (ov/overlap-schedule-validate sc))))
+          (print (cat tag "-buckets=" (buckets-text (ov/overlapschedule-buckets sc))))
+          (ops-rows tag (ov/overlapschedule-ops sc) 0))))))
+
+;; Print only the metrics of a built schedule, or its error.
+(def- build-summary ((tag str) (s ov/OverlapSpec) (m ov/CostModel)) -> nil !io
+  (let ((r (ov/overlap-schedule-build s m)))
+    (if (eq (car r) 'err)
+      (print (cat tag "=err:" (str (cdr r))))
+      (let ((sc (cdr r)))
+        (print (cat tag "=ok ops=" (str (length (ov/overlapschedule-ops sc)))
+                    " events=[" (obs/syms (ov/overlapschedule-events sc)) "]"
+                    " serial=" (bits (ov/overlapschedule-serial-us sc))
+                    " cp=" (bits (ov/overlapschedule-critical-path-us sc))
+                    " spd=" (bits (ov/overlapschedule-expected-speedup sc))))))))
+
+;; Replace one cost-model field, by its position among the nine.
+(def- cm-with ((i i64) (x f64)) -> ov/CostModel
+  (ov/make-costmodel (if (fx= i 0) x 10.0) (if (fx= i 1) x 20.0) (if (fx= i 2) x 30.0)
+    (if (fx= i 3) x 40.0) (if (fx= i 4) x 50.0) (if (fx= i 5) x 60.0)
+    (if (fx= i 6) x 70.0) (if (fx= i 7) x 1.0) (if (fx= i 8) x 5.0)))
+
+;; Builds in full for each schedule shape, then summaries and refusals.
+(def- builds () -> nil !io
+  (progn
+    (build-row "build-w1" (s1) (cm))
+    (build-row "build-w1-fused" (flags (s1) t t) (cm))
+    (build-row "build-serial" (flags (s2) nil nil) (cm))
+    (build-row "build-serial-fused" (flags (s2) nil t) (cm))
+    (build-row "build-ov" (s2) (cm))
+    (build-row "build-ov-fused" (flags (s2) t t) (cm))
+    (build-row "build-hstu4" (s4) (cm))))
+
+;; Build summaries, cost-model refusals and spec refusals.
+(def- build-errors () -> nil !io
+  (progn
+    (build-summary "build-zero" (s2) (cm0))
+    (build-summary "build-zero-w1" (s1) (cm0))
+    (build-summary "build-default" (s2) (ov/default-cost-model))
+    (build-summary "build-1000" (s1) (cm1000))
+    (build-summary "build-w64" (sp 'dlrm-v2 64 64 (repeat-i64 64 1 nil) 1 '(1) 1 'bf16) (cm))
+    (build-summary "build-bad-spec" (sp 'bogus 2 8 '(10 20) 8 '(10) 15 'f32) (cm))
+    (build-summary "build-bad-both" (sp 'bogus 2 8 '(10 20) 8 '(10) 15 'f32) (cm-with 0 -1.0))
+    (build-summary "build-cm0-neg" (s2) (cm-with 0 -1.0))
+    (build-summary "build-cm1-neg" (s2) (cm-with 1 -1.0))
+    (build-summary "build-cm2-neg" (s2) (cm-with 2 -1.0))
+    (build-summary "build-cm3-neg" (s2) (cm-with 3 -1.0))
+    (build-summary "build-cm4-neg" (s2) (cm-with 4 -1.0))
+    (build-summary "build-cm5-neg" (s2) (cm-with 5 -1.0))
+    (build-summary "build-cm6-neg" (s2) (cm-with 6 -1.0))
+    (build-summary "build-cm7-zero" (s2) (cm-with 7 0.0))
+    (build-summary "build-cm7-neg" (s2) (cm-with 7 -1.0))
+    (build-summary "build-cm8-neg" (s2) (cm-with 8 -1.0))
+    (build-summary "build-cm0-zero" (s2) (cm-with 0 0.0))
+    (build-summary "build-cm8-zero" (s2) (cm-with 8 0.0))
+    (build-summary "build-cm-nan" (s2) (cm-with 0 (bits->f64 9221120237041090560)))
+    (build-summary "build-cm-inf" (s2) (cm-with 0 (bits->f64 9218868437227405312)))
+    (build-summary "build-cm-bw-inf" (s2) (cm-with 7 (bits->f64 9218868437227405312)))
+    (build-summary "build-cm-negzero" (s2) (cm-with 0 -0.0))))
+
+;; Rebuild an op with one field replaced; a nil argument keeps the original.
+(def- op-copy ((o ov/SchedOp) (id sym) (kind sym) (stream sym) (phase sym)
+               (deps (list sym)) (ev sym) (cost f64) (nbytes i64)) -> ov/SchedOp
+  (ov/make-schedop id kind stream phase deps ev cost nbytes))
+
+;; Copy an op with a new kind.
+(def- with-kind ((o ov/SchedOp) (k sym)) -> ov/SchedOp
+  (op-copy o (ov/schedop-id o) k (ov/schedop-stream o) (ov/schedop-phase o)
+           (ov/schedop-deps o) (ov/schedop-event-id o) (ov/schedop-cost-us o)
+           (ov/schedop-bytes o)))
+
+;; Copy an op with a new stream.
+(def- with-stream ((o ov/SchedOp) (s sym)) -> ov/SchedOp
+  (op-copy o (ov/schedop-id o) (ov/schedop-kind o) s (ov/schedop-phase o)
+           (ov/schedop-deps o) (ov/schedop-event-id o) (ov/schedop-cost-us o)
+           (ov/schedop-bytes o)))
+
+;; Copy an op with a new phase.
+(def- with-phase ((o ov/SchedOp) (p sym)) -> ov/SchedOp
+  (op-copy o (ov/schedop-id o) (ov/schedop-kind o) (ov/schedop-stream o) p
+           (ov/schedop-deps o) (ov/schedop-event-id o) (ov/schedop-cost-us o)
+           (ov/schedop-bytes o)))
+
+;; Copy an op with new dependencies.
+(def- with-deps ((o ov/SchedOp) (deps (list sym))) -> ov/SchedOp
+  (op-copy o (ov/schedop-id o) (ov/schedop-kind o) (ov/schedop-stream o)
+           (ov/schedop-phase o) deps (ov/schedop-event-id o) (ov/schedop-cost-us o)
+           (ov/schedop-bytes o)))
+
+;; Copy an op with a new cost and byte count.
+(def- with-cost-bytes ((o ov/SchedOp) (cost f64) (nbytes i64)) -> ov/SchedOp
+  (op-copy o (ov/schedop-id o) (ov/schedop-kind o) (ov/schedop-stream o)
+           (ov/schedop-phase o) (ov/schedop-deps o) (ov/schedop-event-id o) cost nbytes))
+
+;; Rebuild a schedule around replacement parts.
+(def- sched-with ((sc any) (ops (list ov/SchedOp)) (bs (list ov/GradBucket))
+                  (evs (list sym)) (serial f64) (cp f64) (spd f64))
+  -> ov/OverlapSchedule
+  (ov/make-overlapschedule (ov/overlapschedule-spec sc) ops bs evs serial cp spd))
+
+;; Show the validation message for one schedule.
+(def- check-row ((tag str) (sc ov/OverlapSchedule)) -> nil !io
+  (print (cat tag "=" (obs/shown (ov/overlap-schedule-validate sc)))))
+
+;; Tampered overlapped schedules: structure first, then buckets and metrics.
+(def- checks () -> nil !io
+  (let* ((sc (cdr (ov/overlap-schedule-build (s2) (cm))))
+         (ops (ov/overlapschedule-ops sc))
+         (bs (ov/overlapschedule-buckets sc))
+         (evs (ov/overlapschedule-events sc))
+         (serial (ov/overlapschedule-serial-us sc))
+         (cp (ov/overlapschedule-critical-path-us sc))
+         (spd (ov/overlapschedule-expected-speedup sc))
+         (first (car ops)))
+    (progn
+      (check-row "check-ok" (sched-with sc ops bs evs serial cp spd))
+      (check-row "check-empty-ops" (sched-with sc nil bs evs serial cp spd))
+      (check-row "check-dup-op" (sched-with sc (cons first ops) bs evs serial cp spd))
+      (check-row "check-kind"
+        (sched-with sc (cons (with-kind first 'bogus) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-stream"
+        (sched-with sc (cons (with-stream first 'bogus) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-phase"
+        (sched-with sc (cons (with-phase first 'bogus) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-phase-bwd"
+        (sched-with sc (cons (with-phase first 'bwd) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-cost-neg"
+        (sched-with sc (cons (with-cost-bytes first -1.0 0) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-bytes-neg"
+        (sched-with sc (cons (with-cost-bytes first 10.0 -1) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-bytes1"
+        (sched-with sc (cons (with-cost-bytes first 10.0 1) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-dep-unknown"
+        (sched-with sc (cons (with-deps first '(nope)) (cdr ops)) bs evs serial cp spd))
+      (check-row "check-short-ops"
+        (sched-with sc (reverse (cdr (reverse ops))) bs evs serial cp spd))
+      (check-row "check-buckets-nil" (sched-with sc ops nil evs serial cp spd))
+      (check-row "check-bucket-offset"
+        (sched-with sc ops
+          (cons (ov/make-gradbucket 0 '(2) 1 30 120) (cdr bs)) evs serial cp spd))
+      (check-row "check-bucket-id"
+        (sched-with sc ops
+          (cons (ov/make-gradbucket 1 '(2) 0 30 120) (cdr bs)) evs serial cp spd))
+      (check-row "check-bucket-bytes"
+        (sched-with sc ops
+          (cons (ov/make-gradbucket 0 '(2) 0 30 121) (cdr bs)) evs serial cp spd))
+      (check-row "check-bucket-layer"
+        (sched-with sc ops
+          (cons (ov/make-gradbucket 0 '(9) 0 30 120) (cdr bs)) evs serial cp spd))
+      (check-row "check-events-nil" (sched-with sc ops bs nil serial cp spd))
+      (check-row "check-events-rev" (sched-with sc ops bs (reverse evs) serial cp spd))
+      (check-row "check-serial" (sched-with sc ops bs evs (f64+ serial 1000.0) cp spd))
+      (check-row "check-cp" (sched-with sc ops bs evs serial (f64+ cp 1000.0) spd))
+      (check-row "check-spd" (sched-with sc ops bs evs serial cp (f64+ spd 10.0)))
+      (check-row "check-cost-custom"
+        (sched-with sc (cons (with-cost-bytes first 11.0 0) (cdr ops)) bs evs serial cp spd)))))
+
+;; Metric tolerance around a schedule whose times are exactly 1000, plus a bad spec.
+(def- check-limits () -> nil !io
+  (let* ((sc (cdr (ov/overlap-schedule-build (s1) (cm1000))))
+         (ops (ov/overlapschedule-ops sc))
+         (bs (ov/overlapschedule-buckets sc)))
+    (progn
+      (check-row "check-tol-ok" (sched-with sc ops bs nil 1000.0 1000.0 1.0))
+      (check-row "check-tol-in" (sched-with sc ops bs nil 1000.0005 1000.0 1.0))
+      (check-row "check-tol-out" (sched-with sc ops bs nil 1000.002 1000.0 1.0))
+      (check-row "check-tol-in-low" (sched-with sc ops bs nil 999.9995 1000.0 1.0))
+      (check-row "check-tol-out-low" (sched-with sc ops bs nil 999.998 1000.0 1.0))
+      (check-row "check-tol-cp-in" (sched-with sc ops bs nil 1000.0 1000.0005 1.0))
+      (check-row "check-tol-cp-out" (sched-with sc ops bs nil 1000.0 1000.002 1.0))
+      (check-row "check-tol-spd-in" (sched-with sc ops bs nil 1000.0 1000.0 1.0000005))
+      (check-row "check-tol-spd-out" (sched-with sc ops bs nil 1000.0 1000.0 1.000002))
+      (check-row "check-neg-serial" (sched-with sc ops bs nil -1.0 1000.0 1.0))
+      (check-row "check-bad-spec"
+        (ov/make-overlapschedule (sp 'bogus 1 1 '(10) 1 '(1) 1 'bf16) ops bs nil 1000.0 1000.0 1.0))
+      (check-row "check-comm-w1"
+        (sched-with sc (append ops (list (op 'x 'comm 'compute nil 'none 0.0))) bs nil
+                    1000.0 1000.0 1.0)))))
+
+;; Show one speedup report by exact bits, or its error.
+(def- speedup-row ((tag str) (s ov/OverlapSpec) (m ov/CostModel)) -> nil !io
+  (let ((r (ov/overlap-expected-speedup s m)))
+    (if (eq (car r) 'err)
+      (print (cat tag "=err:" (str (cdr r))))
+      (let ((rep (cdr r)))
+        (print (cat tag "=ok serial=" (bits (ov/speedupreport-serial-us rep))
+                    " overlap=" (bits (ov/speedupreport-overlap-us rep))
+                    " spd=" (bits (ov/speedupreport-speedup rep))
+                    " hidden=" (bits (ov/speedupreport-comm-hidden-us rep))
+                    " comm=" (bits (ov/speedupreport-comm-total-us rep))))))))
+
+;; Speedup reports across shapes, refusals included.
+(def- speedups () -> nil !io
+  (progn
+    (speedup-row "spd-w1" (s1) (cm))
+    (speedup-row "spd-w2" (s2) (cm))
+    (speedup-row "spd-w2-serial-flag" (flags (s2) nil nil) (cm))
+    (speedup-row "spd-w2-fused" (flags (s2) t t) (cm))
+    (speedup-row "spd-hstu4" (s4) (cm))
+    (speedup-row "spd-zero" (s2) (cm0))
+    (speedup-row "spd-default" (s2) (ov/default-cost-model))
+    (speedup-row "spd-slow-comm" (s2) (cm-with 7 0.001))
+    (speedup-row "spd-bad-spec" (sp 'bogus 2 8 '(10 20) 8 '(10) 15 'f32) (cm))
+    (speedup-row "spd-bad-cm" (s2) (cm-with 7 0.0))))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (defaults)
+  (specs)
+  (spec-limits)
+  (shards)
+  (buckets)
+  (comms)
+  (criticals)
+  (builds)
+  (build-errors)
+  (checks)
+  (check-limits)
+  (speedups)
+  (print "complete")
+  0)
