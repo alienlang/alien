@@ -16,6 +16,7 @@
 ;;; 17.   High-live-fraction & late-map with-arena: checksums, VmHWM, hang guards, and relative cycle ratios.
 
 (import sh :as sh)
+(import str :as s)
 (import runner_fixtures :only (safe-home-exe))
 (import mt_test_helpers :only (exec-argv first-line))
 
@@ -68,12 +69,30 @@
 (def- measure-cycles ((perf-bin (? str)) (bin str)) -> i64 (!fs-ro !exec)
   (measure-ev perf-bin "cycles:u" bin))
 
-;; Measure one run of bin in wall nanoseconds with a child deadline.
-(def- measure-ns ((bin str)) -> i64 (!io !fs-ro !exec)
-  (let* ((t0 (sys-time-ns))
-         (r (sh/exec-timeout 4 nil (list bin) ""))
+;; Decode the C-locale seconds.milliseconds printed by Bash time, or -1 on invalid data.
+(def- seconds-ms ((text str)) -> i64
+  (let* ((xs (s/split-str text ".")) (sec (if (pairp xs) (s/parse-int-strict (car xs)) nil))
+         (frac (if (fx= (len xs) 2) (cadr xs) "")) (ms (s/parse-int-strict frac)))
+    (if (and (fixnump sec) (fx>= sec 0) (fx= (len frac) 3) (fixnump ms) (fx>= ms 0) (fx< ms 1000))
+      (fx+ (fx* sec 1000) ms) -1)))
+
+;; Parse user + system CPU time from the timer's final stderr line.
+(def- child-cpu-ns ((stderr str)) -> i64
+  (let* ((text (s/trim stderr)) (start (fx+ (s/last-index-of text "\n") 1))
+         (xs (s/split-ws (sub text start (len text)))))
+    (if (and (fx= (len xs) 3) (equal (car xs) "ARENA_CPU_MS"))
+      (let ((u (seconds-ms (cadr xs))) (sys (seconds-ms (nth 2 xs))))
+        (if (and (fx>= u 0) (fx>= sys 0)) (fx* (fx+ u sys) 1000000) -1))
+      -1)))
+
+;; Use process CPU time when hardware counters are unavailable. Keep the wall deadline
+;; and, on hosts without Bash, keep the old wall measurement as well.
+(def- measure-ns ((bash (? str)) (bin str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cmd (if bash (list bash "-p" "-c" "export LC_ALL=C; TIMEFORMAT='ARENA_CPU_MS %3U %3S'; time \"$@\"" "bash" bin) (list bin)))
+         (t0 (sys-time-ns))
+         (r (sh/exec-timeout 4 nil cmd ""))
          (dt (- (sys-time-ns) t0)))
-    (if (fx= (at r 0) 0) dt -1)))
+    (if (fx= (at r 0) 0) (if bash (child-cpu-ns (at r 2)) dt) -1)))
 
 ;; Return the median of a non-empty list of i64 samples via insertion sort.
 (def- insert-i64 ((x i64) (xs (list i64))) -> (list i64)
@@ -89,15 +108,22 @@
   (let ((ys (sort-i64 xs nil)))
     (nth (fx/ (len ys) 2) ys)))
 
-;; Collect n interleaved pairs (a, b) using perf cycles:u when use-perf is true, else wall ns.
-(def- collect-pairs ((n i64) (use-perf bool) (perf-bin (? str)) (ba str) (bb str) (as (list i64)) (bs (list i64))) -> (list (list i64)) (!io !fs-ro !exec)
+;; Measure one throughput sample with the selected counter.
+(def- throughput-sample ((use-perf bool) (perf-bin (? str)) (bash (? str)) (bin str)) -> i64 (!io !fs-ro !exec)
+  (if use-perf (measure-cycles perf-bin bin) (measure-ns bash bin)))
+
+;; Collect adjacent pairs, alternating order to balance warmup and host drift.
+(def- collect-pairs ((n i64) (use-perf bool) (perf-bin (? str)) (bash (? str)) (ba str) (bb str)
+                     (as (list i64)) (bs (list i64))) -> (list (list i64)) (!io !fs-ro !exec)
   (if (fx<= n 0)
     (list as bs)
-    (let* ((va (if use-perf (measure-cycles perf-bin ba) (measure-ns ba)))
-           (vb (if use-perf (measure-cycles perf-bin bb) (measure-ns bb))))
-      (if (or (<= va 0) (<= vb 0))
+    (let* ((ab (fx= (fxmod n 2) 1))
+           (first (throughput-sample use-perf perf-bin bash (if ab ba bb)))
+           (second (if (fx> first 0) (throughput-sample use-perf perf-bin bash (if ab bb ba)) -1)))
+      (if (or (fx<= first 0) (fx<= second 0))
         (error (cat "Check 17 measurement failed for " ba " vs " bb))
-        (collect-pairs (fx- n 1) use-perf perf-bin ba bb (cons va as) (cons vb bs))))))
+        (collect-pairs (fx- n 1) use-perf perf-bin bash ba bb
+          (cons (if ab first second) as) (cons (if ab second first) bs))))))
 
 ;; Helper Alien snippet to read /proc/self/status VmHWM in KiB (-1 if unavailable).
 (def- src-hwm-helper () -> str
@@ -604,25 +630,26 @@
                     " / small_pairs=" cpr " / parse_tree=" (at rpt 1) " / temp_map=" ctm))
         t)
       (let* ((use-perf (> (measure-cycles perf-bin b-ctl) 0))
+             (bash (if use-perf nil (sh/which "bash")))
              (ih (check-insns-budget perf-bin "stream_heap" b-heap 165000000))
              (im (check-insns-budget perf-bin "map_late" b-ml 190000000))
              (ip (check-insns-budget perf-bin "small_pairs" b-pairs 1150000000))
              (it (check-insns-budget perf-bin "parse_tree" b-parse 200000000))
              (sk-ins (+ (+ (nth 1 ih) (nth 1 im)) (+ (nth 1 ip) (nth 1 it))))
-             (p-hl (collect-pairs 5 use-perf perf-bin b-hl2 b-ctl nil nil))
+             (p-hl (collect-pairs 5 use-perf perf-bin bash b-hl2 b-ctl nil nil))
              (med-hl (median-i64 (nth 0 p-hl)))
              (med-ctl (median-i64 (nth 1 p-hl)))
-             (p-mp (collect-pairs 5 use-perf perf-bin b-ml b-mf nil nil))
+             (p-mp (collect-pairs 5 use-perf perf-bin bash b-ml b-mf nil nil))
              (med-ml (median-i64 (nth 0 p-mp)))
              (med-mf (median-i64 (nth 1 p-mp)))
-             (p-rp (collect-pairs 5 use-perf perf-bin b-mxr b-mxi nil nil))
+             (p-rp (collect-pairs 5 use-perf perf-bin bash b-mxr b-mxi nil nil))
              (med-rp (median-i64 (nth 0 p-rp)))
              (med-in (median-i64 (nth 1 p-rp)))
              (pct-hl (/ (* med-hl 1000) med-ctl))
              (pct-mp (/ (* med-ml 1000) med-mf))
              (pct-rp (/ (* med-rp 1000) med-in))
              (lim-permille (if use-perf 1080 1500))
-             (unit (if use-perf "cycles:u" "wall-ns")))
+             (unit (cond (use-perf "cycles:u") (bash "cpu-ns") (t "wall-ns"))))
         (if (or (> pct-hl lim-permille) (> pct-mp lim-permille) (> pct-rp lim-permille))
           (error (cat "Check 17 throughput ratio failed (" unit "): hl/ctrl=" (str pct-hl)
                       "pm late/first=" (str pct-mp) "pm recpair/inter=" (str pct-rp) "pm (limit " (str lim-permille) "pm)"))
