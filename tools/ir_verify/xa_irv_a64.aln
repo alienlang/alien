@@ -1445,7 +1445,7 @@
                 (l-hi (or (not (fx= (fxand lm1 hi) 0))
                     (and (not xstr-b) (fx> (map-len (at st 23)) 0) (xav-a64-load-reads-hi-p ins st)))))
               (fxor (if l-sa (fxor sa0 w30) sa0) (fxshl (if l-hi (fxor hi0 w30) hi0) 30))))
-           ((and (eq op 'and-bm) (fx<= (xav-i4 ins) 15)
+           ((and (eq op 'and-bm) (fx<= (xav-i4 ins) 14)
               (or (fx< (fx+ (xav-i4 ins) (fxand (fx- 64 (xav-i3 ins)) 63)) 16) (fx= (xav-i3 ins) 61)))
             (fxor sa0 (fxshl hi0 30)))
            (t (let* ((rm (if (eq op 'svc) 0 (xav-a64-gpr-val-read-mask ins))) (rh (not (fx= (fxand rm hi) 0)))
@@ -2369,8 +2369,7 @@
    (t (let* ((mode (nth 1 form)) (hmod (nth 2 form)) (lmod (nth 3 form)) (mir-fns (nth 4 form))
       (strict-p (xav-rt-strict-unpriv-p rt-tbls)) (allow-priv (xav-rt-allow-priv-isa-p rt-tbls))
       (sys-kill (if (and (equal (nth 1 form) "a64-alien-s") (null (nth 2 form)) (null (nth 3 form)))
-          (xav-a64-syscall-kill-mask rt-tbls)
-          0))
+          (xav-a64-syscall-kill-mask rt-tbls) 0))
       (allow-sys (fx> sys-kill 0))) (bind (ok-h msg-h nf-h)
         (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-strict hmod (null mir-fns) strict-p))
         (if (null ok-h) (values nil (cat "[" mode " AIR-H] " msg-h) 0 0 0)
@@ -2386,18 +2385,15 @@
                         (xav-a64-dup-jtbl-fns mir-fns (map))
                         (if (and (equal mode "a64-alien-s") (not allow-sys)) (xav-a64-s-x18-read-err mir-fns) nil)
                         (if (and (not strict-p) (or (not (null hmod)) (not (null lmod))))
-                          (xav-a64-check-unpriv-d4a-fns mir-fns)
-                          nil)
+                          (xav-a64-check-unpriv-d4a-fns mir-fns) nil)
                         (if (and strict-p (or (xav-rt-fs-target-p rt-tbls) (equal mode "a64-alien-s")
                               (xav-rt-allow-fp-simd-p rt-tbls)))
-                          (xav-a64-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls) rt-tbls)
-                          nil)))
+                          (xav-a64-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls) rt-tbls) nil)))
                     (xres (if (not (null dup0)) (cons dup0 nil)
                         (xav-extc-check-mod-fns-ex "a64" mir-fns (nth 4 form) extc-set
                           (xav-rt-allow-fp-simd-p rt-tbls) (xav-rt-allow-extern-c-p rt-tbls)
                           (and (equal mode "a64-alien-s") (null hmod) (null lmod)
-                            (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2))
-                          rt-tbls)))
+                            (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)) rt-tbls)))
                     (dup (car xres))) (bind (fx-err mir-fns fx-set) (if (not (null dup)) (values dup mir-fns (map))
                         (xav-s38d-verify-a64-fpu-mod mir-fns strict-p allow-priv (xav-rt-allow-fp-simd-p rt-tbls)
                           (xav-rt-s38d-src rt-tbls)))
@@ -2413,15 +2409,14 @@
                                     (map) cfgs))
                                 (am1 (if (and (null am) (xav-list-fold (lambda ((acc bool) c) -> bool
                                           (or acc (and (pairp (cdr c)) (xav-a64-any-in-set-p (nth 6 (cdr c)) cfgm))))
-                                        nil cfgs))
-                                    (xav-a64-arg-masks-ext cfgs extc-set)
-                                    am))
+                                        nil cfgs)) (xav-a64-arg-masks-ext cfgs extc-set) am))
                                 (mv-sets (xav-a64-build-mv-sets cfgs cfgm))
                                 (v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
                                 (bind (tb-ok tb-msg static-crc32) (xav-a64-bind-target-crc32 form rt-tbls)
                                   (if (not tb-ok) (values nil (cat "[" mode " A64-MIR] " tb-msg) (fx+ nf-h nf-l) 0 0)
                                     (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
-                                      (let* ((is-raw-s (xav-a64-raw-alien-s-dump-p mode hmod lmod mir-fns
+                                      (let* ((raw-pe (xav-raw-s-policy-err nil mode hmod lmod mir-fns entries (map)
+                                            rt-tbls)) (is-raw-s (xav-a64-raw-alien-s-dump-p mode hmod lmod mir-fns
                                             entries rt-tbls))
                                         (allow-ext-s (and is-raw-s (xav-rt-allow-extern-c-p rt-tbls)))
                                         (ext-m (if (and strict-p is-raw-s) (xav-rt-ext-leaves rt-tbls) nil)))
@@ -2432,12 +2427,10 @@
                                                   (xav-a64-esc-rmv-map mir-fns (xav-fs-p3-a64-raw-mv-map
                                                       mir-fns (xav-fs-p3-a64-ext-void-map ext-m rmv-m))
                                                     (xav-rt-allow-fp-simd-p rt-tbls))
-                                                  rmv-m))
-                                              (fpa1 (xav-rt-extc-fp-args rt-tbls))
+                                                  rmv-m)) (fpa1 (xav-rt-extc-fp-args rt-tbls))
                                               (s-sum (if is-raw-s (xav-a64-compute-s-esc-ext mir-fns
                                                     ext-m (xav-rt-allow-fp-simd-p rt-tbls) sys-kill allow-ext-s
-                                                    ecbm rmv-m1 extc-set fpa1 (cdr xres))
-                                                  nil))
+                                                    ecbm rmv-m1 extc-set fpa1 (cdr xres)) nil))
                                               (sa-info (xav-a64-build-sa-ret-ext cfgs cfgm mv-sets rmv-m1
                                                   mir-fns lmod ext-m is-raw-s))
                                               (has-sys-tag (or (and (fx>= (xav-list-len form) 6)
@@ -2446,41 +2439,38 @@
                                                     (xav-dump-syscall-abi-elem-p (nth 6 form)))))
                                               (sys-info (cond
                                                  (allow-sys (xav-a64-build-sys-info mir-fns cfgs sys-kill))
-                                                 (has-sys-tag -1)
-                                                 (t 0)))
+                                                 (has-sys-tag -1) (t 0)))
                                               (am-eff (if (or allow-ext-s (not (null ext-m)))
                                                   (xav-a64-arg-masks-ex cfgs allow-ext-s
-                                                    (xav-a64-seed-ext-amasks ext-m extc-set))
-                                                  am1))
+                                                    (xav-a64-seed-ext-amasks ext-m extc-set)) am1))
                                               (sn-a64 (xav-extc-merge-noalloc (let (
                                                     (s0 (xav-rt-strict-noalloc-with-ext rt-tbls s-sum)))
                                                     (if (xav-rt-tsan-atomics-p rt-tbls) (put s0 "__xa_tsan_on" t) s0))
-                                                  extc-set))
-                                              (ctx (vec am-eff rmv-m1 cfgm nil mv-sets
+                                                  extc-set)) (ctx (vec am-eff rmv-m1 cfgm nil mv-sets
                                                   (xav-a64-seed-ext-t2-pm t2-pm rt-tbls s-sum) 1 nil nil
                                                   sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32
                                                   s-sum (xav-rt-allow-fp-simd-p rt-tbls) allow-ext-s
                                                   extc-set sys-info (xav-a64-rt-el1-ok-p rt-tbls) ext-m
                                                   (xav-rt-a64-no-dead-code-p rt-tbls) fpa1 fx-set)))
                                               (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns
-                                                  lmod cfgm sn-a64) (bind (ok-m msg-m mf mi)
-                                                  (let ((pe (xav-raw-s-policy-err nil mode hmod lmod mir-fns
-                                                        entries (map) rt-tbls))) (cond
-                                                     (pe (values nil (str pe) 0 0))
+                                                  lmod cfgm sn-a64) (bind (ok-m msg-m mf mi) (cond
                                                      ((and allow-sys (null s-sum)) (values nil
                                                         "--allow-syscall requires closed, no-TC Alien-S MIR" 0 0))
-                                                     (t (xav-a64-verify-fns-loop mir-fns entries strict-p
-                                                        roots cfgm ctx 0 0 (put (xav-a64-csp-prep-form-fix
-                                                            form lmod mir-fns rt-tbls rpfix apfix clofix)
+                                                     (t (xav-a64-verify-fns-loop mir-fns entries strict-p roots
+                                                        cfgm ctx 0 0 (put (xav-a64-csp-prep-form-fix form lmod
+                                                            mir-fns rt-tbls rpfix apfix clofix)
                                                           11 (if (not (null s-sum))
                                                             (if (xav-rt-allow-fp-simd-p rt-tbls) 'fp t)
-                                                            nil)))))) (if (not ok-m)
-                                                    (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m)
+                                                            nil))))) (if (not ok-m)
+                                                    (values nil (xav-verbose-mir-fail mode "A64-MIR" raw-pe
+                                                        (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m))
                                                       (fx+ nf-h nf-l) mf mi)
                                                     (let ((x18e (if (and (equal mode "a64-alien-s") allow-sys)
                                                           (xav-a64-s-x18-read-err mir-fns)
-                                                          nil))) (if (not (null x18e)) (values
-                                                          nil (cat "[" mode " A64-MIR] " x18e) (fx+ nf-h nf-l) mf mi)
+                                                          nil))) (if (not (null x18e))
+                                                          (values nil (xav-verbose-mir-fail (str mode) "A64-MIR"
+                                                              raw-pe (cat "[" mode " A64-MIR] " x18e))
+                                                            (fx+ nf-h nf-l) mf mi)
                                                         (bind (ok-t2 msg-t2)
                                                           (if (or (not (null s-sum)) (and (equal mode "a64-alien-s")
                                                                 (null hmod) (null lmod)))
@@ -2491,16 +2481,23 @@
                                                               (xav-rt-p3-br-policy rt-tbls))
                                                             (xav-a64-tier2-verify-mod mir-fns lmod v2-p))
                                                           (if (not ok-t2)
-                                                            (values nil (cat "[" mode " A64-MIR-T2] " msg-t2)
+                                                            (values nil (xav-verbose-mir-fail (str mode)
+                                                                "A64-MIR-T2" raw-pe
+                                                                (cat "[" mode " A64-MIR-T2] " msg-t2))
                                                               (fx+ nf-h nf-l) mf mi)
                                                             (bind (ok-gc msg-gc) (if allow-ext-s (values t "OK")
                                                                 (xav-a64-gc-r14-verify-mod-fix mir-fns lmod
                                                                   cfgm sn-a64 apfix rpfix clofix))
                                                               (cond
                                                                ((not ok-gc)
-                                                                (values nil (cat "[" mode " A64-MIR-GC] " msg-gc)
+                                                                (values nil (xav-verbose-mir-fail (str mode)
+                                                                    "A64-MIR-GC" raw-pe
+                                                                    (cat "[" mode " A64-MIR-GC] " msg-gc))
                                                                   (fx+ nf-h nf-l) mf mi))
                                                                (allow-ext-s (values t "OK" (fx+ nf-h nf-l) mf mi))
-                                                               (t (xav-xc-finish (str mode) nil mir-fns hmod
-                                                                  lmod cfgm rt-tbls nil sn-a64 (fx+ nf-h nf-l)
-                                                                  mf mi))))))))))))))))))))))))))))))))))))
+                                                               (t (if (not (null raw-pe))
+                                                                    (values nil (cat "[" mode " A64-MIR] " raw-pe)
+                                                                      (fx+ nf-h nf-l) 0 0)
+                                                                    (xav-xc-finish (str mode) nil mir-fns hmod
+                                                                      lmod cfgm rt-tbls nil sn-a64 (fx+ nf-h nf-l)
+                                                                      mf mi)))))))))))))))))))))))))))))))))))))

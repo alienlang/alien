@@ -84,20 +84,25 @@
     (let* ((f (car fs)) (xs (nth 4 f))
            (ll (if x64 (xav-a64-local-lbls nil (map)) (xav-a64-local-lbls xs (map))))
            (ll (if x64 (xav-list-fold (lambda (m ins) (if (equal (car ins) 0) (put m (xav-lbl-key (xav-i1 ins)) t) m)) ll xs) ll)))
-      (or (if (not (equal (nth 1 f) 0)) (cat (str (nth 0 f)) ": raw Alien-S forbids GC roots") nil)
-          (xav-raw-s-policy-insts x64 xs ll entries labels (str (nth 0 f)) 0 allow-ext)
-          (xav-raw-s-policy-fns x64 (cdr fs) entries labels allow-ext)))))
+      (bind (vis bmap) (if x64 (values (map) (apply vec nil)) (xav-a64-raw-cfg-vis xs))
+        (or (if (not (equal (nth 1 f) 0)) (cat (str (nth 0 f)) ": raw Alien-S forbids GC roots") nil)
+            (xav-raw-s-policy-insts x64 xs nil nil vis bmap 0 0 ll entries labels (str (nth 0 f)) allow-ext)
+            (xav-raw-s-policy-fns x64 (cdr fs) entries labels allow-ext))))))
+;; Prefix a stashed raw-policy gate finding to a specific verification failure (both diagnostics survive).
+(def- xav-verbose-mir-fail ((mode str) (tag str) (pe any) (inner str)) -> str
+  (if (null pe) inner (cat "[" mode " " tag "] " pe "; " inner)))
 ;; Report the exact rejected opcode rather than silently dropping the module's raw policy.
-(def- xav-raw-s-policy-insts ((x64 bool) (xs list) (ll xai-str-set) (entries xai-str-set) (labels xai-str-set) (fn str) (i i64) (allow-ext bool)) -> (? str)
+(def- xav-raw-s-policy-insts ((x64 bool) (xs list) (prev1 any) (prev2 any) (vis map) (bmap vec) (i i64) (blk i64) (ll xai-str-set) (entries xai-str-set) (labels xai-str-set) (fn str) (allow-ext bool)) -> (? str)
   (cond
     ((null xs) nil)
-    ((if x64 (xav-amir-raw-s-insts-p (list (car xs)) ll entries labels allow-ext) (xav-a64-raw-s-ins-ok-p (car xs) ll entries allow-ext))
-     (xav-raw-s-policy-insts x64 (cdr xs) ll entries labels fn (fx+ i 1) allow-ext))
     (t
-     (cat fn "@" (str i) ": raw Alien-S forbids instruction " (format-sexp (car xs))
-          (cond ((or (equal (car (car xs)) 59) (eq (car (car xs)) 'blr))
-                 (if allow-ext " (indirect call)" " (indirect call requires --allow-extern-c)"))
-                ((member (car (car xs)) '(70 71)) " (cross-unit access)") (t ""))))))
+     (let ((blk1 (if x64 blk (xav-a64-raw-blk-at bmap i blk))) (live (if x64 t (has vis (xav-a64-raw-blk-at bmap i blk)))))
+       (if (if x64 (xav-amir-raw-s-insts-p (list (car xs)) ll entries labels allow-ext) (xav-a64-raw-s-ins-ok-p (car xs) prev1 prev2 live ll entries allow-ext))
+           (xav-raw-s-policy-insts x64 (cdr xs) (car xs) prev1 vis bmap (fx+ i 1) blk1 ll entries labels fn allow-ext)
+           (cat fn "@" (str i) ": raw Alien-S forbids instruction " (format-sexp (car xs))
+                (cond ((or (equal (car (car xs)) 59) (eq (car (car xs)) 'blr))
+                       (if allow-ext " (indirect call)" " (indirect call requires --allow-extern-c)"))
+                      ((member (car (car xs)) '(70 71)) " (cross-unit access)") (t ""))))))))
 
 ;; True when every return rep in `rreps` is `"i64"` (or `"f32"`/`"f64"` when `fp-ok`).
 (def xav-fs-p3-ret-reps-ok-p (rreps (fp-ok bool)) -> bool

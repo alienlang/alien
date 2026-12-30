@@ -1341,9 +1341,31 @@
                        (xav-a64-s-alloca-pw-ok-p r st tgt sm ctx fn-name))))
       (xav-a64-s-alloca-arg-filter (fxand bad (fxxor bit 255)) (fx+ r 1) st tgt sm ctx fn-name (if ok-al acc (fxor acc (fxand bad bit)))))))
 ;; True when AArch64 instruction `ins` is heap-free raw Alien-S (forbids x28 and x18 reads/writes; allows `blr x9` only when `allow-ext`).
-(def- xav-a64-raw-s-ins-ok-p ((ins list) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool (let ((op (car ins))) (cond
-  ((eq op 'br) nil)
-  ((eq op 'blr) (and allow-ext (fixnump (xav-i1 ins)) (fx= (xav-i1 ins) 9)))
+;; True when `prev1`/`prev2` close a jump-table dispatch for `br dst`: `(adr-lbl base "xjtbl_*")` then `(ldr-rx dst base idx 1)`.
+(def- xav-a64-raw-jtbl-br-p ((prev1 any) (prev2 any) (dst any)) -> bool
+  (if (or (not (fixnump dst)) (fx< dst 0) (fx>= dst 31) (not (pairp prev1)) (not (pairp prev2))) nil
+    (and (eq (car prev1) 'ldr-rx) (fx= (xav-i1 prev1) dst) (fx= (xav-i4 prev1) 1)
+         (fixnump (xav-i3 prev1)) (fx< (xav-i3 prev1) 31) (not (fx= (xav-i2 prev1) (xav-i3 prev1)))
+         (eq (car prev2) 'adr-lbl) (fx= (xav-i1 prev2) (xav-i2 prev1))
+         (stringp (xav-i2 prev2)) (xav-str-starts-with-p (xav-i2 prev2) "xjtbl_"))))
+;; CFG reachability `vis` for one AArch64 function over `xav-a64-zcfg-scan` successors (entry 0).
+;; Returns `(values vis bmap)`; `vis` maps block ids to `t` (the CFG `vis` bit), `bmap` is `(vec (s . e) ...)`.
+(def- xav-a64-raw-cfg-vis ((insts list)) -> (values map vec)
+  (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
+         (bmap (apply vec (nth 0 ix)))
+         (l2b (nth 1 ix))
+         (nb (vec-len bmap))
+         (v (apply vec insts))
+         (bs (apply vec (xav-a64-bmap-part bmap 0 nb t nil)))
+         (be (apply vec (xav-a64-bmap-part bmap 0 nb nil nil))))
+    (bind (succs preds has-ind at-m) (xav-a64-zcfg-scan v bs be l2b 0 nb (map) (map) nil (map))
+      (values (xav-zinit-reach succs (list 0) (map)) bmap))))
+;; Block id containing instruction index `idx` starting at `blk` (blocks partition `[0, n)` in order).
+(def- xav-a64-raw-blk-at ((bmap vec) (idx i64) (blk i64)) -> i64
+  (if (or (fx>= blk (vec-len bmap)) (fx< idx (cdr (at bmap blk)))) blk (xav-a64-raw-blk-at bmap idx (fx+ blk 1))))
+(def- xav-a64-raw-s-ins-ok-p ((ins list) (prev1 any) (prev2 any) (live bool) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool (let ((op (car ins))) (cond
+  ((eq op 'br) (and live (xav-a64-raw-jtbl-br-p prev1 prev2 (xav-i1 ins))))
+  ((eq op 'blr) (and live allow-ext (fixnump (xav-i1 ins)) (fx= (xav-i1 ins) 9)))
   ((not (fx= (fxand (fxor (xav-a64-gpr-val-read-mask ins) (xav-a64-gpr-write-mask ins)) (xav-bit 28)) 0)) nil)
   ((and (xav-a64-any-mem-p ins) (let ((mb (xav-a64-any-mem-base ins)) (mi (xav-a64-any-mem-idx-reg ins)))
     (or (fx= mb 28) (fx= mi 28)))) nil)
@@ -1352,10 +1374,18 @@
   (or (not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero"))))
   ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (let ((k (xav-lbl-key (xav-i2 ins))))
   (or (has ll k) (has fn-entries k) (xav-amir-user-ns-p k "xjtbl_") (xav-amir-user-ns-p k "xbx_dr_")))) (t t))))
-;; True when every instruction in `insts` satisfies `xav-a64-raw-s-ins-ok-p`.
-(def- xav-a64-raw-s-insts-p ((insts list) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool (cond ((null insts) t)
-  ((not (and (pairp insts) (pairp (car insts)) (symbolp (car (car insts))))) nil)
-  ((xav-a64-raw-s-ins-ok-p (car insts) ll fn-entries allow-ext) (xav-a64-raw-s-insts-p (cdr insts) ll fn-entries allow-ext)) (t nil)))
+;; True when every instruction in `insts` satisfies `xav-a64-raw-s-ins-ok-p` (O(n) prev1/prev2 + CFG `vis` threading).
+(def- xav-a64-raw-s-insts-p ((insts list) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool
+  (bind (vis bmap) (xav-a64-raw-cfg-vis insts) (xav-a64-raw-s-insts-at insts nil nil vis bmap 0 0 ll fn-entries allow-ext)))
+(def- xav-a64-raw-s-insts-at ((insts list) (prev1 any) (prev2 any) (vis map) (bmap vec) (idx i64) (blk i64) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool
+  (cond
+    ((null insts) t)
+    ((not (and (pairp insts) (pairp (car insts)) (symbolp (car (car insts))))) nil)
+    (t
+     (let* ((blk1 (xav-a64-raw-blk-at bmap idx blk))
+            (live (has vis blk1)))
+       (if (xav-a64-raw-s-ins-ok-p (car insts) prev1 prev2 live ll fn-entries allow-ext)
+           (xav-a64-raw-s-insts-at (cdr insts) (car insts) prev1 vis bmap (fx+ idx 1) blk1 ll fn-entries allow-ext) nil)))))
 ;; Collect local labels of one AArch64 MIR instruction list into `m`.
 (def- xav-a64-local-lbls ((insts list) (m xai-str-set)) -> xai-str-set (cond ((not (pairp insts)) m)
   ((and (pairp (car insts)) (eq (car (car insts)) 'lbl)) (xav-a64-local-lbls (cdr insts) (put m (xav-lbl-key (xav-i1 (car insts))) t)))

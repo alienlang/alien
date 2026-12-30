@@ -2922,7 +2922,7 @@
                    (xav-a64-neg-gfp-guard-cases) (xav-a64-neg-h5-sh-cases) (xav-a64-csp-neg-lsel-ovf-cases)
                    (xav-a64-neg-tc-off-cases) (xav-a64-neg-tc-off-wide-cases) (xav-a64-neg-tc-off-mut-cases)
                    (xav-a64-neg-tag0-pro-cases) (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases)
-                   (xav-a64-neg-xc-root-cases))))
+                   (xav-a64-neg-xc-root-cases) (xav-a64-neg-c4-c1-h2-cases))))
          (poss (xav-a64-acr-pos (xav-pol-acr-public)
                  (xav-a64b-cat
                    (xav-a64-pos-cases) (xav-a64-b4-pos-cases) (xav-a64-w6-pos-cases)
