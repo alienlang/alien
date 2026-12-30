@@ -4,16 +4,51 @@
 ;;;
 ;;; The C ABI returns -1 for invalid arguments (no writes), 0 for scalar or empty
 ;;; work, and 1 for AVX-512 work. Valid empty work leaves outputs unchanged.
-;;; BCE, KL and focal go directly to scalar for fewer than 16 elements. All
-;;; buffers must be non-null and contain the indicated elements; read-only buffers
-;;; may alias, but written byte ranges must be disjoint from every other buffer.
-;;; Dimensions are in [0, 2^30]. Inputs are f32, BCE gradients are f32, and losses
-;;; are f64: one value for BCE and KL, n values for focal, and rows for triplet.
+;;; BCE, KL and focal go directly to scalar for fewer than 16 elements, and
+;;; triplet goes wide for 32 <= d <= 4096, the cutoff of the previous version.
+;;; Just above it the wide path is not faster everywhere: on an AMD EPYC 9D64
+;;; it was 3 to 16 % slower than scalar for d = 32 to 36 with 8 rows. On Linux the cached CPU probe
+;;; honors only the exact token ALIEN_NO_AVX512=1; values such as 11, yes and
+;;; the empty string do not disable it, and bare metal has no environment.
+;;; All buffers must be non-null and contain the indicated elements; read-only
+;;; buffers may alias, but written byte ranges must be disjoint from every
+;;; other buffer. Full declared ranges are checked before empty-work returns,
+;;; so a wrapping output span cannot hide behind d = 0. Dimensions are in
+;;; [0, 2^30]. Inputs and BCE gradients are f32, while losses are f64: one
+;;; value for BCE and KL, n values for focal, and rows for triplet.
+;;;
 ;;; A focal target outside [0, 1] (including NaN) writes a quiet NaN for that
 ;;; element only; it does not change the dispatch status or other elements.
-;;; KL treats log_p > 0, log_q > 0, or NaN in either input as invalid and
-;;; returns quiet NaN (even where exp(log_p) == 0).
-;;; Assumes IEEE round-to-nearest with gradual underflow.
+;;; KL inputs are log-probabilities, so log_p > 0, log_q > 0 (including
+;;; +infinity and a positive subnormal) or NaN in either input is invalid and
+;;; returns canonical quiet NaN, even where exp(log_p) is zero or rounds to
+;;; zero. Zero mass against a valid log_q, including -infinity and -744,
+;;; contributes exactly zero without forming 0 * infinity, while positive
+;;; mass against log_q = -infinity contributes +infinity even when the mass
+;;; is subnormal. The difference of logs is taken directly in f64, so no
+;;; probability ratio can overflow or underflow in f32. Two infinite triplet
+;;; distances also give canonical quiet NaN; on a wide row that passes the
+;;; prescan and magnitude checks, a tiny computed squared distance uses a
+;;; bit-equality rescan before deciding whether an f64 retry is needed.
+;;;
+;;; The AVX-512 exponential uses an f64 degree-14 Taylor polynomial on x/1024
+;;; and ten squarings, with x clamped to [-746, 0], while scalar exp reduces
+;;; by ln(2). Rounding can therefore differ between arms. Finite moderate
+;;; fixtures have absolute error below 1e-5 and focal relative error below
+;;; 2e-10; those are tested bounds, not universal ULP or large-sum promises.
+;;; Triplet uses compensated f32 squares with a per-row f64 retry when its
+;;; conservative absolute loss error bound reaches 1e-5.
+;;;
+;;; Scope: the accuracy and dispatch promises assume the default IEEE-754
+;;; floating-point environment, with round-to-nearest-even and FTZ/DAZ off.
+;;; These kernels do not change MXCSR control bits; arithmetic may set its
+;;; floating-point exception status flags. Apart from the no-raise cases named
+;;; here, the exact set of floating-point exception flags is not part of the
+;;; contract. Quiet NaN inputs alone, nonfinite parameters including signaling
+;;; NaNs, any NaN KL log_q, zero KL mass and two infinite triplet distances
+;;; do not raise invalid, divide-by-zero or overflow. Signaling NaN data
+;;; other than KL log_q, indeterminate differences such as infinity minus
+;;; infinity inside a distance, and out-of-range BCE gradients can trap.
 
 ;; Test two half-open u64 byte ranges without signed comparisons. A range whose
 ;; last byte would wrap is invalid (-1), even against an empty range.
@@ -81,15 +116,29 @@
     (return 0)))
 
 ;; Mask the input before arithmetic. For binary losses take -abs(x); for KL
-;; preserve x. The two 96-byte output chunks each hold eight raw inputs (32
-;; bytes) and eight f64 exponentials (64 bytes); the last 64 bytes are scratch.
+;; preserve x. MINPS and MAXPS signal even for quiet NaNs, so NaN lanes first
+;; become zero for the exponential only and the raw input still reaches its
+;; lane helper. The sign of (infinity bits - |x| bits) picks those lanes, and
+;; exact 2^23 addition expands that sign to a mask without a vector compare.
+;; The two 96-byte output chunks each hold eight raw inputs (32 bytes) and
+;; eight f64 exponentials (64 bytes); the last 64 bytes are scratch.
 (def- metrics-prepare-exp ((x (ptr f32)) (i i64) (count i64) (binary i64) (buf (slice u8 mut) :borrowed)) -> i64
   (attrs avx512)
   (if (< (len buf) 256) (return -1))
   (let* ((mask i64 (- (shl 1 count) 1))
-         (v f32x16 (v512-maskz-loadu-f32 mask x i)))
-    (v512-storeu-f32! buf 0 v)
-    (if (> count 8) (v512-mask-storeu-f32! 65280 buf 64 v))
+         (raw f32x16 (v512-maskz-loadu-f32 mask x i))
+         (bits i32x16 (v512-cast-f32->i512 raw))
+         (sign i32x16 (v512-or-i512 (v512-and-i512 (v512-sub-i32 (v512-set1-i32 0x7f800000)
+                                                                  (v512-and-i512 bits (v512-set1-i32 0x7fffffff)))
+                                                   (v512-set1-i32 0x80000000))
+                                     (v512-set1-i32 0x3f000000)))
+         (flag f32x16 (v512-add-f32 (v512-sub-f32 (v512-set1-f32 0.5) (v512-cast-i512->f32 sign))
+                                    (v512-set1-f32 8388608.0)))
+         (nan i32x16 (v512-sub-i32 (v512-setzero-i512)
+                                    (v512-and-i512 (v512-cast-f32->i512 flag) (v512-set1-i32 1))))
+         (v f32x16 (v512-cast-i512->f32 (v512-and-i512 bits (v512-xor-i512 nan (v512-set1-i32 -1))))))
+    (v512-storeu-f32! buf 0 raw)
+    (if (> count 8) (v512-mask-storeu-f32! 65280 buf 64 raw))
     (if (= binary 1)
       (set! v (v512-cast-i512->f32 (v512-or-i512 (v512-cast-f32->i512 v) (v512-set1-i32 0x80000000))))
       (set! v (v512-min-f32 (v512-setzero-f32) v)))
@@ -152,7 +201,11 @@
 
 ;; Write one BCE gradient and return its loss. Use the small sigmoid branch
 ;; directly, so a correct positive logit does not lose its gradient to 1 - 1.
+;; Wide exp substitutes a numeric value for NaN logits, but both outputs must
+;; still propagate the raw logit even when the target would make cost zero.
 (def- metrics-bce-lane ((g (ptr f32 mut)) (i i64) (z f64) (y f64) (e f64) (scale f64)) -> f64
+  (if (= (f64-eq z z) 0)
+    (progn (ptr-put-f32! g i (f64->f32 z)) (return z)))
   (let* ((pos i64 (f64-ge z 0.0)) (cost f64 (if (= pos 1) (f64- 1.0 y) y))
          (small f64 (f64/ e (f64+ 1.0 e)))
          (grad f64 (if (= pos 1) (f64- cost small) (f64- small cost))))
@@ -224,15 +277,21 @@
   (slice-sub hi buf 96 96)
   (return (call-leaf metrics-bce-chunk g y i n hi scale sum)))
 
+;; Own the scratch for one block. Keeping the local buffer out of the loop
+;; preserves its stack-slot provenance for the verifier at -Os as well.
+(def- metrics-bce-block ((z (ptr f32)) (y (ptr f32)) (g (ptr f32 mut)) (i i64) (count i64)
+                         (scale f64) (sum f64)) -> f64 (attrs avx512)
+  (local-buf buf 256)
+  (call-leaf metrics-prepare-exp z i count 1 buf)
+  (let ((s f64 (call-leaf metrics-bce-chunk g y i count buf scale sum)))
+    (if (> count 8) (return (call-leaf metrics-bce-high g y (+ i 8) (- count 8) buf scale s)))
+    (return s)))
+
 ;; Batch the shared BCE exponential in 16 input lanes; sum only active losses.
 (def- metrics-bce-wide ((z (ptr f32)) (y (ptr f32)) (g (ptr f32 mut)) (n i64) (scale f64)) -> f64 (attrs avx512)
-  (local-buf buf 256)
   (let ((i i64 0) (sum f64 0.0))
     (while (< i n)
-      (let ((count i64 (if (< (- n i) 16) (- n i) 16)))
-        (call-leaf metrics-prepare-exp z i count 1 buf)
-        (set! sum (call-leaf metrics-bce-chunk g y i count buf scale sum))
-        (if (> count 8) (set! sum (call-leaf metrics-bce-high g y (+ i 8) (- count 8) buf scale sum))))
+      (set! sum (call-leaf metrics-bce-block z y g i (if (< (- n i) 16) (- n i) 16) scale sum))
       (set! i (+ i 16)))
     (return sum)))
 
@@ -302,15 +361,19 @@
   (slice-sub hi buf 96 96)
   (return (call-leaf metrics-kl-chunk q i n hi sum)))
 
-;; Vectorize exponentiation, validate every q lane before masking, and accumulate active nonzero terms.
-(def- metrics-kl-wide ((p (ptr f32)) (q (ptr f32)) (n i64)) -> f64 (attrs avx512)
+;; Own the scratch for one block, as the BCE block does for -Os provenance.
+(def- metrics-kl-block ((p (ptr f32)) (q (ptr f32)) (i i64) (count i64) (sum f64)) -> f64 (attrs avx512)
   (local-buf buf 256)
+  (call-leaf metrics-prepare-exp p i count 0 buf)
+  (let ((s f64 (call-leaf metrics-kl-chunk q i count buf sum)))
+    (if (> count 8) (return (call-leaf metrics-kl-high q (+ i 8) (- count 8) buf s)))
+    (return s)))
+
+;; Vectorize exponentiation, then let each lane classify its own log_q.
+(def- metrics-kl-wide ((p (ptr f32)) (q (ptr f32)) (n i64)) -> f64 (attrs avx512)
   (let ((sum f64 0.0) (i i64 0))
     (while (< i n)
-      (let ((count i64 (if (< (- n i) 16) (- n i) 16)))
-        (call-leaf metrics-prepare-exp p i count 0 buf)
-        (set! sum (call-leaf metrics-kl-chunk q i count buf sum))
-        (if (> count 8) (set! sum (call-leaf metrics-kl-high q (+ i 8) (- count 8) buf sum))))
+      (set! sum (call-leaf metrics-kl-block p q i (if (< (- n i) 16) (- n i) 16) sum))
       (set! i (+ i 16)))
     (return sum)))
 
@@ -355,26 +418,34 @@
   (slice-sub hi buf 96 96)
   (return (call-leaf metrics-focal-chunk out y i n hi alpha gamma)))
 
+;; Own the scratch for one block, as the BCE block does for -Os provenance.
+(def- metrics-focal-block ((z (ptr f32)) (y (ptr f32)) (out (ptr f64 mut)) (i i64) (count i64)
+                           (alpha f64) (gamma f64)) -> i64 (attrs avx512)
+  (local-buf buf 256)
+  (call-leaf metrics-prepare-exp z i count 1 buf)
+  (call-leaf metrics-focal-chunk out y i count buf alpha gamma)
+  (if (> count 8) (call-leaf metrics-focal-high out y (+ i 8) (- count 8) buf alpha gamma))
+  (return 0))
+
 ;; Batch the logistic exponential, then finish the focal power on active lanes.
 (def- metrics-focal-wide ((z (ptr f32)) (y (ptr f32)) (out (ptr f64 mut)) (n i64) (alpha f64) (gamma f64)) -> i64
   (attrs avx512)
-  (local-buf buf 256)
   (let ((i i64 0))
     (while (< i n)
-      (let ((count i64 (if (< (- n i) 16) (- n i) 16)))
-        (call-leaf metrics-prepare-exp z i count 1 buf)
-        (call-leaf metrics-focal-chunk out y i count buf alpha gamma)
-        (if (> count 8) (call-leaf metrics-focal-high out y (+ i 8) (- count 8) buf alpha gamma)))
+      (call-leaf metrics-focal-block z y out i (if (< (- n i) 16) (- n i) 16) alpha gamma)
       (set! i (+ i 16)))
     (return 1)))
 
 ;; Binary focal loss per element. Alpha weights y = 1; 1 - alpha weights y = 0.
-;; For soft labels use the linear blends for both p_t and alpha_t.
+;; For soft labels use the linear blends for both p_t and alpha_t. Nonfinite
+;; parameters are rejected by their bits first, so a signaling NaN parameter
+;; returns -1 instead of trapping in a floating-point comparison.
 (def v512_focal_loss_with_logits_f32 ((z (ptr f32)) (y (ptr f32)) (out (ptr f64 mut)) (n i64) (alpha f32)
                                       (gamma f32)) -> i64
   (if (or (ptr-null? z) (ptr-null? y) (ptr-null? out) (< n 0) (> n 1073741824)
+          (>= (bit-and (f32->bits alpha) 0x7fffffff) 0x7f800000)
           (= (f32-ge alpha 0.0) 0) (= (f32-le alpha 1.0) 0)
-          (= (f32-ge gamma 0.0) 0) (>= (bit-and (f32->bits gamma) 0x7fffffff) 0x7f800000))
+          (>= (bit-and (f32->bits gamma) 0x7fffffff) 0x7f800000) (= (f32-ge gamma 0.0) 0))
     (return -1))
   (if (or (= (call-leaf metrics-disjoint (ptr-addr out) (* n 8) (ptr-addr z) (* n 4)) 0)
           (= (call-leaf metrics-disjoint (ptr-addr out) (* n 8) (ptr-addr y) (* n 4)) 0))
@@ -385,8 +456,14 @@
   (return (call-leaf metrics-focal-scalar z y out n (f32->f64 alpha) (f32->f64 gamma))))
 
 ;; Hinge with NaN propagation instead of clamping an unordered value to zero.
+;; An ordered comparison replaces MAXSD, which signals even for a quiet NaN.
+;; Two infinite distances are indeterminate, so name that canonical quiet NaN
+;; instead of forming infinity minus infinity for a defined result.
 (def- metrics-hinge ((ap f64) (an f64) (margin f64)) -> f64
-  (return (f64-max 0.0 (f64+ (f64- (f64-sqrt ap) (f64-sqrt an)) margin))))
+  (if (and (= (f64->bits ap) 0x7ff0000000000000) (= (f64->bits an) 0x7ff0000000000000))
+    (return (bits->f64 0x7ff8000000000000)))
+  (let ((loss f64 (f64+ (f64- (f64-sqrt ap) (f64-sqrt an)) margin)))
+    (return (if (= (f64-lt loss 0.0) 1) 0.0 loss))))
 
 ;; Widen before subtraction and preserve scalar summation order on row retries.
 (def- metrics-triplet-row64 ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (start i64) (end i64) (margin f64)) -> f64
@@ -410,24 +487,70 @@
       (set! row (+ row 1)))
     (return 0)))
 
+;; Test bit equality over one row of at least 16 features. This runs only
+;; after a squared distance came out tiny, where halving may have rounded a
+;; nonzero subnormal difference to zero, so the vector sum alone cannot tell
+;; exact zero from underflow. Opposite-signed zeros fail the bit-equality test
+;; and take the f64 retry; raw input lanes are only bitcast, while the final
+;; reduction operates on finite +1/-1 markers.
+(def- metrics-triplet-equal ((a (ptr f32)) (b (ptr f32)) (start i64) (end i64)) -> i64 (attrs avx512)
+  (let ((i i64 start) (bad i32x16 (v512-setzero-i512)))
+    (while (<= i (- end 16))
+      (set! bad (v512-or-i512 bad (v512-xor-i512 (v512-cast-f32->i512 (v512-loadu-f32 a i))
+                                                  (v512-cast-f32->i512 (v512-loadu-f32 b i)))))
+      (set! i (+ i 16)))
+    ;; Equality is idempotent, so one overlapping block at the row end covers
+    ;; the tail without a scalar loop or a read into the next row.
+    (if (< i end)
+      (set! bad (v512-or-i512 bad (v512-xor-i512 (v512-cast-f32->i512 (v512-loadu-f32 a (- end 16)))
+                                                  (v512-cast-f32->i512 (v512-loadu-f32 b (- end 16)))))))
+    ;; A lane differs exactly when bad or its negation carries the sign bit.
+    ;; Encode that sign as +1 or -1, then let the maximum report any lane.
+    (let ((mark i32x16 (v512-xor-i512 (v512-and-i512 (v512-or-i512 bad (v512-sub-i32 (v512-setzero-i512) bad))
+                                                      (v512-set1-i32 0x80000000))
+                                       (v512-set1-i32 0xbf800000))))
+      (return (if (= (f32->bits (v512-reduce-max-f32 (v512-cast-i512->f32 mark))) 0x3f800000) 0 1)))))
+
 ;; Sum half-distance squares in registers; return f64 bits or -1 for a retry.
-;; Halving avoids overflow at opposite-sign FLT_MAX. Clipping before FMA also
-;; marks NaN/Inf for retry and bounds each 256-term lane sum below 2^113.
+;; An integer prescan sends NaN, infinity and inputs above 2^59 to the exact
+;; row before any floating-point lane work, so MINPS cannot signal a quiet
+;; NaN. The bound also keeps the sum of 256 half-difference squares at most
+;; 2^126. Large
+;; differences inside the bound still retry through the magnitude check, and
+;; large cancelling inputs simply take the exact row. A masked final block
+;; is exactly a full block whose inactive differences are zero, so the
+;; full-block error bound covers every tail and no lane sees over 256 terms.
 (def- metrics-triplet-row32 ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (start i64) (end i64) (margin f64)) -> i64
   (attrs avx512)
-  (let ((i i64 start) (last i64 (- end 15)) (ap f32x16 (v512-setzero-f32)) (an f32x16 (v512-setzero-f32))
+  (let ((i i64 start) (ap f32x16 (v512-setzero-f32)) (an f32x16 (v512-setzero-f32))
         (ep f32x16 (v512-setzero-f32)) (en f32x16 (v512-setzero-f32)) (mag f32x16 (v512-setzero-f32))
-        (half f32x16 (v512-set1-f32 0.5)) (lim f32x16 (v512-set1-f32 5e15)) (abs-bits i32x16 (v512-set1-i32 0x7fffffff)))
-    (while (< i last)
+        (bad i32x16 (v512-setzero-i512)) (half f32x16 (v512-set1-f32 0.5))
+        (lim i32x16 (v512-set1-i32 0x5d000000)) (abs-bits i32x16 (v512-set1-i32 0x7fffffff)))
+    ;; Absolute bits order like nonnegative integers, and 2^59 is 0x5d000000.
+    ;; Any lane above the bound leaves a negative difference in bad.
+    (while (<= i (- end 16))
+      (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 a i)) abs-bits))))
+      (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 p i)) abs-bits))))
+      (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 n i)) abs-bits))))
+      (set! i (+ i 16)))
+    ;; The check is idempotent, so an overlapping end block covers the tail.
+    (if (< i end)
+      (progn
+        (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 a (- end 16))) abs-bits))))
+        (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 p (- end 16))) abs-bits))))
+        (set! bad (v512-or-i512 bad (v512-sub-i32 lim (v512-and-i512 (v512-cast-f32->i512 (v512-loadu-f32 n (- end 16))) abs-bits))))))
+    (if (= (f32->bits (v512-reduce-max-f32 (v512-cast-i512->f32
+              (v512-xor-i512 (v512-and-i512 bad (v512-set1-i32 0x80000000)) (v512-set1-i32 0xbf800000))))) 0x3f800000)
+      (return -1))
+    (set! i start)
+    ;; Feed the previous rounding residual into FMA and use FastTwoSum to
+    ;; save each addition's residual. A negative q is at most half an ulp
+    ;; of its sum, so comparing signed values also orders magnitudes.
+    (while (<= i (- end 16))
       (let* ((x f32x16 (v512-mul-f32 (v512-loadu-f32 a i) half))
-             (dp f32x16 (v512-sub-f32 x (v512-mul-f32 (v512-loadu-f32 p i) half)))
-             (dn f32x16 (v512-sub-f32 x (v512-mul-f32 (v512-loadu-f32 n i) half))))
-        (set! dp (v512-min-f32 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 dp) abs-bits)) lim))
-        (set! dn (v512-min-f32 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 dn) abs-bits)) lim))
+             (dp f32x16 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 (v512-sub-f32 x (v512-mul-f32 (v512-loadu-f32 p i) half))) abs-bits)))
+             (dn f32x16 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 (v512-sub-f32 x (v512-mul-f32 (v512-loadu-f32 n i) half))) abs-bits))))
         (set! mag (v512-max-f32 mag (v512-max-f32 dp dn)))
-        ;; Feed the previous rounding residual into FMA and use FastTwoSum
-        ;; to save this addition's residual. A negative q is at most half
-        ;; an ulp of ap, so comparing signed values also orders magnitudes.
         (let* ((q f32x16 (v512-fmadd-f32 dp dp ep)) (next f32x16 (v512-add-f32 ap q)))
           (set! ep (v512-sub-f32 (v512-min-f32 ap q) (v512-sub-f32 next (v512-max-f32 ap q))))
           (set! ap next))
@@ -435,6 +558,18 @@
           (set! en (v512-sub-f32 (v512-min-f32 an q) (v512-sub-f32 next (v512-max-f32 an q))))
           (set! an next)))
       (set! i (+ i 16)))
+    (if (< i end)
+      (let* ((k i64 (- (shl 1 (- end i)) 1))
+             (x f32x16 (v512-mul-f32 (v512-maskz-loadu-f32 k a i) half))
+             (dp f32x16 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 (v512-sub-f32 x (v512-mul-f32 (v512-maskz-loadu-f32 k p i) half))) abs-bits)))
+             (dn f32x16 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 (v512-sub-f32 x (v512-mul-f32 (v512-maskz-loadu-f32 k n i) half))) abs-bits))))
+        (set! mag (v512-max-f32 mag (v512-max-f32 dp dn)))
+        (let* ((q f32x16 (v512-fmadd-f32 dp dp ep)) (next f32x16 (v512-add-f32 ap q)))
+          (set! ep (v512-sub-f32 (v512-min-f32 ap q) (v512-sub-f32 next (v512-max-f32 ap q))))
+          (set! ap next))
+        (let* ((q f32x16 (v512-fmadd-f32 dn dn en)) (next f32x16 (v512-add-f32 an q)))
+          (set! en (v512-sub-f32 (v512-min-f32 an q) (v512-sub-f32 next (v512-max-f32 an q))))
+          (set! an next))))
     (if (= (f32-ge (v512-reduce-max-f32 mag) 5e15) 1) (return -1))
     ;; Split into a 2^-8 lattice and a small residual. Below 32768 the lattice
     ;; sums exactly; the four f32 reduction steps only round the residual.
@@ -446,18 +581,14 @@
       (if (or (= (f64-ge ps 32768.0) 1) (= (f64-ge ns 32768.0) 1)) (return -1))
       (set! ps (f64+ ps (f32->f64 (v512-reduce-add-f32 (v512-add-f32 (v512-sub-f32 ap hp) ep)))))
       (set! ns (f64+ ns (f32->f64 (v512-reduce-add-f32 (v512-add-f32 (v512-sub-f32 an hn) en)))))
-      ;; At most 15 f64 tail elements, without reading across the next row.
-      (while (< i end)
-        (let* ((x f64 (f32->f64 (ptr-load-f32 a i)))
-               (dp f64 (f64- x (f32->f64 (ptr-load-f32 p i))))
-               (dn f64 (f64- x (f32->f64 (ptr-load-f32 n i)))))
-          (if (or (>= (f64->bits (f64-abs dp)) (f64->bits 1e16))
-                  (>= (f64->bits (f64-abs dn)) (f64->bits 1e16)))
-            (return -1))
-          (set! ps (f64+ ps (f64* 0.25 (f64* dp dp))))
-          (set! ns (f64+ ns (f64* 0.25 (f64* dn dn)))))
-        (set! i (+ i 1)))
-      (if (or (= (f64-lt ps 1e-36) 1) (= (f64-lt ns 1e-36) 1)) (return -1))
+      ;; Exact zero is common when an anchor repeats a positive or negative,
+      ;; and it needs no f64 retry. A tiny distance that is not exact zero
+      ;; still retries, because the f32 squares may have lost it entirely.
+      (if (= (f64-lt ps 1e-36) 1)
+        (if (= (call-leaf metrics-triplet-equal a p start end) 1) (set! ps 0.0) (return -1)))
+      (if (= (f64-lt ns 1e-36) 1)
+        (if (= (call-leaf metrics-triplet-equal a n start end) 1) (set! ns 0.0) (return -1)))
+      (if (and (= (f64-eq ps 0.0) 1) (= (f64-eq ns 0.0) 1)) (return (f64->bits (f64+ margin 0.0))))
       (let* ((rp f64 (f64* 2.0 (f64-sqrt ps))) (rn f64 (f64* 2.0 (f64-sqrt ns)))
              (loss f64 (f64+ (f64- rp rn) margin))
              (err f64 (f64+ (f64* 9.5e-8 (f64+ rp rn)) (f64+ (f64* 2.3e-16 margin) 1.2e-7))))
@@ -483,15 +614,16 @@
     (return 1)))
 
 ;; One margin loss per contiguous row of d features, with no distance epsilon.
-;; Use scalar for d < 32 or when the f32 error bound (at most 256 FMAs per lane)
-;; does not apply to the width.
+;; Wide dispatch starts at d = 32 (matching the base cutoff). Use scalar
+;; below that width or when the f32 error bound (at most 256 FMAs per lane)
+;; does not apply. The margin is classified by bits before any comparison.
 (def v512_triplet_margin_loss_f32 ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (out (ptr f64 mut)) (rows i64)
                                    (d i64) (margin f32)) -> i64
   (if (or (ptr-null? a) (ptr-null? p) (ptr-null? n) (ptr-null? out)
           (< rows 0) (> rows 1073741824) (< d 0) (> d 1073741824)
-          (= (f32-ge margin 0.0) 0) (>= (bit-and (f32->bits margin) 0x7fffffff) 0x7f800000))
+          (>= (bit-and (f32->bits margin) 0x7fffffff) 0x7f800000) (= (f32-ge margin 0.0) 0))
     (return -1))
-  (let ((bytes i64 (* (* rows d) 4)) (ob i64 (if (= d 0) 0 (* rows 8))) (oa u64 (ptr-addr out)))
+  (let ((bytes i64 (* (* rows d) 4)) (ob i64 (* rows 8)) (oa u64 (ptr-addr out)))
     (if (or (= (call-leaf metrics-disjoint oa ob (ptr-addr a) bytes) 0)
             (= (call-leaf metrics-disjoint oa ob (ptr-addr p) bytes) 0)
             (= (call-leaf metrics-disjoint oa ob (ptr-addr n) bytes) 0))
