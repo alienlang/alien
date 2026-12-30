@@ -3,7 +3,7 @@
 (module data.protobuf_grammar
   (export parse-raw PState pstate-msgs pstate-enums pstate-pkg
           RMsg rmsg-full rmsg-line rmsg-fields rmsg-rnums rmsg-rnames
-          REnum renum-full renum-line renum-values renum-alias
+          REnum renum-full renum-line renum-values renum-rnums renum-rnames renum-alias
           RField rfield-name rfield-num rfield-label rfield-tname rfield-key rfield-packed rfield-oneof rfield-line
           add-pkg-prefixes reg-msgs reg-enums resolve-kind map-key-kind? range-map first-reserved name-set
           PbEnumDef make-pbenumdef pbenumdef-name pbenumdef-values pbenumdef-names build-enums
@@ -185,8 +185,9 @@
   (struct RMsg (full str) (fields (list RField)) (rnums (list (pair i64 i64))) (rnames (list str)) (noneofs i64)
     (line i64))
 
-  ;; One parsed enum: full name, (name . number) values (reversed), allow_alias flag, and line.
-  (struct REnum (full str) (values (list (pair str i64))) (alias bool) (line i64))
+  ;; One parsed enum: full name, values (reversed), reserved ranges and names, allow_alias flag, and line.
+  (struct REnum (full str) (values (list (pair str i64))) (rnums (list (pair i64 i64))) (rnames (list str))
+    (alias bool) (line i64))
 
   ;; Parser state shared across nesting: parsed messages and enums (reversed), package, name bytes, package count.
   (struct PState (msgs (list RMsg)) (enums (list REnum)) (pkg str) (name-bytes i64) (pkgs i64))
@@ -434,6 +435,47 @@
              (t (sterr ts nx "expected , or ; in reserved")))))
         (t (sterr ts i "expected a reserved number or name")))))
 
+  ;; Parses one signed int32 enum reservation endpoint.
+  (def- p-enum-int ((ts Toks) (i i64)) -> (Step i64)
+    (let* ((neg (tok-is? ts i "-"))
+           (ni (if neg (fx+ i 1) i))
+           (v (if (fx= (tok-kind-at ts ni) 1) (int-lit (tok-text-at ts ni)) -1)))
+      (if (or (fx< v 0) (fx> v (if neg 2147483648 2147483647)))
+        (sterr ts ni "enum reserved value out of the int32 range")
+        (StepOk (fx+ ni 1) (if neg (fx- 0 v) v)))))
+
+  ;; Parses an enum reserved statement: signed ranges (to max included) or quoted names, never both.
+  (def- p-enum-reserved ((ts Toks) (i i64) (e REnum) (mode i64)) -> (Step REnum)
+    (let* ((k0 (tok-kind-at ts i)) (num (or (fx= k0 1) (tok-is? ts i "-"))))
+      (cond
+        ((or (and (fx= k0 2) (fx= mode 1)) (and num (fx= mode 2)))
+         (sterr ts i "cannot mix enum value names and numbers in the same reserved statement"))
+        ((fx= k0 2)
+         (match (p-strs ts i (strbuf-new 16))
+           ((StepOk j nm) (let ((e2 (renum-with-rnames e (cons nm (renum-rnames e)))))
+                            (cond
+                              ((tok-is? ts j ",") (p-enum-reserved ts (fx+ j 1) e2 2))
+                              ((tok-is? ts j ";") (StepOk (fx+ j 1) e2))
+                              (t (sterr ts j "expected , or ; in reserved")))))
+           ((StepErr er) (StepErr er))))
+        (num
+         (match (p-enum-int ts i)
+           ((StepErr er) (StepErr er))
+           ((StepOk j lo)
+            (match (cond
+                     ((not (tok-is? ts j "to")) (StepOk j lo))
+                     ((tok-is? ts (fx+ j 1) "max") (StepOk (fx+ j 2) 2147483647))
+                     (t (p-enum-int ts (fx+ j 1))))
+              ((StepErr er) (StepErr er))
+              ((StepOk nx hi)
+               (let ((e2 (renum-with-rnums e (cons (cons lo hi) (renum-rnums e)))))
+                 (cond
+                   ((fx< hi lo) (sterr ts i "invalid enum reserved range"))
+                   ((tok-is? ts nx ",") (p-enum-reserved ts (fx+ nx 1) e2 1))
+                   ((tok-is? ts nx ";") (StepOk (fx+ nx 1) e2))
+                   (t (sterr ts nx "expected , or ; in reserved")))))))))
+        (t (sterr ts i "expected a reserved number or name")))))
+
   ;; Parses oneof members until "}" (group index g), adding them to m.
   (def- p-oneof ((ts Toks) (i i64) (g i64) (m RMsg)) -> (Step RMsg)
     (cond
@@ -469,8 +511,9 @@
          ((StepOk j o) (p-enum-values ts j (if (equal o "allow_alias=true") (renum-with-alias e t) e)))
          ((StepErr er) (StepErr er))))
       ((tok-is? ts i "reserved")
-       (let ((j (skip-past ts i ";" 0)))
-         (if (fx< j 0) (sterr ts i "unbalanced } in enum reserved statement") (p-enum-values ts j e))))
+       (match (p-enum-reserved ts (fx+ i 1) e 0)
+         ((StepOk j e2) (p-enum-values ts j e2))
+         ((StepErr er) (StepErr er))))
       ((not (fx= (tok-kind-at ts i) 0)) (sterr ts i "expected an enum value name"))
       ((not (tok-is? ts (fx+ i 1) "=")) (sterr ts (fx+ i 1) "expected = after enum value name"))
       (t (let* ((neg (tok-is? ts (fx+ i 2) "-"))
@@ -494,7 +537,7 @@
         (cond
           ((not (tok-is? ts (fx+ i 2) "{")) (sterr ts (fx+ i 2) "expected {"))
           ((fx> (len err) 0) (sterr ts i err))
-          (t (match (p-enum-values ts (fx+ i 3) (make-renum full nil nil (line-at ts (tok-start ts (fx+ i 1)))))
+          (t (match (p-enum-values ts (fx+ i 3) (make-renum full nil nil nil nil (line-at ts (tok-start ts (fx+ i 1)))))
                ((StepOk j e) (StepOk j (pstate-with-name-bytes (pstate-with-enums st (cons e (pstate-enums st))) nb)))
                ((StepErr e) (StepErr e))))))))
 
@@ -716,18 +759,25 @@
   (def- range-map ((rs (list (pair i64 i64))) (acc (map i64 i64))) -> (map i64 i64)
     (if (null rs)
       acc
-      (range-map (cdr rs) (map-put acc (car (car rs)) (let ((hi (map-get-or acc (car (car rs)) 0))) (if (fx> hi (cdr (car rs))) hi (cdr (car rs))))))))
+      (range-map (cdr rs) (map-put acc (car (car rs)) (let ((hi (map-get-or acc (car (car rs)) -2147483649))) (if (fx> hi (cdr (car rs))) hi (cdr (car rs))))))))
 
-  ;; First ascending field number covered by a reserved range (a sweep with the running maximum upper bound of the
-  ;; ranges starting at or below it, linear after sorting), or -1.
+  ;; First ascending number covered by a reserved range (a sweep with the running maximum upper bound of the
+  ;; ranges starting at or below it, linear after sorting), or 2147483648, which neither fields nor enums use.
   (def- first-reserved ((nums (list i64)) (los (list i64)) (rm (map i64 i64)) (runmax i64)) -> i64
     (cond
-      ((null nums) -1)
+      ((null nums) 2147483648)
       ((and (pairp los) (fx<= (car los) (car nums)))
-       (let ((hi (map-get-or rm (car los) 0)))
+       (let ((hi (map-get-or rm (car los) -2147483649)))
          (first-reserved nums (cdr los) rm (if (fx> hi runmax) hi runmax))))
       ((fx>= runmax (car nums)) (car nums))
       (t (first-reserved (cdr nums) los rm runmax))))
+
+  ;; True when sorted reserved ranges overlap, sweeping their running maximum upper bound once.
+  (def- ranges-overlap? ((los (list i64)) (rm (map i64 i64)) (runmax i64)) -> bool
+    (cond ((null los) nil)
+          ((fx<= (car los) runmax) t)
+          (t (let ((hi (map-get-or rm (car los) -2147483649)))
+               (ranges-overlap? (cdr los) rm (if (fx> hi runmax) hi runmax))))))
 
   ;; Set of reserved field names.
   (def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
@@ -736,29 +786,37 @@
   ;; Enum type: value names by number (first declared wins) and numbers by name.
   (struct PbEnumDef (name str) (values (map i64 str)) (names (map str i64)))
 
-  ;; Builds enum value maps (first name per number), checking proto3 rules (zero first, unique names, allow_alias).
-  (def- build-enum-values ((e REnum) (vs (list (pair str i64))) (first bool) (aliased bool) (byn (map i64 str))
-                           (names (map str i64))) -> (res/Result PbEnumDef str)
+  ;; Builds enum value maps (first name per number), checking proto3 rules and reserved names and numbers.
+  (def- build-enum-values ((e REnum) (rnames (map str bool)) (vs (list (pair str i64))) (first bool) (aliased bool)
+                           (byn (map i64 str)) (names (map str i64))) -> (res/Result PbEnumDef str)
     (let ((ln (renum-line e)) (nm (renum-full e)))
       (if (null vs)
-        (let ((err (cond (first " has no values")
-                         ((and (renum-alias e) (not aliased)) " sets allow_alias but no two values share a number")
-                         (t ""))))
+        (let* ((rm (range-map (renum-rnums e) (map))) (los (map-keys rm))
+               (bad (first-reserved (map-keys byn) los rm -2147483649))
+               (err (cond (first " has no values")
+                          ((or (not (fx= (length (renum-rnums e)) (length los)))
+                               (ranges-overlap? los rm -2147483649))
+                           " has overlapping reserved ranges")
+                          ((not (fx= (length (renum-rnames e)) (map-len rnames))) " reserves a name twice")
+                          ((not (fx= bad 2147483648)) (cat " uses reserved value " (str bad)))
+                          ((and (renum-alias e) (not aliased)) " sets allow_alias but no two values share a number")
+                          (t ""))))
           (if (fx> (len err) 0) (res/Err (decl-err ln "enum " nm err)) (res/Ok (make-pbenumdef nm byn names))))
         (let* ((vn (car (car vs))) (vv (cdr (car vs))) (seen (map-has byn vv))
                (err (cond
                       ((and first (not (fx= vv 0))) " must start with a zero value in proto3")
                       ((map-has names vn) (cat " defines " (clip vn) " twice"))
+                      ((map-has rnames vn) (cat " uses reserved name " (clip vn)))
                       ((and seen (not (renum-alias e))) (cat " reuses value " (str vv) " without allow_alias"))
                       (t ""))))
           (if (fx> (len err) 0) (res/Err (decl-err ln "enum " nm err))
-            (build-enum-values e (cdr vs) nil (or aliased seen) (if seen byn (map-put byn vv vn)) (map-put names vn vv)))))))
+            (build-enum-values e rnames (cdr vs) nil (or aliased seen) (if seen byn (map-put byn vv vn)) (map-put names vn vv)))))))
 
   ;; Builds every enum definition into acc.
   (def- build-enums ((es (list REnum)) (acc (map str PbEnumDef))) -> (res/Result (map str PbEnumDef) str)
     (if (null es)
       (res/Ok acc)
-      (match (build-enum-values (car es) (reverse (renum-values (car es))) t nil (map) (map))
+      (match (build-enum-values (car es) (name-set (renum-rnames (car es)) (map)) (reverse (renum-values (car es))) t nil (map) (map))
         ((res/Ok ed) (build-enums (cdr es) (map-put acc (pbenumdef-name ed) ed)))
         ((res/Err e) (res/Err e)))))
 
@@ -832,7 +890,7 @@
       ((ResolvedErr e) (ResolvedErr e))
       ((ResolvedOk md w) (let* ((rm (range-map (rmsg-rnums m) (map)))
                        (bad (first-reserved (pbmsgdef-order md) (map-keys rm) rm 0)))
-                  (if (fx< bad 0)
+                  (if (fx= bad 2147483648)
                     (ResolvedOk md w)
                     (ResolvedErr (decl-err (rmsg-line m) "message " (rmsg-full m) (cat " uses reserved field number " (str bad)))))))))
 

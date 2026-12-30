@@ -212,8 +212,8 @@
       (th/ck "map put over a singular value keeps the size exact"
           (and (equal (pb/pb-msg-size m2) 6) (equal (enc-hex (pb/pb-encode-deterministic sm m2)) "0a0408011002"))))))
 
-;; Enum value options and enum reserved statements are skipped token by token; braces inside them must balance, since
-;; the package scan counts every brace (an unbalanced one hid `package p;` or invented a package from inside an enum).
+;; Enum value options are skipped token by token, so braces inside them must balance, since the package scan
+;; counts every brace (an unbalanced one hid `package p;` or invented a package from inside an enum).
 (def- t-braces ((tl th/Tally)) -> th/Tally
   (->> tl
     (th/ck "unbalanced { in enum value options" (not (parses? "syntax = \"proto3\"; enum E { A = 0 [ { ]; } package p; message B { E e = 1; }")))
@@ -225,6 +225,72 @@
         (match (pb/pb-schema-parse "syntax = \"proto3\"; enum E { A = 0 [(o) = { x: 1 }]; } package p; message B { E e = 1; }")
           ((res/Ok s) (and (equal (pb/pb-schema-message-names s) (list "p.B")) (equal (pb/pb-schema-enum-names s) (list "p.E"))))
           ((res/Err _) nil)))))
+
+;; Enum reservations have the same force as message ones, including negative and max ranges.
+(def- t-enum-reserved ((tl th/Tally)) -> th/Tally
+  (let ((e (lambda ((body str)) -> str (cat "syntax = \"proto3\"; enum E { " body " }"))))
+    (->> tl
+      (th/ck "enum reserved number before the value"
+          (not (parses? (funcall e "A = 0; reserved 2; B = 2;"))))
+      (th/ck "enum reserved number after the value"
+          (not (parses? (funcall e "A = 0; B = 2; reserved 2;"))))
+      (th/ck "enum reserved range includes both ends"
+          (and (not (parses? (funcall e "A = 0; reserved 2 to 4; B = 2;")))
+               (not (parses? (funcall e "A = 0; reserved 2 to 4; B = 4;")))
+               (parses? (funcall e "A = 0; reserved 2 to 4; B = 5;"))))
+      (th/ck "enum reserved negative range"
+          (and (not (parses? (funcall e "A = 0; reserved -5 to -2; B = -3;")))
+               (parses? (funcall e "A = 0; reserved -5 to -2; B = -1;"))
+               (not (parses? (funcall e "A = 0; reserved -1; B = -1;")))))
+      (th/ck "enum reserved range crosses zero"
+          (not (parses? (funcall e "reserved -1 to 1; A = 0;"))))
+      (th/ck "enum reserved to max"
+          (and (not (parses? (funcall e "A = 0; reserved 10 to max; B = 2147483647;")))
+               (parses? (funcall e "A = 0; reserved 10 to max; B = 9;"))))
+      (th/ck "enum reserved int32 ends"
+          (and (not (parses? (funcall e "A = 0; reserved -2147483648; B = -2147483648;")))
+               (not (parses? (funcall e "A = 0; reserved 2147483648;")))
+               (not (parses? (funcall e "A = 0; reserved -2147483649;")))))
+      (th/ck "enum reserved hex and octal numbers"
+          (and (not (parses? (funcall e "A = 0; reserved 0x10; B = 16;")))
+               (not (parses? (funcall e "A = 0; reserved 010; B = 8;")))))
+      (th/ck "enum reserved name"
+          (and (not (parses? (funcall e "A = 0; reserved \"B\"; B = 1;")))
+               (parses? (funcall e "A = 0; reserved \"B\"; C = 1;"))))
+      (th/ck "enum reserved concatenated and single-quoted names"
+          (and (not (parses? (funcall e "A = 0; reserved \"B\" \"C\"; BC = 1;")))
+               (not (parses? (funcall e "A = 0; reserved 'B'; B = 1;")))))
+      (th/ck "enum reservations in several statements"
+          (parses? (funcall e "A = 0; reserved 2, 4 to 6; reserved \"OLD\", \"OLDER\"; B = 3;")))
+      (th/ck "enum reserved alias still counts"
+          (not (parses? (funcall e "option allow_alias = true; A = 0; reserved 1; B = 1; C = 1;"))))
+      (th/ck "enum reserved rejects a mixed statement"
+          (and (not (parses? (funcall e "A = 0; reserved 1, \"B\";")))
+               (not (parses? (funcall e "A = 0; reserved \"B\", 1;")))))
+      (th/ck "enum reserved rejects malformed ranges"
+          (and (not (parses? (funcall e "A = 0; reserved ;")))
+               (not (parses? (funcall e "A = 0; reserved 4 to 2;")))
+               (not (parses? (funcall e "A = 0; reserved 2 to;")))
+               (not (parses? (funcall e "A = 0; reserved -;")))
+               (not (parses? (funcall e "A = 0; reserved 2 3;")))
+               (not (parses? (funcall e "A = 0; reserved B;")))))
+      (th/ck "reserved cannot name an enum value"
+          (not (parses? (funcall e "reserved = 0;"))))
+      (th/ck "enum reserved ranges must not overlap"
+          (and (not (parses? (funcall e "A = 0; reserved 2 to 4, 4 to 6;")))
+               (not (parses? (funcall e "A = 0; reserved 2 to 4; reserved 4 to 6;")))
+               (not (parses? (funcall e "A = 0; reserved -6 to -4, -5;")))
+               (parses? (funcall e "A = 0; reserved 2 to 4, 5 to 6;"))))
+      (th/ck "enum reserved numbers must not repeat"
+          (and (not (parses? (funcall e "A = 0; reserved 2, 2;")))
+               (not (parses? (funcall e "A = 0; reserved 2; reserved 2;")))))
+      (th/ck "enum reserved names must not repeat"
+          (and (not (parses? (funcall e "A = 0; reserved \"B\", \"B\";")))
+               (not (parses? (funcall e "A = 0; reserved \"B\"; reserved \"B\";")))))
+      (th/ck "nested enum reserved number"
+          (not (parses? "syntax = \"proto3\"; message M { enum E { A = 0; reserved 1; B = 1; } }")))
+      (th/ck "enum reserved error names the value"
+          (fx>= (string-find (parse-err (funcall e "A = 0; reserved 2 to 4; B = 3;")) "reserved value 3" 0) 0)))))
 
 ;; Exposes the raw record representation for testing malformed field slots.
 (def- (as-raw a b) ((x a)) -> b
@@ -276,7 +342,7 @@
 ;; Runs every check; returns the marker or raises with the failures.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-float) (t-schema) (t-model) (t-reschema) (t-lexer) (t-cross) (t-braces)
-              (t-raw-field-shape) (t-token-spans))))
+              (t-enum-reserved) (t-raw-field-shape) (t-token-spans))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
       (error (cat "protobuf_conformance_test failed (" (str (length (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"
