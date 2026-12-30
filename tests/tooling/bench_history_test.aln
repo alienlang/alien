@@ -5,11 +5,12 @@
 ;;; P1 >=3% -Os/mobile/Wasm32 size and RSS growth, same-host vs cross-host profile handling,
 ;;; aarch64_* hardware-suite isolation and validation, and live --check / --summary against
 ;;; bench/history/*.jsonl.
-;;; Run with: build/alien --strict-types --verify-ir --lib-dir lib --file tests/tooling/bench_history_test.aln --run main
+;;; Run with: build/alien --strict-types --verify-ir --lib-dir lib --lib-dir tools/scripts/history --file tests/tooling/bench_history_test.aln --run main
 
 (import sh :as sh)
 (import sjson :as j)
 (import bench_history_cohort_helpers)
+(import bench_history_debt :as bhd)
 
 ;;; ============================================================================
 ;;; Section 1: Hygienic Test Macros
@@ -2385,6 +2386,352 @@
             (jfalse (j/jget-map (decode-stdout chk-cap) "debt_bank" (map)) "cap_breached")
             (jstr= (get-db-bucket (decode-stdout chk-cap) "peak_rss") "worst_metric" (M-MID)))))))
 
+;; One merge's parents: retired probe per side (0 absent, 1 flat, 2 regressed past +6%), then whether an
+;; active metric put that side in pay-down. The parents' OR therefore lands flat, historically alone in
+;; pay-down, or in pay-down in both scopes, and no other state is reachable.
+(type MergeParents (tuple i64 i64 bool bool))
+
+;; One snapshot form: "legacy" (the single old-scope bit), "dual" (both maps disclosed), or "writer" (the
+;; snapshot synthesize-merge-reconciled itself produces), with the disclosed current and historical bits.
+(type MergeForm (tuple str bool bool))
+
+;; One row of the merge-state table: parents, form, the merge row's active and retired values, the
+;; historical max drift a later retirement must disclose, the two bits after that row steps the hysteresis,
+;; and the exact error when the snapshot must fail closed ("" when it must replay).
+(type MergeCase (tuple MergeParents MergeForm i64 i64 str bool bool str))
+
+;; Cohort fields every merge-table row carries, so a cohort_series_root can retire the merged cohort.
+(def- ms-coh ((tc str)) -> str
+  (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"" tc "\""))
+
+;; The toolchain sha of the cohort the merge happens in.
+(def- ms-tc-a () -> str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+;; The toolchain sha of the fresh cohort that retires the merged one.
+(def- ms-tc-b () -> str "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+;; True iff either side tracks the retired probe.
+(def- ms-present-p ((ps MergeParents)) -> bool (or (fx> (at ps 0) 0) (fx> (at ps 1) 0)))
+
+;; True iff the parents' current peak_rss OR carries pay-down, which only an active metric can do.
+(def- ms-cur-req ((ps MergeParents)) -> bool (or (at ps 2) (at ps 3)))
+
+;; True iff the parents' historical peak_rss OR carries pay-down, from an active metric or a regressed probe.
+(def- ms-hist-req ((ps MergeParents)) -> bool
+  (or (ms-cur-req ps) (fx= (at ps 0) 2) (fx= (at ps 1) 2)))
+
+;; Builds a mem map with mid_rss_kb at mid, adding the retired probe at ret-val when the side tracks it.
+(def- ms-mem ((ret i64) (ret-val str) (mid str)) -> str
+  (if (fx= ret 0) (cat "{\"" (M-MID) "\":" mid "}") (mem2 ret-val mid)))
+
+;; Builds the five rows before a merge-table merge: a root holding only mid_rss_kb, then two rows a side, so
+;; a side can introduce the retired probe on its own and only then regress it. Parents are commits 3 and 5.
+(def- ms-base-rows ((ps MergeParents)) -> (list str)
+  (let ((coh (ms-coh (ms-tc-a))))
+    (list (db-mem "" "01" "1" "H" coh (ms-mem 0 "0" "1000"))
+          (db-mem "1" "02" "2" "H" coh (ms-mem (at ps 0) "1000" "1000"))
+          (db-mem "2" "03" "3" "H" coh (ms-mem (at ps 0) (if (fx= (at ps 0) 2) "1090" "1000")
+                                                (if (at ps 2) "1090" "1000")))
+          (db-mem "1" "04" "4" "H" coh (ms-mem (at ps 1) "1000" "1000"))
+          (db-mem "4" "05" "5" "H" coh (ms-mem (at ps 1) (if (fx= (at ps 1) 2) "1090" "1000")
+                                                (if (at ps 3) "1090" "1000"))))))
+
+;; Builds a five-bucket pay-down map that is flat apart from the peak_rss and gc_alloc bits given.
+(def- ms-pd-map ((peak bool) (gc bool)) -> str
+  (cat "{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":"
+       (if peak "true" "false") ",\"gc_alloc\":" (if gc "true" "false") "}"))
+
+;; Builds a complete reconciled snapshot over the parents' union, with current map pdm and whatever
+;; historical field fragment hist-field carries ("" for a legacy snapshot).
+(def- ms-snap-raw ((present bool) (pdm str) (hist-field str)) -> str
+  (let ((ret (lambda ((v str)) -> str (if present (cat "\"" (M-RET) "\":" v ",") ""))))
+    (cat "\"reconciled\":{\"eff_best\":{" (ret "1000.0") "\"" (M-MID) "\":1000.0}"
+         ",\"zero_locked\":{" (ret "false") "\"" (M-MID) "\":false}"
+         ",\"workload_shas\":{" (ret "\"w111\"") "\"" (M-MID) "\":\"w111\"}"
+         ",\"pay_down_mode\":" pdm hist-field ",\"applied_rebase_ids\":[]}")))
+
+;; Builds the historical_pay_down_mode fragment for map hm.
+(def- ms-hist-field ((hm str)) -> str (cat ",\"historical_pay_down_mode\":" hm))
+
+;; Builds merge commit 6 of parents 3 and 5 carrying snapshot snap and the given measured values.
+(def- ms-merge-row ((present bool) (snap str) (mid i64) (ret-val i64)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" "06") "6" "live_run" "H" "w111" nil
+                (jcat (ms-coh (ms-tc-a)) (jcat (ps2 "3" "5") snap)) "{}" "{}"
+                (ms-mem (if present 1 0) (str ret-val) (str mid)) "{}"))
+
+;; Builds a cohort_series_root retiring the merged cohort with superseded disclosure (pd, md). This row is
+;; where the historical vector becomes visible, because the disclosure has to match one scope in full.
+(def- ms-root-row ((pd bool) (md str)) -> str
+  (db-mem "" "07" "7" "H"
+          (jcat (ms-coh (ms-tc-b))
+            (cat "\"values_kind\":\"measured\",\"cohort_series_root\":true,\"debt_cap_waived\":true"
+                 ",\"superseded_cohort\":{\"cohort_key\":\"H|solo|1|" (ms-tc-a) "\",\"last_commit\":\""
+                 (s40 "6") "\",\"max_drift_pct\":" md ",\"pay_down_mode\":" (if pd "true" "false")
+                 ",\"cap_breached\":false}"))
+          (mem2 "1000" "1000")))
+
+;; Decodes JSON row strings into records, keeping order and skipping blank lines. A row that does not decode
+;; as an object stops the suite, because replay would only skip an empty record as ineligible.
+(def- (ms-decode-rows v) ((rows (list str)) (acc (list (map str v)))) -> (list (map str v))
+  (cond
+    ((null rows) (reverse acc))
+    ((fx= (len (trim-ws (car rows))) 0) (ms-decode-rows (cdr rows) acc))
+    (t
+     (let ((d (j/decode (car rows))))
+       (ms-decode-rows (cdr rows)
+                       (cons (if (and (eq (car d) 'ok) (mapp (cdr d)))
+                               (cdr d)
+                               (error "merge-state row is not a JSON object")) acc))))))
+
+;; Replays row strings through the Debt Bank in process, which is what lets the table cover every state
+;; without spawning the CLI hundreds of times.
+(def- (ms-compute v) ((rows (list str))) -> (pair sym v)
+  (bhd/compute-debt-bank (ms-decode-rows rows nil)))
+
+;; The error text of a rejected replay, or "" when replay succeeded.
+(def- (ms-err v) ((res (pair sym v))) -> str
+  (let ((e (cdr res))) (if (and (eq (car res) 'err) (stringp e)) e "")))
+
+;; The peak_rss bucket of a successful replay, or an empty map.
+(def- (ms-peak v) ((res (pair sym v))) -> (map str v)
+  (if (mapp (cdr res)) (j/jget-map (j/jget-map (cdr res) "buckets" (map)) "peak_rss" (map)) (map)))
+
+;; The specification the table checks replay against, for a merge row inside the 2-6% hysteresis band.
+;; Returns #(error current historical). A disclosed bit survives unless it clears a parents' OR, and a legacy
+;; bit loses peak_rss to the parents only when a retired entry already explains it historically alone.
+(def- ms-model ((ps MergeParents) (fm MergeForm)) -> (tuple str bool bool)
+  (let* ((cur-req (ms-cur-req ps))
+         (hist-req (ms-hist-req ps))
+         (dc (at fm 1))
+         (dh (at fm 2))
+         (e-cur "reconciled snapshot cannot clear active pay_down_mode on bucket peak_rss")
+         (e-hist "reconciled snapshot cannot clear historical pay_down_mode on bucket peak_rss"))
+    (cond
+      ((equal (at fm 0) "writer") (vec "" cur-req hist-req))
+      ((and cur-req (not dc)) (vec e-cur nil nil))
+      ((equal (at fm 0) "legacy")
+       (if (and hist-req (not dc))
+         (vec e-hist nil nil)
+         (vec "" (if (and (ms-present-p ps) hist-req (not cur-req)) nil dc) (or hist-req dc))))
+      ((and hist-req (not dh)) (vec e-hist nil nil))
+      ((and dc (not dh))
+       (vec "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket peak_rss" nil nil))
+      (t (vec "" dc dh)))))
+
+;; Every parent pair that differs in which side tracks the probe, which side regressed it, or which side an
+;; active metric put in pay-down. Probe absent, on one side and on both all appear, regressed and flat.
+(def- ms-parent-states () -> (list MergeParents)
+  (list (vec 0 0 nil nil) (vec 1 0 nil nil) (vec 0 1 nil nil) (vec 1 1 nil nil)
+        (vec 2 0 nil nil) (vec 0 2 nil nil) (vec 2 1 nil nil) (vec 1 2 nil nil) (vec 2 2 nil nil)
+        (vec 0 0 t nil) (vec 0 0 nil t) (vec 0 0 t t)
+        (vec 1 0 t nil) (vec 0 1 nil t) (vec 1 1 t t)
+        (vec 2 0 t nil) (vec 2 1 nil t) (vec 1 2 t nil) (vec 2 2 t t)))
+
+;; Every snapshot form a merge can arrive in: the writer's own, a legacy bit either way, and all four
+;; disclosed current/historical pairs.
+(def- ms-forms () -> (list MergeForm)
+  (list (vec "writer" nil nil) (vec "legacy" nil nil) (vec "legacy" t t)
+        (vec "dual" nil nil) (vec "dual" nil t) (vec "dual" t nil) (vec "dual" t t)))
+
+;; Builds the table rows for one parent pair across every snapshot form still in fms.
+(def- ms-cases-for ((ps MergeParents) (fms (list MergeForm)) (acc (list MergeCase))) -> (list MergeCase)
+  (if (null fms)
+    acc
+    (let ((m (ms-model ps (car fms))))
+      (ms-cases-for ps (cdr fms)
+                    (cons (vec ps (car fms) 1030 1050 (if (ms-present-p ps) "5.0" "3.0")
+                               (at m 1) (at m 2) (at m 0))
+                          acc)))))
+
+;; Builds the full merge-state table: every parent pair against every snapshot form, with the merge row at
+;; +3% active and +5% retired, where the hysteresis preserves both bits instead of deciding them.
+(def- ms-table ((pss (list MergeParents)) (acc (list MergeCase))) -> (list MergeCase)
+  (if (null pss) acc (ms-table (cdr pss) (ms-cases-for (car pss) (ms-forms) acc))))
+
+;; Merge rows outside the band, which the table's +3%/+5% row cannot reach: each scope exits below +2% and
+;; enters at +6% on its own metrics, so a current bit can exit while a retired +5% holds the historical one.
+(def- ms-hysteresis-cases () -> (list MergeCase)
+  (list (vec (vec 2 1 nil nil) (vec "writer" nil nil) 1010 1010 "1.0" nil nil "")
+        (vec (vec 2 1 nil nil) (vec "writer" nil nil) 1010 1050 "5.0" nil t "")
+        (vec (vec 2 1 nil nil) (vec "dual" t t) 1010 1050 "5.0" nil t "")
+        (vec (vec 2 1 nil nil) (vec "dual" t t) 1010 1010 "1.0" nil nil "")
+        (vec (vec 1 1 nil nil) (vec "writer" nil nil) 1070 1000 "7.0" t t "")
+        (vec (vec 1 1 nil nil) (vec "writer" nil nil) 1030 1070 "7.0" nil t "")
+        (vec (vec 1 1 nil nil) (vec "dual" t t) 1019 1000 "1.9" nil nil "")
+        (vec (vec 1 1 nil nil) (vec "dual" t t) 1021 1000 "2.1" t t "")
+        (vec (vec 1 1 nil nil) (vec "writer" nil nil) 1059 1000 "5.9" nil nil "")
+        (vec (vec 1 1 nil nil) (vec "writer" nil nil) 1061 1000 "6.1" t t "")
+        (vec (vec 0 0 nil nil) (vec "legacy" t t) 1010 1000 "1.0" nil nil "")))
+
+;; One bit as a digit, for merge-state check labels.
+(def- ms-bit ((b bool)) -> str (if b "1" "0"))
+
+;; A merge-state row's check label, naming the whole state so a failure says which one replay got wrong.
+(def- ms-label ((c MergeCase)) -> str
+  (let ((ps (at c 0)) (fm (at c 1)))
+    (cat "merge state probe=(" (str (at ps 0)) "," (str (at ps 1)) ") active=(" (ms-bit (at ps 2)) ","
+         (ms-bit (at ps 3)) ") form=" (at fm 0) " disclosed=(" (ms-bit (at fm 1)) "," (ms-bit (at fm 2))
+         ") merge=(" (str (at c 2)) "," (str (at c 3)) ")")))
+
+;; The snapshot a merge-state row carries. A writer row asks synthesize-merge-reconciled for it, so the table
+;; also proves --record never writes a merge its own replay rejects; "" when synthesis itself failed.
+(def- (ms-snapshot v) ((c MergeCase) (base (list str))) -> str
+  (let* ((ps (at c 0))
+         (fm (at c 1))
+         (present (ms-present-p ps)))
+    (cond
+      ((equal (at fm 0) "writer")
+       (let ((res (bhd/synthesize-merge-reconciled (ms-decode-rows base nil) (s40 "3") (s40 "5"))))
+         (if (eq (car res) 'ok) (cat "\"reconciled\":" (j/encode (cdr res))) "")))
+      ((equal (at fm 0) "legacy") (ms-snap-raw present (ms-pd-map (at fm 1) nil) ""))
+      (t (ms-snap-raw present (ms-pd-map (at fm 1) nil)
+                      (ms-hist-field (ms-pd-map (at fm 2) nil)))))))
+
+;; Checks one merge-state row three ways. The merged cohort shows the current bit, retiring it with the
+;; historical disclosure has to succeed, and retiring it with that bit flipped has to fail unless the flipped
+;; disclosure is exactly the current scope's, which a retirement may always disclose instead.
+(def- ms-check-case ((c MergeCase) (fails (list str))) -> (list str)
+  (let* ((base (ms-base-rows (at c 0)))
+         (snap (ms-snapshot c base))
+         (rows (append base (list (ms-merge-row (ms-present-p (at c 0)) snap (at c 2) (at c 3)))))
+         (res (ms-compute rows))
+         (want-err (at c 7)))
+    (chk (ms-label c)
+         (if (fx> (len want-err) 0)
+           (and (fx> (len snap) 0) (equal (ms-err res) want-err))
+           (let* ((peak (ms-peak res))
+                  (ok-root (ms-compute (append rows (list (ms-root-row (at c 6) (at c 4))))))
+                  (bad-root (ms-compute (append rows (list (ms-root-row (not (at c 6)) (at c 4))))))
+                  (md (jget-f64-or (cdr (j/decode (cat "{\"x\":" (at c 4) "}"))) "x" -1.0))
+                  (flipped-is-current (and (not (equal (at c 5) (at c 6)))
+                                           (f64-near-p md (f64/ (f64 (fx- (at c 2) 1000)) 10.0) 1e-6))))
+             (and (fx> (len snap) 0)
+                  (eq (car res) 'ok)
+                  (equal (j/jget-bool peak "pay_down_mode" (not (at c 5))) (at c 5))
+                  (jnear peak "drift_pct" (f64/ (f64 (fx- (at c 2) 1000)) 10.0) 1e-6)
+                  (jstr= peak "worst_metric" (M-MID))
+                  (eq (car ok-root) 'ok)
+                  (eq (car bad-root) (if flipped-is-current 'ok 'err)))))
+         fails)))
+
+;; Runs every merge-state row still in cases.
+(def- ms-run-cases ((cases (list MergeCase)) (fails (list str))) -> (list str)
+  (if (null cases) fails (ms-run-cases (cdr cases) (ms-check-case (car cases) fails))))
+
+;; Tests the merge-state table and the historical maps that have to fail closed. Each table row is its own
+;; check, so the count in the banner covers the states rather than one combined assertion.
+(bh-deftest test-debt-bank-merge-snapshot-states
+  (let* ((table (ms-run-cases (append (ms-table (ms-parent-states) nil) (ms-hysteresis-cases)) fails))
+         ;; A clean merge whose parents carry peak_rss historically alone, then a retirement: the writer's
+         ;; snapshot says current false and historical true, and the outgoing cohort still discloses +5.0%.
+         (ps (vec 2 1 nil nil))
+         (base (ms-base-rows ps))
+         (snap-ok (ms-snapshot (vec ps (vec "writer" nil nil) 1030 1050 "5.0" nil t "") base))
+         (rows-ok (append base (list (ms-merge-row t snap-ok 1030 1050) (ms-root-row t "5.0"))))
+         (rows-pms (append base (list (ms-merge-row t (swap-text snap-ok "\"reconciled\":" "\"post_merge_snapshot\":")
+                                                    1030 1050)
+                                      (ms-root-row t "5.0"))))
+         (bad (lambda ((hist-field str)) -> str
+                (ms-err (ms-compute (append base (list (ms-merge-row t (ms-snap-raw t (ms-pd-map nil nil) hist-field)
+                                                               1030 1050)))))))
+         (flat-base (ms-base-rows (vec 1 1 nil nil)))
+         (flat-bad (lambda ((pdm str) (hm str)) -> str
+                     (ms-err (ms-compute (append flat-base
+                                                 (list (ms-merge-row t (ms-snap-raw t pdm (ms-hist-field hm))
+                                                                     1030 1050))))))))
+    (bh-checks table
+      ("W3-78: a clean synthesized merge with the probe regressed on one side records current false beside historical true, and retiring that cohort still discloses the old scope at +5.0% under either snapshot key"
+       (and (str-contains snap-ok "\"historical_pay_down_mode\"")
+            (eq (car (ms-compute rows-ok)) 'ok)
+            (eq (car (ms-compute rows-pms)) 'ok)))
+      ("W3-79: a historical_pay_down_mode that is not an object, omits peak_rss, names an unknown bucket or holds a non-boolean fails closed with its exact error"
+       (and (equal (bad ",\"historical_pay_down_mode\":12345")
+                   "reconciled snapshot historical_pay_down_mode must be a JSON object")
+            (equal (bad (ms-hist-field "{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"gc_alloc\":false}"))
+                   "reconciled historical_pay_down_mode omitted required bucket peak_rss")
+            (equal (bad (ms-hist-field "{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":true,\"gc_alloc\":false,\"rss\":true}"))
+                   "unknown bucket in reconciled historical_pay_down_mode: rss")
+            (equal (bad (ms-hist-field "{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":1,\"gc_alloc\":false}"))
+                   "non-boolean reconciled historical_pay_down_mode for peak_rss")))
+      ("W3-80: the two vectors may differ only where their scopes do, so a gc_alloc bit in one map alone fails closed either way round"
+       (and (equal (flat-bad (ms-pd-map nil nil) (ms-pd-map nil t))
+                   "reconciled historical_pay_down_mode may differ from pay_down_mode only on bucket peak_rss, not gc_alloc")
+            (equal (flat-bad (ms-pd-map nil t) (ms-pd-map nil nil))
+                   "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket gc_alloc"))))))
+
+;; Records rows one at a time onto the rows before them, returning how many recorded and the first error.
+;; Over-cap rows are allowed here because --allow-over-cap is not persisted on an ordinary row, so the ledger
+;; itself does not say which of its rows needed it; what this gate holds is that every row still records.
+(def- (ms-replay-rows v) ((rows (list (map str v))) (prev (list (map str v))) (n i64)) -> (tuple i64 str)
+  (if (null rows)
+    (vec n "")
+    (let ((res (bhd/validate-append-debt-bank prev (list (car rows)) t)))
+      (if (eq (car res) 'ok)
+        (ms-replay-rows (cdr rows) (append prev (list (car rows))) (fx+ n 1))
+        (vec n (ms-err res))))))
+
+;; Builds a v2 report rows[] array holding only the retired probe and mid_rss_kb.
+(def- ms-report-rows ((ret str) (mid str)) -> str
+  (cat "[{\"id\":\"" (M-RET) "\",\"value\":" ret "},{\"id\":\"" (M-MID) "\",\"value\":" mid "}]"))
+
+;; Builds one recorded live_run ledger row for a real git commit sha, with parent ps ("" for the root).
+(def- ms-git-row ((ps str) (day str) (sha str) (ret str) (mid str)) -> str
+  (cat "{\"schema\":2,\"kind\":\"perf_guard\",\"ts_utc\":\"" (norm-ts "2026-10" day)
+       "\",\"sha\":\"" (sub sha 0 10) "\",\"commit\":\"" sha
+       "\",\"source\":\"live_run\",\"values_kind\":\"measured\""
+       ",\"host_profile\":\"" (H-EPYC) "\",\"host_full\":\"" (H-EPYC)
+       "\",\"workload_sha\":\"w111\",\"parent_shas\":["
+       (if (fx> (len ps) 0) (cat "\"" ps "\"") "")
+       "],\"compile_insns\":{},\"compile_wall_us\":{},\"sizes\":{},\"mem\":" (mem2 ret mid)
+       ",\"runtime_insns\":{},\"alloc_bytes\":{},\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}"))
+
+;; Tests the two things the table cannot show on its own: the live ledger records row by row, and a real git
+;; merge in the live ledger's state records through --record and keeps recording afterwards.
+(bh-deftest test-debt-bank-live-replay-and-merge-record
+  (let* (;; 1) Every live row in order. Parsing the ledger and appending it in process needs no git ancestry,
+         ;;    which matters because a history rewrite can leave no ledger row an ancestor of the branch.
+         (live (ms-decode-rows (split-lines (read-hist repo "perf_guard.jsonl")) nil))
+         (replayed (ms-replay-rows live nil 0))
+         ;; 2) The live state in git: one side carries the retired probe past +6% while mid_rss_kb sits at +3%
+         ;;    after the merge, so current peak_rss is false in the hysteresis band and historical is true.
+         ;;    The graph comes first and the ledger names its real commits, then --record synthesizes the merge.
+         (dir (init-pg-at repo tmp "w3_ret_git_merge"))
+         (_br (run-in repo dir (list "git" "symbolic-ref" "HEAD" "refs/heads/main")))
+         (_c1 (commit-pg-file repo dir "c1.txt" "1\n" (norm-ts "2026-10" "01") "c1"))
+         (h1 (git-head-sha repo dir))
+         (_s0 (run-in repo dir (list "git" "checkout" "-q" "-b" "side")))
+         (_s1 (commit-pg-file repo dir "s1.txt" "2\n" (norm-ts "2026-10" "02") "s1"))
+         (hs (git-head-sha repo dir))
+         (_m0 (run-in repo dir (list "git" "checkout" "-q" "main")))
+         (_c2 (commit-pg-file repo dir "c2.txt" "3\n" (norm-ts "2026-10" "03") "c2"))
+         (h2 (git-head-sha repo dir))
+         (mg (git-merge-ts repo dir "side" (norm-ts "2026-10" "04") "merge side"))
+         (_wl (write-rel dir "bench/history/perf_guard.jsonl"
+                         (join-nl (list (ms-git-row "" "01" h1 "1000" "1000")
+                                        (ms-git-row h1 "02" hs "1067" "1000")
+                                        (ms-git-row h1 "03" h2 "1000" "1010")))))
+         (rmg (rec-v2-at repo dir bin (sh/path-join tmp "ret_gmg.json") "\"workload_sha\":\"w111\""
+                         (ms-report-rows "1050" "1030")))
+         (merge-line (last-nonempty-line (split-lines (read-hist dir "perf_guard.jsonl")) ""))
+         (merge-rec (let ((d (j/decode merge-line))) (if (mapp (cdr d)) (cdr d) (map))))
+         (snap (j/jget-map merge-rec "reconciled" (map)))
+         (_c5 (commit-pg-file repo dir "c5.txt" "5\n" (norm-ts "2026-10" "05") "c5"))
+         (r5 (rec-v2-at repo dir bin (sh/path-join tmp "ret_g5.json") "\"workload_sha\":\"w111\""
+                        (ms-report-rows "1050" "1030")))
+         (chk-dir (bh-chk repo bin dir "--report-only"))
+         (peak (get-db-bucket (decode-stdout chk-dir) "peak_rss")))
+    (bh-checks fails
+      ("W3-81: every row of bench/history/perf_guard.jsonl records in order onto the rows before it"
+       (and (fx> (length live) 300) (fx= (at replayed 0) (length live)) (fx= (len (at replayed 1)) 0)))
+      ("W3-82: --record accepts its own synthesized merge when one side carries the retired probe past +6%, writing current peak_rss false beside historical true, and the next commit records too"
+       (and (all-rc= 0 mg rmg r5 chk-dir)
+            (fx= (len (j/jget-vec merge-rec "parent_shas" (vec))) 2)
+            (jfalse (j/jget-map snap "pay_down_mode" (map)) "peak_rss")
+            (jtrue (j/jget-map snap "historical_pay_down_mode" (map)) "peak_rss")
+            (jfalse peak "pay_down_mode")
+            (jstr= peak "worst_metric" (M-MID))
+            (jnear peak "drift_pct" 3.0 1e-6))))))
+
 ;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
 (def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)
                      (ci str) (cw str) (sz str) (mm str) (rt str) (ab str)) -> str
@@ -2845,6 +3192,8 @@
       test-debt-bank-retired-rss-scope
       test-debt-bank-retired-rss-history
       test-debt-bank-retired-rss-peak-rss
+      test-debt-bank-merge-snapshot-states
+      test-debt-bank-live-replay-and-merge-record
       test-w32-volatile-filter
       test-w32-r2-seal
       test-debt-bank-coverage-and-parity
@@ -2857,16 +3206,27 @@
       test-a64-grouping
       test-a64-backfill-order)))
 
+;; Keeps the failed labels among check outcomes, dropping the tag chk put on each one.
+(def- bh-failures ((outcomes (list str)) (acc (list str))) -> (list str)
+  (if (null outcomes)
+    acc
+    (let ((o (car outcomes)))
+      (bh-failures (cdr outcomes)
+                   (if (and (fx>= (len o) 5) (equal (sub o 0 5) "FAIL "))
+                     (cons (sub o 5 (len o)) acc)
+                     acc)))))
+
 ;; Entry point executing all bench_history verification checks inside an isolated temp directory.
 (def main () -> str (!io !fs !exec !try)
   (let* ((repo (or (sh/cwd) "."))
-         (fails (sh/with-temp-dir "alien_bh_test"
-                  (lambda ((tmp str)) -> (list str)
-                    (run-all-checks repo tmp)))))
+         (outcomes (sh/with-temp-dir "alien_bh_test"
+                     (lambda ((tmp str)) -> (list str)
+                       (run-all-checks repo tmp))))
+         (fails (bh-failures outcomes nil)))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 170 checks")
+        (print (cat "BENCH_HISTORY_TESTS_PASSED " (str (length outcomes)) " checks"))
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
-        (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))
+        (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop fails t (strbuf-new 256))))
         (error "bench_history_test failed")))))

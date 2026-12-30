@@ -48,9 +48,10 @@
       (let ((tr (trim-ws (car xs))))
         (last-nonempty-line (cdr xs) (if (fx> (len tr) 0) tr acc)))))
 
-  ;; Appends label to failure list fails when cond-p is false.
+  ;; Records one check outcome, tagged so the banner can count the checks that ran rather than repeat a
+  ;; number somebody has to keep in step by hand.
   (def chk ((label str) (cond-p bool) (fails (list str))) -> (list str)
-    (if cond-p fails (cons label fails)))
+    (cons (cat (if cond-p "ok " "FAIL ") label) fails))
 
   ;; Runs argv inside dir with repo/build on PATH, returning #(rc stdout stderr).
   (def run-in ((repo str) (dir str) (argv (list (? str)))) -> (tuple i64 str str) !exec

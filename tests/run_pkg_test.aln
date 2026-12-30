@@ -2019,7 +2019,7 @@
         alien
         "bench_history --strict-types --verify-ir"
         "tests/tooling/bench_history_test.aln"
-        (list "--strict-types" "--verify-ir")
+        (list "--strict-types" "--verify-ir" "--lib-dir" "tools/scripts/history")
         "BENCH_HISTORY_TESTS_PASSED"
         (all-modes))
       (run-modes repo-dir

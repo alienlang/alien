@@ -1474,45 +1474,116 @@
   (def- any-ci-perf-id-p ((ks (list str))) -> bool
     (and (pairp ks) (or (ci-perf-id-p (car ks)) (any-ci-perf-id-p (cdr ks)))))
 
-  ;; Validates that reconciled.pay_down_mode covers all 6 canonical buckets and never clears active or historical pay_down_mode, so a snapshot cannot
-  ;; silently flip a disclosed peak_rss bit off and have it restored later.
-  ;; A merge row written before the ci_perf bucket has 5 flags: ci_perf may be omitted only when ci-active is nil.
-  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool)) (hist-req (vec bool)) (ci-active bool)) -> (pair (? str) (vec bool))
-    (let* ((bks (if (or ci-active (has pm "ci_perf"))
-                  (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "ci_perf")
-                  (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc")))
-           (chk-extra (validate-merge-pd-extra-loop pm (map-keys pm))))
-      (if (stringp chk-extra)
-        (cons chk-extra req-pd)
-        (validate-merge-pd-req-loop pm bks req-pd hist-req req-pd))))
+  ;; The six Debt-Bank buckets in pay-down vector order.
+  (def- debt-bucket-names () -> (list str)
+    (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "ci_perf"))
 
-  ;; Rejects unknown bucket keys or non-boolean values in reconciled.pay_down_mode.
-  (def- (validate-merge-pd-extra-loop v) ((pm (map str v)) (keys (list str))) -> (? str)
+  ;; Names the first bucket where got drops a bit that req carries, or nil when got keeps every required bit.
+  ;; kind is "active" for the current scope and "historical" for the scope that still counts retired metrics.
+  (def- pd-clear-err ((bks (list str)) (req (vec bool)) (got (vec bool)) (kind str)) -> (? str)
+    (if (null bks)
+      nil
+      (let* ((k (car bks))
+             (idx (bucket-index k)))
+        (if (and (at req idx) (not (at got idx)))
+          (cat "reconciled snapshot cannot clear " kind " pay_down_mode on bucket " k)
+          (pd-clear-err (cdr bks) req got kind)))))
+
+  ;; Validates one reconciled pay-down map named field: it covers all 6 canonical buckets with booleans and
+  ;; never clears a bit of req, which is the parents' OR under that map's own bucket scope. A merge row
+  ;; written before the ci_perf bucket has 5 flags, so ci_perf may be omitted only when ci-active is nil.
+  (def- (validate-merge-pd-complete v) ((pm (map str v)) (field str) (req (vec bool)) (kind str) (ci-active bool))
+    -> (pair (? str) (vec bool))
+    (let* ((bks (if (or ci-active (has pm "ci_perf"))
+                  (debt-bucket-names)
+                  (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc")))
+           (chk-extra (validate-merge-pd-extra-loop pm field (map-keys pm))))
+      (if (stringp chk-extra)
+        (cons chk-extra req)
+        (validate-merge-pd-req-loop pm field bks req kind req))))
+
+  ;; Rejects unknown bucket keys or non-boolean values in one reconciled pay-down map.
+  (def- (validate-merge-pd-extra-loop v) ((pm (map str v)) (field str) (keys (list str))) -> (? str)
     (if (null keys)
       nil
       (let* ((k (car keys))
              (idx (bucket-index k)))
         (cond
-          ((fx< idx 0) (cat "unknown bucket in reconciled pay_down_mode: " k))
-          ((not (j/json-bool-p (get pm k))) (cat "non-boolean reconciled pay_down_mode for " k))
-          (t (validate-merge-pd-extra-loop pm (cdr keys)))))))
+          ((fx< idx 0) (cat "unknown bucket in reconciled " field ": " k))
+          ((not (j/json-bool-p (get pm k))) (cat "non-boolean reconciled " field " for " k))
+          (t (validate-merge-pd-extra-loop pm field (cdr keys)))))))
 
-  ;; Verifies every required bucket is present in reconciled.pay_down_mode and >= parent OR on both the current
-  ;; and the historical pay-down vectors, so a snapshot cannot clear either.
-  (def- (validate-merge-pd-req-loop v) ((pm (map str v)) (bks (list str)) (req-pd (vec bool)) (hist-req (vec bool))
-                                        (acc (vec bool))) -> (pair (? str) (vec bool))
+  ;; Verifies every bucket is present in one reconciled pay-down map and at least the parents' OR under its
+  ;; scope, returning the disclosed vector itself so an extra disclosed bit reaches the merged state.
+  (def- (validate-merge-pd-req-loop v) ((pm (map str v)) (field str) (bks (list str)) (req (vec bool))
+                                        (kind str) (acc (vec bool))) -> (pair (? str) (vec bool))
     (if (null bks)
       (cons nil acc)
       (let* ((k (car bks))
              (idx (bucket-index k)))
         (if (not (has pm k))
-          (cons (cat "reconciled pay_down_mode omitted required bucket " k) acc)
+          (cons (cat "reconciled " field " omitted required bucket " k) acc)
           (let ((val (j/jget-bool pm k nil)))
-            (cond ((and (at req-pd idx) (not val))
-                   (cons (cat "reconciled snapshot cannot clear active pay_down_mode on bucket " k) acc))
-                  ((and (at hist-req idx) (not val))
-                   (cons (cat "reconciled snapshot cannot clear historical pay_down_mode on bucket " k) acc))
-                  (t (validate-merge-pd-req-loop pm (cdr bks) req-pd hist-req (set-pd-idx acc idx (or (at req-pd idx) val))))))))))
+            (if (and (at req idx) (not val))
+              (cons (cat "reconciled snapshot cannot clear " kind " pay_down_mode on bucket " k) acc)
+              (validate-merge-pd-req-loop pm field (cdr bks) req kind (set-pd-idx acc idx val))))))))
+
+  ;; Checks the one relation the two scopes can stand in. The historical vector counts a superset of the
+  ;; metrics, so it never drops a current bit, and the scopes differ only in peak_rss, so no other bucket
+  ;; may differ between them.
+  (def- merge-pd-scope-err ((bks (list str)) (cur (vec bool)) (hist (vec bool))) -> (? str)
+    (if (null bks)
+      nil
+      (let* ((k (car bks))
+             (idx (bucket-index k)))
+        (cond
+          ((and (at cur idx) (not (at hist idx)))
+           (cat "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket " k))
+          ((and (not (equal k "peak_rss")) (not (equal (at cur idx) (at hist idx))))
+           (cat "reconciled historical_pay_down_mode may differ from pay_down_mode only on bucket peak_rss, not " k))
+          (t (merge-pd-scope-err (cdr bks) cur hist))))))
+
+  ;; Resolves a merge snapshot's two pay-down vectors from the parents' ORs (req-pd current, hist-req
+  ;; historical). A parent pair stands in one of three states per bucket, because the historical scope counts
+  ;; a superset of the metrics: flat in both, peak_rss in pay-down historically alone (a retired probe on one
+  ;; side or both did that), or in pay-down in both. The snapshot then comes in one of two forms:
+  ;; - Current form, which --record writes: pay_down_mode carries the current vector and
+  ;;   historical_pay_down_mode carries the historical one. Each map must keep its own parents' OR, each
+  ;;   disclosed bit reaches its own vector, and merge-pd-scope-err holds the pair to a reachable relation.
+  ;;   One bit could never say this, because a retired probe at +6% on one side leaves current false and
+  ;;   historical true, while an active metric in the 2-6% hysteresis band can legitimately hold current true
+  ;;   beside it.
+  ;; - Legacy form, written before the retirement: the single pay_down_mode bit is an old-scope disclosure, so
+  ;;   it must keep both parents' ORs. The historical vector keeps the parents' OR beside the disclosure. The
+  ;;   current vector takes the disclosure, except that it surrenders peak_rss to the parents when a retired
+  ;;   entry is present and the parents already carry that bucket historically alone, which is the one case
+  ;;   where the old lineage explains the bit on its own. A flat retired entry explains nothing.
+  (def- (resolve-merge-pay-down v) ((snap (map str v)) (req-pd (vec bool)) (hist-req (vec bool))
+                                    (retired-seen bool) (ci-active bool)) -> (tuple (? str) (vec bool) (vec bool))
+    (let ((r-cur (validate-merge-pd-complete (j/jget-map snap "pay_down_mode" (map))
+                                             "pay_down_mode" req-pd "active" ci-active)))
+      (cond
+        ((stringp (car r-cur)) (vec (car r-cur) req-pd hist-req))
+        ((has snap "historical_pay_down_mode")
+         (if (not (mapp (get snap "historical_pay_down_mode")))
+           (vec "reconciled snapshot historical_pay_down_mode must be a JSON object" req-pd hist-req)
+           (let* ((r-hist (validate-merge-pd-complete (j/jget-map snap "historical_pay_down_mode" (map))
+                                                      "historical_pay_down_mode" hist-req "historical" ci-active))
+                  (serr (if (stringp (car r-hist))
+                          (car r-hist)
+                          (merge-pd-scope-err (debt-bucket-names) (cdr r-cur) (cdr r-hist)))))
+             (if (stringp serr)
+               (vec serr req-pd hist-req)
+               (vec nil (cdr r-cur) (cdr r-hist))))))
+        (t
+         (let ((cerr (pd-clear-err (debt-bucket-names) hist-req (cdr r-cur) "historical")))
+           (if (stringp cerr)
+             (vec cerr req-pd hist-req)
+             (vec nil
+                  (if (and retired-seen (at hist-req 3) (not (at req-pd 3)))
+                    (set-pd-idx (cdr r-cur) 3 (at req-pd 3))
+                    (cdr r-cur))
+                  (pd-or hist-req (cdr r-cur)))))))))
 
   ;; Computes overflow-safe base * (nb / ob) using log-space fallback when direct multiplication overflows.
   (def- scale-floor-safe ((base f64) (ob f64) (nb f64)) -> f64
@@ -1781,33 +1852,26 @@
                  (vec rberr p1 (map))
                  (let* ((req-pd (pd-or (at p1 1) (at p2 1)))
                         (hist-req (pd-or (at p1 10) (at p2 10)))
-                        (pdm (j/jget-map snap "pay_down_mode" (map)))
                         (ci-active (or (at req-pd 5) (any-ci-perf-id-p (map-keys item-set))
                                        (any-ci-perf-id-p (map-keys (at p1 0))) (any-ci-perf-id-p (map-keys (at p2 0)))
                                        (any-ci-perf-id-p (map-keys (j/jget-map snap "eff_best" (map))))))
-                        (r-pd (validate-merge-pd-complete pdm req-pd hist-req ci-active))
                         (ebm (j/jget-map snap "eff_best" (map)))
                         (zlm (j/jget-map snap "zero_locked" (map)))
                         (wsm (if (mapp (get snap "workload_shas"))
                                (j/jget-map snap "workload_shas" (map))
                                (j/jget-map snap "workload_sha" (map))))
-                        ;; An old snapshot's peak_rss pay-down may come from a retired metric alone, and only then
-                        ;; is it stale for the current scope, so the current vector takes that bucket from the
-                        ;; parents. A flat retired entry alone does not explain it: the bit only drops when the
-                        ;; parents' historical vector already carries it and their current vector does not. The
-                        ;; historical vector keeps whatever the snapshot disclosed, and the other buckets keep the
-                        ;; snapshot as before.
+                        ;; A retired entry in either parent or in any snapshot metric map is the only thing that
+                        ;; can make a legacy snapshot's peak_rss bit stale; resolve-merge-pay-down says when.
                         (retired-seen (or (retired-key-in-keys-p (map-keys (at p1 0)))
                                           (retired-key-in-keys-p (map-keys (at p2 0)))
                                           (retired-key-in-keys-p (map-keys ebm))
                                           (retired-key-in-keys-p (map-keys zlm))
                                           (retired-key-in-keys-p (map-keys wsm))))
-                        (cur-pd (if (and retired-seen (at hist-req 3) (not (at req-pd 3)))
-                                    (set-pd-idx (cdr r-pd) 3 (at req-pd 3))
-                                    (cdr r-pd)))
-                        (hist-pd (pd-or hist-req (cdr r-pd))))
-                   (if (stringp (car r-pd))
-                     (vec (car r-pd) p1 (map))
+                        (r-pd (resolve-merge-pay-down snap req-pd hist-req retired-seen ci-active))
+                        (cur-pd (at r-pd 1))
+                        (hist-pd (at r-pd 2)))
+                   (if (stringp (at r-pd 0))
+                     (vec (at r-pd 0) p1 (map))
                      (let* ((tr (j/jget-map rec "transitions" (map)))
                             (cmk (record-commit-key rec))
                             (all-ks (union-keys-loop
@@ -2781,12 +2845,23 @@
                                           (tput m (j/json-bool (at ms 3)) zlm)
                                           (tput m (at ms 1) wsm))))))
 
+  ;; Encodes one 6-bool pay-down vector as the JSON object a reconciled snapshot carries for its scope.
+  (def- (encode-pd-map v) ((pd (vec bool))) -> (map str v)
+    (->> (map)
+      (tput "o2_compile_time" (j/json-bool (at pd 0)))
+      (tput "compiler_size" (j/json-bool (at pd 1)))
+      (tput "o2_emitted_size" (j/json-bool (at pd 2)))
+      (tput "peak_rss" (j/json-bool (at pd 3)))
+      (tput "gc_alloc" (j/json-bool (at pd 4)))
+      (tput "ci_perf" (j/json-bool (at pd 5)))))
+
   ;; Builds a JSON vector of sorted strings from a list of rebase IDs.
   (def- (str-list->jvec-loop v) ((xs (list str)) (acc (vec v))) -> (vec v)
     (if (null xs) acc (str-list->jvec-loop (cdr xs) (vec-push acc (jnode (car xs))))))
 
   ;; Synthesizes a complete monotone reconciled snapshot for a 2-parent --record frontier (p1-sha, p2-sha)
-  ;; when the v2 report does not supply one. Fails closed if parents diverge in cohort/workload_sha or have dual rebases.
+  ;; when the v2 report does not supply one, writing both pay-down vectors so replay never has to guess which
+  ;; scope a single bit meant. Fails closed if parents diverge in cohort/workload_sha or have dual rebases.
   (def (synthesize-merge-reconciled v) ((ex-recs (list (map str v))) (p1-sha str) (p2-sha str)) -> (pair sym v)
     (let* ((log-enter (math/log 1.06))
            (log-exit (math/log 1.02))
@@ -2809,21 +2884,16 @@
                  (cons 'err (jnode (car rm)))
                  (let* ((st (cdr rm))
                         (mm (at st 0))
-                        (pd (at st 1))
                         (enc (encode-reconciled-metrics-loop mm (sort-strs (map-keys mm)) (map) (map) (map)))
-                        (pdm (->> (map)
-                               (tput "o2_compile_time" (j/json-bool (at pd 0)))
-                               (tput "compiler_size" (j/json-bool (at pd 1)))
-                               (tput "o2_emitted_size" (j/json-bool (at pd 2)))
-                               (tput "peak_rss" (j/json-bool (at pd 3)))
-                               (tput "gc_alloc" (j/json-bool (at pd 4)))
-                               (tput "ci_perf" (j/json-bool (at pd 5)))))
+                        (pdm (encode-pd-map (at st 1)))
+                        (hpdm (encode-pd-map (at st 10)))
                         (rbv (str-list->jvec-loop (sort-strs (map-keys (at st 2))) (vec)))
                         (snap (->> (map)
                                 (tput "eff_best" (at enc 0))
                                 (tput "zero_locked" (at enc 1))
                                 (tput "workload_shas" (at enc 2))
                                 (tput "pay_down_mode" pdm)
+                                (tput "historical_pay_down_mode" hpdm)
                                 (tput "applied_rebase_ids" rbv))))
                    (cons 'ok (jnode snap)))))))))))
 
