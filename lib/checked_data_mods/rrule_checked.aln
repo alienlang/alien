@@ -125,626 +125,338 @@
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module rrule_checked
-  (export FLAG-ALLOW-PREFIX
-          rrule-meta-new rrule-meta-rc rrule-meta-get rrule-err-msg
-          rrule-validate-into rrule-validate rrule-valid?
-          rrule-part-new rrule-part-get rrule-next-part-into
-          rrule-value-new rrule-value-get rrule-next-value-into
-          rrule-canonical-size rrule-emit-check rrule-emit-canonical-into)
-
-  ;; ============================================================================
+  (export FLAG-ALLOW-PREFIX rrule-meta-new rrule-meta-rc rrule-meta-get rrule-err-msg rrule-validate-into
+    rrule-validate rrule-valid? rrule-part-new rrule-part-get rrule-next-part-into rrule-value-new rrule-value-get
+    rrule-next-value-into rrule-canonical-size rrule-emit-check rrule-emit-canonical-into)
   ;; 1. Flags and bounds helpers
-  ;; ============================================================================
-
   ;; Accept an optional leading RRULE: prefix.
   (def FLAG-ALLOW-PREFIX () -> i64 1)
-
   ;; True iff only the prefix bit is set.
-  (def- flags-valid? ((flags i64)) -> bool
-    (and (fx>= flags 0) (fx<= flags 1)))
-
+  (def- flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 1)))
   ;; True iff the prefix bit is set.
-  (def- flag-set? ((flags i64)) -> bool
-    (fx= (fxand flags 1) 1))
-
+  (def- flag-set? ((flags i64)) -> bool (fx= (fxand flags 1) 1))
   ;; True iff [pos..end) is a valid subrange of a buffer of length n (unboxed
   ;; 0 <= pos <= end <= n; negative indices read as huge u64 and fail closed).
   (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
     (and (fx>= n 0) (u64<= (u64 pos) (u64 end)) (u64<= (u64 end) (u64 n))))
-
   ;; Safe byte read returning 0 when i is out of bounds (unboxed 0 <= i < len).
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (u64< (u64 i) (u64 (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (u64< (u64 i) (u64 (u8-vec-len buf))) (u8-vec-ref buf i) 0))
   ;; Safe byte write leaving out unchanged when wp or b is out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
     (if (and (u64< (u64 wp) (u64 (u8-vec-len out))) (u64< (u64 b) 256)) (u8-vec-set out wp b) out))
-
   ;; Identity narrowing for a range-checked u64 value to i64 (zero boxing).
   (def- (narrow-i64 a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
-
   ;; Safe metadata slot write leaving m unchanged when i is out of bounds.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (u64< (u64 i) (u64 (i64-vec-len m))) (i64-vec-set m i v) m))
-
-  ;; Safe metadata slot read returning -1 when i is out of bounds.
-  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
-    (if (u64< (u64 i) (u64 (i64-vec-len m))) (i64-vec-ref m i) -1))
-
-  ;; ============================================================================
+  ;; Narrow a caller slot to a fixnum, or -1 when the raw lane falls outside the
+  ;; shifted u64 range. The u64 guard runs before any boxing, and -1 passes every
+  ;; slot range below, so a refused lane and a stored -1 stay indistinguishable.
+  ;; These three are macros, because calls here would grow the -Os object instead of shrinking it.
+  (defmacro narrowed (m slot)
+    `(let ((raw (i64-vec-ref ,m ,slot)))
+       (if (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951) (narrow-i64 (u64->i64 (u64 raw))) -1)))
+  ;; Keep v when it is -1 or lies in [lo..hi], and fail closed to -1 otherwise.
+  (defmacro slot-in (v lo hi) `(if (or (fx= ,v -1) (and (fx>= ,v ,lo) (fx<= ,v ,hi))) ,v -1))
+  ;; Keep v when it is -1 or non-negative, and fail closed to -1 otherwise.
+  (defmacro slot-nonneg (v) `(if (or (fx= ,v -1) (fx>= ,v 0)) ,v -1))
   ;; 2. Metadata buffer
-  ;; ============================================================================
-
   ;; Fresh 16-slot metadata vector initialized to -1.
-  (def rrule-meta-new () -> !i64-vec
-    (i64-vec-make 16 -1))
-
+  (def rrule-meta-new () -> !i64-vec (i64-vec-make 16 -1))
   ;; Result code held in slot 14: 0 or -13..-1 (-1 for a short buffer).
   (def rrule-meta-rc ((meta &i64-vec)) -> i64
-    (cond
-      ((u64< (u64 (i64-vec-len meta)) 16) -1)
-      ((u64< (i64-vec-ref meta 14) 1) (i64-vec-ref meta 14))
-      ((u64>= (i64-vec-ref meta 14) 18446744073709551603) (i64-vec-ref meta 14))
-      (t -1)))
-
+    (cond ((u64< (u64 (i64-vec-len meta)) 16) -1) ((u64< (i64-vec-ref meta 14) 1) (i64-vec-ref meta 14))
+      ((u64>= (i64-vec-ref meta 14) 18446744073709551603) (i64-vec-ref meta 14)) (t -1)))
   ;; Safe slot accessor: -1 for a short buffer, a bad slot, or a polluted
   ;; lane (fail closed with raw u64 guards, zero boxing; unboxed 0 <= slot < len).
   (def rrule-meta-get ((meta &i64-vec) (slot i64)) -> i64
-    (if (or (u64< (u64 (i64-vec-len meta)) 16) (u64>= (u64 slot) 16))
-      -1
-      (let ((raw (i64-vec-ref meta slot)))
-        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951))
-          -1
-          (let ((v (narrow-i64 (u64->i64 (u64 raw)))))
-            (cond
-              ((fx= slot 0) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 6))) v -1))
-              ((fx= slot 1) (if (or (fx= v -1) (and (fx>= v 1) (fx<= v 100000))) v -1))
-              ((fx= slot 2) (if (or (fx= v -1) (and (fx>= v 1) (fx<= v 1000000))) v -1))
-              ((fx= slot 3) (if (or (fx= v -1) (fx>= v 0)) v -1))
-              ((fx= slot 4) (if (or (fx= v -1) (fx>= v 0)) v -1))
-              ((fx= slot 5) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 9999))) v -1))
-              ((fx= slot 6) (if (or (fx= v -1) (and (fx>= v 1) (fx<= v 12))) v -1))
-              ((fx= slot 7) (if (or (fx= v -1) (and (fx>= v 1) (fx<= v 31))) v -1))
-              ((fx= slot 8) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 235960))) v -1))
-              ((fx= slot 9) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 6))) v -1))
-              ((fx= slot 10) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 16383))) v -1))
-              ((fx= slot 11) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 1))) v -1))
-              ((fx= slot 12) (if (or (fx= v -1) (fx>= v 1)) v -1))
-              ((fx= slot 13) (if (or (fx= v -1) (fx>= v 0)) v -1))
-              ((fx= slot 14) (if (and (fx>= v -13) (fx<= v 0)) v -1))
-              (t (if (or (fx= v -1) (fx>= v 0)) v -1))))))))
-
+    (if (or (u64< (u64 (i64-vec-len meta)) 16) (u64>= (u64 slot) 16)) -1
+      (let ((v (narrowed meta slot)))
+        (cond ((fx= slot 0) (slot-in v 0 6)) ((fx= slot 1) (slot-in v 1 100000)) ((fx= slot 2) (slot-in v 1 1000000))
+          ((fx= slot 5) (slot-in v 0 9999)) ((fx= slot 6) (slot-in v 1 12)) ((fx= slot 7) (slot-in v 1 31))
+          ((fx= slot 8) (slot-in v 0 235960)) ((fx= slot 9) (slot-in v 0 6)) ((fx= slot 10) (slot-in v 0 16383))
+          ((fx= slot 11) (slot-in v 0 1)) ((fx= slot 12) (if (or (fx= v -1) (fx>= v 1)) v -1))
+          ((fx= slot 14) (if (and (fx>= v -13) (fx<= v 0)) v -1)) (t (slot-nonneg v))))))
   ;; Rewrite all 16 slots of meta; leave meta untouched if len < 16.
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
-                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64)
-                    (s11 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)) -> !i64-vec
-    (if (u64< (u64 (i64-vec-len meta)) 16)
-      meta
-      (let* (((m1 !i64-vec) (put-i64 meta 0 s0))
-             ((m2 !i64-vec) (put-i64 m1 1 s1))
-             ((m3 !i64-vec) (put-i64 m2 2 s2))
-             ((m4 !i64-vec) (put-i64 m3 3 s3))
-             ((m5 !i64-vec) (put-i64 m4 4 s4))
-             ((m6 !i64-vec) (put-i64 m5 5 s5))
-             ((m7 !i64-vec) (put-i64 m6 6 s6))
-             ((m8 !i64-vec) (put-i64 m7 7 s7))
-             ((m9 !i64-vec) (put-i64 m8 8 s8))
-             ((m10 !i64-vec) (put-i64 m9 9 s9))
-             ((m11 !i64-vec) (put-i64 m10 10 s10))
-             ((m12 !i64-vec) (put-i64 m11 11 s11))
-             ((m13 !i64-vec) (put-i64 m12 12 s12))
-             ((m14 !i64-vec) (put-i64 m13 13 s13))
-             ((m15 !i64-vec) (put-i64 m14 14 s14)))
-        (put-i64 m15 15 s15))))
-
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64)
+                     (s9 i64) (s10 i64) (s11 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)) -> !i64-vec
+    (if (u64< (u64 (i64-vec-len meta)) 16) meta
+      (let* (((m1 !i64-vec) (put-i64 meta 0 s0)) ((m2 !i64-vec) (put-i64 m1 1 s1)) ((m3 !i64-vec) (put-i64 m2 2 s2))
+              ((m4 !i64-vec) (put-i64 m3 3 s3)) ((m5 !i64-vec) (put-i64 m4 4 s4)) ((m6 !i64-vec) (put-i64 m5 5 s5))
+              ((m7 !i64-vec) (put-i64 m6 6 s6)) ((m8 !i64-vec) (put-i64 m7 7 s7)) ((m9 !i64-vec) (put-i64 m8 8 s8))
+              ((m10 !i64-vec) (put-i64 m9 9 s9)) ((m11 !i64-vec) (put-i64 m10 10 s10))
+              ((m12 !i64-vec) (put-i64 m11 11 s11)) ((m13 !i64-vec) (put-i64 m12 12 s12))
+              ((m14 !i64-vec) (put-i64 m13 13 s13)) ((m15 !i64-vec) (put-i64 m14 14 s14))) (put-i64 m15 15 s15))))
   ;; Reset value slots to -1 and record error code err at offset off.
   (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
     (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 err off))
-
-  ;; ============================================================================
   ;; 3. Byte classification and name identification
-  ;; ============================================================================
-
   ;; True iff b is an ASCII digit.
-  (def- is-digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
+  (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; Weekday id 0..6 for the 2 bytes at buf[p..p+2) when they spell SU,
   ;; MO, TU, WE, TH, FR or SA, and -1 otherwise.
   (def- wday-id ((buf &u8-vec) (p i64)) -> i64
-    (let* ((a (get-u8 buf p))
-           (b (get-u8 buf (fx+ p 1))))
-      (cond
-        ((and (fx= a 83) (fx= b 85)) 0)
-        ((and (fx= a 77) (fx= b 79)) 1)
-        ((and (fx= a 84) (fx= b 85)) 2)
-        ((and (fx= a 87) (fx= b 69)) 3)
-        ((and (fx= a 84) (fx= b 72)) 4)
-        ((and (fx= a 70) (fx= b 82)) 5)
-        ((and (fx= a 83) (fx= b 65)) 6)
-        (t -1))))
-
+    (let* ((a (get-u8 buf p)) (b (get-u8 buf (fx+ p 1))))
+      (cond ((and (fx= a 83) (fx= b 85)) 0) ((and (fx= a 77) (fx= b 79)) 1) ((and (fx= a 84) (fx= b 85)) 2)
+        ((and (fx= a 87) (fx= b 69)) 3) ((and (fx= a 84) (fx= b 72)) 4) ((and (fx= a 70) (fx= b 82)) 5)
+        ((and (fx= a 83) (fx= b 65)) 6) (t -1))))
   ;; True iff buf[p]..buf[p+n) equals the literal at s (case sensitive).
   (def- lit-eq-loop ((buf &u8-vec) (p i64) (s str) (i i64) (rem i64)) -> bool
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) t)
-      ((fx= (get-u8 buf p) (byte s i)) (lit-eq-loop buf (fx+ p 1) s (fx+ i 1) (fx- rem 1)))
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) t) ((fx= (get-u8 buf p) (byte s i)) (lit-eq-loop buf (fx+ p 1) s (fx+ i 1) (fx- rem 1)))
       (t nil)))
-
   ;; True iff buf[p..p+len) equals s.
-  (def- lit-eq ((buf &u8-vec) (p i64) (s str)) -> bool
-    (lit-eq-loop buf p s 0 (len s)))
-
-  ;; Part id for a 4-byte key at ks, or -1.
-  (def- key-id-4 ((buf &u8-vec) (ks i64)) -> i64
-    (cond
-      ((lit-eq buf ks "FREQ") 0)
-      ((lit-eq buf ks "WKST") 13)
-      (t -1)))
-
-  ;; Part id for a 5-byte key at ks, or -1.
-  (def- key-id-5 ((buf &u8-vec) (ks i64)) -> i64
-    (cond
-      ((lit-eq buf ks "UNTIL") 1)
-      ((lit-eq buf ks "COUNT") 2)
-      ((lit-eq buf ks "BYDAY") 7)
-      (t -1)))
-
-  ;; Part id for a 6-byte key at ks, or -1.
-  (def- key-id-6 ((buf &u8-vec) (ks i64)) -> i64
-    (if (lit-eq buf ks "BYHOUR") 6 -1))
-
-  ;; Part id for a 7-byte key at ks, or -1.
-  (def- key-id-7 ((buf &u8-vec) (ks i64)) -> i64
-    (if (lit-eq buf ks "BYMONTH") 11 -1))
-
-  ;; Part id for an 8-byte key at ks, or -1.
-  (def- key-id-8 ((buf &u8-vec) (ks i64)) -> i64
-    (cond
-      ((lit-eq buf ks "INTERVAL") 3)
-      ((lit-eq buf ks "BYSECOND") 4)
-      ((lit-eq buf ks "BYMINUTE") 5)
-      ((lit-eq buf ks "BYWEEKNO") 10)
-      ((lit-eq buf ks "BYSETPOS") 12)
-      (t -1)))
-
-  ;; Part id for a 9-byte key at ks, or -1.
-  (def- key-id-9 ((buf &u8-vec) (ks i64)) -> i64
-    (if (lit-eq buf ks "BYYEARDAY") 9 -1))
-
-  ;; Part id for a 10-byte key at ks, or -1.
-  (def- key-id-10 ((buf &u8-vec) (ks i64)) -> i64
-    (if (lit-eq buf ks "BYMONTHDAY") 8 -1))
-
-  ;; Part id for key span buf[ks..ke), or -1 for unknown.
+  (def- lit-eq ((buf &u8-vec) (p i64) (s str)) -> bool (lit-eq-loop buf p s 0 (len s)))
+  ;; Part id for key span buf[ks..ke), or -1 for unknown. The length guard on each
+  ;; arm keeps lit-eq inside the span, exactly as a per-length dispatch would.
   (def- key-id ((buf &u8-vec) (ks i64) (ke i64)) -> i64
     (let ((n (fx- ke ks)))
-      (cond
-        ((fx= n 4) (key-id-4 buf ks))
-        ((fx= n 5) (key-id-5 buf ks))
-        ((fx= n 6) (key-id-6 buf ks))
-        ((fx= n 7) (key-id-7 buf ks))
-        ((fx= n 8) (key-id-8 buf ks))
-        ((fx= n 9) (key-id-9 buf ks))
-        ((fx= n 10) (key-id-10 buf ks))
-        (t -1))))
-
+      (cond ((and (fx= n 4) (lit-eq buf ks "FREQ")) 0) ((and (fx= n 5) (lit-eq buf ks "UNTIL")) 1)
+        ((and (fx= n 5) (lit-eq buf ks "COUNT")) 2) ((and (fx= n 8) (lit-eq buf ks "INTERVAL")) 3)
+        ((and (fx= n 8) (lit-eq buf ks "BYSECOND")) 4) ((and (fx= n 8) (lit-eq buf ks "BYMINUTE")) 5)
+        ((and (fx= n 6) (lit-eq buf ks "BYHOUR")) 6) ((and (fx= n 5) (lit-eq buf ks "BYDAY")) 7)
+        ((and (fx= n 10) (lit-eq buf ks "BYMONTHDAY")) 8) ((and (fx= n 9) (lit-eq buf ks "BYYEARDAY")) 9)
+        ((and (fx= n 8) (lit-eq buf ks "BYWEEKNO")) 10) ((and (fx= n 7) (lit-eq buf ks "BYMONTH")) 11)
+        ((and (fx= n 8) (lit-eq buf ks "BYSETPOS")) 12) ((and (fx= n 4) (lit-eq buf ks "WKST")) 13) (t -1))))
   ;; Freq code for value span buf[vs..ve), or -1.
   (def- freq-id ((buf &u8-vec) (vs i64) (ve i64)) -> i64
     (let ((n (fx- ve vs)))
-      (cond
-        ((and (fx= n 8) (lit-eq buf vs "SECONDLY")) 0)
-        ((and (fx= n 8) (lit-eq buf vs "MINUTELY")) 1)
-        ((and (fx= n 6) (lit-eq buf vs "HOURLY")) 2)
-        ((and (fx= n 5) (lit-eq buf vs "DAILY")) 3)
-        ((and (fx= n 6) (lit-eq buf vs "WEEKLY")) 4)
-        ((and (fx= n 7) (lit-eq buf vs "MONTHLY")) 5)
-        ((and (fx= n 6) (lit-eq buf vs "YEARLY")) 6)
-        (t -1))))
-
-  ;; ============================================================================
+      (cond ((and (fx= n 8) (lit-eq buf vs "SECONDLY")) 0) ((and (fx= n 8) (lit-eq buf vs "MINUTELY")) 1)
+        ((and (fx= n 6) (lit-eq buf vs "HOURLY")) 2) ((and (fx= n 5) (lit-eq buf vs "DAILY")) 3)
+        ((and (fx= n 6) (lit-eq buf vs "WEEKLY")) 4) ((and (fx= n 7) (lit-eq buf vs "MONTHLY")) 5)
+        ((and (fx= n 6) (lit-eq buf vs "YEARLY")) 6) (t -1))))
   ;; 4. Number and date parsing
-  ;; ============================================================================
-
   ;; Index of the first non-digit in buf[i..end), or end (fuel end - i).
   (def- digit-run ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= i end) i)
-      ((fx<= rem 0) i)
-      ((is-digit? (get-u8 buf i)) (digit-run buf (fx+ i 1) end (fx- rem 1)))
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= i end) i) ((fx<= rem 0) i) ((is-digit? (get-u8 buf i)) (digit-run buf (fx+ i 1) end (fx- rem 1)))
       (t i)))
-
   ;; Value of digits buf[i..j) accumulated in acc, or -1 on overflow.
   (def- digits-val-loop ((buf &u8-vec) (i i64) (j i64) (acc i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= i j) acc)
-      ((fx<= rem 0) -1)
-      (t
-       (let* ((d (fx- (get-u8 buf i) 48))
-              (v1 (if (fx> acc 115292150460684697) -1 (fx+ (fx* acc 10) d)))
-              (v2
-                (cond
-                  ((fx= v1 -1) -1)
-                  ((and (fx= acc 115292150460684697) (fx> d 5)) -1)
-                  (t v1))))
-         (if (fx< v2 0) -1 (digits-val-loop buf (fx+ i 1) j v2 (fx- rem 1)))))))
-
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= i j) acc) ((fx<= rem 0) -1)
+      (t (let* ((d (fx- (get-u8 buf i) 48)) (v1 (if (fx> acc 115292150460684697) -1 (fx+ (fx* acc 10) d)))
+                 (v2 (cond ((fx= v1 -1) -1) ((and (fx= acc 115292150460684697) (fx> d 5)) -1) (t v1))))
+           (if (fx< v2 0) -1 (digits-val-loop buf (fx+ i 1) j v2 (fx- rem 1)))))))
   ;; Numeric value of digit span buf[i..j) (j > i, all digits), or -1.
-  (def- digits-val ((buf &u8-vec) (i i64) (j i64)) -> i64
-    (digits-val-loop buf i j 0 (fx- j i)))
-
+  (def- digits-val ((buf &u8-vec) (i i64) (j i64)) -> i64 (digits-val-loop buf i j 0 (fx- j i)))
   ;; True iff buf[p..q) are all ASCII digits (self-tail-recursive).
   (def- all-digits-loop ((buf &u8-vec) (p i64) (q i64) (rem i64)) -> bool
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p q) t)
-      ((fx<= rem 0) nil)
-      ((is-digit? (get-u8 buf p)) (all-digits-loop buf (fx+ p 1) q (fx- rem 1)))
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p q) t) ((fx<= rem 0) nil) ((is-digit? (get-u8 buf p)) (all-digits-loop buf (fx+ p 1) q (fx- rem 1)))
       (t nil)))
-
   ;; True iff buf[p..q) are all ASCII digits.
   (def- all-digits? ((buf &u8-vec) (p i64) (q i64)) -> bool
     (all-digits-loop buf p q (if (fx> (fx- q p) 0) (fx- q p) 0)))
-
   ;; Position just past the digits of buf[p..end) that belong to a
   ;; comma list item (digits plus one sign byte); used by the list loop.
   (def- item-next ((buf &u8-vec) (p i64) (end i64)) -> i64
     (let* ((ds (if (or (fx= (get-u8 buf p) 43) (fx= (get-u8 buf p) 45)) (fx+ p 1) p))
-           (j (digit-run buf ds end (fx- end ds))))
-      j))
-
+            (j (digit-run buf ds end (fx- end ds)))) j))
   ;; True iff leap year y (Gregorian).
-  (def- leap? ((y i64)) -> bool
-    (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
-
+  (def- leap? ((y i64)) -> bool (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
   ;; Days in month m of year y (m 1..12).
   (def- days-in ((y i64) (m i64)) -> i64
-    (cond
-      ((fx= m 2) (if (leap? y) 29 28))
-      ((or (fx= m 1) (fx= m 3) (fx= m 5) (fx= m 7) (fx= m 8) (fx= m 10) (fx= m 12)) 31)
-      (t 30)))
-
+    (cond ((fx= m 2) (if (leap? y) 29 28))
+      ((or (fx= m 1) (fx= m 3) (fx= m 5) (fx= m 7) (fx= m 8) (fx= m 10) (fx= m 12)) 31) (t 30)))
   ;; Days in month with range check; -1 when m is outside 1..12.
-  (def- dim-of ((y i64) (m i64)) -> i64
-    (if (and (fx>= m 1) (fx<= m 12)) (days-in y m) -1))
-
+  (def- dim-of ((y i64) (m i64)) -> i64 (if (and (fx>= m 1) (fx<= m 12)) (days-in y m) -1))
   ;; Parse UNTIL value buf[vs..ve). Returns (values year month day hms
   ;; kind) with kind 0 date-only, 1 date-time, -1 invalid.
   (def- parse-until ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64 i64 i64)
     (let ((n (fx- ve vs)))
-      (cond
-        ((fx= n 8) (parse-until-date buf vs ve))
-        ((or (fx= n 15) (fx= n 16)) (parse-until-time buf vs ve n))
+      (cond ((fx= n 8) (parse-until-date buf vs ve)) ((or (fx= n 15) (fx= n 16)) (parse-until-time buf vs ve n))
         (t (values 0 0 0 0 -1)))))
-
   ;; Validate the 8-digit DATE form buf[vs..vs+8).
   (def- parse-until-date ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64 i64 i64)
-    (if (not (all-digits? buf vs (fx+ vs 8)))
-      (values 0 0 0 0 -1)
-      (let* ((y (digits-val buf vs (fx+ vs 4)))
-             (m (digits-val buf (fx+ vs 4) (fx+ vs 6)))
-             (d (digits-val buf (fx+ vs 6) (fx+ vs 8))))
-        (cond
-          ((or (fx< y 0) (fx< m 0) (fx< d 0)) (values 0 0 0 0 -1))
-          ((fx< m 1) (values 0 0 0 0 -1))
+    (if (not (all-digits? buf vs (fx+ vs 8))) (values 0 0 0 0 -1)
+      (let* ((y (digits-val buf vs (fx+ vs 4))) (m (digits-val buf (fx+ vs 4) (fx+ vs 6)))
+              (d (digits-val buf (fx+ vs 6) (fx+ vs 8))))
+        (cond ((or (fx< y 0) (fx< m 0) (fx< d 0)) (values 0 0 0 0 -1)) ((fx< m 1) (values 0 0 0 0 -1))
           ((fx> m 12) (values 0 0 0 0 -1))
-          (t
-           (let ((dim (dim-of y m)))
-             (cond
-               ((fx< dim 0) (values 0 0 0 0 -1))
-               ((fx< d 1) (values 0 0 0 0 -1))
-               ((fx> d dim) (values 0 0 0 0 -1))
-               (t (values y m d -1 0)))))))))
-
+          (t (let ((dim (dim-of y m)))
+               (cond ((fx< dim 0) (values 0 0 0 0 -1)) ((fx< d 1) (values 0 0 0 0 -1))
+                 ((fx> d dim) (values 0 0 0 0 -1)) (t (values y m d -1 0)))))))))
   ;; Validate the DATE-TIME form buf[vs..ve) with length n (15 or 16).
   (def- parse-until-time ((buf &u8-vec) (vs i64) (ve i64) (n i64)) -> (values i64 i64 i64 i64 i64)
-    (cond
-      ((not (fx= (get-u8 buf (fx+ vs 8)) 84)) (values 0 0 0 0 -1))
+    (cond ((not (fx= (get-u8 buf (fx+ vs 8)) 84)) (values 0 0 0 0 -1))
       ((not (all-digits? buf vs (fx+ vs 8))) (values 0 0 0 0 -1))
       ((not (all-digits? buf (fx+ vs 9) (fx+ vs 15))) (values 0 0 0 0 -1))
-      (t
-       (let* ((y (digits-val buf vs (fx+ vs 4)))
-              (m (digits-val buf (fx+ vs 4) (fx+ vs 6)))
-              (d (digits-val buf (fx+ vs 6) (fx+ vs 8)))
-              (hh (digits-val buf (fx+ vs 9) (fx+ vs 11)))
-              (mm (digits-val buf (fx+ vs 11) (fx+ vs 13)))
-              (ss (digits-val buf (fx+ vs 13) (fx+ vs 15)))
-              (dim (dim-of y m)))
-         (cond
-           ((or (fx< y 0) (fx< m 0) (fx< d 0) (fx< hh 0) (fx< mm 0) (fx< ss 0)) (values 0 0 0 0 -1))
-           ((or (fx< m 1) (fx> m 12)) (values 0 0 0 0 -1))
-           ((or (fx< d 1) (fx> d dim)) (values 0 0 0 0 -1))
-           ((or (fx< hh 0) (fx> hh 23) (fx< mm 0) (fx> mm 59) (fx< ss 0) (fx> ss 60)) (values 0 0 0 0 -1))
-           ((and (fx= n 16) (not (fx= (get-u8 buf (fx+ vs 15)) 90))) (values 0 0 0 0 -1))
-           (t (values y m d (fx+ (fx* hh 10000) (fx+ (fx* mm 100) ss)) 1)))))))
-
-  ;; ============================================================================
+      (t (let* ((y (digits-val buf vs (fx+ vs 4))) (m (digits-val buf (fx+ vs 4) (fx+ vs 6)))
+                 (d (digits-val buf (fx+ vs 6) (fx+ vs 8))) (hh (digits-val buf (fx+ vs 9) (fx+ vs 11)))
+                 (mm (digits-val buf (fx+ vs 11) (fx+ vs 13))) (ss (digits-val buf (fx+ vs 13) (fx+ vs 15)))
+                 (dim (dim-of y m)))
+           (cond ((or (fx< y 0) (fx< m 0) (fx< d 0) (fx< hh 0) (fx< mm 0) (fx< ss 0)) (values 0 0 0 0 -1))
+             ((or (fx< m 1) (fx> m 12)) (values 0 0 0 0 -1)) ((or (fx< d 1) (fx> d dim)) (values 0 0 0 0 -1))
+             ((or (fx< hh 0) (fx> hh 23) (fx< mm 0) (fx> mm 59) (fx< ss 0) (fx> ss 60)) (values 0 0 0 0 -1))
+             ((and (fx= n 16) (not (fx= (get-u8 buf (fx+ vs 15)) 90))) (values 0 0 0 0 -1))
+             (t (values y m d (fx+ (fx* hh 10000) (fx+ (fx* mm 100) ss)) 1)))))))
   ;; 5. BY list validators
-  ;; ============================================================================
-
   ;; Validate one numeric list item buf[p..q) against pos/neg ranges.
   ;; Returns (values val ok) with ok 1 iff the span is exactly one item
   ;; obeying leading-zero, zero-form and range rules. plus-ok false
   ;; forbids a leading plus (unsigned-only parts per RFC 5545 3.3.10).
-  (def- num-item-ok ((buf &u8-vec) (p i64) (q i64)
-                     (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64) (plus-ok bool)) -> (values i64 i64)
-    (let* ((neg (fx= (get-u8 buf p) 45))
-           (plus (fx= (get-u8 buf p) 43))
-           (has-sign (or neg plus))
-           (ds (if has-sign (fx+ p 1) p))
-           (n (fx- q ds)))
-      (cond
-        ((fx<= n 0) (values 0 0))
-        ((and plus (not plus-ok)) (values 0 0))
+  (def- num-item-ok ((buf &u8-vec) (p i64) (q i64) (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64) (plus-ok bool))
+    -> (values i64 i64)
+    (let* ((neg (fx= (get-u8 buf p) 45)) (plus (fx= (get-u8 buf p) 43)) (has-sign (or neg plus))
+            (ds (if has-sign (fx+ p 1) p)) (n (fx- q ds)))
+      (cond ((fx<= n 0) (values 0 0)) ((and plus (not plus-ok)) (values 0 0))
         ((and (fx> n 1) (fx= (get-u8 buf ds) 48)) (values 0 0))
         ((and (fx= n 1) (fx= (get-u8 buf ds) 48) has-sign) (values 0 0))
-        (t
-         (let ((mag (digits-val buf ds q)))
-           (cond
-             ((fx< mag 0) (values 0 0))
-             (neg
-              (cond
-                ((fx= mag 0) (values 0 0))
-                ((or (fx< (fx- 0 mag) lo-neg) (fx> (fx- 0 mag) hi-neg)) (values 0 0))
-                (t (values (fx- 0 mag) 1))))
-             (t
-              (cond
-                ((or (fx< mag lo-pos) (fx> mag hi-pos)) (values 0 0))
-                (t (values mag 1))))))))))
-
+        (t (let ((mag (digits-val buf ds q)))
+             (cond ((fx< mag 0) (values 0 0))
+               (neg (cond ((fx= mag 0) (values 0 0))
+                      ((or (fx< (fx- 0 mag) lo-neg) (fx> (fx- 0 mag) hi-neg)) (values 0 0))
+                      (t (values (fx- 0 mag) 1))))
+               (t (cond ((or (fx< mag lo-pos) (fx> mag hi-pos)) (values 0 0)) (t (values mag 1))))))))))
   ;; Validate num-list loop over buf[p..ve) counting items in acc.
   ;; lo-pos/hi-pos/lo-neg/hi-neg give the accepted ranges, plus-ok gates
   ;; a leading plus for unsigned-only parts.
-  (def- num-list-loop ((buf &u8-vec) (p i64) (ve i64)
-                       (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64) (plus-ok bool)
-                       (acc i64) (rem i64)) -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p ve) (values 0 ve acc))
-      ((fx<= rem 0) (values -10 p acc))
-      (t
-       (let* ((q (item-next buf p ve))
-              (ok (fx< q ve)))
-         (cond
-           ((and ok (fx= (get-u8 buf q) 59)) (values -10 p acc))
-           ((and ok (not (fx= (get-u8 buf q) 44))) (values -10 p acc))
-           (t
-            (bind (v good) (num-item-ok buf p q lo-pos hi-pos lo-neg hi-neg plus-ok)
-              (cond
-                ((fx= good 0) (values -10 p acc))
-                ((fx>= q ve) (values 0 ve (fx+ acc 1)))
-                ((fx>= (fx+ q 1) ve) (values -10 (fx+ q 1) acc))
-                (t (num-list-loop buf (fx+ q 1) ve lo-pos hi-pos lo-neg hi-neg plus-ok (fx+ acc 1) (fx- rem 1)))))))))))
-
+  (def- num-list-loop ((buf &u8-vec) (p i64) (ve i64) (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64)
+                        (plus-ok bool) (acc i64) (rem i64)) -> (values i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p ve) (values 0 ve acc)) ((fx<= rem 0) (values -10 p acc))
+      (t (let* ((q (item-next buf p ve)) (ok (fx< q ve)))
+           (cond ((and ok (fx= (get-u8 buf q) 59)) (values -10 p acc))
+             ((and ok (not (fx= (get-u8 buf q) 44))) (values -10 p acc))
+             (t (bind (v good) (num-item-ok buf p q lo-pos hi-pos lo-neg hi-neg plus-ok)
+                  (cond ((fx= good 0) (values -10 p acc)) ((fx>= q ve) (values 0 ve (fx+ acc 1)))
+                    ((fx>= (fx+ q 1) ve) (values -10 (fx+ q 1) acc))
+                    (t (num-list-loop buf (fx+ q 1) ve lo-pos hi-pos lo-neg hi-neg plus-ok (fx+ acc 1)
+                         (fx- rem 1)))))))))))
   ;; Validate a BY numeric list; returns (values rc off count).
   ;; lo-neg is the most negative allowed value and hi-neg is -1. Parts
   ;; that forbid negatives pass lo-neg = 1 with hi-neg = -1, which is an
   ;; empty range. plus-ok false forbids a leading plus.
-  (def- validate-num-list ((buf &u8-vec) (vs i64) (ve i64)
-                           (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64) (plus-ok bool))
-    -> (values i64 i64 i64)
-    (if (fx>= vs ve)
-      (values -10 vs 0)
-      (num-list-loop buf vs ve lo-pos hi-pos lo-neg hi-neg plus-ok 0 (fx- ve vs))))
-
+  (def- validate-num-list
+    ((buf &u8-vec) (vs i64) (ve i64) (lo-pos i64) (hi-pos i64) (lo-neg i64) (hi-neg i64) (plus-ok bool)) ->
+    (values i64 i64 i64)
+    (if (fx>= vs ve) (values -10 vs 0) (num-list-loop buf vs ve lo-pos hi-pos lo-neg hi-neg plus-ok 0 (fx- ve vs))))
   ;; Scan one BYDAY item buf[p..q): optional ordinal plus SU..SA.
   ;; Returns (values ord wday ok).
   (def- byday-item-ok ((buf &u8-vec) (p i64) (q i64)) -> (values i64 i64 i64)
-    (cond
-      ((fx< (fx- q p) 2) (values 0 0 0))
+    (cond ((fx< (fx- q p) 2) (values 0 0 0))
       ((fx= (fx- q p) 2) (values 0 (wday-id buf p) (if (fx< (wday-id buf p) 0) 0 1)))
-      (t
-       (let* ((neg (fx= (get-u8 buf p) 45))
-              (has-sign (or neg (fx= (get-u8 buf p) 43)))
-              (ds (if has-sign (fx+ p 1) p))
-              (n (fx- (fx- q 2) ds)))
-         (cond
-           ((fx<= n 0) (values 0 0 0))
-           ((and (fx> n 1) (fx= (get-u8 buf ds) 48)) (values 0 0 0))
-           ((and (fx= n 1) (fx= (get-u8 buf ds) 48) has-sign) (values 0 0 0))
-           (t
-            (let* ((mag (digits-val buf ds (fx- q 2)))
-                   (wd (wday-id buf (fx- q 2)))
-                   (ord (if neg (fx- 0 mag) mag)))
-              (cond
-                ((fx< mag 0) (values 0 0 0))
-                ((fx< wd 0) (values 0 0 0))
-                ((fx= mag 0) (values 0 0 0))
-                ((or (fx< ord -53) (fx> ord 53)) (values 0 0 0))
-                (t (values ord wd 1))))))))))
-
+      (t (let* ((neg (fx= (get-u8 buf p) 45)) (has-sign (or neg (fx= (get-u8 buf p) 43)))
+                 (ds (if has-sign (fx+ p 1) p)) (n (fx- (fx- q 2) ds)))
+           (cond ((fx<= n 0) (values 0 0 0)) ((and (fx> n 1) (fx= (get-u8 buf ds) 48)) (values 0 0 0))
+             ((and (fx= n 1) (fx= (get-u8 buf ds) 48) has-sign) (values 0 0 0))
+             (t (let*
+                  ((mag (digits-val buf ds (fx- q 2))) (wd (wday-id buf (fx- q 2))) (ord (if neg (fx- 0 mag) mag)))
+                  (cond ((fx< mag 0) (values 0 0 0)) ((fx< wd 0) (values 0 0 0)) ((fx= mag 0) (values 0 0 0))
+                    ((or (fx< ord -53) (fx> ord 53)) (values 0 0 0)) (t (values ord wd 1))))))))))
   ;; BYDAY list loop counting items in acc (ord-off: first ordinal item start).
   (def- byday-list-loop ((buf &u8-vec) (p i64) (ve i64) (acc i64) (ord-off i64) (rem i64)) -> (values i64 i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p ve) (values 0 ve acc ord-off))
-      ((fx<= rem 0) (values -9 p acc ord-off))
-      (t
-       (let* ((q (byday-item-end buf p ve))
-              (ok (fx< q ve)))
-         (cond
-           ((and ok (fx= (get-u8 buf q) 59)) (values -9 p acc ord-off))
-           ((and ok (not (fx= (get-u8 buf q) 44))) (values -9 p acc ord-off))
-           (t
-            (bind (ord wd good) (byday-item-ok buf p q)
-              (cond
-                ((fx= good 0) (values -9 p acc ord-off))
-                ((fx>= q ve) (values 0 ve (fx+ acc 1) (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off)))
-                ((fx>= (fx+ q 1) ve) (values -9 (fx+ q 1) acc (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off)))
-                (t (byday-list-loop buf (fx+ q 1) ve (fx+ acc 1) (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off) (fx- rem 1)))))))))))
-
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p ve) (values 0 ve acc ord-off)) ((fx<= rem 0) (values -9 p acc ord-off))
+      (t (let* ((q (byday-item-end buf p ve)) (ok (fx< q ve)))
+           (cond ((and ok (fx= (get-u8 buf q) 59)) (values -9 p acc ord-off))
+             ((and ok (not (fx= (get-u8 buf q) 44))) (values -9 p acc ord-off))
+             (t (bind (ord wd good) (byday-item-ok buf p q)
+                  (cond ((fx= good 0) (values -9 p acc ord-off))
+                    ((fx>= q ve) (values 0 ve (fx+ acc 1) (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off)))
+                    ((fx>= (fx+ q 1) ve)
+                      (values -9 (fx+ q 1) acc (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off)))
+                    (t (byday-list-loop buf (fx+ q 1) ve (fx+ acc 1)
+                         (if (and (fx> (fx- q p) 2) (fx= ord-off -1)) p ord-off) (fx- rem 1)))))))))))
   ;; End of the BYDAY item starting at p (digits, sign, then 2 letters, capped at ve).
   (def- byday-item-end ((buf &u8-vec) (p i64) (ve i64)) -> i64
-    (let* ((neg (fx= (get-u8 buf p) 45))
-           (has-sign (or neg (fx= (get-u8 buf p) 43)))
-           (ds (if has-sign (fx+ p 1) p))
-           (j (digit-run buf ds ve (fx- ve ds))))
-      (cond
-        ((fx= (fx- j ds) 0)
-         (cond
-           ((and (fx< (fx+ j 1) ve) (fx= (get-u8 buf j) 44)) j)
-           ((fx> (fx+ j 2) ve) ve)
-           (t (fx+ j 2))))
-        ((fx> (fx+ j 2) ve) ve)
-        (t (fx+ j 2)))))
-
+    (let* ((neg (fx= (get-u8 buf p) 45)) (has-sign (or neg (fx= (get-u8 buf p) 43))) (ds (if has-sign (fx+ p 1) p))
+            (j (digit-run buf ds ve (fx- ve ds))))
+      (cond ((fx= (fx- j ds) 0)
+              (cond ((and (fx< (fx+ j 1) ve) (fx= (get-u8 buf j) 44)) j) ((fx> (fx+ j 2) ve) ve) (t (fx+ j 2))))
+        ((fx> (fx+ j 2) ve) ve) (t (fx+ j 2)))))
   ;; Validate a BYDAY list; (values rc off count ord-off).
   (def- validate-byday-list ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64 i64)
-    (if (fx>= vs ve)
-      (values -9 vs 0 -1)
-      (byday-list-loop buf vs ve 0 -1 (fx- ve vs))))
-
-  ;; ============================================================================
+    (if (fx>= vs ve) (values -9 vs 0 -1) (byday-list-loop buf vs ve 0 -1 (fx- ve vs))))
   ;; 6. Sub-part helpers for the main loop (non-recursive wrappers)
-  ;; ============================================================================
-
   ;; Validate a singleton unsigned value buf[vs..ve) in lo..hi.
   ;; Returns (values rc off val) with rc 0 or the mapped error code err.
-  (def- validate-uint ((buf &u8-vec) (vs i64) (ve i64) (lo i64) (hi i64) (err i64))
-    -> (values i64 i64 i64)
-    (let* ((n (fx- ve vs))
-           (bad-lead (and (fx> n 1) (fx= (get-u8 buf vs) 48)))
-           (non-digit (digit-run buf vs ve n)))
-      (cond
-        ((fx<= n 0) (values err vs 0))
-        ((fx> n 7) (values err vs 0))
-        ((not (is-digit? (get-u8 buf vs))) (values err vs 0))
-        ((fx< non-digit ve) (values err vs 0))
+  (def- validate-uint ((buf &u8-vec) (vs i64) (ve i64) (lo i64) (hi i64) (err i64)) -> (values i64 i64 i64)
+    (let* ((n (fx- ve vs)) (bad-lead (and (fx> n 1) (fx= (get-u8 buf vs) 48))) (non-digit (digit-run buf vs ve n)))
+      (cond ((fx<= n 0) (values err vs 0)) ((fx> n 7) (values err vs 0))
+        ((not (is-digit? (get-u8 buf vs))) (values err vs 0)) ((fx< non-digit ve) (values err vs 0))
         (bad-lead (values err vs 0))
-        (t
-         (let ((v (digits-val buf vs ve)))
-           (cond
-             ((fx< v 0) (values err vs 0))
-             ((or (fx< v lo) (fx> v hi)) (values err vs 0))
-             (t (values 0 vs v))))))))
-
+        (t (let ((v (digits-val buf vs ve)))
+             (cond ((fx< v 0) (values err vs 0)) ((or (fx< v lo) (fx> v hi)) (values err vs 0))
+               (t (values 0 vs v))))))))
   ;; Validate FREQ value buf[vs..ve); returns (values rc off freq).
   (def- validate-freq ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64)
-    (let ((f (freq-id buf vs ve)))
-      (if (fx< f 0) (values -6 vs 0) (values 0 vs f))))
-
+    (let ((f (freq-id buf vs ve))) (if (fx< f 0) (values -6 vs 0) (values 0 vs f))))
   ;; Validate WKST value buf[vs..ve); returns (values rc off wkst).
   (def- validate-wkst ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64)
-    (cond
-      ((fx= (fx- ve vs) 2)
-       (let ((w (wday-id buf vs)))
-         (if (fx< w 0) (values -9 vs 0) (values 0 vs w))))
+    (cond ((fx= (fx- ve vs) 2) (let ((w (wday-id buf vs))) (if (fx< w 0) (values -9 vs 0) (values 0 vs w))))
       (t (values -9 vs 0))))
-
   ;; Validate UNTIL value buf[vs..ve).
   ;; Returns (values rc off year month day hms kind).
   (def- validate-until ((buf &u8-vec) (vs i64) (ve i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
     (bind (y m d hms kind) (parse-until buf vs ve)
       (if (fx< kind 0) (values -8 vs 0 0 0 0 -1) (values 0 vs y m d hms kind))))
-
   ;; Validate one BY numeric part by id; returns (values rc off count).
   ;; Unsigned-only parts (BYSECOND, BYMINUTE, BYHOUR, BYMONTH) forbid a
   ;; leading plus per RFC 5545 3.3.10.
   (def- validate-by-num ((buf &u8-vec) (vs i64) (ve i64) (pid i64)) -> (values i64 i64 i64)
-    (cond
-      ((fx= pid 4) (validate-num-list buf vs ve 0 60 1 -1 nil))
+    (cond ((fx= pid 4) (validate-num-list buf vs ve 0 60 1 -1 nil))
       ((fx= pid 5) (validate-num-list buf vs ve 0 59 1 -1 nil))
       ((fx= pid 6) (validate-num-list buf vs ve 0 23 1 -1 nil))
       ((fx= pid 8) (validate-num-list buf vs ve 1 31 -31 -1 t))
       ((fx= pid 9) (validate-num-list buf vs ve 1 366 -366 -1 t))
       ((fx= pid 10) (validate-num-list buf vs ve 1 53 -53 -1 t))
       ((fx= pid 11) (validate-num-list buf vs ve 1 12 1 -1 nil))
-      ((fx= pid 12) (validate-num-list buf vs ve 1 366 -366 -1 t))
-      (t (values -10 vs 0))))
-
-  ;; ============================================================================
+      ((fx= pid 12) (validate-num-list buf vs ve 1 366 -366 -1 t)) (t (values -10 vs 0))))
   ;; 7. Validator: part scan and main loop
-  ;; ============================================================================
-
   ;; Offset of the next ; at or after p, or end when there is none.
   (def- find-semi-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) end)
-      ((fx<= rem 0) end)
-      ((fx= (get-u8 buf p) 59) p)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) end) ((fx<= rem 0) end) ((fx= (get-u8 buf p) 59) p)
       (t (find-semi-loop buf (fx+ p 1) end (fx- rem 1)))))
-
   ;; Offset of the = in buf[p..q), or -1 when missing.
   (def- find-eq-loop ((buf &u8-vec) (p i64) (q i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p q) -1)
-      ((fx<= rem 0) -1)
-      ((fx= (get-u8 buf p) 61) p)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p q) -1) ((fx<= rem 0) -1) ((fx= (get-u8 buf p) 61) p)
       (t (find-eq-loop buf (fx+ p 1) q (fx- rem 1)))))
-
   ;; True iff buf[p..end) starts with RRULE: (6 bytes).
-  (def- has-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool
-    (and (fx<= (fx+ p 6) end) (lit-eq buf p "RRULE:")))
-
+  (def- has-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool (and (fx<= (fx+ p 6) end) (lit-eq buf p "RRULE:")))
   ;; Start offset after an accepted prefix (p unchanged when refused).
   (def- after-prefix ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
     (if (and (flag-set? flags) (has-prefix? buf p end)) (fx+ p 6) p))
-
   ;; True iff the prefix bytes are present but the flag refuses them.
   (def- prefix-refused? ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> bool
     (and (not (flag-set? flags)) (has-prefix? buf p end)))
-
   ;; Dispatch one part value; returns (values rc off ncnt y m d hms f)
   ;; where f is freq/wkst/interval/count for singletons, y/m/d/hms carry
   ;; UNTIL fields (hms -1 for date-only), ncnt is the BY count delta, and
   ;; for BYDAY f carries the first ordinal item start or -1 (RFC 5545
   ;; 3.3.10: numeric BYDAY only with MONTHLY/YEARLY at that offset).
-  (def- validate-value ((buf &u8-vec) (vs i64) (ve i64) (pid i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
-    (cond
-      ((fx= pid 0) (bind (rc off f) (validate-freq buf vs ve) (values rc off 0 0 0 0 -1 f)))
+  (def- validate-value ((buf &u8-vec) (vs i64) (ve i64) (pid i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx= pid 0) (bind (rc off f) (validate-freq buf vs ve) (values rc off 0 0 0 0 -1 f)))
       ((fx= pid 1) (bind (rc off y m d hms k) (validate-until buf vs ve) (values rc off 0 y m d hms -1)))
       ((fx= pid 2) (bind (rc off v) (validate-uint buf vs ve 1 1000000 -7) (values rc off 0 0 0 0 -1 v)))
       ((fx= pid 3) (bind (rc off v) (validate-uint buf vs ve 1 100000 -7) (values rc off 0 0 0 0 -1 v)))
       ((fx= pid 7) (bind (rc off n o) (validate-byday-list buf vs ve) (values rc off n 0 0 0 -1 o)))
       ((fx= pid 13) (bind (rc off w) (validate-wkst buf vs ve) (values rc off 0 0 0 0 -1 w)))
       (t (bind (rc off n) (validate-by-num buf vs ve pid) (values rc off n 0 0 0 -1 -1)))))
-
   ;; True iff freq is SECONDLY(0), MINUTELY(1), HOURLY(2), DAILY(3) or
   ;; WEEKLY(4) per RFC 5545 3.3.10 where numeric BYDAY is forbidden.
-  (def- freq-restricted? ((freq i64)) -> bool
-    (or (fx= freq 0) (fx= freq 1) (fx= freq 2) (fx= freq 3) (fx= freq 4)))
-
+  (def- freq-restricted? ((freq i64)) -> bool (or (fx= freq 0) (fx= freq 1) (fx= freq 2) (fx= freq 3) (fx= freq 4)))
   ;; True iff seen carries bit b.
-  (def- seen? ((seen i64) (b i64)) -> bool
-    (not (fx= (fxand seen (fxshl 1 b)) 0)))
-
+  (def- seen? ((seen i64) (b i64)) -> bool (not (fx= (fxand seen (fxshl 1 b)) 0)))
   ;; Bitmask for BYxxx parts (bits 4..11) per the meta seen layout.
   ;; BYSETPOS is bit 12.
-  (def- by-other-mask () -> i64
-    (fx+ (fx+ 16 32) (fx+ (fx+ 64 128) (fx+ (fx+ 256 512) (fx+ 1024 2048)))))
-
+  (def- by-other-mask () -> i64 (fx+ (fx+ 16 32) (fx+ (fx+ 64 128) (fx+ (fx+ 256 512) (fx+ 1024 2048)))))
   ;; True iff BYSETPOS appears without any other BYxxx (RFC 5545 3.3.10).
-  (def- bysetpos-alone? ((seen i64)) -> bool
-    (and (seen? seen 12) (fx= (fxand seen (by-other-mask)) 0)))
-
+  (def- bysetpos-alone? ((seen i64)) -> bool (and (seen? seen 12) (fx= (fxand seen (by-other-mask)) 0)))
   ;; Cross-part MUST NOT check for the single validator loop. Returns
   ;; (values rc off) with rc 0 when ok.
   ;; freq is -1 when FREQ is not yet seen, seen is the bitmask after
   ;; the current part, ord-off is the first numeric BYDAY item start or
   ;; -1, pstart is the current part start for the failure offset.
   (def- combo-check ((freq i64) (seen i64) (ord-off i64) (pstart i64)) -> (values i64 i64)
-    (cond
-      ((and (not (fx= ord-off -1)) (fx>= freq 0) (freq-restricted? freq)) (values -9 ord-off))
+    (cond ((and (not (fx= ord-off -1)) (fx>= freq 0) (freq-restricted? freq)) (values -9 ord-off))
       ((and (seen? seen 10) (fx>= freq 0) (not (fx= freq 6))) (values -10 pstart))
       ((and (seen? seen 8) (fx= freq 4)) (values -10 pstart))
       ((and (seen? seen 9) (or (fx= freq 3) (fx= freq 4) (fx= freq 5))) (values -10 pstart))
-      ((and (not (fx= ord-off -1)) (seen? seen 10) (fx= freq 6)) (values -9 ord-off))
-      (t (values 0 pstart))))
-
+      ((and (not (fx= ord-off -1)) (seen? seen 10) (fx= freq 6)) (values -9 ord-off)) (t (values 0 pstart))))
   ;; The single self-tail-recursive validator loop over buf[pos..end).
   ;; Both public validators run exactly this loop, so no refusal rule
   ;; can exist in one of them and not the other. It carries no output
@@ -753,442 +465,252 @@
   ;; builds the metadata from a successful result afterwards. A missing
   ;; equals sign leaves the key end at -1, so the empty-key check below
   ;; refuses that shape and a leading or doubled semicolon with it.
-  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64)
-                       (max-parts i64) (max-values i64)
-                       (freq i64) (seen i64) (nparts i64) (nvals i64) (ord-off i64) (set-off i64) (rem i64)) -> (values i64 i64 i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= pos end)
-       (bind (crc coff) (combo-check freq seen ord-off end)
-         (cond
-           ((fx< crc 0) (values crc coff seen nparts nvals))
-           ((fx= freq -1) (values -3 end seen nparts nvals))
-           ((bysetpos-alone? seen) (values -10 (if (fx= set-off -1) end set-off) seen nparts nvals))
-           (t (values 0 end seen nparts nvals)))))
-      ((fx<= rem 0) (values -1 -1 seen nparts nvals))
-      (t
-       (let* ((pstart pos)
-              (semi (find-semi-loop buf pos end (fx- end pos)))
-              (eq (find-eq-loop buf pos semi (if (fx>= semi pos) (fx- semi pos) 0)))
-              (ks pos)
-              (ke eq)
-              (vs (fx+ eq 1))
-              (ve semi))
-         (cond
-           ((fx>= ks ke) (values -3 pstart seen nparts nvals))
-           ((fx>= vs ve) (values -3 pstart seen nparts nvals))
-           (t
-            (let ((pid (key-id buf ks ke)))
-              (cond
-                ((fx< pid 0) (values -5 pstart seen nparts nvals))
-                ((fx= (fxand seen (fxshl 1 pid)) (fxshl 1 pid)) (values -4 pstart seen nparts nvals))
-                ((fx>= nparts max-parts) (values -12 pstart seen nparts nvals))
-                (t
-                 (bind (rc off ncnt _y _m _d _hms f)
-                   (validate-value buf vs ve pid)
-                   (cond
-                     ((fx< rc 0) (values rc off seen nparts nvals))
-                     ((and (fx= pid 2) (fx= (fxand seen 2) 2)) (values -11 pstart seen nparts nvals))
-                     ((and (fx= pid 1) (fx= (fxand seen 4) 4)) (values -11 pstart seen nparts nvals))
-                     ((fx> (fx+ nvals ncnt) max-values) (values -12 pstart seen nparts nvals))
-                     (t
-                      (let* ((nseen (fxor seen (fxshl 1 pid)))
-                             (nnparts (fx+ nparts 1))
-                             (nnvals (fx+ nvals ncnt))
-                             (nfreq (if (fx= pid 0) f freq))
-                             (nord (if (fx= pid 7) (if (fx= ord-off -1) f ord-off) ord-off))
-                             (nset (if (fx= pid 12) (if (fx= set-off -1) pstart set-off) set-off))
-                             (next (if (fx< semi end) (fx+ semi 1) end)))
-                        (bind (crc coff) (combo-check nfreq nseen nord pstart)
-                          (cond
-                            ((fx< crc 0) (values crc coff nseen nnparts nnvals))
-                            ((fx>= semi end)
-                             (cond
-                               ((fx= nfreq -1) (values -3 end nseen nnparts nnvals))
-                               ((bysetpos-alone? nseen) (values -10 (if (fx= nset -1) end nset) nseen nnparts nnvals))
-                               (t (values 0 end nseen nnparts nnvals))))
-                            ((fx= semi (fx- end 1)) (values -3 end nseen nnparts nnvals))
-                            (t (validate-loop buf next end max-parts max-values nfreq nseen nnparts nnvals nord nset (fx- rem 1))))))))))))))))))
-
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (max-parts i64) (max-values i64) (freq i64) (seen i64)
+                        (nparts i64) (nvals i64) (ord-off i64) (set-off i64) (rem i64)) ->
+    (values i64 i64 i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= pos end) (bind (crc coff) (combo-check freq seen ord-off end)
+                            (cond ((fx< crc 0) (values crc coff seen nparts nvals))
+                              ((fx= freq -1) (values -3 end seen nparts nvals))
+                              ((bysetpos-alone? seen)
+                                (values -10 (if (fx= set-off -1) end set-off) seen nparts nvals))
+                              (t (values 0 end seen nparts nvals))))) ((fx<= rem 0) (values -1 -1 seen nparts nvals))
+      (t (let* ((pstart pos) (semi (find-semi-loop buf pos end (fx- end pos)))
+                 (eq (find-eq-loop buf pos semi (if (fx>= semi pos) (fx- semi pos) 0))) (ks pos) (ke eq)
+                 (vs (fx+ eq 1)) (ve semi))
+           (cond ((fx>= ks ke) (values -3 pstart seen nparts nvals))
+             ((fx>= vs ve) (values -3 pstart seen nparts nvals))
+             (t (let ((pid (key-id buf ks ke)))
+                  (cond ((fx< pid 0) (values -5 pstart seen nparts nvals))
+                    ((fx= (fxand seen (fxshl 1 pid)) (fxshl 1 pid)) (values -4 pstart seen nparts nvals))
+                    ((fx>= nparts max-parts) (values -12 pstart seen nparts nvals))
+                    (t (bind (rc off ncnt _y _m _d _hms f) (validate-value buf vs ve pid)
+                         (cond ((fx< rc 0) (values rc off seen nparts nvals))
+                           ((and (fx= pid 2) (fx= (fxand seen 2) 2)) (values -11 pstart seen nparts nvals))
+                           ((and (fx= pid 1) (fx= (fxand seen 4) 4)) (values -11 pstart seen nparts nvals))
+                           ((fx> (fx+ nvals ncnt) max-values) (values -12 pstart seen nparts nvals))
+                           (t (let* ((nseen (fxor seen (fxshl 1 pid))) (nnparts (fx+ nparts 1))
+                                      (nnvals (fx+ nvals ncnt)) (nfreq (if (fx= pid 0) f freq))
+                                      (nord (if (fx= pid 7) (if (fx= ord-off -1) f ord-off) ord-off))
+                                      (nset (if (fx= pid 12) (if (fx= set-off -1) pstart set-off) set-off))
+                                      (next (if (fx< semi end) (fx+ semi 1) end)))
+                                (bind (crc coff) (combo-check nfreq nseen nord pstart)
+                                  (cond ((fx< crc 0) (values crc coff nseen nnparts nnvals))
+                                    ((fx>= semi end)
+                                      (cond ((fx= nfreq -1) (values -3 end nseen nnparts nnvals))
+                                        ((bysetpos-alone? nseen)
+                                          (values -10 (if (fx= nset -1) end nset) nseen nnparts nnvals))
+                                        (t (values 0 end nseen nnparts nnvals))))
+                                    ((fx= semi (fx- end 1)) (values -3 end nseen nnparts nnvals))
+                                    (t
+                                      (validate-loop buf next end max-parts max-values nfreq nseen nnparts nnvals nord
+                                        nset (fx- rem 1))))))))))))))))))
   ;; Core validator shared by both public entry points: bounds and
   ;; budget priority, the prefix gate, then the single part loop.
   ;; Returns (values rc off seen nparts nvals) and allocates nothing.
-  (def- validate-core ((buf &u8-vec) (start i64) (end i64)
-                       (max-len i64) (max-parts i64) (max-values i64)
-                       (flags i64)) -> (values i64 i64 i64 i64 i64)
-    (cond
-      ((or (not (check-bounds (u8-vec-len buf) start end))
-           (not (flags-valid? flags))
-           (fx< max-len 0) (fx< max-parts 0) (fx< max-values 0))
-       (values -1 -1 0 0 0))
+  (def- validate-core ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64) (max-values i64) (flags i64))
+    -> (values i64 i64 i64 i64 i64)
+    (cond ((or (not (check-bounds (u8-vec-len buf) start end)) (not (flags-valid? flags)) (fx< max-len 0)
+             (fx< max-parts 0) (fx< max-values 0)) (values -1 -1 0 0 0))
       ((fx> (fx- end start) max-len) (values -2 (fx+ start max-len) 0 0 0))
       ((prefix-refused? buf start end flags) (values -5 start 0 0 0))
-      (t
-       (let* ((p0 (after-prefix buf start end flags))
-              (fuel (fx+ (fx- end p0) 2)))
-         (cond
-           ((fx>= p0 end) (values -3 end 0 0 0))
-           (t (validate-loop buf p0 end max-parts max-values -1 0 0 0 -1 -1 fuel)))))))
-
+      (t (let* ((p0 (after-prefix buf start end flags)) (fuel (fx+ (fx- end p0) 2)))
+           (cond ((fx>= p0 end) (values -3 end 0 0 0))
+             (t (validate-loop buf p0 end max-parts max-values -1 0 0 0 -1 -1 fuel)))))))
   ;; Value of singleton part pid in text the core already accepted, or
   ;; dflt when the part is absent. It reads the value back through
   ;; validate-value, so the metadata can never disagree with the loop
   ;; about what a part holds.
   (def- singleton-val ((buf &u8-vec) (start i64) (end i64) (flags i64) (pid i64) (dflt i64)) -> i64
     (bind (found _ks _ke vs ve) (find-part buf start end flags pid start)
-      (if (fx= found 0)
-        dflt
-        (bind (_rc _off _n _y _m _d _hms f) (validate-value buf vs ve pid) f))))
-
+      (if (fx= found 0) dflt (bind (_rc _off _n _y _m _d _hms f) (validate-value buf vs ve pid) f))))
   ;; UNTIL fields of accepted text as (values start end year month day
   ;; hms), with every field -1 when the part is absent.
   (def- until-fields ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64)
     (bind (found _ks _ke vs ve) (find-part buf start end flags 1 start)
-      (if (fx= found 0)
-        (values -1 -1 -1 -1 -1 -1)
-        (bind (_rc _off y m d hms _k) (validate-until buf vs ve)
-          (values vs ve y m d hms)))))
-
+      (if (fx= found 0) (values -1 -1 -1 -1 -1 -1)
+        (bind (_rc _off y m d hms _k) (validate-until buf vs ve) (values vs ve y m d hms)))))
   ;; Write the metadata for a rule the core accepted. An absent
   ;; INTERVAL becomes 1 here, which is the RFC 5545 Section 3.3.10
   ;; default, while slot 10 still records that the part was absent.
-  (def- meta-from-ok ((meta !i64-vec) (buf &u8-vec) (start i64) (end i64)
-                      (flags i64) (seen i64) (nparts i64) (nvals i64)) -> !i64-vec
+  (def- meta-from-ok
+    ((meta !i64-vec) (buf &u8-vec) (start i64) (end i64) (flags i64) (seen i64) (nparts i64) (nvals i64)) -> !i64-vec
     (bind (us ue y m d hms) (until-fields buf start end flags)
-      (meta-write meta (singleton-val buf start end flags 0 -1)
-        (singleton-val buf start end flags 3 1) (singleton-val buf start end flags 2 -1)
-        us ue y m d hms (singleton-val buf start end flags 13 -1)
-        seen flags nparts nvals 0 end)))
-
+      (meta-write meta (singleton-val buf start end flags 0 -1) (singleton-val buf start end flags 3 1)
+        (singleton-val buf start end flags 2 -1) us ue y m d hms (singleton-val buf start end flags 13 -1) seen flags
+        nparts nvals 0 end)))
   ;; Zero-alloc strict RRULE validator populating all 16 slots of meta.
   ;; A meta under 16 slots comes back untouched.
-  (def rrule-validate-into ((buf &u8-vec) (start i64) (end i64)
-                            (max-len i64) (max-parts i64) (max-values i64)
-                            (flags i64) (meta !i64-vec)) -> !i64-vec
-    (if (u64< (u64 (i64-vec-len meta)) 16)
-      meta
+  (def rrule-validate-into
+    ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64) (max-values i64) (flags i64) (meta !i64-vec))
+    -> !i64-vec
+    (if (u64< (u64 (i64-vec-len meta)) 16) meta
       (bind (rc off seen nparts nvals) (validate-core buf start end max-len max-parts max-values flags)
-        (if (fx< rc 0)
-          (meta-fail meta rc off)
-          (meta-from-ok meta buf start end flags seen nparts nvals)))))
-
+        (if (fx< rc 0) (meta-fail meta rc off) (meta-from-ok meta buf start end flags seen nparts nvals)))))
   ;; Convenience validator returning 0 or -1..-13. It runs the same
   ;; core as rrule-validate-into and allocates nothing.
-  (def rrule-validate ((buf &u8-vec) (start i64) (end i64)
-                       (max-len i64) (max-parts i64) (max-values i64)
-                       (flags i64)) -> i64
+  (def rrule-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64) (max-values i64) (flags i64))
+    -> i64
     (bind (rc _off _seen _nparts _nvals) (validate-core buf start end max-len max-parts max-values flags) rc))
-
   ;; True iff rrule-validate returns 0.
-  (def rrule-valid? ((buf &u8-vec) (start i64) (end i64)
-                     (max-len i64) (max-parts i64) (max-values i64)
-                     (flags i64)) -> bool
+  (def rrule-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64) (max-values i64) (flags i64))
+    -> bool
     (fx= (rrule-validate buf start end max-len max-parts max-values flags) 0))
-
-  ;; ============================================================================
   ;; 8. Streaming rule-part iterator (stateless, single ! output)
-  ;; ============================================================================
-
   ;; Fresh 7-slot part output initialized to -1.
-  (def rrule-part-new () -> !i64-vec
-    (i64-vec-make 7 -1))
-
+  (def rrule-part-new () -> !i64-vec (i64-vec-make 7 -1))
   ;; Safe part-output accessor: -1 for a short buffer, a bad slot, or a
   ;; polluted lane (fail closed with raw u64 guards, zero boxing; unboxed 0 <= slot < len).
   (def rrule-part-get ((out &i64-vec) (slot i64)) -> i64
-    (if (or (u64< (u64 (i64-vec-len out)) 7) (u64>= (u64 slot) 7))
-      -1
-      (let ((raw (i64-vec-ref out slot)))
-        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951))
-          -1
-          (let ((v (narrow-i64 (u64->i64 (u64 raw)))))
-            (cond
-              ((fx= slot 0) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 13))) v -1))
-              ((fx= slot 6) (if (and (fx>= v -13) (fx<= v 1)) v -1))
-              (t (if (or (fx= v -1) (fx>= v 0)) v -1))))))))
-
+    (if (or (u64< (u64 (i64-vec-len out)) 7) (u64>= (u64 slot) 7)) -1
+      (let ((v (narrowed out slot)))
+        (cond ((fx= slot 0) (slot-in v 0 13)) ((fx= slot 6) (if (and (fx>= v -13) (fx<= v 1)) v -1))
+          (t (slot-nonneg v))))))
+  ;; Rewrite all 7 part-output slots in order.
+  (def- part-write ((out !i64-vec) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 a) 1 b) 2 c) 3 d) 4 e) 5 f) 6 g))
   ;; Write a failed part output (rc err in slot 6, spans -1).
-  (def- write-part-fail ((out !i64-vec) (err i64)) -> !i64-vec
-    (let* (((o1 !i64-vec) (put-i64 out 0 -1))
-           ((o2 !i64-vec) (put-i64 o1 1 -1))
-           ((o3 !i64-vec) (put-i64 o2 2 -1))
-           ((o4 !i64-vec) (put-i64 o3 3 -1))
-           ((o5 !i64-vec) (put-i64 o4 4 -1))
-           ((o6 !i64-vec) (put-i64 o5 5 -1)))
-      (put-i64 o6 6 err)))
-
+  (def- write-part-fail ((out !i64-vec) (err i64)) -> !i64-vec (part-write out -1 -1 -1 -1 -1 -1 err))
   ;; Write clean EOF (rc 1 in slot 6).
-  (def- write-part-eof ((out !i64-vec) (end i64)) -> !i64-vec
-    (let* (((o1 !i64-vec) (put-i64 out 0 -1))
-           ((o2 !i64-vec) (put-i64 o1 1 -1))
-           ((o3 !i64-vec) (put-i64 o2 2 -1))
-           ((o4 !i64-vec) (put-i64 o3 3 -1))
-           ((o5 !i64-vec) (put-i64 o4 4 -1))
-           ((o6 !i64-vec) (put-i64 o5 5 end)))
-      (put-i64 o6 6 1)))
-
+  (def- write-part-eof ((out !i64-vec) (end i64)) -> !i64-vec (part-write out -1 -1 -1 -1 -1 end 1))
   ;; One syntactic step at pos: split the part and fill out.
   (def- part-step ((buf &u8-vec) (pos i64) (end i64) (out !i64-vec)) -> !i64-vec
     (let* ((semi (find-semi-loop buf pos end (fx- end pos)))
-           (eq (find-eq-loop buf pos semi (if (fx>= semi pos) (fx- semi pos) 0))))
-      (cond
-        ((fx< eq 0) (write-part-fail out -3))
-        ((fx>= eq semi) (write-part-fail out -3))
-        ((fx= eq pos) (write-part-fail out -3))
-        ((fx>= (fx+ eq 1) semi) (write-part-fail out -3))
-        ((fx= semi (fx- end 1)) (write-part-fail out -3))
-        (t
-         (let* ((pid (key-id buf pos eq))
-                (next (if (fx< semi end) (fx+ semi 1) end))
-                ((o1 !i64-vec) (put-i64 out 0 pid))
-                ((o2 !i64-vec) (put-i64 o1 1 pos))
-                ((o3 !i64-vec) (put-i64 o2 2 eq))
-                ((o4 !i64-vec) (put-i64 o3 3 (fx+ eq 1)))
-                ((o5 !i64-vec) (put-i64 o4 4 semi))
-                ((o6 !i64-vec) (put-i64 o5 5 next)))
-           (put-i64 o6 6 (if (fx< pid 0) -5 0)))))))
-
+            (eq (find-eq-loop buf pos semi (if (fx>= semi pos) (fx- semi pos) 0))))
+      (cond ((or (fx< eq 0) (fx>= eq semi) (fx= eq pos) (fx>= (fx+ eq 1) semi) (fx= semi (fx- end 1)))
+              (write-part-fail out -3))
+        (t (let ((pid (key-id buf pos eq)))
+             (part-write out pid pos eq (fx+ eq 1) semi (if (fx< semi end) (fx+ semi 1) end)
+               (if (fx< pid 0) -5 0)))))))
   ;; Zero-alloc streaming rule-part scanner over buf[pos..end).
   ;; Writes [pid, ks, ke, vs, ve, next, rc] into out (rc 0 ok, 1 EOF,
   ;; -3 bad shape, -5 unknown key, -1 bad bounds). The caller tracks pos
   ;; starting at start (or after RRULE: when the flag allows) and feeds
   ;; each next value back as pos. Bad pos/end fail closed with -1.
   (def rrule-next-part-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((u64< (u64 (i64-vec-len out)) 7) out)
-      ((or (not (check-bounds (u8-vec-len buf) pos end)) (not (flags-valid? flags)))
-       (write-part-fail out -1))
-      ((fx>= pos end) (write-part-eof out end))
-      (t (part-step buf pos end out))))
-
-  ;; ============================================================================
+    (cond ((u64< (u64 (i64-vec-len out)) 7) out)
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (not (flags-valid? flags))) (write-part-fail out -1))
+      ((fx>= pos end) (write-part-eof out end)) (t (part-step buf pos end out))))
   ;; 9. Value-list iterator (stateless, single ! output)
-  ;; ============================================================================
-
   ;; Fresh 6-slot value output initialized to -1.
-  (def rrule-value-new () -> !i64-vec
-    (i64-vec-make 6 -1))
-
+  (def rrule-value-new () -> !i64-vec (i64-vec-make 6 -1))
   ;; Safe value-output accessor with raw u64 guards (unboxed 0 <= slot < len).
   ;; Slot 0 carries the integer value or BYDAY ordinal in the full valid
   ;; signed range -366..366 so negative list values keep their sign; forged
   ;; wide lanes still fail closed via the shifted u64 range check above.
   (def rrule-value-get ((out &i64-vec) (slot i64)) -> i64
-    (if (or (u64< (u64 (i64-vec-len out)) 6) (u64>= (u64 slot) 6))
-      -1
-      (let ((raw (i64-vec-ref out slot)))
-        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951))
-          -1
-          (let ((v (narrow-i64 (u64->i64 (u64 raw)))))
-            (cond
-              ((fx= slot 0) (if (and (fx>= v -366) (fx<= v 366)) v -1))
-              ((fx= slot 1) (if (or (fx= v -1) (and (fx>= v 0) (fx<= v 6))) v -1))
-              ((fx= slot 5) (if (and (fx>= v -10) (fx<= v 1)) v -1))
-              (t (if (or (fx= v -1) (fx>= v 0)) v -1))))))))
-
+    (if (or (u64< (u64 (i64-vec-len out)) 6) (u64>= (u64 slot) 6)) -1
+      (let ((v (narrowed out slot)))
+        (cond ((fx= slot 0) (if (and (fx>= v -366) (fx<= v 366)) v -1)) ((fx= slot 1) (slot-in v 0 6))
+          ((fx= slot 5) (if (and (fx>= v -10) (fx<= v 1)) v -1)) (t (slot-nonneg v))))))
+  ;; Rewrite all 6 value-output slots in order.
+  (def- value-write ((out !i64-vec) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 a) 1 b) 2 c) 3 d) 4 e) 5 f))
   ;; Write a failed value output (rc err in slot 5).
-  (def- write-value-fail ((out !i64-vec) (err i64)) -> !i64-vec
-    (let* (((o1 !i64-vec) (put-i64 out 0 0))
-           ((o2 !i64-vec) (put-i64 o1 1 -1))
-           ((o3 !i64-vec) (put-i64 o2 2 -1))
-           ((o4 !i64-vec) (put-i64 o3 3 -1))
-           ((o5 !i64-vec) (put-i64 o4 4 -1)))
-      (put-i64 o5 5 err)))
-
+  (def- write-value-fail ((out !i64-vec) (err i64)) -> !i64-vec (value-write out 0 -1 -1 -1 -1 err))
   ;; Write clean EOF (rc 1).
-  (def- write-value-eof ((out !i64-vec) (end i64)) -> !i64-vec
-    (let* (((o1 !i64-vec) (put-i64 out 0 0))
-           ((o2 !i64-vec) (put-i64 o1 1 -1))
-           ((o3 !i64-vec) (put-i64 o2 2 -1))
-           ((o4 !i64-vec) (put-i64 o3 3 -1))
-           ((o5 !i64-vec) (put-i64 o4 4 end)))
-      (put-i64 o5 5 1)))
-
+  (def- write-value-eof ((out !i64-vec) (end i64)) -> !i64-vec (value-write out 0 -1 -1 -1 end 1))
   ;; End of one numeric value item starting at pos (sign, digits).
   (def- value-item-end ((buf &u8-vec) (pos i64) (end i64)) -> i64
-    (let* ((neg (fx= (get-u8 buf pos) 45))
-           (has-sign (or neg (fx= (get-u8 buf pos) 43)))
-           (ds (if has-sign (fx+ pos 1) pos)))
-      (digit-run buf ds end (fx- end ds))))
-
+    (let* ((neg (fx= (get-u8 buf pos) 45)) (has-sign (or neg (fx= (get-u8 buf pos) 43)))
+            (ds (if has-sign (fx+ pos 1) pos))) (digit-run buf ds end (fx- end ds))))
   ;; Numeric value check for one item buf[p..q) under part pid.
   ;; Returns (values val good).
   (def- value-num-ok ((buf &u8-vec) (p i64) (q i64) (pid i64)) -> (values i64 i64)
-    (cond
-      ((fx= pid 4) (bind (v g) (num-item-ok buf p q 0 60 1 -1 nil) (values v g)))
-      ((fx= pid 5) (bind (v g) (num-item-ok buf p q 0 59 1 -1 nil) (values v g)))
-      ((fx= pid 6) (bind (v g) (num-item-ok buf p q 0 23 1 -1 nil) (values v g)))
-      ((fx= pid 8) (bind (v g) (num-item-ok buf p q 1 31 -31 -1 t) (values v g)))
-      ((fx= pid 9) (bind (v g) (num-item-ok buf p q 1 366 -366 -1 t) (values v g)))
-      ((fx= pid 10) (bind (v g) (num-item-ok buf p q 1 53 -53 -1 t) (values v g)))
-      ((fx= pid 11) (bind (v g) (num-item-ok buf p q 1 12 1 -1 nil) (values v g)))
-      ((fx= pid 12) (bind (v g) (num-item-ok buf p q 1 366 -366 -1 t) (values v g)))
+    (cond ((fx= pid 4) (num-item-ok buf p q 0 60 1 -1 nil)) ((fx= pid 5) (num-item-ok buf p q 0 59 1 -1 nil))
+      ((fx= pid 6) (num-item-ok buf p q 0 23 1 -1 nil)) ((fx= pid 8) (num-item-ok buf p q 1 31 -31 -1 t))
+      ((fx= pid 9) (num-item-ok buf p q 1 366 -366 -1 t)) ((fx= pid 10) (num-item-ok buf p q 1 53 -53 -1 t))
+      ((fx= pid 11) (num-item-ok buf p q 1 12 1 -1 nil)) ((fx= pid 12) (num-item-ok buf p q 1 366 -366 -1 t))
       (t (values 0 0))))
-
   ;; Write one value into out: slots [v, wd, p, q, next, rc].
-  (def- emit-value-out ((out !i64-vec) (p i64) (q i64)
-                        (v i64) (wd i64) (next i64)) -> !i64-vec
-    (let* (((o1 !i64-vec) (put-i64 out 0 v))
-           ((o2 !i64-vec) (put-i64 o1 1 wd))
-           ((o3 !i64-vec) (put-i64 o2 2 p))
-           ((o4 !i64-vec) (put-i64 o3 3 q))
-           ((o5 !i64-vec) (put-i64 o4 4 next)))
-      (put-i64 o5 5 0)))
-
+  (def- emit-value-out ((out !i64-vec) (p i64) (q i64) (v i64) (wd i64) (next i64)) -> !i64-vec
+    (value-write out v wd p q next 0))
   ;; One BYDAY value step at pos. A trailing comma is a hard error.
   (def- value-step-day ((buf &u8-vec) (pos i64) (end i64) (out !i64-vec)) -> !i64-vec
-    (let* ((q (byday-item-end buf pos end))
-           (next (if (fx< q end) (fx+ q 1) end)))
-      (cond
-        ((fx>= q end)
-         (bind (ord wd good) (byday-item-ok buf pos q)
-           (if (fx= good 1)
-             (emit-value-out out pos q ord wd next)
-             (write-value-fail out -9))))
-        ((fx= (get-u8 buf q) 44)
-         (cond
-           ((fx>= (fx+ q 1) end) (write-value-fail out -9))
-           (t
-            (bind (ord wd good) (byday-item-ok buf pos q)
-              (if (fx= good 1)
-                (emit-value-out out pos q ord wd next)
-                (write-value-fail out -9))))))
-        (t (write-value-fail out -9)))))
-
+    (let* ((q (byday-item-end buf pos end)) (next (if (fx< q end) (fx+ q 1) end)))
+      (cond ((fx>= q end) (bind (ord wd good) (byday-item-ok buf pos q)
+                            (if (fx= good 1) (emit-value-out out pos q ord wd next) (write-value-fail out -9))))
+        ((fx= (get-u8 buf q) 44) (cond ((fx>= (fx+ q 1) end) (write-value-fail out -9))
+                                   (t
+                                     (bind (ord wd good) (byday-item-ok buf pos q)
+                                       (if (fx= good 1) (emit-value-out out pos q ord wd next)
+                                         (write-value-fail out -9)))))) (t (write-value-fail out -9)))))
   ;; One numeric value step at pos for part pid. A trailing comma is a
   ;; hard error.
   (def- value-step-num ((buf &u8-vec) (pos i64) (end i64) (pid i64) (out !i64-vec)) -> !i64-vec
-    (let* ((q (value-item-end buf pos end))
-           (next (if (fx< q end) (fx+ q 1) end)))
-      (cond
-        ((fx>= q end)
-         (bind (v good) (value-num-ok buf pos q pid)
-           (if (fx= good 1)
-             (emit-value-out out pos q v -1 next)
-             (write-value-fail out -10))))
-        ((fx= (get-u8 buf q) 44)
-         (cond
-           ((fx>= (fx+ q 1) end) (write-value-fail out -10))
-           (t
-            (bind (v good) (value-num-ok buf pos q pid)
-              (if (fx= good 1)
-                (emit-value-out out pos q v -1 next)
-                (write-value-fail out -10))))))
-        (t (write-value-fail out -10)))))
-
+    (let* ((q (value-item-end buf pos end)) (next (if (fx< q end) (fx+ q 1) end)))
+      (cond ((fx>= q end) (bind (v good) (value-num-ok buf pos q pid)
+                            (if (fx= good 1) (emit-value-out out pos q v -1 next) (write-value-fail out -10))))
+        ((fx= (get-u8 buf q) 44) (cond ((fx>= (fx+ q 1) end) (write-value-fail out -10))
+                                   (t
+                                     (bind (v good) (value-num-ok buf pos q pid)
+                                       (if (fx= good 1) (emit-value-out out pos q v -1 next)
+                                         (write-value-fail out -10)))))) (t (write-value-fail out -10)))))
   ;; Zero-alloc value-list scanner over buf[pos..end) for part pid.
   (def rrule-next-value-into ((buf &u8-vec) (pos i64) (end i64) (pid i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((u64< (u64 (i64-vec-len out)) 6) out)
-      ((or (not (check-bounds (u8-vec-len buf) pos end)) (fx< pid 0) (fx> pid 13))
-       (write-value-fail out -1))
-      ((fx>= pos end) (write-value-eof out end))
-      ((fx= pid 7) (value-step-day buf pos end out))
+    (cond ((u64< (u64 (i64-vec-len out)) 6) out)
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (fx< pid 0) (fx> pid 13)) (write-value-fail out -1))
+      ((fx>= pos end) (write-value-eof out end)) ((fx= pid 7) (value-step-day buf pos end out))
       (t (value-step-num buf pos end pid out))))
-
-  ;; ============================================================================
   ;; 10. Canonical emitter
-  ;; ============================================================================
-
   ;; Copy buf[p..q) into out[wp..) (affine, self-tail-recursive).
   (def- copy-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (p i64) (q i64) (rem i64)) -> !u8-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (if (or (fx>= p q) (fx<= rem 0))
-      out
+    (requires (fx>= rem 0)) (decreases rem)
+    (if (or (fx>= p q) (fx<= rem 0)) out
       (copy-loop (put-u8 out wp (get-u8 buf p)) (fx+ wp 1) buf (fx+ p 1) q (fx- rem 1))))
-
   ;; Find part pid in buf[start..end) (prefix aware).
   ;; Returns (values found ks ke vs ve).
-  (def- find-part ((buf &u8-vec) (start i64) (end i64) (flags i64) (pid i64) (pos i64)) -> (values i64 i64 i64 i64 i64)
-    (let* ((p0 (after-prefix buf start end flags))
-           (p (if (fx< pos p0) p0 pos)))
-      (if (fx>= p end)
-        (values 0 0 0 0 0)
+  (def- find-part ((buf &u8-vec) (start i64) (end i64) (flags i64) (pid i64) (pos i64)) ->
+    (values i64 i64 i64 i64 i64)
+    (let* ((p0 (after-prefix buf start end flags)) (p (if (fx< pos p0) p0 pos)))
+      (if (fx>= p end) (values 0 0 0 0 0)
         (let* ((semi (find-semi-loop buf p end (fx- end p)))
-               (eq (find-eq-loop buf p semi (if (fx>= semi p) (fx- semi p) 0))))
-          (cond
-            ((fx< eq 0) (values 0 0 0 0 0))
-            ((fx= (key-id buf p eq) pid) (values 1 p eq (fx+ eq 1) semi))
-            ((fx>= semi end) (values 0 0 0 0 0))
-            (t (find-part buf start end flags pid (fx+ semi 1))))))))
-
+                (eq (find-eq-loop buf p semi (if (fx>= semi p) (fx- semi p) 0))))
+          (cond ((fx< eq 0) (values 0 0 0 0 0)) ((fx= (key-id buf p eq) pid) (values 1 p eq (fx+ eq 1) semi))
+            ((fx>= semi end) (values 0 0 0 0 0)) (t (find-part buf start end flags pid (fx+ semi 1))))))))
   ;; Canonical size accumulator over ids 0..13 in RFC order.
-  (def- size-loop ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                   (idx i64) (acc i64) (seps i64)) -> i64
-    (requires (fx>= idx 0))
-    (decreases idx)
-    (cond
-      ((fx<= idx 0) acc)
-      (t
-       (bind (found ks ke vs ve) (find-part buf start end flags (fx- idx 1) start)
-         (if (fx= found 1)
-           (size-loop buf start end flags (fx- idx 1) (fx+ acc (fx+ (fx- ve ks) (if (fx> acc 0) 1 0))) (fx+ seps 1))
-           (size-loop buf start end flags (fx- idx 1) acc seps))))))
-
+  (def- size-loop ((buf &u8-vec) (start i64) (end i64) (flags i64) (idx i64) (acc i64) (seps i64)) -> i64
+    (requires (fx>= idx 0)) (decreases idx)
+    (cond ((fx<= idx 0) acc)
+      (t (bind (found ks ke vs ve) (find-part buf start end flags (fx- idx 1) start)
+           (if (fx= found 1)
+             (size-loop buf start end flags (fx- idx 1) (fx+ acc (fx+ (fx- ve ks) (if (fx> acc 0) 1 0))) (fx+ seps 1))
+             (size-loop buf start end flags (fx- idx 1) acc seps))))))
   ;; Exact canonical size of buf[start..end), or the negative rc. Allocates nothing.
-  (def rrule-canonical-size ((buf &u8-vec) (start i64) (end i64)
-                             (max-len i64) (max-parts i64) (max-values i64)
-                             (flags i64)) -> i64
+  (def rrule-canonical-size
+    ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64) (max-values i64) (flags i64)) -> i64
     (let ((rc (rrule-validate buf start end max-len max-parts max-values flags)))
-      (if (fx< rc 0)
-        rc
-        (size-loop buf start end flags 14 0 0))))
-
+      (if (fx< rc 0) rc (size-loop buf start end flags 14 0 0))))
   ;; Canonical size with an output-room check. Allocates nothing.
-  (def rrule-emit-check ((out-len i64) (wp i64) (buf &u8-vec) (start i64) (end i64)
-                         (max-len i64) (max-parts i64) (max-values i64)
-                         (flags i64)) -> i64
-    (if (or (fx< wp 0) (fx> wp out-len))
-      -1
+  (def rrule-emit-check ((out-len i64) (wp i64) (buf &u8-vec) (start i64) (end i64) (max-len i64) (max-parts i64)
+                          (max-values i64) (flags i64)) -> i64
+    (if (or (fx< wp 0) (fx> wp out-len)) -1
       (let ((sz (rrule-canonical-size buf start end max-len max-parts max-values flags)))
-        (cond
-          ((fx< sz 0) sz)
-          ((fx> sz (fx- out-len wp)) -13)
-          (t sz)))))
-
+        (cond ((fx< sz 0) sz) ((fx> sz (fx- out-len wp)) -13) (t sz)))))
   ;; Emit ids in canonical order into out at wp (self-tail-recursive,
   ;; single call site so the affine ! is consumed exactly once).
-  (def- emit-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64) (flags i64)
-                   (idx i64) (first bool)) -> !u8-vec
-    (requires (fx>= idx 0))
-    (decreases idx)
-    (if (fx<= idx 0)
-      out
+  (def- emit-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64) (flags i64) (idx i64) (first bool)) ->
+    !u8-vec
+    (requires (fx>= idx 0)) (decreases idx)
+    (if (fx<= idx 0) out
       (bind (found ks ke vs ve) (find-part buf start end flags (fx- 14 idx) start)
         (let* ((plen (if (fx= found 1) (fx- ve ks) 0))
-               (nwp
-                 (cond
-                   ((fx= found 0) wp)
-                   (first (fx+ wp plen))
-                   (t (fx+ (fx+ wp 1) plen))))
-               ((o1 !u8-vec)
-                 (cond
-                   ((fx= found 0) out)
-                   (first (copy-loop out wp buf ks ve plen))
-                   (t
-                    (copy-loop (put-u8 out wp 59) (fx+ wp 1) buf ks ve plen))))
-               (nfirst (if (fx= found 0) first nil)))
-          (emit-loop o1 nwp buf start end flags (fx- idx 1) nfirst)))))
-
+                (nwp (cond ((fx= found 0) wp) (first (fx+ wp plen)) (t (fx+ (fx+ wp 1) plen))))
+                ((o1 !u8-vec) (cond ((fx= found 0) out) (first (copy-loop out wp buf ks ve plen))
+                                (t (copy-loop (put-u8 out wp 59) (fx+ wp 1) buf ks ve plen))))
+                (nfirst (if (fx= found 0) first nil))) (emit-loop o1 nwp buf start end flags (fx- idx 1) nfirst)))))
   ;; Write the canonical text of buf[start..end) at out[wp..), or leave
   ;; out untouched when rrule-emit-check reports an error. Allocates nothing.
-  (def rrule-emit-canonical-into ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64)
-                                  (max-len i64) (max-parts i64) (max-values i64)
-                                  (flags i64)) -> !u8-vec
-    (if (fx< (rrule-emit-check (u8-vec-len out) wp buf start end max-len max-parts max-values flags) 0)
-      out
+  (def rrule-emit-canonical-into ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                   (max-parts i64) (max-values i64) (flags i64)) -> !u8-vec
+    (if (fx< (rrule-emit-check (u8-vec-len out) wp buf start end max-len max-parts max-values flags) 0) out
       (emit-loop out wp buf start end flags 14 t)))
-
   ;; Short description of a result code.
   (def rrule-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok") (-1 "bad bounds, budgets, flags, write offset or meta buffer") (-2 "longer than max-len")
-      (-3 "empty rule or part, missing equals, value or FREQ, or stray semicolon")
-      (-4 "duplicate rule part") (-5 "unknown rule-part name or refused RRULE: prefix")
-      (-6 "bad FREQ value") (-7 "bad INTERVAL or COUNT value") (-8 "bad UNTIL value")
-      (-9 "bad WKST or BYDAY, or forbidden numeric BYDAY combination")
-      (-10 "bad BY list value or forbidden BY combination")
-      (-11 "COUNT and UNTIL are mutually exclusive") (-12 "part or value budget exceeded")
-      (-13 "canonical text does not fit") (else "unknown rrule_checked error"))))
+    (case rc (0 "ok") (-1 "bad bounds, budgets, flags, write offset or meta buffer") (-2 "longer than max-len")
+      (-3 "empty rule or part, missing equals, value or FREQ, or stray semicolon") (-4 "duplicate rule part")
+      (-5 "unknown rule-part name or refused RRULE: prefix") (-6 "bad FREQ value") (-7 "bad INTERVAL or COUNT value")
+      (-8 "bad UNTIL value") (-9 "bad WKST or BYDAY, or forbidden numeric BYDAY combination")
+      (-10 "bad BY list value or forbidden BY combination") (-11 "COUNT and UNTIL are mutually exclusive")
+      (-12 "part or value budget exceeded") (-13 "canonical text does not fit")
+      (else "unknown rrule_checked error"))))

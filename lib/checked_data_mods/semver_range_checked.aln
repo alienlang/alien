@@ -81,1216 +81,699 @@
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module semver_range_checked
-  (export FLAG_ALLOW_OR FLAG_ALLOW_CARET_TILDE FLAG_ALLOW_WILDCARD FLAG_ALLOW_HYPHEN
-          OP_EQ OP_GT OP_GE OP_LT OP_LE OP_CARET OP_TILDE
-          srange-flags-valid? srange-meta-new srange-meta-rc
-          srange-validate-into srange-validate srange-valid?
-          srange-satisfies-ver-into srange-satisfies-ver?
-          srange-satisfies-into srange-satisfies?
-          srange-comp-wire-size srange-emit-comp-into
-          srange-err-msg)
-
-  ;; ==========================================================================
+  (export FLAG_ALLOW_OR FLAG_ALLOW_CARET_TILDE FLAG_ALLOW_WILDCARD FLAG_ALLOW_HYPHEN OP_EQ OP_GT OP_GE OP_LT OP_LE
+    OP_CARET OP_TILDE srange-flags-valid? srange-meta-new srange-meta-rc srange-validate-into srange-validate
+    srange-valid? srange-satisfies-ver-into srange-satisfies-ver? srange-satisfies-into srange-satisfies?
+    srange-comp-wire-size srange-emit-comp-into srange-err-msg)
   ;; 1. Constants, Bounds & Safe Buffer Helpers
-  ;; ==========================================================================
-
   ;; Bitmask flag allowing `||` union clauses.
   (def FLAG_ALLOW_OR () -> i64 1)
-
   ;; Bitmask flag allowing `^` and `~` comparator operators.
   (def FLAG_ALLOW_CARET_TILDE () -> i64 2)
-
   ;; Bitmask flag allowing `*`/`x`/`X` wildcards and partial numeric versions.
   (def FLAG_ALLOW_WILDCARD () -> i64 4)
-
   ;; Bitmask flag allowing `A - B` hyphen ranges.
   (def FLAG_ALLOW_HYPHEN () -> i64 8)
-
   ;; Canonical emitter op code for `=`.
   (def OP_EQ () -> i64 0)
-
   ;; Canonical emitter op code for `>`.
   (def OP_GT () -> i64 1)
-
   ;; Canonical emitter op code for `>=`.
   (def OP_GE () -> i64 2)
-
   ;; Canonical emitter op code for `<`.
   (def OP_LT () -> i64 3)
-
   ;; Canonical emitter op code for `<=`.
   (def OP_LE () -> i64 4)
-
   ;; Canonical emitter op code for `^`.
   (def OP_CARET () -> i64 5)
-
   ;; Canonical emitter op code for `~`.
   (def OP_TILDE () -> i64 6)
-
   ;; Maximum supported numeric SemVer component (`2^60 - 1`).
   (def- max-ver () -> i64 1152921504606846975)
-
   ;; Ceiling divided by 10 for overflow-free decimal accumulation (`(2^60 - 1) / 10`).
   (def- max-div10 () -> i64 115292150460684697)
-
   ;; Remainder of ceiling divided by 10 for overflow-free decimal accumulation.
   (def- max-mod10 () -> i64 5)
-
   ;; True iff only known flag bits (0..15) are set.
-  (def srange-flags-valid? ((flags i64)) -> bool
-    (and (fx>= flags 0) (fx<= flags 15)))
-
+  (def srange-flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 15)))
   ;; True iff bitmask `bit` (a single power of two) is set in `flags`.
-  (def- flag-on? ((flags i64) (bit i64)) -> bool
-    (not (fx= (fxand flags bit) 0)))
-
+  (def- flag-on? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
   ;; True iff `[pos..end)` is a valid subrange of a buffer of length `n`.
-  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
-    (and (fx>= n 0) (fx>= pos 0) (fx<= pos end) (fx<= end n)))
-
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool (and (fx>= n 0) (fx>= pos 0) (fx<= pos end) (fx<= end n)))
   ;; Overflow-free span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
   (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
     (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
-
   ;; Safe byte read returning `0` when `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
   ;; Safe byte write leaving `out` unchanged when `wp` or `b` is out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
-      (u8-vec-set out wp b)
-      out))
-
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
   ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
-
   ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
-  (def srange-meta-new () -> !i64-vec
-    (i64-vec-make 10 -1))
-
+  (def srange-meta-new () -> !i64-vec (i64-vec-make 10 -1))
   ;; Return `meta[8]` (`-11..1`) when `len >= 10`, else `-1` (fail closed).
   ;; Inspects the raw 64-bit slot directly with unboxed `u64<`/`u64>=` so wide
   ;; foreign values (`INT64_MAX`, `INT64_MIN`, `2^60`) allocate 0 B.
   (def srange-meta-rc ((meta &i64-vec)) -> i64
-    (cond
-      ((fx< (i64-vec-len meta) 10) -1)
-      ((u64< (i64-vec-ref meta 8) 2) (i64-vec-ref meta 8))
-      ((u64>= (i64-vec-ref meta 8) 18446744073709551605) (i64-vec-ref meta 8))
-      (t -1)))
-
+    (cond ((fx< (i64-vec-len meta) 10) -1) ((u64< (i64-vec-ref meta 8) 2) (i64-vec-ref meta 8))
+      ((u64>= (i64-vec-ref meta 8) 18446744073709551605) (i64-vec-ref meta 8)) (t -1)))
   ;; Rewrite all 10 slots of `meta`; leave `meta` untouched if `len < 10`, and
   ;; leave slots `>= 10` untouched on both success and error.
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
-                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 10)
-      meta
-      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
-        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
-        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
-
+  (def- meta-write
+    ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) ->
+    !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (put-i64 (put-i64 (put-i64 (put-i64
+                                   (put-i64
+                                     (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5
+                                     s5) 6 s6) 7 s7) 8 s8) 9 s9)))
   ;; Reset slots `0..9` to `-1` except error code `err` in `[8]` and offset `off` in `[9]`.
-  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
-
-  ;; ==========================================================================
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
   ;; 2. Character Classification & Lexer Primitives
-  ;; ==========================================================================
-
   ;; True iff byte `b` is horizontal whitespace (space `32` or tab `9`).
-  (def- is-ws? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
+  (def- is-ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; True iff byte `b` is forbidden (CTL other than space/tab, DEL, or non-ASCII).
-  (def- is-forbidden? ((b i64)) -> bool
-    (or (fx< b 0) (fx= b 127) (fx> b 127) (and (fx< b 32) (not (fx= b 9)))))
-
+  (def- is-forbidden? ((b i64)) -> bool (or (fx< b 0) (fx= b 127) (fx> b 127) (and (fx< b 32) (not (fx= b 9)))))
   ;; True iff byte `b` is an ASCII digit `'0'..'9'`.
-  (def- is-digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
+  (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; True iff byte `b` is a wildcard character (`*`, `x`, or `X`).
-  (def- is-wild? ((b i64)) -> bool
-    (or (fx= b 42) (fx= b 120) (fx= b 88)))
-
+  (def- is-wild? ((b i64)) -> bool (or (fx= b 42) (fx= b 120) (fx= b 88)))
   ;; True iff byte `b` is valid in SemVer prerelease/build identifiers (`[0-9A-Za-z-]`).
   (def- is-ident-char? ((b i64)) -> bool
-    (or (is-digit? b)
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (fx= b 45)))
-
+    (or (is-digit? b) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 45)))
   ;; True iff byte `b` ends a version token (whitespace, `,`, or `|`).
-  (def- is-delim? ((b i64)) -> bool
-    (or (is-ws? b) (fx= b 44) (fx= b 124)))
-
+  (def- is-delim? ((b i64)) -> bool (or (is-ws? b) (fx= b 44) (fx= b 124)))
   ;; Skip spaces/tabs from `p` to `end`; returns `(values pos err err-off)` stopping on forbidden bytes.
   (def- skip-ws ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) (values p 0 0))
-      ((fx<= rem 0) (values p 0 0))
-      (t
-       (let ((b (get-u8 buf p)))
-         (cond
-           ((is-ws? b) (skip-ws buf (fx+ p 1) end (fx- rem 1)))
-           ((is-forbidden? b) (values p -3 p))
-           (t (values p 0 0)))))))
-
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) (values p 0 0)) ((fx<= rem 0) (values p 0 0))
+      (t (let ((b (get-u8 buf p)))
+           (cond ((is-ws? b) (skip-ws buf (fx+ p 1) end (fx- rem 1))) ((is-forbidden? b) (values p -3 p))
+             (t (values p 0 0)))))))
   ;; True iff byte `buf[q]` starts a space-delimited hyphen operator (`-` followed by ws or end).
   (def- is-hyphen-tok? ((buf &u8-vec) (q i64) (end i64)) -> bool
     (and (fx< q end) (fx= (get-u8 buf q) 45) (or (fx>= (fx+ q 1) end) (is-ws? (get-u8 buf (fx+ q 1))))))
-
-  ;; ==========================================================================
   ;; 3. SemVer 2.0 Identifier, Version & Operator Parsers (Zero-Alloc)
-  ;; ==========================================================================
-
   ;; Accumulate a strict non-negative decimal integer without leading zeros or i64 overflow.
   ;; Returns `(values val next-pos err err-off)`.
-  (def- scan-num-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64))
-    -> (values i64 i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (fx>= i end) (fx<= rem 0)) (values acc i 0 0))
-      (t
-       (let ((b (get-u8 buf i)))
-         (cond
-           ((is-forbidden? b) (values 0 i -3 i))
-           ((not (is-digit? b)) (values acc i 0 0))
-           (t
-            (let ((d (fx- b 48)))
-              (if (or (fx> acc (max-div10)) (and (fx= acc (max-div10)) (fx> d (max-mod10))))
-                (values 0 i -7 i)
-                (scan-num-loop buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
-
+  (def- scan-num-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> (values i64 i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((or (fx>= i end) (fx<= rem 0)) (values acc i 0 0))
+      (t (let ((b (get-u8 buf i)))
+           (cond ((is-forbidden? b) (values 0 i -3 i)) ((not (is-digit? b)) (values acc i 0 0))
+             (t (let ((d (fx- b 48)))
+                  (if (or (fx> acc (max-div10)) (and (fx= acc (max-div10)) (fx> d (max-mod10)))) (values 0 i -7 i)
+                    (scan-num-loop buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
   ;; Parse one SemVer numeric identifier at `p`; rejects missing digits, leading zeros, overflow.
   ;; Returns `(values val next-pos err err-off)`.
   (def- parse-num ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 p -7 p)
+    (if (fx>= p end) (values 0 p -7 p)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values 0 p -3 p))
-          ((not (is-digit? b)) (values 0 p -7 p))
-          ((and (fx= b 48) (fx< (fx+ p 1) end) (is-digit? (get-u8 buf (fx+ p 1))))
-           (values 0 p -7 p))
-          (t
-           (scan-num-loop buf (fx+ p 1) end (fx- b 48) (fx- end (fx+ p 1))))))))
-
+        (cond ((is-forbidden? b) (values 0 p -3 p)) ((not (is-digit? b)) (values 0 p -7 p))
+          ((and (fx= b 48) (fx< (fx+ p 1) end) (is-digit? (get-u8 buf (fx+ p 1)))) (values 0 p -7 p))
+          (t (scan-num-loop buf (fx+ p 1) end (fx- b 48) (fx- end (fx+ p 1))))))))
   ;; Scan one dot-separated prerelease or build identifier starting at `p`.
   ;; `is-pre` enforces the SemVer 2.0 rule forbidding leading zeros on numeric prerelease ids.
   ;; Returns `(values next-pos err err-off)`.
-  (def- scan-id-loop ((buf &u8-vec) (i i64) (end i64) (id-start i64)
-                      (all-digits bool) (is-pre bool) (rem i64)) -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
+  (def- scan-id-loop ((buf &u8-vec) (i i64) (end i64) (id-start i64) (all-digits bool) (is-pre bool) (rem i64)) ->
+    (values i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
     (let ((len (fx- i id-start)))
-      (cond
-        ((or (fx>= i end) (fx<= rem 0))
-         (cond
-           ((fx<= len 0) (values i -8 id-start))
-           ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48))
-            (values id-start -8 id-start))
-           (t (values i 0 0))))
-        (t
-         (let ((b (get-u8 buf i)))
-           (cond
-             ((is-forbidden? b) (values i -3 i))
-             ((is-ident-char? b)
-              (scan-id-loop buf (fx+ i 1) end id-start
-                            (and all-digits (is-digit? b)) is-pre (fx- rem 1)))
-             ((or (fx= b 46) (and is-pre (fx= b 43)) (is-delim? b))
-              (cond
-                ((fx<= len 0) (values i -8 id-start))
-                ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48))
-                 (values id-start -8 id-start))
+      (cond ((or (fx>= i end) (fx<= rem 0))
+              (cond ((fx<= len 0) (values i -8 id-start))
+                ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48)) (values id-start -8 id-start))
                 (t (values i 0 0))))
-             (t (values i -8 i))))))))
-
+        (t (let ((b (get-u8 buf i)))
+             (cond ((is-forbidden? b) (values i -3 i))
+               ((is-ident-char? b)
+                 (scan-id-loop buf (fx+ i 1) end id-start (and all-digits (is-digit? b)) is-pre (fx- rem 1)))
+               ((or (fx= b 46) (and is-pre (fx= b 43)) (is-delim? b))
+                 (cond ((fx<= len 0) (values i -8 id-start))
+                   ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48)) (values id-start -8 id-start))
+                   (t (values i 0 0)))) (t (values i -8 i))))))))
   ;; Parse one or more dot-separated prerelease (`is-pre=t`) or build (`is-pre=nil`) identifiers.
   ;; Returns `(values next-pos err err-off)`.
-  (def- parse-ids-loop ((buf &u8-vec) (p i64) (end i64) (is-pre bool) (rem i64))
-    -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) (values p -8 p))
-      ((fx<= rem 0) (values p -8 p))
-      (t
-       (bind (q err off) (scan-id-loop buf p end p t is-pre (fx- end p))
-         (cond
-           ((fx< err 0) (values q err off))
-           ((and (fx< q end) (fx= (get-u8 buf q) 46))
-            (parse-ids-loop buf (fx+ q 1) end is-pre (fx- rem 1)))
-           (t (values q 0 0)))))))
-
+  (def- parse-ids-loop ((buf &u8-vec) (p i64) (end i64) (is-pre bool) (rem i64)) -> (values i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) (values p -8 p)) ((fx<= rem 0) (values p -8 p))
+      (t (bind (q err off) (scan-id-loop buf p end p t is-pre (fx- end p))
+           (cond ((fx< err 0) (values q err off))
+             ((and (fx< q end) (fx= (get-u8 buf q) 46)) (parse-ids-loop buf (fx+ q 1) end is-pre (fx- rem 1)))
+             (t (values q 0 0)))))))
   ;; Parse optional `-prerelease` and `+build` suffix after a 3-part numeric version at `p`.
   ;; Returns `(values has-pre next-pos err err-off)`.
   (def- parse-ver-suffix ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 p 0 0)
+    (if (fx>= p end) (values 0 p 0 0)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values 0 p -3 p))
-          ((is-delim? b) (values 0 p 0 0))
-          ((fx= b 46) (values 0 p -7 p))
-          ((fx= b 45)
-           (bind (q1 err1 off1) (parse-ids-loop buf (fx+ p 1) end t (fx- end (fx+ p 1)))
-             (cond
-               ((fx< err1 0) (values 0 q1 err1 off1))
-               ((and (fx< q1 end) (fx= (get-u8 buf q1) 43))
-                (bind (q2 err2 off2) (parse-ids-loop buf (fx+ q1 1) end nil (fx- end (fx+ q1 1)))
-                  (if (fx< err2 0)
-                    (values 0 q2 err2 off2)
-                    (values 1 q2 0 0))))
-               ((and (fx< q1 end) (is-forbidden? (get-u8 buf q1)))
-                (values 0 q1 -3 q1))
-               ((and (fx< q1 end) (not (is-delim? (get-u8 buf q1))))
-                (values 0 q1 -11 q1))
-               (t (values 1 q1 0 0)))))
-          ((fx= b 43)
-           (bind (q2 err2 off2) (parse-ids-loop buf (fx+ p 1) end nil (fx- end (fx+ p 1)))
-             (cond
-               ((fx< err2 0) (values 0 q2 err2 off2))
-               ((and (fx< q2 end) (is-forbidden? (get-u8 buf q2)))
-                (values 0 q2 -3 q2))
-               ((and (fx< q2 end) (not (is-delim? (get-u8 buf q2))))
-                (values 0 q2 -11 q2))
-               (t (values 0 q2 0 0)))))
-          (t (values 0 p -11 p))))))
-
+        (cond ((is-forbidden? b) (values 0 p -3 p)) ((is-delim? b) (values 0 p 0 0)) ((fx= b 46) (values 0 p -7 p))
+          ((fx= b 45) (bind (q1 err1 off1) (parse-ids-loop buf (fx+ p 1) end t (fx- end (fx+ p 1)))
+                        (cond ((fx< err1 0) (values 0 q1 err1 off1))
+                          ((and (fx< q1 end) (fx= (get-u8 buf q1) 43))
+                            (bind (q2 err2 off2) (parse-ids-loop buf (fx+ q1 1) end nil (fx- end (fx+ q1 1)))
+                              (if (fx< err2 0) (values 0 q2 err2 off2) (values 1 q2 0 0))))
+                          ((and (fx< q1 end) (is-forbidden? (get-u8 buf q1))) (values 0 q1 -3 q1))
+                          ((and (fx< q1 end) (not (is-delim? (get-u8 buf q1)))) (values 0 q1 -11 q1))
+                          (t (values 1 q1 0 0)))))
+          ((fx= b 43) (bind (q2 err2 off2) (parse-ids-loop buf (fx+ p 1) end nil (fx- end (fx+ p 1)))
+                        (cond ((fx< err2 0) (values 0 q2 err2 off2))
+                          ((and (fx< q2 end) (is-forbidden? (get-u8 buf q2))) (values 0 q2 -3 q2))
+                          ((and (fx< q2 end) (not (is-delim? (get-u8 buf q2)))) (values 0 q2 -11 q2))
+                          (t (values 0 q2 0 0))))) (t (values 0 p -11 p))))))
   ;; Validate optional trailing wildcard components after an earlier wildcard (up to 3 total).
   ;; Returns `(values next-pos err err-off)`.
   (def- finish-wild ((buf &u8-vec) (p i64) (end i64) (parts i64) (rem i64)) -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) (values p 0 0))
-      ((fx<= rem 0) (values p -7 p))
-      (t
-       (let ((b (get-u8 buf p)))
-         (cond
-           ((is-forbidden? b) (values p -3 p))
-           ((is-delim? b) (values p 0 0))
-           ((fx= b 46)
-            (cond
-              ((fx>= parts 3) (values p -7 p))
-              ((fx>= (fx+ p 1) end) (values (fx+ p 1) -7 (fx+ p 1)))
-              ((is-forbidden? (get-u8 buf (fx+ p 1))) (values (fx+ p 1) -3 (fx+ p 1)))
-              ((not (is-wild? (get-u8 buf (fx+ p 1)))) (values (fx+ p 1) -7 (fx+ p 1)))
-              (t (finish-wild buf (fx+ p 2) end (fx+ parts 1) (fx- rem 1)))))
-           ((or (fx= b 45) (fx= b 43)) (values p -8 p))
-           (t (values p -11 p)))))))
-
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) (values p 0 0)) ((fx<= rem 0) (values p -7 p))
+      (t (let ((b (get-u8 buf p)))
+           (cond ((is-forbidden? b) (values p -3 p)) ((is-delim? b) (values p 0 0))
+             ((fx= b 46) (cond ((fx>= parts 3) (values p -7 p)) ((fx>= (fx+ p 1) end) (values (fx+ p 1) -7 (fx+ p 1)))
+                           ((is-forbidden? (get-u8 buf (fx+ p 1))) (values (fx+ p 1) -3 (fx+ p 1)))
+                           ((not (is-wild? (get-u8 buf (fx+ p 1)))) (values (fx+ p 1) -7 (fx+ p 1)))
+                           (t (finish-wild buf (fx+ p 2) end (fx+ parts 1) (fx- rem 1)))))
+             ((or (fx= b 45) (fx= b 43)) (values p -8 p)) (t (values p -11 p)))))))
   ;; Pack version flags (`nparts` in `0..3`, `is-wild` bit2, `has-pre` bit3) into one `i64`.
   (def- pack-vinfo ((nparts i64) (is-wild i64) (has-pre i64)) -> i64
     (fxor nparts (fxor (fxshl is-wild 2) (fxshl has-pre 3))))
-
   ;; Extract `nparts` (`0..3`) from packed version info.
-  (def- vinfo-nparts ((vi i64)) -> i64
-    (fxand vi 3))
-
+  (def- vinfo-nparts ((vi i64)) -> i64 (fxand vi 3))
   ;; Extract `is-wild` (`0` or `1`) from packed version info.
-  (def- vinfo-wild ((vi i64)) -> i64
-    (fxand (fxshr vi 2) 1))
-
+  (def- vinfo-wild ((vi i64)) -> i64 (fxand (fxshr vi 2) 1))
   ;; Extract `has-pre` (`0` or `1`) from packed version info.
-  (def- vinfo-pre ((vi i64)) -> i64
-    (fxand (fxshr vi 3) 1))
-
+  (def- vinfo-pre ((vi i64)) -> i64 (fxand (fxshr vi 3) 1))
   ;; Parse the patch (3rd) component after `M.m.` at `p`, allowing wildcard when enabled.
   ;; Returns `(values maj min pat vinfo next-pos err err-off)`.
-  (def- parse-patch-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64) (min i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 0 0 0 p -7 p)
+  (def- parse-patch-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64) (min i64)) ->
+    (values i64 i64 i64 i64 i64 i64 i64)
+    (if (fx>= p end) (values 0 0 0 0 p -7 p)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values 0 0 0 0 p -3 p))
-          ((is-wild? b)
-           (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD)))
-             (values 0 0 0 0 p -5 p)
-             (bind (q err off) (finish-wild buf (fx+ p 1) end 3 1)
-               (values maj min 0 (pack-vinfo 2 1 0) q err off))))
-          (t
-           (bind (pat q err off) (parse-num buf p end)
-             (if (fx< err 0)
-               (values 0 0 0 0 q err off)
-               (bind (hpre q2 err2 off2) (parse-ver-suffix buf q end)
-                 (values maj min pat (pack-vinfo 3 0 hpre) q2 err2 off2)))))))))
-
+        (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
+          ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
+                          (bind (q err off) (finish-wild buf (fx+ p 1) end 3 1)
+                            (values maj min 0 (pack-vinfo 2 1 0) q err off))))
+          (t (bind (pat q err off) (parse-num buf p end)
+               (if (fx< err 0) (values 0 0 0 0 q err off)
+                 (bind (hpre q2 err2 off2) (parse-ver-suffix buf q end)
+                   (values maj min pat (pack-vinfo 3 0 hpre) q2 err2 off2)))))))))
   ;; Parse the minor (2nd) component after `M.` at `p`, allowing wildcard/partial when enabled.
   ;; Returns `(values maj min pat vinfo next-pos err err-off)`.
-  (def- parse-minor-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 0 0 0 p -7 p)
+  (def- parse-minor-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64)) ->
+    (values i64 i64 i64 i64 i64 i64 i64)
+    (if (fx>= p end) (values 0 0 0 0 p -7 p)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values 0 0 0 0 p -3 p))
-          ((is-wild? b)
-           (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD)))
-             (values 0 0 0 0 p -5 p)
-             (bind (q err off) (finish-wild buf (fx+ p 1) end 2 2)
-               (values maj 0 0 (pack-vinfo 1 1 0) q err off))))
-          (t
-           (bind (min q err off) (parse-num buf p end)
-             (cond
-               ((fx< err 0) (values 0 0 0 0 q err off))
-               ((fx>= q end)
-                (if (flag-on? flags (FLAG_ALLOW_WILDCARD))
-                  (values maj min 0 (pack-vinfo 2 1 0) q 0 0)
-                  (values 0 0 0 0 q -5 q)))
-               (t
-                (let ((b2 (get-u8 buf q)))
-                  (cond
-                    ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
-                    ((fx= b2 46) (parse-patch-part buf (fx+ q 1) end flags maj min))
-                    ((is-delim? b2)
-                     (if (flag-on? flags (FLAG_ALLOW_WILDCARD))
-                       (values maj min 0 (pack-vinfo 2 1 0) q 0 0)
-                       (values 0 0 0 0 q -5 q)))
-                    ((or (fx= b2 45) (fx= b2 43)) (values 0 0 0 0 q -7 q))
-                    (t (values 0 0 0 0 q -11 q))))))))))))
-
+        (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
+          ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
+                          (bind (q err off) (finish-wild buf (fx+ p 1) end 2 2)
+                            (values maj 0 0 (pack-vinfo 1 1 0) q err off))))
+          (t (bind (min q err off) (parse-num buf p end)
+               (cond ((fx< err 0) (values 0 0 0 0 q err off))
+                 ((fx>= q end) (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj min 0 (pack-vinfo 2 1 0) q 0 0)
+                                 (values 0 0 0 0 q -5 q)))
+                 (t (let ((b2 (get-u8 buf q)))
+                      (cond ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
+                        ((fx= b2 46) (parse-patch-part buf (fx+ q 1) end flags maj min))
+                        ((is-delim? b2)
+                          (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj min 0 (pack-vinfo 2 1 0) q 0 0)
+                            (values 0 0 0 0 q -5 q))) ((or (fx= b2 45) (fx= b2 43)) (values 0 0 0 0 q -7 q))
+                        (t (values 0 0 0 0 q -11 q))))))))))))
   ;; Parse a full, partial, or wildcard SemVer version starting at `p`.
   ;; Returns `(values maj min pat vinfo next-pos err err-off)`.
-  (def- parse-ver ((buf &u8-vec) (p i64) (end i64) (flags i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 0 0 0 p -6 p)
+  (def- parse-ver ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (if (fx>= p end) (values 0 0 0 0 p -6 p)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values 0 0 0 0 p -3 p))
-          ((is-wild? b)
-           (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD)))
-             (values 0 0 0 0 p -5 p)
-             (bind (q err off) (finish-wild buf (fx+ p 1) end 1 3)
-               (values 0 0 0 (pack-vinfo 0 1 0) q err off))))
-          (t
-           (bind (maj q err off) (parse-num buf p end)
-             (cond
-               ((fx< err 0) (values 0 0 0 0 q err off))
-               ((fx>= q end)
-                (if (flag-on? flags (FLAG_ALLOW_WILDCARD))
-                  (values maj 0 0 (pack-vinfo 1 1 0) q 0 0)
-                  (values 0 0 0 0 q -5 q)))
-               (t
-                (let ((b2 (get-u8 buf q)))
-                  (cond
-                    ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
-                    ((fx= b2 46) (parse-minor-part buf (fx+ q 1) end flags maj))
-                    ((is-delim? b2)
-                     (if (flag-on? flags (FLAG_ALLOW_WILDCARD))
-                       (values maj 0 0 (pack-vinfo 1 1 0) q 0 0)
-                       (values 0 0 0 0 q -5 q)))
-                    ((or (fx= b2 45) (fx= b2 43)) (values 0 0 0 0 q -7 q))
-                    (t (values 0 0 0 0 q -11 q))))))))))))
-
+        (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
+          ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
+                          (bind (q err off) (finish-wild buf (fx+ p 1) end 1 3)
+                            (values 0 0 0 (pack-vinfo 0 1 0) q err off))))
+          (t (bind (maj q err off) (parse-num buf p end)
+               (cond ((fx< err 0) (values 0 0 0 0 q err off))
+                 ((fx>= q end) (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj 0 0 (pack-vinfo 1 1 0) q 0 0)
+                                 (values 0 0 0 0 q -5 q)))
+                 (t (let ((b2 (get-u8 buf q)))
+                      (cond ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
+                        ((fx= b2 46) (parse-minor-part buf (fx+ q 1) end flags maj))
+                        ((is-delim? b2)
+                          (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj 0 0 (pack-vinfo 1 1 0) q 0 0)
+                            (values 0 0 0 0 q -5 q))) ((or (fx= b2 45) (fx= b2 43)) (values 0 0 0 0 q -7 q))
+                        (t (values 0 0 0 0 q -11 q))))))))))))
   ;; Parse an optional comparator operator at `p` (`-1` means bare exact version).
   ;; Returns `(values op next-pos err err-off)`.
   (def- parse-op ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> (values i64 i64 i64 i64)
-    (if (fx>= p end)
-      (values -1 p -6 p)
+    (if (fx>= p end) (values -1 p -6 p)
       (let ((b (get-u8 buf p)))
-        (cond
-          ((is-forbidden? b) (values -1 p -3 p))
-          ((or (is-digit? b) (is-wild? b)) (values -1 p 0 0))
-          ((fx= b 61)
-           (if (fx< (fx+ p 1) end)
-             (let ((b2 (get-u8 buf (fx+ p 1))))
-               (cond
-                 ((or (fx= b2 61) (fx= b2 62)) (values -1 p -6 p))
-                 (t (values 0 (fx+ p 1) 0 0))))
-             (values 0 (fx+ p 1) 0 0)))
-          ((fx= b 62)
-           (if (and (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 61))
-             (values 2 (fx+ p 2) 0 0)
-             (values 1 (fx+ p 1) 0 0)))
-          ((fx= b 60)
-           (if (fx< (fx+ p 1) end)
-             (let ((b2 (get-u8 buf (fx+ p 1))))
-               (cond
-                 ((fx= b2 61) (values 4 (fx+ p 2) 0 0))
-                 ((fx= b2 62) (values -1 p -6 p))
-                 (t (values 3 (fx+ p 1) 0 0))))
-             (values 3 (fx+ p 1) 0 0)))
-          ((fx= b 94)
-           (if (flag-on? flags (FLAG_ALLOW_CARET_TILDE))
-             (values 5 (fx+ p 1) 0 0)
-             (values -1 p -5 p)))
-          ((fx= b 126)
-           (if (flag-on? flags (FLAG_ALLOW_CARET_TILDE))
-             (values 6 (fx+ p 1) 0 0)
-             (values -1 p -5 p)))
-          ((fx= b 124) (values -1 p -6 p))
-          (t (values -1 p -6 p))))))
-
-  ;; ==========================================================================
+        (cond ((is-forbidden? b) (values -1 p -3 p)) ((or (is-digit? b) (is-wild? b)) (values -1 p 0 0))
+          ((fx= b 61) (if (fx< (fx+ p 1) end)
+                        (let ((b2 (get-u8 buf (fx+ p 1))))
+                          (cond ((or (fx= b2 61) (fx= b2 62)) (values -1 p -6 p)) (t (values 0 (fx+ p 1) 0 0))))
+                        (values 0 (fx+ p 1) 0 0)))
+          ((fx= b 62) (if (and (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 61)) (values 2 (fx+ p 2) 0 0)
+                        (values 1 (fx+ p 1) 0 0)))
+          ((fx= b 60) (if (fx< (fx+ p 1) end)
+                        (let ((b2 (get-u8 buf (fx+ p 1))))
+                          (cond ((fx= b2 61) (values 4 (fx+ p 2) 0 0)) ((fx= b2 62) (values -1 p -6 p))
+                            (t (values 3 (fx+ p 1) 0 0)))) (values 3 (fx+ p 1) 0 0)))
+          ((fx= b 94) (if (flag-on? flags (FLAG_ALLOW_CARET_TILDE)) (values 5 (fx+ p 1) 0 0) (values -1 p -5 p)))
+          ((fx= b 126) (if (flag-on? flags (FLAG_ALLOW_CARET_TILDE)) (values 6 (fx+ p 1) 0 0) (values -1 p -5 p)))
+          ((fx= b 124) (values -1 p -6 p)) (t (values -1 p -6 p))))))
   ;; 4. Full Range Validator Loop (Single Source of Truth, Zero-Alloc)
-  ;; ==========================================================================
-
   ;; Update packed feature bits (`bit0=caret/tilde`, `bit1=wild`, `bit2=pre`).
   (def- add-feat ((feat i64) (is-ct bool) (is-wild i64) (has-pre i64)) -> i64
     (fxor feat (fxor (if is-ct 1 0) (fxor (fxshl is-wild 1) (fxshl has-pre 2)))))
-
   ;; Parse the right-hand side of a hyphen range after `-` at `hq`.
   ;; Returns `(values next-pos err err-off ncomps feat)`.
-  (def- parse-hyphen-rhs ((buf &u8-vec) (hq i64) (end i64) (flags i64)
-                           (max-comps i64) (ncomps i64) (feat i64))
-    -> (values i64 i64 i64 i64 i64)
-    (cond
-      ((not (flag-on? flags (FLAG_ALLOW_HYPHEN))) (values hq -5 hq ncomps feat))
+  (def- parse-hyphen-rhs ((buf &u8-vec) (hq i64) (end i64) (flags i64) (max-comps i64) (ncomps i64) (feat i64)) ->
+    (values i64 i64 i64 i64 i64)
+    (cond ((not (flag-on? flags (FLAG_ALLOW_HYPHEN))) (values hq -5 hq ncomps feat))
       ((fx>= ncomps max-comps) (values hq -10 hq ncomps feat))
-      (t
-       (bind (rhs werr woff) (skip-ws buf (fx+ hq 1) end (fx- end (fx+ hq 1)))
-         (cond
-           ((fx< werr 0) (values rhs werr woff ncomps feat))
-           ((fx>= rhs end) (values rhs -6 hq ncomps feat))
-           ((or (fx= (get-u8 buf rhs) 44) (fx= (get-u8 buf rhs) 124))
-            (values rhs -6 hq ncomps feat))
-           ((not (or (is-digit? (get-u8 buf rhs)) (is-wild? (get-u8 buf rhs))))
-            (values rhs -6 rhs ncomps feat))
-           (t
-            (bind (_maj _min _pat vinfo q verr voff) (parse-ver buf rhs end flags)
-              (cond
-                ((fx< verr 0) (values q verr voff ncomps feat))
-                ((fx= (vinfo-nparts vinfo) 0) (values rhs -6 rhs ncomps feat))
-                (t
-                 (bind (r w2err w2off) (skip-ws buf q end (fx- end q))
-                   (cond
-                     ((fx< w2err 0) (values r w2err w2off ncomps feat))
-                     ((is-hyphen-tok? buf r end) (values r -6 r ncomps feat))
-                     (t (values r 0 0 (fx+ ncomps 1)
+      (t (bind (rhs werr woff) (skip-ws buf (fx+ hq 1) end (fx- end (fx+ hq 1)))
+           (cond ((fx< werr 0) (values rhs werr woff ncomps feat)) ((fx>= rhs end) (values rhs -6 hq ncomps feat))
+             ((or (fx= (get-u8 buf rhs) 44) (fx= (get-u8 buf rhs) 124)) (values rhs -6 hq ncomps feat))
+             ((not (or (is-digit? (get-u8 buf rhs)) (is-wild? (get-u8 buf rhs)))) (values rhs -6 rhs ncomps feat))
+             (t (bind (_maj _min _pat vinfo q verr voff) (parse-ver buf rhs end flags)
+                  (cond ((fx< verr 0) (values q verr voff ncomps feat))
+                    ((fx= (vinfo-nparts vinfo) 0) (values rhs -6 rhs ncomps feat))
+                    (t (bind (r w2err w2off) (skip-ws buf q end (fx- end q))
+                         (cond ((fx< w2err 0) (values r w2err w2off ncomps feat))
+                           ((is-hyphen-tok? buf r end) (values r -6 r ncomps feat))
+                           (t (values r 0 0 (fx+ ncomps 1)
                                 (add-feat feat nil (vinfo-wild vinfo) (vinfo-pre vinfo)))))))))))))))
-
   ;; Consume trailing delimiter (end, `,`, `||`, or next comparator) after a comparator.
   ;; Checks `max-clauses` on `||` before scanning RHS whitespace so left-to-right first
   ;; error wins (e.g. `1.0.0 || \x00` with `max-clauses=1` returns `-9` at offset 6).
   ;; Returns `(values done rc err-off next-p next-nclauses)`.
-  (def- step-after-comp ((buf &u8-vec) (r i64) (end i64) (flags i64)
-                         (max-clauses i64) (nclauses i64))
-    -> (values i64 i64 i64 i64 i64)
-    (cond
-      ((fx>= r end) (values 1 0 end r nclauses))
-      (t
-       (let ((b (get-u8 buf r)))
-         (cond
-           ((is-forbidden? b) (values 1 -3 r r nclauses))
-           ((fx= b 124)
-            (cond
-              ((or (fx>= (fx+ r 1) end) (not (fx= (get-u8 buf (fx+ r 1)) 124)))
-               (values 1 -6 r r nclauses))
-              ((not (flag-on? flags (FLAG_ALLOW_OR)))
-               (values 1 -5 r r nclauses))
-              ((fx>= nclauses max-clauses)
-               (values 1 -9 r r nclauses))
-              (t
-               (bind (nxt werr woff) (skip-ws buf (fx+ r 2) end (fx- end (fx+ r 2)))
-                 (cond
-                   ((fx< werr 0) (values 1 werr woff r nclauses))
-                   ((fx>= nxt end) (values 1 -4 r r nclauses))
-                   ((fx= (get-u8 buf nxt) 124) (values 1 -4 nxt r nclauses))
-                   (t (values 0 0 0 nxt (fx+ nclauses 1))))))))
-           ((fx= b 44)
-            (bind (nxt werr woff) (skip-ws buf (fx+ r 1) end (fx- end (fx+ r 1)))
-              (cond
-                ((fx< werr 0) (values 1 werr woff r nclauses))
-                ((fx>= nxt end) (values 1 -6 r r nclauses))
-                ((or (fx= (get-u8 buf nxt) 44) (fx= (get-u8 buf nxt) 124))
-                 (values 1 -6 nxt r nclauses))
-                (t (values 0 0 0 nxt nclauses)))))
-           (t (values 0 0 0 r nclauses)))))))
-
+  (def- step-after-comp ((buf &u8-vec) (r i64) (end i64) (flags i64) (max-clauses i64) (nclauses i64)) ->
+    (values i64 i64 i64 i64 i64)
+    (cond ((fx>= r end) (values 1 0 end r nclauses))
+      (t (let ((b (get-u8 buf r)))
+           (cond ((is-forbidden? b) (values 1 -3 r r nclauses))
+             ((fx= b 124) (cond ((or (fx>= (fx+ r 1) end) (not (fx= (get-u8 buf (fx+ r 1)) 124)))
+                                  (values 1 -6 r r nclauses))
+                            ((not (flag-on? flags (FLAG_ALLOW_OR))) (values 1 -5 r r nclauses))
+                            ((fx>= nclauses max-clauses) (values 1 -9 r r nclauses))
+                            (t (bind (nxt werr woff) (skip-ws buf (fx+ r 2) end (fx- end (fx+ r 2)))
+                                 (cond ((fx< werr 0) (values 1 werr woff r nclauses))
+                                   ((fx>= nxt end) (values 1 -4 r r nclauses))
+                                   ((fx= (get-u8 buf nxt) 124) (values 1 -4 nxt r nclauses))
+                                   (t (values 0 0 0 nxt (fx+ nclauses 1))))))))
+             ((fx= b 44) (bind (nxt werr woff) (skip-ws buf (fx+ r 1) end (fx- end (fx+ r 1)))
+                           (cond ((fx< werr 0) (values 1 werr woff r nclauses))
+                             ((fx>= nxt end) (values 1 -6 r r nclauses))
+                             ((or (fx= (get-u8 buf nxt) 44) (fx= (get-u8 buf nxt) 124)) (values 1 -6 nxt r nclauses))
+                             (t (values 0 0 0 nxt nclauses))))) (t (values 0 0 0 r nclauses)))))))
   ;; Validate comparators and `||` clauses left-to-right (strictly self-tail-recursive).
   ;; Returns `(values rc err-off nclauses ncomps feat first-maj first-min)`.
-  (def- validate-loop ((buf &u8-vec) (p i64) (end i64) (flags i64)
-                       (max-clauses i64) (max-comps i64)
-                       (nclauses i64) (ncomps i64) (feat i64)
-                       (fmaj i64) (fmin i64) (rem i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) (values -1 -1 -1 -1 -1 -1 -1))
-      ((fx>= ncomps max-comps) (values -10 p -1 -1 -1 -1 -1))
-      (t
-       (bind (op vp oerr ooff) (parse-op buf p end flags)
-         (if (fx< oerr 0)
-           (values oerr ooff -1 -1 -1 -1 -1)
-           (bind (vstart werr woff) (skip-ws buf vp end (fx- end vp))
-             (cond
-               ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1))
-               ((fx>= vstart end) (values -6 vstart -1 -1 -1 -1 -1))
-               ((or (fx= (get-u8 buf vstart) 44) (fx= (get-u8 buf vstart) 124)
-                    (fx= (get-u8 buf vstart) 61) (fx= (get-u8 buf vstart) 62)
-                    (fx= (get-u8 buf vstart) 60) (fx= (get-u8 buf vstart) 94)
-                    (fx= (get-u8 buf vstart) 126) (fx= (get-u8 buf vstart) 33)
-                    (fx= (get-u8 buf vstart) 38))
-                (values -6 vstart -1 -1 -1 -1 -1))
-               (t
-                (bind (maj min _pat vinfo q verr voff) (parse-ver buf vstart end flags)
-                  (if (fx< verr 0)
-                    (values verr voff -1 -1 -1 -1 -1)
-                    (let* ((is-ct (or (fx= op 5) (fx= op 6)))
-                           (nf (add-feat feat is-ct (vinfo-wild vinfo) (vinfo-pre vinfo)))
-                           (nc (fx+ ncomps 1))
-                           (nm (if (fx= ncomps 0) maj fmaj))
-                           (nn (if (fx= ncomps 0) min fmin)))
-                      (bind (r w2err w2off) (skip-ws buf q end (fx- end q))
-                        (cond
-                          ((fx< w2err 0) (values w2err w2off -1 -1 -1 -1 -1))
-                          ((is-hyphen-tok? buf r end)
-                           (cond
-                             ((not (fx= op -1)) (values -6 r -1 -1 -1 -1 -1))
-                             ((fx= (vinfo-nparts vinfo) 0) (values -6 vstart -1 -1 -1 -1 -1))
-                             (t
-                              (bind (r2 herr hoff nc2 nf2)
-                                (parse-hyphen-rhs buf r end flags max-comps nc nf)
-                                (if (fx< herr 0)
-                                  (values herr hoff -1 -1 -1 -1 -1)
-                                  (bind (done drc doff np ncl)
-                                    (step-after-comp buf r2 end flags max-clauses nclauses)
-                                    (cond
-                                      ((fx= done 1)
-                                       (if (fx< drc 0)
-                                         (values drc doff -1 -1 -1 -1 -1)
-                                         (values 0 doff ncl nc2 nf2 nm nn)))
-                                      (t
-                                       (validate-loop buf np end flags max-clauses max-comps
-                                                      ncl nc2 nf2 nm nn (fx- rem 1))))))))))
-                          (t
-                           (bind (done drc doff np ncl)
-                             (step-after-comp buf r end flags max-clauses nclauses)
-                             (cond
-                               ((fx= done 1)
-                                (if (fx< drc 0)
-                                  (values drc doff -1 -1 -1 -1 -1)
-                                  (values 0 doff ncl nc nf nm nn)))
-                               (t
-                                (validate-loop buf np end flags max-clauses max-comps
-                                               ncl nc nf nm nn (fx- rem 1)))))))))))))))))))
-
+  (def- validate-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-clauses i64) (max-comps i64) (nclauses i64)
+                        (ncomps i64) (feat i64) (fmaj i64) (fmin i64) (rem i64)) ->
+    (values i64 i64 i64 i64 i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) (values -1 -1 -1 -1 -1 -1 -1)) ((fx>= ncomps max-comps) (values -10 p -1 -1 -1 -1 -1))
+      (t (bind (op vp oerr ooff) (parse-op buf p end flags)
+           (if (fx< oerr 0) (values oerr ooff -1 -1 -1 -1 -1)
+             (bind (vstart werr woff) (skip-ws buf vp end (fx- end vp))
+               (cond ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1))
+                 ((fx>= vstart end) (values -6 vstart -1 -1 -1 -1 -1))
+                 ((or (fx= (get-u8 buf vstart) 44) (fx= (get-u8 buf vstart) 124) (fx= (get-u8 buf vstart) 61)
+                    (fx= (get-u8 buf vstart) 62) (fx= (get-u8 buf vstart) 60) (fx= (get-u8 buf vstart) 94)
+                    (fx= (get-u8 buf vstart) 126) (fx= (get-u8 buf vstart) 33) (fx= (get-u8 buf vstart) 38))
+                   (values -6 vstart -1 -1 -1 -1 -1))
+                 (t (bind (maj min _pat vinfo q verr voff) (parse-ver buf vstart end flags)
+                      (if (fx< verr 0) (values verr voff -1 -1 -1 -1 -1)
+                        (let* ((is-ct (or (fx= op 5) (fx= op 6)))
+                                (nf (add-feat feat is-ct (vinfo-wild vinfo) (vinfo-pre vinfo))) (nc (fx+ ncomps 1))
+                                (nm (if (fx= ncomps 0) maj fmaj)) (nn (if (fx= ncomps 0) min fmin)))
+                          (bind (r w2err w2off) (skip-ws buf q end (fx- end q))
+                            (cond ((fx< w2err 0) (values w2err w2off -1 -1 -1 -1 -1))
+                              ((is-hyphen-tok? buf r end)
+                                (cond ((not (fx= op -1)) (values -6 r -1 -1 -1 -1 -1))
+                                  ((fx= (vinfo-nparts vinfo) 0) (values -6 vstart -1 -1 -1 -1 -1))
+                                  (t
+                                    (bind (r2 herr hoff nc2 nf2) (parse-hyphen-rhs buf r end flags max-comps nc nf)
+                                      (if (fx< herr 0) (values herr hoff -1 -1 -1 -1 -1)
+                                        (bind (done drc doff np ncl)
+                                          (step-after-comp buf r2 end flags max-clauses nclauses)
+                                          (cond
+                                            ((fx= done 1)
+                                              (if (fx< drc 0) (values drc doff -1 -1 -1 -1 -1)
+                                                (values 0 doff ncl nc2 nf2 nm nn)))
+                                            (t
+                                              (validate-loop buf np end flags max-clauses max-comps ncl nc2 nf2 nm nn
+                                                (fx- rem 1))))))))))
+                              (t (bind (done drc doff np ncl) (step-after-comp buf r end flags max-clauses nclauses)
+                                   (cond
+                                     ((fx= done 1)
+                                       (if (fx< drc 0) (values drc doff -1 -1 -1 -1 -1)
+                                         (values 0 doff ncl nc nf nm nn)))
+                                     (t
+                                       (validate-loop buf np end flags max-clauses max-comps ncl nc nf nm nn
+                                         (fx- rem 1)))))))))))))))))))
   ;; Core validator checking args, `max-len` first, empty input, and range syntax.
   ;; Returns `(values rc err-off nclauses ncomps feat first-maj first-min)`.
-  (def- validate-core ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                       (max-len i64) (max-clauses i64) (max-comparators i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (cond
-      ((or (not (check-bounds (u8-vec-len buf) start end))
-           (not (srange-flags-valid? flags))
-           (fx< max-len 0) (fx< max-clauses 0) (fx< max-comparators 0))
-       (values -1 -1 -1 -1 -1 -1 -1))
-      ((fx> (fx- end start) max-len)
-       (values -2 (fx+ start max-len) -1 -1 -1 -1 -1))
-      (t
-       (bind (p werr woff) (skip-ws buf start end (fx- end start))
-         (cond
-           ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1))
-           ((fx>= p end) (values -4 start -1 -1 -1 -1 -1))
-           ((and (fx= (get-u8 buf p) 124) (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 124))
-            (if (flag-on? flags (FLAG_ALLOW_OR))
-              (values -4 p -1 -1 -1 -1 -1)
-              (values -5 p -1 -1 -1 -1 -1)))
-           ((fx>= 0 max-clauses) (values -9 p -1 -1 -1 -1 -1))
-           (t
-            (validate-loop buf p end flags max-clauses max-comparators
-                           1 0 0 0 0 (fx+ (fx- end p) 1))))))))
-
+  (def- validate-core
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64) (max-comparators i64)) ->
+    (values i64 i64 i64 i64 i64 i64 i64)
+    (cond ((or (not (check-bounds (u8-vec-len buf) start end)) (not (srange-flags-valid? flags)) (fx< max-len 0)
+             (fx< max-clauses 0) (fx< max-comparators 0)) (values -1 -1 -1 -1 -1 -1 -1))
+      ((fx> (fx- end start) max-len) (values -2 (fx+ start max-len) -1 -1 -1 -1 -1))
+      (t (bind (p werr woff) (skip-ws buf start end (fx- end start))
+           (cond ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1)) ((fx>= p end) (values -4 start -1 -1 -1 -1 -1))
+             ((and (fx= (get-u8 buf p) 124) (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 124))
+               (if (flag-on? flags (FLAG_ALLOW_OR)) (values -4 p -1 -1 -1 -1 -1) (values -5 p -1 -1 -1 -1 -1)))
+             ((fx>= 0 max-clauses) (values -9 p -1 -1 -1 -1 -1))
+             (t (validate-loop buf p end flags max-clauses max-comparators 1 0 0 0 0 (fx+ (fx- end p) 1))))))))
   ;; Zero-alloc strict SemVer 2.0 range validator writing all 10 slots of `meta`.
-  (def srange-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                             (max-len i64) (max-clauses i64) (max-comparators i64)
-                             (meta !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 10)
-      meta
-      (bind (rc off nc ncmp feat fmaj fmin)
-        (validate-core buf start end flags max-len max-clauses max-comparators)
-        (if (fx< rc 0)
-          (meta-fail meta rc off)
-          (meta-write meta nc ncmp
-                      (fxand feat 1)
-                      (fxand (fxshr feat 1) 1)
-                      (fxand (fxshr feat 2) 1)
-                      fmaj fmin flags 0 off)))))
-
+  (def srange-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64)
+                              (max-comparators i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (bind (rc off nc ncmp feat fmaj fmin) (validate-core buf start end flags max-len max-clauses max-comparators)
+        (if (fx< rc 0) (meta-fail meta rc off)
+          (meta-write meta nc ncmp (fxand feat 1) (fxand (fxshr feat 1) 1) (fxand (fxshr feat 2) 1) fmaj fmin flags 0
+            off)))))
   ;; Zero-alloc validator returning `0` on valid input or `-1..-11` on error.
-  (def srange-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                        (max-len i64) (max-clauses i64) (max-comparators i64)) -> i64
+  (def srange-validate
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64) (max-comparators i64)) -> i64
     (bind (rc _off _nc _ncmp _feat _fmaj _fmin)
-      (validate-core buf start end flags max-len max-clauses max-comparators)
-      rc))
-
+      (validate-core buf start end flags max-len max-clauses max-comparators) rc))
   ;; Zero-alloc boolean predicate returning true iff `srange-validate` returns `>= 0`.
-  (def srange-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                      (max-len i64) (max-clauses i64) (max-comparators i64)) -> bool
+  (def srange-valid?
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64) (max-comparators i64)) -> bool
     (fx>= (srange-validate buf start end flags max-len max-clauses max-comparators) 0))
-
-  ;; ==========================================================================
   ;; 5. Zero-Alloc SemVer 2.0 / npm `satisfies?` Evaluator
-  ;; ==========================================================================
-
   ;; Return index immediately after the first `'-'` in `buf[p..end)`.
   (def- find-pre-start ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (fx>= p end) (fx<= rem 0)) end)
-      ((fx= (get-u8 buf p) 45) (fx+ p 1))
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (get-u8 buf p) 45) (fx+ p 1))
       (t (find-pre-start buf (fx+ p 1) end (fx- rem 1)))))
-
   ;; Return index of `'+'` or `end` starting at prerelease byte `p`.
   (def- find-pre-end ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (fx>= p end) (fx<= rem 0)) end)
-      ((fx= (get-u8 buf p) 43) p)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (get-u8 buf p) 43) p)
       (t (find-pre-end buf (fx+ p 1) end (fx- rem 1)))))
-
   ;; Scan one prerelease identifier in `buf[p..end)` to its `.` or `end`.
   ;; Returns `(values id-end is-all-digits)`.
-  (def- pre-id-scan ((buf &u8-vec) (p i64) (end i64) (all-d bool) (rem i64))
-    -> (values i64 bool)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (fx>= p end) (fx<= rem 0)) (values p all-d))
-      (t
-       (let ((b (get-u8 buf p)))
-         (if (fx= b 46)
-           (values p all-d)
-           (pre-id-scan buf (fx+ p 1) end (and all-d (is-digit? b)) (fx- rem 1)))))))
-
+  (def- pre-id-scan ((buf &u8-vec) (p i64) (end i64) (all-d bool) (rem i64)) -> (values i64 bool)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((or (fx>= p end) (fx<= rem 0)) (values p all-d))
+      (t (let ((b (get-u8 buf p)))
+           (if (fx= b 46) (values p all-d) (pre-id-scan buf (fx+ p 1) end (and all-d (is-digit? b)) (fx- rem 1)))))))
   ;; Compute a 60-bit mask over dot-separated prerelease identifiers in `buf[p..end)`.
   ;; Bit `idx` is 1 iff identifier `idx` is all ASCII digits. Returns `(values mask ok)`
   ;; with `ok = 0` when more than 60 identifiers are present.
-  (def- scan-pre-num-mask ((buf &u8-vec) (p i64) (end i64) (idx i64) (mask i64) (rem i64))
-    -> (values i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= idx 60) (values 0 0))
-      ((fx<= rem 0) (values mask 1))
-      (t
-       (bind (q is-d) (pre-id-scan buf p end t (fx- end p))
-         (let ((nm (if is-d (fxor mask (fxshl 1 idx)) mask)))
-           (if (fx>= q end)
-             (values nm 1)
-             (scan-pre-num-mask buf (fx+ q 1) end (fx+ idx 1) nm (fx- rem 1))))))))
-
+  (def- scan-pre-num-mask ((buf &u8-vec) (p i64) (end i64) (idx i64) (mask i64) (rem i64)) -> (values i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= idx 60) (values 0 0)) ((fx<= rem 0) (values mask 1))
+      (t (bind (q is-d) (pre-id-scan buf p end t (fx- end p))
+           (let ((nm (if is-d (fxor mask (fxshl 1 idx)) mask)))
+             (if (fx>= q end) (values nm 1) (scan-pre-num-mask buf (fx+ q 1) end (fx+ idx 1) nm (fx- rem 1))))))))
   ;; Find end of identifier `buf[p..end)` (at `.` or `end`), scanning at most `limit` bytes.
   ;; Returns `(values pos hit-end)` where `hit-end` is true iff `.` or `end` was reached.
   (def- id-end-bounded ((buf &u8-vec) (p i64) (end i64) (limit i64)) -> (values i64 bool)
-    (requires (fx>= limit 0))
-    (decreases limit)
-    (cond
-      ((or (fx>= p end) (fx= (get-u8 buf p) 46)) (values p t))
-      ((fx<= limit 0) (values p nil))
+    (requires (fx>= limit 0)) (decreases limit)
+    (cond ((or (fx>= p end) (fx= (get-u8 buf p) 46)) (values p t)) ((fx<= limit 0) (values p nil))
       (t (id-end-bounded buf (fx+ p 1) end (fx- limit 1)))))
-
   ;; Compare dot-terminated identifier `a[ap..)` (bounded by `ae`) against `b[bp..b1)`
   ;; in ASCII order in O(b1 - bp) time, stopping at the first differing byte.
   ;; Returns `(values cmp a-end-if-equal)`.
-  (def- cmp-alnum-id ((a &u8-vec) (ap i64) (ae i64)
-                      (b &u8-vec) (bp i64) (b1 i64) (rem i64)) -> (values i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= bp b1)
-       (if (or (fx>= ap ae) (fx= (get-u8 a ap) 46))
-         (values 0 ap)
-         (values 1 ap)))
-      ((or (fx>= ap ae) (fx= (get-u8 a ap) 46))
-       (values -1 ap))
-      ((fx<= rem 0) (values 0 ap))
-      (t
-       (let ((ba (get-u8 a ap))
-             (bb (get-u8 b bp)))
-         (cond
-           ((fx< ba bb) (values -1 ap))
-           ((fx> ba bb) (values 1 ap))
-           (t (cmp-alnum-id a (fx+ ap 1) ae b (fx+ bp 1) b1 (fx- rem 1))))))))
-
+  (def- cmp-alnum-id ((a &u8-vec) (ap i64) (ae i64) (b &u8-vec) (bp i64) (b1 i64) (rem i64)) -> (values i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= bp b1) (if (or (fx>= ap ae) (fx= (get-u8 a ap) 46)) (values 0 ap) (values 1 ap)))
+      ((or (fx>= ap ae) (fx= (get-u8 a ap) 46)) (values -1 ap)) ((fx<= rem 0) (values 0 ap))
+      (t (let ((ba (get-u8 a ap)) (bb (get-u8 b bp)))
+           (cond ((fx< ba bb) (values -1 ap)) ((fx> ba bb) (values 1 ap))
+             (t (cmp-alnum-id a (fx+ ap 1) ae b (fx+ bp 1) b1 (fx- rem 1))))))))
   ;; Compare two dot-separated SemVer 2.0 section 11 prerelease spans (`-1`, `0`, or `1`)
   ;; in O(be - bp) time using precomputed candidate numeric-id bitmask `vpmask`.
-  (def- cmp-pre-loop ((a &u8-vec) (ap i64) (ae i64) (vpmask i64) (idx i64)
-                      (b &u8-vec) (bp i64) (be i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((and (fx>= ap ae) (fx>= bp be)) 0)
-      ((fx>= ap ae) -1)
-      ((fx>= bp be) 1)
-      ((or (fx>= idx 60) (fx<= rem 0)) 0)
-      (t
-       (bind (b1 bn) (pre-id-scan b bp be t (fx- be bp))
-         (let ((an (not (fx= (fxand (fxshr vpmask idx) 1) 0)))
-               (bl (fx- b1 bp)))
-           (cond
-             ((and an (not bn)) -1)
-             ((and (not an) bn) 1)
-             ((and an bn)
-              (bind (a1 hit-end) (id-end-bounded a ap ae bl)
-                (cond
-                  ((not hit-end) 1)
-                  ((fx< (fx- a1 ap) bl) -1)
-                  (t
-                   (bind (c _ae) (cmp-alnum-id a ap ae b bp b1 bl)
-                     (cond
-                       ((not (fx= c 0)) c)
-                       ((and (fx>= a1 ae) (fx>= b1 be)) 0)
-                       ((fx>= a1 ae) -1)
-                       ((fx>= b1 be) 1)
-                       (t (cmp-pre-loop a (fx+ a1 1) ae vpmask (fx+ idx 1)
-                                        b (fx+ b1 1) be (fx- rem 1)))))))))
-             (t
-              (bind (c a1) (cmp-alnum-id a ap ae b bp b1 bl)
-                (cond
-                  ((not (fx= c 0)) c)
-                  ((and (fx>= a1 ae) (fx>= b1 be)) 0)
-                  ((fx>= a1 ae) -1)
-                  ((fx>= b1 be) 1)
-                  (t (cmp-pre-loop a (fx+ a1 1) ae vpmask (fx+ idx 1)
-                                   b (fx+ b1 1) be (fx- rem 1))))))))))))
-
+  (def- cmp-pre-loop ((a &u8-vec) (ap i64) (ae i64) (vpmask i64) (idx i64) (b &u8-vec) (bp i64) (be i64) (rem i64)) ->
+    i64
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((and (fx>= ap ae) (fx>= bp be)) 0) ((fx>= ap ae) -1) ((fx>= bp be) 1) ((or (fx>= idx 60) (fx<= rem 0)) 0)
+      (t (bind (b1 bn) (pre-id-scan b bp be t (fx- be bp))
+           (let ((an (not (fx= (fxand (fxshr vpmask idx) 1) 0))) (bl (fx- b1 bp)))
+             (cond ((and an (not bn)) -1) ((and (not an) bn) 1)
+               ((and an bn) (bind (a1 hit-end) (id-end-bounded a ap ae bl)
+                              (cond ((not hit-end) 1) ((fx< (fx- a1 ap) bl) -1)
+                                (t (bind (c _ae) (cmp-alnum-id a ap ae b bp b1 bl)
+                                     (cond ((not (fx= c 0)) c) ((and (fx>= a1 ae) (fx>= b1 be)) 0) ((fx>= a1 ae) -1)
+                                       ((fx>= b1 be) 1)
+                                       (t
+                                         (cmp-pre-loop a (fx+ a1 1) ae vpmask (fx+ idx 1) b (fx+ b1 1) be
+                                           (fx- rem 1)))))))))
+               (t (bind (c a1) (cmp-alnum-id a ap ae b bp b1 bl)
+                    (cond ((not (fx= c 0)) c) ((and (fx>= a1 ae) (fx>= b1 be)) 0) ((fx>= a1 ae) -1) ((fx>= b1 be) 1)
+                      (t (cmp-pre-loop a (fx+ a1 1) ae vpmask (fx+ idx 1) b (fx+ b1 1) be (fx- rem 1))))))))))))
   ;; Compare candidate against release tuple `(maj, min, pat)` (no prerelease on comparator).
   ;; `vps == -2` means release; `vps == -1` means unknown prerelease; `vps >= 0` means span.
-  (def- cmp-ver-rel ((vmaj i64) (vmin i64) (vpat i64) (vps i64)
-                     (maj i64) (min i64) (pat i64)) -> i64
-    (cond
-      ((fx< vmaj maj) -1)
-      ((fx> vmaj maj) 1)
-      ((fx< vmin min) -1)
-      ((fx> vmin min) 1)
-      ((fx< vpat pat) -1)
-      ((fx> vpat pat) 1)
-      ((fx>= vps -1) -1)
-      (t 0)))
-
+  (def- cmp-ver-rel ((vmaj i64) (vmin i64) (vpat i64) (vps i64) (maj i64) (min i64) (pat i64)) -> i64
+    (cond ((fx< vmaj maj) -1) ((fx> vmaj maj) 1) ((fx< vmin min) -1) ((fx> vmin min) 1) ((fx< vpat pat) -1)
+      ((fx> vpat pat) 1) ((fx>= vps -1) -1) (t 0)))
   ;; Compare candidate against comparator `(maj, min, pat, hpre, cbuf[cvstart..cvend))`.
   ;; Returns `-1`, `0`, `1`, or `-2` when both have prerelease and candidate has no bytes.
-  (def- cmp-ver-pre ((vmaj i64) (vmin i64) (vpat i64)
-                     (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64)
-                     (maj i64) (min i64) (pat i64)
-                     (cbuf &u8-vec) (cvstart i64) (cvend i64) (hpre i64)) -> i64
-    (cond
-      ((fx< vmaj maj) -1)
-      ((fx> vmaj maj) 1)
-      ((fx< vmin min) -1)
-      ((fx> vmin min) 1)
-      ((fx< vpat pat) -1)
-      ((fx> vpat pat) 1)
-      ((and (fx>= vps -1) (fx= hpre 0)) -1)
-      ((and (fx= vps -2) (fx= hpre 1)) 1)
-      ((and (fx= vps -2) (fx= hpre 0)) 0)
-      ((fx= vps -1) -2)
-      (t
-       (let* ((cs (find-pre-start cbuf cvstart cvend (fx- cvend cvstart)))
-              (ce (find-pre-end cbuf cs cvend (fx- cvend cs))))
-         (cmp-pre-loop vbuf vps vpe vpmask 0 cbuf cs ce (fx+ (fx- ce cs) 2))))))
-
+  (def- cmp-ver-pre ((vmaj i64) (vmin i64) (vpat i64) (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64) (maj i64)
+                      (min i64) (pat i64) (cbuf &u8-vec) (cvstart i64) (cvend i64) (hpre i64)) -> i64
+    (cond ((fx< vmaj maj) -1) ((fx> vmaj maj) 1) ((fx< vmin min) -1) ((fx> vmin min) 1) ((fx< vpat pat) -1)
+      ((fx> vpat pat) 1) ((and (fx>= vps -1) (fx= hpre 0)) -1) ((and (fx= vps -2) (fx= hpre 1)) 1)
+      ((and (fx= vps -2) (fx= hpre 0)) 0) ((fx= vps -1) -2)
+      (t (let* ((cs (find-pre-start cbuf cvstart cvend (fx- cvend cvstart)))
+                 (ce (find-pre-end cbuf cs cvend (fx- cvend cs))))
+           (cmp-pre-loop vbuf vps vpe vpmask 0 cbuf cs ce (fx+ (fx- ce cs) 2))))))
   ;; Map a `cmp-ver-pre` result (`-1/0/1`, or `-2` indeterminate) to `1/0/-1`.
   (def- cmp-to-res ((c i64) (op i64)) -> i64
-    (cond
-      ((fx= c -2) -1)
-      ((or (fx= op -1) (fx= op 0)) (if (fx= c 0) 1 0))
-      ((fx= op 1) (if (fx> c 0) 1 0))
-      ((fx= op 2) (if (fx>= c 0) 1 0))
-      ((fx= op 3) (if (fx< c 0) 1 0))
-      ((fx= op 4) (if (fx<= c 0) 1 0))
-      (t 0)))
-
+    (cond ((fx= c -2) -1) ((or (fx= op -1) (fx= op 0)) (if (fx= c 0) 1 0)) ((fx= op 1) (if (fx> c 0) 1 0))
+      ((fx= op 2) (if (fx>= c 0) 1 0)) ((fx= op 3) (if (fx< c 0) 1 0)) ((fx= op 4) (if (fx<= c 0) 1 0)) (t 0)))
   ;; Convert bool to match result integer (`1` or `0`).
-  (def- bool->res ((b bool)) -> i64
-    (if b 1 0))
-
+  (def- bool->res ((b bool)) -> i64 (if b 1 0))
   ;; True iff candidate >= `(maj+1).0.0` (release, NOT `-0`), overflow-free up to `2^60-1`.
   (def- ge-next-maj? ((vmaj i64) (vmin i64) (vpat i64) (vps i64) (maj i64)) -> bool
-    (and (fx> vmaj maj)
-         (not (and (fx= (fx- vmaj 1) maj) (fx= vmin 0) (fx= vpat 0) (fx>= vps -1)))))
-
+    (and (fx> vmaj maj) (not (and (fx= (fx- vmaj 1) maj) (fx= vmin 0) (fx= vpat 0) (fx>= vps -1)))))
   ;; True iff candidate >= `maj.(min+1).0` (release, NOT `-0`), overflow-free up to `2^60-1`.
   (def- ge-next-min? ((vmaj i64) (vmin i64) (vpat i64) (vps i64) (maj i64) (min i64)) -> bool
     (or (fx> vmaj maj)
-        (and (fx= vmaj maj)
-             (fx> vmin min)
-             (not (and (fx= (fx- vmin 1) min) (fx= vpat 0) (fx>= vps -1))))))
-
+      (and (fx= vmaj maj) (fx> vmin min) (not (and (fx= (fx- vmin 1) min) (fx= vpat 0) (fx>= vps -1))))))
+  ;; True iff the candidate lies in the one-part range `>=maj.0.0 <(maj+1).0.0-0`.
+  ;; These two are macros, because calls here would grow the -Os object instead of shrinking it.
+  (defmacro in-maj? (vmaj vmin vpat vps maj)
+    `(and (fx>= (cmp-ver-rel ,vmaj ,vmin ,vpat ,vps ,maj 0 0) 0) (fx<= ,vmaj ,maj)))
+  ;; True iff the candidate lies in the two-part range `>=maj.min.0 <maj.(min+1).0-0`.
+  (defmacro in-min? (vmaj vmin vpat vps maj min)
+    `(and (fx>= (cmp-ver-rel ,vmaj ,vmin ,vpat ,vps ,maj ,min 0) 0) (fx= ,vmaj ,maj) (fx= ,vmin ,min)))
   ;; Evaluate overflow-free npm caret `^maj.min.pat[-pre]` returning `1`, `0`, or `-1`.
-  (def- match-caret-res ((vmaj i64) (vmin i64) (vpat i64)
-                         (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64)
-                         (maj i64) (min i64) (pat i64)
-                         (cbuf &u8-vec) (cvstart i64) (cvend i64)
-                         (nparts i64) (hpre i64)) -> i64
-    (cond
-      ((fx= nparts 0) 1)
-      ((fx= nparts 1)
-       (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj 0 0) 0) (fx<= vmaj maj))))
-      ((fx= nparts 2)
-       (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)
-                       (if (fx> maj 0) (fx<= vmaj maj) (and (fx= vmaj 0) (fx<= vmin min))))))
-      (t
-       (let ((c (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre)))
-         (cond
-           ((fx= c -2) -1)
-           ((fx< c 0) 0)
-           ((fx> maj 0) (bool->res (fx<= vmaj maj)))
-           ((fx> min 0) (bool->res (and (fx= vmaj 0) (fx<= vmin min))))
-           (t (bool->res (and (fx= vmaj 0) (fx= vmin 0) (fx<= vpat pat)))))))))
-
+  (def- match-caret-res ((vmaj i64) (vmin i64) (vpat i64) (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64) (maj i64)
+                          (min i64) (pat i64) (cbuf &u8-vec) (cvstart i64) (cvend i64) (nparts i64) (hpre i64)) ->
+    i64
+    (cond ((fx= nparts 0) 1) ((fx= nparts 1) (bool->res (in-maj? vmaj vmin vpat vps maj)))
+      ((fx= nparts 2) (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)
+                                   (if (fx> maj 0) (fx<= vmaj maj) (and (fx= vmaj 0) (fx<= vmin min))))))
+      (t (let ((c (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre)))
+           (cond ((fx= c -2) -1) ((fx< c 0) 0) ((fx> maj 0) (bool->res (fx<= vmaj maj)))
+             ((fx> min 0) (bool->res (and (fx= vmaj 0) (fx<= vmin min))))
+             (t (bool->res (and (fx= vmaj 0) (fx= vmin 0) (fx<= vpat pat)))))))))
   ;; Evaluate overflow-free npm tilde `~maj.min.pat[-pre]` returning `1`, `0`, or `-1`.
-  (def- match-tilde-res ((vmaj i64) (vmin i64) (vpat i64)
-                         (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64)
-                         (maj i64) (min i64) (pat i64)
-                         (cbuf &u8-vec) (cvstart i64) (cvend i64)
-                         (nparts i64) (hpre i64)) -> i64
-    (cond
-      ((fx= nparts 0) 1)
-      ((fx= nparts 1)
-       (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj 0 0) 0) (fx<= vmaj maj))))
-      ((fx= nparts 2)
-       (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)
-                       (fx= vmaj maj) (fx= vmin min))))
-      (t
-       (let ((c (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre)))
-         (cond
-           ((fx= c -2) -1)
-           ((fx< c 0) 0)
-           (t (bool->res (and (fx= vmaj maj) (fx= vmin min)))))))))
-
+  (def- match-tilde-res ((vmaj i64) (vmin i64) (vpat i64) (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64) (maj i64)
+                          (min i64) (pat i64) (cbuf &u8-vec) (cvstart i64) (cvend i64) (nparts i64) (hpre i64)) ->
+    i64
+    (cond ((fx= nparts 0) 1) ((fx= nparts 1) (bool->res (in-maj? vmaj vmin vpat vps maj)))
+      ((fx= nparts 2) (bool->res (in-min? vmaj vmin vpat vps maj min)))
+      (t (let ((c (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre)))
+           (cond ((fx= c -2) -1) ((fx< c 0) 0) (t (bool->res (and (fx= vmaj maj) (fx= vmin min)))))))))
   ;; Evaluate one validated npm comparator with exact partial-version desugaring
   ;; (`1.x` -> `>=1.0.0 <2.0.0-0`, `<1.2` -> `<1.2.0-0`, `>1.2` -> `>=1.3.0`).
   ;; Returns `1` (match), `0` (no-match), or `-1` (indeterminate without prerelease bytes).
-  (def- match-comp-res ((vmaj i64) (vmin i64) (vpat i64)
-                        (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64)
-                        (op i64) (maj i64) (min i64) (pat i64)
-                        (cbuf &u8-vec) (cvstart i64) (cvend i64)
-                        (nparts i64) (hpre i64)) -> i64
-    (cond
-      ((fx= op 5) (match-caret-res vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend nparts hpre))
+  (def- match-comp-res ((vmaj i64) (vmin i64) (vpat i64) (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64) (op i64)
+                         (maj i64) (min i64) (pat i64) (cbuf &u8-vec) (cvstart i64) (cvend i64) (nparts i64)
+                         (hpre i64)) -> i64
+    (cond ((fx= op 5) (match-caret-res vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend nparts hpre))
       ((fx= op 6) (match-tilde-res vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend nparts hpre))
       ((fx= nparts 0) (bool->res (or (fx= op -1) (fx= op 0) (fx= op 2) (fx= op 4))))
-      ((or (fx= op -1) (fx= op 0))
-       (cond
-         ((fx= nparts 1) (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj 0 0) 0) (fx<= vmaj maj))))
-         ((fx= nparts 2) (bool->res (and (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)
-                                         (fx= vmaj maj) (fx= vmin min))))
-         (t (cmp-to-res (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 0))))
-      ((fx= op 1)
-       (cond
-         ((fx= nparts 1) (bool->res (ge-next-maj? vmaj vmin vpat vps maj)))
-         ((fx= nparts 2) (bool->res (ge-next-min? vmaj vmin vpat vps maj min)))
-         (t (cmp-to-res (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 1))))
-      ((fx= op 2)
-       (cond
-         ((fx= nparts 3)
-          (cmp-to-res (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 2))
-         (t (bool->res (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)))))
-      ((fx= op 3)
-       (cond
-         ((fx= nparts 1) (bool->res (fx< vmaj maj)))
-         ((fx= nparts 2) (bool->res (or (fx< vmaj maj) (and (fx= vmaj maj) (fx< vmin min)))))
-         (t (cmp-to-res (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 3))))
-      ((fx= op 4)
-       (cond
-         ((fx= nparts 1) (bool->res (fx<= vmaj maj)))
-         ((fx= nparts 2) (bool->res (or (fx< vmaj maj) (and (fx= vmaj maj) (fx<= vmin min)))))
-         (t (cmp-to-res (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 4))))
+      ((or (fx= op -1) (fx= op 0)) (cond ((fx= nparts 1) (bool->res (in-maj? vmaj vmin vpat vps maj)))
+                                     ((fx= nparts 2) (bool->res (in-min? vmaj vmin vpat vps maj min)))
+                                     (t
+                                       (cmp-to-res
+                                         (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart
+                                           cvend hpre) 0))))
+      ((fx= op 1) (cond ((fx= nparts 1) (bool->res (ge-next-maj? vmaj vmin vpat vps maj)))
+                    ((fx= nparts 2) (bool->res (ge-next-min? vmaj vmin vpat vps maj min)))
+                    (t (cmp-to-res
+                         (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 1))))
+      ((fx= op 2) (cond ((fx= nparts 3)
+                          (cmp-to-res
+                            (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 2))
+                    (t (bool->res (fx>= (cmp-ver-rel vmaj vmin vpat vps maj min 0) 0)))))
+      ((fx= op 3) (cond ((fx= nparts 1) (bool->res (fx< vmaj maj)))
+                    ((fx= nparts 2) (bool->res (or (fx< vmaj maj) (and (fx= vmaj maj) (fx< vmin min)))))
+                    (t (cmp-to-res
+                         (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 3))))
+      ((fx= op 4) (cond ((fx= nparts 1) (bool->res (fx<= vmaj maj)))
+                    ((fx= nparts 2) (bool->res (or (fx< vmaj maj) (and (fx= vmaj maj) (fx<= vmin min)))))
+                    (t (cmp-to-res
+                         (cmp-ver-pre vmaj vmin vpat vbuf vps vpe vpmask maj min pat cbuf cvstart cvend hpre) 4))))
       (t 0)))
-
   ;; True iff comparator `(maj, min, pat, hpre)` opts in candidate prerelease tuple.
-  (def- pre-opts-in? ((vmaj i64) (vmin i64) (vpat i64)
-                      (maj i64) (min i64) (pat i64) (hpre i64)) -> bool
+  (def- pre-opts-in? ((vmaj i64) (vmin i64) (vpat i64) (maj i64) (min i64) (pat i64) (hpre i64)) -> bool
     (and (fx= hpre 1) (fx= vmaj maj) (fx= vmin min) (fx= vpat pat)))
-
   ;; Fast whitespace skip for an already-validated range slice.
   (def- first-non-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
     (bind (q _e _o) (skip-ws buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)) q))
-
   ;; Non-recursive delimiter step after evaluating one comparator.
   ;; Returns `(values done result next-p next-cok next-pok)`.
-  (def- eval-step-after ((buf &u8-vec) (r i64) (end i64)
-                         (vpre bool) (clause-ok bool) (pre-ok bool))
-    -> (values i64 i64 i64 bool bool)
-    (cond
-      ((fx>= r end) (values 1 (bool->res (and clause-ok (or (not vpre) pre-ok))) r clause-ok pre-ok))
-      ((fx= (get-u8 buf r) 124)
-       (if (and clause-ok (or (not vpre) pre-ok))
-         (values 1 1 r t pre-ok)
-         (values 0 0 (first-non-ws buf (fx+ r 2) end) t nil)))
-      ((fx= (get-u8 buf r) 44)
-       (values 0 0 (first-non-ws buf (fx+ r 1) end) clause-ok pre-ok))
-      (t
-       (values 0 0 r clause-ok pre-ok))))
-
+  (def- eval-step-after ((buf &u8-vec) (r i64) (end i64) (vpre bool) (clause-ok bool) (pre-ok bool)) ->
+    (values i64 i64 i64 bool bool)
+    (cond ((fx>= r end) (values 1 (bool->res (and clause-ok (or (not vpre) pre-ok))) r clause-ok pre-ok))
+      ((fx= (get-u8 buf r) 124) (if (and clause-ok (or (not vpre) pre-ok)) (values 1 1 r t pre-ok)
+                                  (values 0 0 (first-non-ws buf (fx+ r 2) end) t nil)))
+      ((fx= (get-u8 buf r) 44) (values 0 0 (first-non-ws buf (fx+ r 1) end) clause-ok pre-ok))
+      (t (values 0 0 r clause-ok pre-ok))))
   ;; Evaluate a validated range slice `[p..end)` against candidate
   ;; `(vmaj, vmin, vpat, vbuf[vps..vpe))` (`vps=-2` release, `vps=-1` unknown pre).
   ;; Returns `1` (match), `0` (no-match), or `-1` (indeterminate).
-  (def- eval-loop ((buf &u8-vec) (p i64) (end i64) (flags i64)
-                   (vmaj i64) (vmin i64) (vpat i64)
-                   (vbuf &u8-vec) (vps i64) (vpe i64) (vpmask i64)
-                   (clause-ok bool) (pre-ok bool) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) 0)
-      (t
-       (bind (op vp _oerr _ooff) (parse-op buf p end flags)
-         (bind (vstart _werr _woff) (skip-ws buf vp end (fx- end vp))
-           (bind (maj min pat vinfo q _verr _voff) (parse-ver buf vstart end flags)
-             (let* ((vpre (fx>= vps -1))
-                    (nparts (vinfo-nparts vinfo))
-                    (hpre (vinfo-pre vinfo))
-                    (r (first-non-ws buf q end))
-                    (hyph (is-hyphen-tok? buf r end))
-                    (lo-res (match-comp-res vmaj vmin vpat vbuf vps vpe vpmask (if hyph 2 op)
-                                            maj min pat buf vstart q nparts hpre))
-                    (po1 (or pre-ok (pre-opts-in? vmaj vmin vpat maj min pat hpre))))
-               (cond
-                 ((fx< lo-res 0) -1)
-                 (hyph
-                  (let ((rhs (first-non-ws buf (fx+ r 1) end)))
-                    (bind (bmaj bmin bpat bvinfo bq _berr _boff)
-                      (parse-ver buf rhs end flags)
-                      (let* ((bnparts (vinfo-nparts bvinfo))
-                             (bhpre (vinfo-pre bvinfo))
-                             (hi-res (match-comp-res vmaj vmin vpat vbuf vps vpe vpmask 4
-                                                     bmaj bmin bpat buf rhs bq bnparts bhpre)))
-                        (if (fx< hi-res 0)
-                          -1
-                          (let ((cok (and clause-ok (fx= lo-res 1) (fx= hi-res 1)))
-                                (pok (or po1 (pre-opts-in? vmaj vmin vpat bmaj bmin bpat bhpre))))
-                            (bind (done res np ncok npok)
-                              (eval-step-after buf (first-non-ws buf bq end) end vpre cok pok)
-                              (if (fx= done 1)
-                                res
-                                (eval-loop buf np end flags vmaj vmin vpat vbuf vps vpe vpmask
-                                           ncok npok (fx- rem 1))))))))))
-                 (t
-                  (bind (done res np ncok npok)
-                    (eval-step-after buf r end vpre (and clause-ok (fx= lo-res 1)) po1)
-                    (if (fx= done 1)
-                      res
-                      (eval-loop buf np end flags vmaj vmin vpat vbuf vps vpe vpmask
-                                 ncok npok (fx- rem 1)))))))))))))
-
+  (def- eval-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (vmaj i64) (vmin i64) (vpat i64) (vbuf &u8-vec)
+                    (vps i64) (vpe i64) (vpmask i64) (clause-ok bool) (pre-ok bool) (rem i64)) -> i64
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) 0)
+      (t (bind (op vp _oerr _ooff) (parse-op buf p end flags)
+           (bind (vstart _werr _woff) (skip-ws buf vp end (fx- end vp))
+             (bind (maj min pat vinfo q _verr _voff) (parse-ver buf vstart end flags)
+               (let* ((vpre (fx>= vps -1)) (nparts (vinfo-nparts vinfo)) (hpre (vinfo-pre vinfo))
+                       (r (first-non-ws buf q end)) (hyph (is-hyphen-tok? buf r end))
+                       (lo-res (match-comp-res vmaj vmin vpat vbuf vps vpe vpmask (if hyph 2 op) maj min pat buf
+                                 vstart q nparts hpre))
+                       (po1 (or pre-ok (pre-opts-in? vmaj vmin vpat maj min pat hpre))))
+                 (cond ((fx< lo-res 0) -1)
+                   (hyph (let ((rhs (first-non-ws buf (fx+ r 1) end)))
+                           (bind (bmaj bmin bpat bvinfo bq _berr _boff) (parse-ver buf rhs end flags)
+                             (let* ((bnparts (vinfo-nparts bvinfo)) (bhpre (vinfo-pre bvinfo))
+                                     (hi-res
+                                       (match-comp-res vmaj vmin vpat vbuf vps vpe vpmask 4 bmaj bmin bpat buf rhs bq
+                                         bnparts bhpre)))
+                               (if (fx< hi-res 0) -1
+                                 (let
+                                   ((cok (and clause-ok (fx= lo-res 1) (fx= hi-res 1)))
+                                     (pok (or po1 (pre-opts-in? vmaj vmin vpat bmaj bmin bpat bhpre))))
+                                   (bind (done res np ncok npok)
+                                     (eval-step-after buf (first-non-ws buf bq end) end vpre cok pok)
+                                     (if (fx= done 1) res
+                                       (eval-loop buf np end flags vmaj vmin vpat vbuf vps vpe vpmask ncok npok
+                                         (fx- rem 1))))))))))
+                   (t (bind (done res np ncok npok)
+                        (eval-step-after buf r end vpre (and clause-ok (fx= lo-res 1)) po1)
+                        (if (fx= done 1) res
+                          (eval-loop buf np end flags vmaj vmin vpat vbuf vps vpe vpmask ncok npok
+                            (fx- rem 1)))))))))))))
   ;; Parse a strict full SemVer 2.0 version `M.m.p[-pre][+build]` occupying all of `vbuf[start..end)`.
   ;; Returns `(values maj min pat vps vpe vpmask)` with `maj = -1` on any invalid argument, syntax
   ;; error, or >60 prerelease identifiers; `vps = -2` when no prerelease is present.
   (def- parse-full-ver ((vbuf &u8-vec) (start i64) (end i64)) -> (values i64 i64 i64 i64 i64 i64)
-    (cond
-      ((or (not (check-bounds (u8-vec-len vbuf) start end)) (fx>= start end))
-       (values -1 0 0 -2 0 0))
-      (t
-       (bind (maj q1 e1 _o1) (parse-num vbuf start end)
-         (cond
-           ((or (fx< e1 0) (fx>= q1 end) (not (fx= (get-u8 vbuf q1) 46)))
-            (values -1 0 0 -2 0 0))
-           (t
-            (bind (min q2 e2 _o2) (parse-num vbuf (fx+ q1 1) end)
-              (cond
-                ((or (fx< e2 0) (fx>= q2 end) (not (fx= (get-u8 vbuf q2) 46)))
-                 (values -1 0 0 -2 0 0))
-                (t
-                 (bind (pat q3 e3 _o3) (parse-num vbuf (fx+ q2 1) end)
-                   (cond
-                     ((fx< e3 0) (values -1 0 0 -2 0 0))
-                     (t
-                      (bind (hpre q4 e4 _o4) (parse-ver-suffix vbuf q3 end)
-                        (cond
-                          ((or (fx< e4 0) (not (fx= q4 end)))
-                           (values -1 0 0 -2 0 0))
-                          ((fx= hpre 0) (values maj min pat -2 0 0))
-                          (t
-                           (let* ((ps (fx+ q3 1))
-                                  (pe (find-pre-end vbuf ps end (fx- end ps))))
-                             (bind (pmask ok) (scan-pre-num-mask vbuf ps pe 0 0 (fx+ (fx- pe ps) 1))
-                               (if (fx= ok 0)
-                                 (values -1 0 0 -2 0 0)
-                                 (values maj min pat ps pe pmask)))))))))))))))))))
-
+    (cond ((or (not (check-bounds (u8-vec-len vbuf) start end)) (fx>= start end)) (values -1 0 0 -2 0 0))
+      (t (bind (maj q1 e1 _o1) (parse-num vbuf start end)
+           (cond ((or (fx< e1 0) (fx>= q1 end) (not (fx= (get-u8 vbuf q1) 46))) (values -1 0 0 -2 0 0))
+             (t (bind (min q2 e2 _o2) (parse-num vbuf (fx+ q1 1) end)
+                  (cond ((or (fx< e2 0) (fx>= q2 end) (not (fx= (get-u8 vbuf q2) 46))) (values -1 0 0 -2 0 0))
+                    (t (bind (pat q3 e3 _o3) (parse-num vbuf (fx+ q2 1) end)
+                         (cond ((fx< e3 0) (values -1 0 0 -2 0 0))
+                           (t (bind (hpre q4 e4 _o4) (parse-ver-suffix vbuf q3 end)
+                                (cond ((or (fx< e4 0) (not (fx= q4 end))) (values -1 0 0 -2 0 0))
+                                  ((fx= hpre 0) (values maj min pat -2 0 0))
+                                  (t
+                                    (let* ((ps (fx+ q3 1)) (pe (find-pre-end vbuf ps end (fx- end ps))))
+                                      (bind (pmask ok) (scan-pre-num-mask vbuf ps pe 0 0 (fx+ (fx- pe ps) 1))
+                                        (if (fx= ok 0) (values -1 0 0 -2 0 0)
+                                          (values maj min pat ps pe pmask)))))))))))))))))))
   ;; Zero-alloc validator+evaluator taking full candidate SemVer 2.0 bytes `vbuf[vstart..vend)`
   ;; for exact section 11 prerelease ordering. Writes all 10 slots of `meta` (`meta[8]` is `1`
   ;; match, `0` no-match, or negative error code `-1..-11`).
-  (def srange-satisfies-ver-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                                  (max-len i64) (max-clauses i64) (max-comparators i64)
-                                  (vbuf &u8-vec) (vstart i64) (vend i64)
-                                  (meta !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 10)
-      meta
-      (bind (rc off nc ncmp feat fmaj fmin)
-        (validate-core buf start end flags max-len max-clauses max-comparators)
-        (if (fx< rc 0)
-          (meta-fail meta rc off)
+  (def srange-satisfies-ver-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64)
+                                   (max-comparators i64) (vbuf &u8-vec) (vstart i64) (vend i64) (meta !i64-vec)) ->
+    !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (bind (rc off nc ncmp feat fmaj fmin) (validate-core buf start end flags max-len max-clauses max-comparators)
+        (if (fx< rc 0) (meta-fail meta rc off)
           (bind (vmaj vmin vpat vps vpe vpmask) (parse-full-ver vbuf vstart vend)
-            (if (fx< vmaj 0)
-              (meta-fail meta -1 -1)
+            (if (fx< vmaj 0) (meta-fail meta -1 -1)
               (let* ((p0 (first-non-ws buf start end))
-                     (res (eval-loop buf p0 end flags vmaj vmin vpat vbuf vps vpe vpmask
-                                     t nil (fx+ (fx- end p0) 1))))
-                (if (fx< res 0)
-                  (meta-fail meta -1 -1)
-                  (meta-write meta nc ncmp
-                              (fxand feat 1)
-                              (fxand (fxshr feat 1) 1)
-                              (fxand (fxshr feat 2) 1)
-                              fmaj fmin flags res off)))))))))
-
+                      (res
+                        (eval-loop buf p0 end flags vmaj vmin vpat vbuf vps vpe vpmask t nil (fx+ (fx- end p0) 1))))
+                (if (fx< res 0) (meta-fail meta -1 -1)
+                  (meta-write meta nc ncmp (fxand feat 1) (fxand (fxshr feat 1) 1) (fxand (fxshr feat 2) 1) fmaj fmin
+                    flags res off)))))))))
   ;; Zero-alloc predicate returning true iff range and candidate `vbuf[vstart..vend)` are valid
   ;; and candidate satisfies the range with exact SemVer 2.0 section 11 prerelease ordering.
-  (def srange-satisfies-ver? ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                              (max-len i64) (max-clauses i64) (max-comparators i64)
-                              (vbuf &u8-vec) (vstart i64) (vend i64)) -> bool
+  (def srange-satisfies-ver? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64)
+                               (max-comparators i64) (vbuf &u8-vec) (vstart i64) (vend i64)) -> bool
     (bind (rc _off _nc _ncmp _feat _fmaj _fmin)
       (validate-core buf start end flags max-len max-clauses max-comparators)
-      (if (fx< rc 0)
-        nil
+      (if (fx< rc 0) nil
         (bind (vmaj vmin vpat vps vpe vpmask) (parse-full-ver vbuf vstart vend)
-          (if (fx< vmaj 0)
-            nil
+          (if (fx< vmaj 0) nil
             (let ((p0 (first-non-ws buf start end)))
-              (fx= (eval-loop buf p0 end flags vmaj vmin vpat vbuf vps vpe vpmask
-                              t nil (fx+ (fx- end p0) 1))
-                   1)))))))
-
+              (fx= (eval-loop buf p0 end flags vmaj vmin vpat vbuf vps vpe vpmask t nil (fx+ (fx- end p0) 1)) 1)))))))
   ;; Zero-alloc tuple validator+evaluator writing all 10 slots of `meta` (`meta[8]` is `1`
   ;; match, `0` no-match, or negative error code `-1..-11`). Fails closed (`-1` in `meta[8]`)
   ;; if `has-pre=true` and any comparator carries a prerelease on the same `(major, minor, patch)`.
-  (def srange-satisfies-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                              (max-len i64) (max-clauses i64) (max-comparators i64)
-                              (major i64) (minor i64) (patch i64) (has-pre bool)
-                              (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len meta) 10) meta)
-      ((or (fx< major 0) (fx< minor 0) (fx< patch 0)) (meta-fail meta -1 -1))
-      (t
-       (bind (rc off nc ncmp feat fmaj fmin)
-         (validate-core buf start end flags max-len max-clauses max-comparators)
-         (if (fx< rc 0)
-           (meta-fail meta rc off)
-           (let* ((p0 (first-non-ws buf start end))
-                  (vps (if has-pre -1 -2))
-                  (res (eval-loop buf p0 end flags major minor patch buf vps 0 0
-                                  t nil (fx+ (fx- end p0) 1))))
-             (if (fx< res 0)
-               (meta-fail meta -1 -1)
-               (meta-write meta nc ncmp
-                           (fxand feat 1)
-                           (fxand (fxshr feat 1) 1)
-                           (fxand (fxshr feat 2) 1)
-                           fmaj fmin flags res off))))))))
-
+  (def srange-satisfies-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64)
+                               (max-comparators i64) (major i64) (minor i64) (patch i64) (has-pre bool)
+                               (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 10) meta) ((or (fx< major 0) (fx< minor 0) (fx< patch 0)) (meta-fail meta -1 -1))
+      (t (bind (rc off nc ncmp feat fmaj fmin) (validate-core buf start end flags max-len max-clauses max-comparators)
+           (if (fx< rc 0) (meta-fail meta rc off)
+             (let* ((p0 (first-non-ws buf start end)) (vps (if has-pre -1 -2))
+                     (res (eval-loop buf p0 end flags major minor patch buf vps 0 0 t nil (fx+ (fx- end p0) 1))))
+               (if (fx< res 0) (meta-fail meta -1 -1)
+                 (meta-write meta nc ncmp (fxand feat 1) (fxand (fxshr feat 1) 1) (fxand (fxshr feat 2) 1) fmaj fmin
+                   flags res off))))))))
   ;; Zero-alloc tuple predicate returning true iff range is valid and `(major, minor, patch, has-pre)`
   ;; definitely matches. Fails closed (`nil`) when prerelease bytes are needed to decide.
-  (def srange-satisfies? ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                          (max-len i64) (max-clauses i64) (max-comparators i64)
-                          (major i64) (minor i64) (patch i64) (has-pre bool)) -> bool
-    (if (or (fx< major 0) (fx< minor 0) (fx< patch 0))
-      nil
+  (def srange-satisfies? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-clauses i64)
+                           (max-comparators i64) (major i64) (minor i64) (patch i64) (has-pre bool)) -> bool
+    (if (or (fx< major 0) (fx< minor 0) (fx< patch 0)) nil
       (bind (rc _off _nc _ncmp _feat _fmaj _fmin)
         (validate-core buf start end flags max-len max-clauses max-comparators)
-        (if (fx< rc 0)
-          nil
-          (let ((p0 (first-non-ws buf start end))
-                (vps (if has-pre -1 -2)))
-            (fx= (eval-loop buf p0 end flags major minor patch buf vps 0 0
-                            t nil (fx+ (fx- end p0) 1))
-                 1))))))
-
-  ;; ==========================================================================
+        (if (fx< rc 0) nil
+          (let ((p0 (first-non-ws buf start end)) (vps (if has-pre -1 -2)))
+            (fx= (eval-loop buf p0 end flags major minor patch buf vps 0 0 t nil (fx+ (fx- end p0) 1)) 1))))))
   ;; 6. Canonical Comparator Wire-Size & Emitter (`!u8-vec`, Zero-Alloc)
-  ;; ==========================================================================
-
   ;; Count decimal digits needed to format non-negative `v`.
   (def- dec-len-loop ((v i64) (acc i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (fx< v 10) (fx<= rem 0)) acc)
-      (t (dec-len-loop (fx/ v 10) (fx+ acc 1) (fx- rem 1)))))
-
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((or (fx< v 10) (fx<= rem 0)) acc) (t (dec-len-loop (fx/ v 10) (fx+ acc 1) (fx- rem 1)))))
   ;; Decimal digit count of non-negative `v` in `0..2^60-1`.
-  (def- dec-len ((v i64)) -> i64
-    (dec-len-loop v 1 20))
-
+  (def- dec-len ((v i64)) -> i64 (dec-len-loop v 1 20))
   ;; Byte length of operator `op` (`1` for `= > < ^ ~`, `2` for `>= <=`), else `-1`.
   (def- op-wire-len ((op i64)) -> i64
-    (cond
-      ((or (fx= op 0) (fx= op 1) (fx= op 3) (fx= op 5) (fx= op 6)) 1)
-      ((or (fx= op 2) (fx= op 4)) 2)
-      (t -1)))
-
+    (cond ((or (fx= op 0) (fx= op 1) (fx= op 3) (fx= op 5) (fx= op 6)) 1) ((or (fx= op 2) (fx= op 4)) 2) (t -1)))
   ;; Exact wire byte size of canonical `<op><major>.<minor>.<patch>`, or `-1` on invalid args.
   ;; Rejects components outside `0..2^60-1` so emitted comparators always round-trip.
   (def srange-comp-wire-size ((op i64) (major i64) (minor i64) (patch i64)) -> i64
     (let ((ol (op-wire-len op)))
-      (if (or (fx< ol 0) (fx< major 0) (fx> major (max-ver))
-              (fx< minor 0) (fx> minor (max-ver)) (fx< patch 0) (fx> patch (max-ver)))
-        -1
+      (if (or (fx< ol 0) (fx< major 0) (fx> major (max-ver)) (fx< minor 0) (fx> minor (max-ver)) (fx< patch 0)
+            (fx> patch (max-ver))) -1
         (fx+ (fx+ (fx+ (fx+ ol (dec-len major)) 1) (dec-len minor)) (fx+ 1 (dec-len patch))))))
-
   ;; Write decimal digits of non-negative `v` right-to-left ending at index `end-pos - 1`.
   (def- write-dec-rev ((out !u8-vec) (pos i64) (v i64) (rem i64)) -> !u8-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) out)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) out)
       (t (write-dec-rev (put-u8 out pos (fx+ 48 (fxmod v 10))) (fx- pos 1) (fx/ v 10) (fx- rem 1)))))
-
   ;; Write operator byte(s) for `op` at `out[wp..]`.
   (def- write-op ((out !u8-vec) (wp i64) (op i64)) -> !u8-vec
-    (cond
-      ((fx= op 0) (put-u8 out wp 61))
-      ((fx= op 1) (put-u8 out wp 62))
-      ((fx= op 2) (put-u8 (put-u8 out wp 62) (fx+ wp 1) 61))
-      ((fx= op 3) (put-u8 out wp 60))
-      ((fx= op 4) (put-u8 (put-u8 out wp 60) (fx+ wp 1) 61))
-      ((fx= op 5) (put-u8 out wp 94))
-      ((fx= op 6) (put-u8 out wp 126))
-      (t out)))
-
+    (cond ((fx= op 0) (put-u8 out wp 61)) ((fx= op 1) (put-u8 out wp 62))
+      ((fx= op 2) (put-u8 (put-u8 out wp 62) (fx+ wp 1) 61)) ((fx= op 3) (put-u8 out wp 60))
+      ((fx= op 4) (put-u8 (put-u8 out wp 60) (fx+ wp 1) 61)) ((fx= op 5) (put-u8 out wp 94))
+      ((fx= op 6) (put-u8 out wp 126)) (t out)))
   ;; Emit canonical `<op><major>.<minor>.<patch>` into `out[wp..]`; leaves `out`
   ;; completely untouched on invalid `op`, negative components, bad `wp`, or short buffer.
-  (def srange-emit-comp-into ((out !u8-vec) (wp i64)
-                              (op i64) (major i64) (minor i64) (patch i64)) -> !u8-vec
+  (def srange-emit-comp-into ((out !u8-vec) (wp i64) (op i64) (major i64) (minor i64) (patch i64)) -> !u8-vec
     (let ((sz (srange-comp-wire-size op major minor patch)))
-      (cond
-        ((fx< sz 0) out)
-        ((not (check-span (u8-vec-len out) wp sz)) out)
-        (t
-         (let* ((ol (op-wire-len op))
-                (lm (dec-len major))
-                (ln (dec-len minor))
-                (lp (dec-len patch))
-                (p-maj (fx+ wp ol))
-                (p-dot1 (fx+ p-maj lm))
-                (p-min (fx+ p-dot1 1))
-                (p-dot2 (fx+ p-min ln))
-                (p-pat (fx+ p-dot2 1))
-                ((o1 !u8-vec) (write-op out wp op))
-                ((o2 !u8-vec) (write-dec-rev o1 (fx- p-dot1 1) major lm))
-                ((o3 !u8-vec) (put-u8 o2 p-dot1 46))
-                ((o4 !u8-vec) (write-dec-rev o3 (fx- p-dot2 1) minor ln))
-                ((o5 !u8-vec) (put-u8 o4 p-dot2 46))
-                ((o6 !u8-vec) (write-dec-rev o5 (fx- (fx+ p-pat lp) 1) patch lp)))
-           o6)))))
-
+      (cond ((fx< sz 0) out) ((not (check-span (u8-vec-len out) wp sz)) out)
+        (t (let* ((ol (op-wire-len op)) (lm (dec-len major)) (ln (dec-len minor)) (lp (dec-len patch))
+                   (p-maj (fx+ wp ol)) (p-dot1 (fx+ p-maj lm)) (p-min (fx+ p-dot1 1)) (p-dot2 (fx+ p-min ln))
+                   (p-pat (fx+ p-dot2 1)) ((o1 !u8-vec) (write-op out wp op))
+                   ((o2 !u8-vec) (write-dec-rev o1 (fx- p-dot1 1) major lm)) ((o3 !u8-vec) (put-u8 o2 p-dot1 46))
+                   ((o4 !u8-vec) (write-dec-rev o3 (fx- p-dot2 1) minor ln)) ((o5 !u8-vec) (put-u8 o4 p-dot2 46))
+                   ((o6 !u8-vec) (write-dec-rev o5 (fx- (fx+ p-pat lp) 1) patch lp))) o6)))))
   ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-11`.
   (def srange-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok")
-      (-1 "bad arguments, bounds, flags, budgets, candidate, or short meta")
-      (-2 "max-len budget exceeded")
-      (-3 "forbidden control or non-ASCII byte in input")
-      (-4 "empty range or empty || clause")
-      (-5 "feature disallowed by caller flags")
-      (-6 "invalid, stray, or dangling operator")
-      (-7 "invalid numeric version identifier")
-      (-8 "invalid prerelease or build metadata")
-      (-9 "max-clauses budget exceeded")
-      (-10 "max-comparators budget exceeded")
-      (-11 "unexpected trailing or leading junk")
+    (case rc (0 "ok") (-1 "bad arguments, bounds, flags, budgets, candidate, or short meta")
+      (-2 "max-len budget exceeded") (-3 "forbidden control or non-ASCII byte in input")
+      (-4 "empty range or empty || clause") (-5 "feature disallowed by caller flags")
+      (-6 "invalid, stray, or dangling operator") (-7 "invalid numeric version identifier")
+      (-8 "invalid prerelease or build metadata") (-9 "max-clauses budget exceeded")
+      (-10 "max-comparators budget exceeded") (-11 "unexpected trailing or leading junk")
       (else "unknown semver_range_checked error"))))

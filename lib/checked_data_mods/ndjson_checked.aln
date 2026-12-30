@@ -167,24 +167,14 @@
 ;;; Source must hold one JSON text, never framing bytes, and must not
 ;;; alias dst. Clean-room pattern inspired by anthropics/rattle.
 (module ndjson_checked
-  (export FLAG-ALLOW-CRLF FLAG-ALLOW-EMPTY-LINES FLAG-REQUIRE-TRAILING-LF
-          FLAG-ONLY-OBJECTS FLAG-ALLOW-TRUNCATED-SCAN
-          ndjson-meta-len ndjson-record-len ndjson-stream-len
-          ndjson-meta-new ndjson-record-new ndjson-stream-new
-          ndjson-meta-rc ndjson-meta-err-off ndjson-meta-get
-          ndjson-record-rc ndjson-record-err-off ndjson-record-get
-          ndjson-stream-rc ndjson-stream-err-off ndjson-stream-get
-          ndjson-validate-check ndjson-validate-into ndjson-validate ndjson-valid?
-          ndjson-next-record-into
-          ndjson-stream-append-into ndjson-stream-compact-into
-          ndjson-stream-feed-into ndjson-stream-finish-into
-          ndjson-frame-size ndjson-emit-check ndjson-emit-into
-          ndjson-err-msg)
-
-  ;; ==========================================================================
+  (export FLAG-ALLOW-CRLF FLAG-ALLOW-EMPTY-LINES FLAG-REQUIRE-TRAILING-LF FLAG-ONLY-OBJECTS FLAG-ALLOW-TRUNCATED-SCAN
+    ndjson-meta-len ndjson-record-len ndjson-stream-len ndjson-meta-new ndjson-record-new ndjson-stream-new
+    ndjson-meta-rc ndjson-meta-err-off ndjson-meta-get ndjson-record-rc ndjson-record-err-off ndjson-record-get
+    ndjson-stream-rc ndjson-stream-err-off ndjson-stream-get ndjson-validate-check ndjson-validate-into
+    ndjson-validate ndjson-valid? ndjson-next-record-into ndjson-stream-append-into ndjson-stream-compact-into
+    ndjson-stream-feed-into ndjson-stream-finish-into ndjson-frame-size ndjson-emit-check ndjson-emit-into
+    ndjson-err-msg)
   ;; 1. Constants, bounds and buffer primitives
-  ;; ==========================================================================
-
   ;; Accept CR immediately before the terminating LF (Mode 0).
   (def FLAG-ALLOW-CRLF () -> i64 1)
   ;; Skip empty LF lines and empty RS-LF records.
@@ -215,50 +205,39 @@
   (def- depth-valid? ((d i64)) -> bool (u64< d 61))
   ;; Test whether flag bit is set in flags.
   (def- flag-set? ((flags i64) (bit i64)) -> bool (fx= (fxand flags bit) bit))
-  ;; Safe byte read returning 0 when i is out of bounds. A macro, because a call between two stores would cost the second one
-  ;; its proof that it can be updated in place.
-  (defmacro get-u8 (buf i)
-    `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (u8-vec-len ,buf))) (u8-vec-ref ,buf ix) 0)))
+  ;; Safe byte read returning 0 when i is out of bounds. A macro, because a call between two stores would cost the
+  ;; second one its proof that it can be updated in place.
+  (defmacro get-u8 (buf i) `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (u8-vec-len ,buf))) (u8-vec-ref ,buf ix) 0)))
   ;; Safe byte write leaving out unchanged when wp or b is out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
-      (u8-vec-set out wp b) out))
-  ;; Safe i64 slot read returning -1 when i is out of bounds. A macro, because a call between two stores would cost the second one
-  ;; its proof that it can be updated in place.
-  (defmacro get-i64 (m i)
-    `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len ,m))) (i64-vec-ref ,m ix) -1)))
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
+  ;; Safe i64 slot read returning -1 when i is out of bounds. A macro, because a call between two stores would cost
+  ;; the second one its proof that it can be updated in place.
+  (defmacro get-i64 (m i) `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len ,m))) (i64-vec-ref ,m ix) -1)))
   ;; Safe i64 slot write leaving m unchanged when i is out of bounds.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
   ;; Generic 64-bit slot guard: -1 unless slot holds 0 <= v < 2^60.
   (def- guard-get ((m &i64-vec) (slot i64) (need i64)) -> i64
-    (if (and (fx>= (i64-vec-len m) need) (u64< slot need)
-             (u64< (i64-vec-ref m slot) 1152921504606846976))
+    (if (and (fx>= (i64-vec-len m) need) (u64< slot need) (u64< (i64-vec-ref m slot) 1152921504606846976))
       (i64-vec-ref m slot) -1))
   ;; Read any non-code metadata slot without boxing.
   (def ndjson-meta-get ((meta &i64-vec) (slot i64)) -> i64
-    (cond
-      ((not (u64< slot 10)) -1)
-      ((fx= slot 8)
-       (if (and (fx>= (i64-vec-len meta) 10)
-                (or (u64< (i64-vec-ref meta 8) 1) (u64< -17 (i64-vec-ref meta 8))))
-         (i64-vec-ref meta 8) -1))
-      (t (guard-get meta slot 10))))
+    (cond ((not (u64< slot 10)) -1)
+      ((fx= slot 8) (if (and (fx>= (i64-vec-len meta) 10)
+                          (or (u64< (i64-vec-ref meta 8) 1) (u64< -17 (i64-vec-ref meta 8)))) (i64-vec-ref meta 8)
+                      -1)) (t (guard-get meta slot 10))))
   ;; Read meta[8] error code (0 or -1..-16) without boxing.
   (def ndjson-meta-rc ((meta &i64-vec)) -> i64
-    (if (and (fx>= (i64-vec-len meta) 10)
-             (or (u64< (i64-vec-ref meta 8) 1) (u64< -17 (i64-vec-ref meta 8))))
+    (if (and (fx>= (i64-vec-len meta) 10) (or (u64< (i64-vec-ref meta 8) 1) (u64< -17 (i64-vec-ref meta 8))))
       (i64-vec-ref meta 8) -1))
   ;; Read meta[9] absolute error offset (-1 on ok or bad args).
   (def ndjson-meta-err-off ((meta &i64-vec)) -> i64 (ndjson-meta-get meta 9))
   ;; Read any record iterator slot; slot 7 rc allows 0, 1 and -1..-16.
   (def ndjson-record-get ((rec &i64-vec) (slot i64)) -> i64
-    (cond
-      ((not (u64< slot 8)) -1)
-      ((fx= slot 7)
-       (if (and (fx>= (i64-vec-len rec) 8)
-                (or (u64< (i64-vec-ref rec 7) 2) (u64< -17 (i64-vec-ref rec 7))))
-         (i64-vec-ref rec 7) -1))
+    (cond ((not (u64< slot 8)) -1)
+      ((fx= slot 7) (if (and (fx>= (i64-vec-len rec) 8)
+                          (or (u64< (i64-vec-ref rec 7) 2) (u64< -17 (i64-vec-ref rec 7)))) (i64-vec-ref rec 7) -1))
       (t (guard-get rec slot 8))))
   ;; Read record rc: 0 item, 1 EOF, -1..-16 error.
   (def ndjson-record-rc ((rec &i64-vec)) -> i64 (ndjson-record-get rec 7))
@@ -266,13 +245,10 @@
   (def ndjson-record-err-off ((rec &i64-vec)) -> i64 (ndjson-record-get rec 6))
   ;; Read any stream state slot; slot 11 status allows 0 and -1..-16.
   (def ndjson-stream-get ((state &i64-vec) (slot i64)) -> i64
-    (cond
-      ((not (u64< slot 16)) -1)
-      ((fx= slot 11)
-       (if (and (fx>= (i64-vec-len state) 16)
-                (or (u64< (i64-vec-ref state 11) 1) (u64< -17 (i64-vec-ref state 11))))
-         (i64-vec-ref state 11) -1))
-      (t (guard-get state slot 16))))
+    (cond ((not (u64< slot 16)) -1)
+      ((fx= slot 11) (if (and (fx>= (i64-vec-len state) 16)
+                           (or (u64< (i64-vec-ref state 11) 1) (u64< -17 (i64-vec-ref state 11))))
+                       (i64-vec-ref state 11) -1)) (t (guard-get state slot 16))))
   ;; Read stream terminal code: 0 running, -1..-16 sticky error.
   (def ndjson-stream-rc ((state &i64-vec)) -> i64 (ndjson-stream-get state 11))
   ;; Read stream error offset in total fed bytes (-1 if none).
@@ -280,91 +256,66 @@
   ;; Clear slots i..i+rem of an undersized vector to -1.
   (def- clear-loop ((v !i64-vec) (i i64) (rem i64)) -> !i64-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx<= rem 0) v)
-      ((fx>= i (i64-vec-len v)) v)
-      (t (clear-loop (put-i64 v i -1) (fx+ i 1) (fx- rem 1)))))
+    (cond ((fx<= rem 0) v) ((fx>= i (i64-vec-len v)) v) (t (clear-loop (put-i64 v i -1) (fx+ i 1) (fx- rem 1)))))
   ;; Clear every slot of an undersized output vector to -1.
-  (def- clear-short ((v !i64-vec)) -> !i64-vec
-    (let ((n (i64-vec-len v))) (if (fx<= n 0) v (clear-loop v 0 n))))
+  (def- clear-short ((v !i64-vec)) -> !i64-vec (let ((n (i64-vec-len v))) (if (fx<= n 0) v (clear-loop v 0 n))))
   ;; Write all 10 slots of meta (or clear when len < 10).
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
-                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+  (def- meta-write
+    ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) ->
+    !i64-vec
     (if (fx< (i64-vec-len meta) 10) (clear-short meta)
-      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
-        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
-        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
-  ;; Fail closed: counts to -1, status 1, code err, offset off.
-  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (meta-write meta -1 -1 -1 -1 -1 -1 -1 1 err off))
-  ;; Write all 8 slots of record output (or clear when len < 8).
-  (def- rec-write ((out !i64-vec) (rs i64) (re i64) (np i64) (dp i64) (rl i64)
-                   (io i64) (rsv i64) (rc i64)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 8) (clear-short out)
       (put-i64 (put-i64 (put-i64 (put-i64
-        (put-i64 (put-i64 (put-i64 (put-i64 out 0 rs) 1 re) 2 np) 3 dp) 4 rl)
-        5 io) 6 rsv) 7 rc)))
+                                   (put-i64
+                                     (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5
+                                     s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+  ;; Fail closed: counts to -1, status 1, code err, offset off.
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec (meta-write meta -1 -1 -1 -1 -1 -1 -1 1 err off))
+  ;; Write all 8 slots of record output (or clear when len < 8).
+  (def- rec-write ((out !i64-vec) (rs i64) (re i64) (np i64) (dp i64) (rl i64) (io i64) (rsv i64) (rc i64)) ->
+    !i64-vec
+    (if (fx< (i64-vec-len out) 8) (clear-short out)
+      (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 rs) 1 re) 2 np) 3 dp) 4 rl) 5 io) 6 rsv)
+        7 rc)))
   ;; Reset spans on iterator EOF or failure; eo is the error offset slot.
-  (def- rec-none ((out !i64-vec) (np i64) (rc i64) (eo i64)) -> !i64-vec
-    (rec-write out -1 -1 np -1 0 -1 eo rc))
+  (def- rec-none ((out !i64-vec) (np i64) (rc i64) (eo i64)) -> !i64-vec (rec-write out -1 -1 np -1 0 -1 eo rc))
   ;; Validate scalar arguments before subtraction and loads.
-  (def- args? ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64)
-               (max-len i64) (max-records i64) (max-depth i64)) -> bool
-    (and (size? start) (size? end) (fx<= start end) (fx<= end (u8-vec-len buf))
-         (mode-valid? mode) (flags-valid? flags)
-         (size? max-len) (size? max-records) (depth-valid? max-depth)))
+  (def- args?
+    ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64) (max-records i64) (max-depth i64)) ->
+    bool
+    (and (size? start) (size? end) (fx<= start end) (fx<= end (u8-vec-len buf)) (mode-valid? mode)
+      (flags-valid? flags) (size? max-len) (size? max-records) (depth-valid? max-depth)))
   ;; O(1) admission: -1 bad args, -2 max-len, else 0. max-len first.
-  (def- admit ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64)
-               (max-len i64) (max-records i64) (max-depth i64)) -> i64
-    (cond
-      ((not (args? buf start end mode flags max-len max-records max-depth)) -1)
-      ((fx> (fx- end start) max-len) -2)
+  (def- admit
+    ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64) (max-records i64) (max-depth i64)) ->
+    i64
+    (cond ((not (args? buf start end mode flags max-len max-records max-depth)) -1) ((fx> (fx- end start) max-len) -2)
       (t 0)))
   ;; Allocate a chunked stream state; invalid args give sticky -1 state.
-  (def ndjson-stream-new ((mode i64) (flags i64) (max-depth i64)
-                          (max-len i64) (max-records i64)) -> !i64-vec
-    (let ((ok (and (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)
-                   (size? max-len) (size? max-records))))
+  (def ndjson-stream-new ((mode i64) (flags i64) (max-depth i64) (max-len i64) (max-records i64)) -> !i64-vec
+    (let ((ok (and (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth) (size? max-len)
+                (size? max-records))))
       (if ok
-        (let* (((v0 !i64-vec) (i64-vec-make 16 -1))
-               ((v1 !i64-vec) (put-i64 v0 0 mode))
-               ((v2 !i64-vec) (put-i64 v1 1 flags))
-               ((v3 !i64-vec) (put-i64 v2 2 max-depth))
-               ((v4 !i64-vec) (put-i64 v3 3 max-len))
-               ((v5 !i64-vec) (put-i64 v4 4 max-records))
-               ((v6 !i64-vec) (put-i64 v5 5 0))
-               ((v7 !i64-vec) (put-i64 v6 6 0))
-               ((v8 !i64-vec) (put-i64 v7 7 0))
-               ((v9 !i64-vec) (put-i64 v8 8 0))
-               ((v10 !i64-vec) (put-i64 v9 9 0))
-               ((v11 !i64-vec) (put-i64 v10 10 0))
-               ((v12 !i64-vec) (put-i64 v11 11 0))
-               ((v13 !i64-vec) (put-i64 v12 12 -1))
-               ((v14 !i64-vec) (put-i64 v13 13 0))
-               ((v15 !i64-vec) (put-i64 v14 14 0)))
-          (put-i64 v15 15 0))
+        (let* (((v0 !i64-vec) (i64-vec-make 16 -1)) ((v1 !i64-vec) (put-i64 v0 0 mode))
+                ((v2 !i64-vec) (put-i64 v1 1 flags)) ((v3 !i64-vec) (put-i64 v2 2 max-depth))
+                ((v4 !i64-vec) (put-i64 v3 3 max-len)) ((v5 !i64-vec) (put-i64 v4 4 max-records))
+                ((v6 !i64-vec) (put-i64 v5 5 0)) ((v7 !i64-vec) (put-i64 v6 6 0)) ((v8 !i64-vec) (put-i64 v7 7 0))
+                ((v9 !i64-vec) (put-i64 v8 8 0)) ((v10 !i64-vec) (put-i64 v9 9 0)) ((v11 !i64-vec) (put-i64 v10 10 0))
+                ((v12 !i64-vec) (put-i64 v11 11 0)) ((v13 !i64-vec) (put-i64 v12 12 -1))
+                ((v14 !i64-vec) (put-i64 v13 13 0)) ((v15 !i64-vec) (put-i64 v14 14 0))) (put-i64 v15 15 0))
         (i64-vec-make 16 -1))))
-
-  ;; ==========================================================================
   ;; 2. JSON byte classes, UTF-8 and whitespace scanners
-  ;; ==========================================================================
-
   ;; True iff byte c is a JSON whitespace (TAB, LF, CR, SP).
-  (def- is-ws? ((c i64)) -> bool
-    (or (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 32)))
+  (def- is-ws? ((c i64)) -> bool (or (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 32)))
   ;; True iff byte c is an ASCII decimal digit.
   (def- is-digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   ;; True iff byte c is an ASCII hex digit.
   (def- is-hex? ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57))
-        (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
   ;; Hex value 0..15 for byte c, else -1.
   (def- hex-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t -1)))
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
   ;; True iff buf[p] is in bounds of [.., end) and lies in [lo, hi].
   (def- cont? ((buf &u8-vec) (p i64) (end i64) (lo i64) (hi i64)) -> bool
     (if (and (fx>= p 0) (fx< p end) (fx< p (u8-vec-len buf)))
@@ -373,818 +324,515 @@
   (def- utf8-step ((buf &u8-vec) (p i64) (end i64)) -> i64
     (if (or (fx< p 0) (fx>= p end) (fx>= p (u8-vec-len buf))) 0
       (let* ((c (u8-vec-ref buf p)) (avail (fx- end p)))
-        (cond
-          ((fx< c 128) 1)
-          ((fx< c 194) 0)
-          ((fx< c 224)
-           (if (and (fx>= avail 2) (cont? buf (fx+ p 1) end 128 191)) 2 0))
-          ((fx< c 240)
-           (if (and (fx>= avail 3)
-                    (cont? buf (fx+ p 1) end (if (fx= c 224) 160 128)
-                                (if (fx= c 237) 159 191))
-                    (cont? buf (fx+ p 2) end 128 191)) 3 0))
-          ((fx< c 245)
-           (if (and (fx>= avail 4)
-                    (cont? buf (fx+ p 1) end (if (fx= c 240) 144 128)
-                                (if (fx= c 244) 143 191))
-                    (cont? buf (fx+ p 2) end 128 191)
-                    (cont? buf (fx+ p 3) end 128 191)) 4 0))
-          (t 0)))))
+        (cond ((fx< c 128) 1) ((fx< c 194) 0)
+          ((fx< c 224) (if (and (fx>= avail 2) (cont? buf (fx+ p 1) end 128 191)) 2 0))
+          ((fx< c 240) (if (and (fx>= avail 3)
+                             (cont? buf (fx+ p 1) end (if (fx= c 224) 160 128) (if (fx= c 237) 159 191))
+                             (cont? buf (fx+ p 2) end 128 191)) 3 0))
+          ((fx< c 245) (if (and (fx>= avail 4)
+                             (cont? buf (fx+ p 1) end (if (fx= c 240) 144 128) (if (fx= c 244) 143 191))
+                             (cont? buf (fx+ p 2) end 128 191) (cont? buf (fx+ p 3) end 128 191)) 4 0)) (t 0)))))
   ;; Skip JSON whitespace from p up to end.
   (def- skip-ws-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= p end) end)
-      ((fx<= rem 0) p)
-      ((is-ws? (get-u8 buf p)) (skip-ws-loop buf (fx+ p 1) end (fx- rem 1)))
+    (cond ((fx>= p end) end) ((fx<= rem 0) p) ((is-ws? (get-u8 buf p)) (skip-ws-loop buf (fx+ p 1) end (fx- rem 1)))
       (t p)))
   ;; First non-whitespace byte in buf[p..end), end when none.
-  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (skip-ws-loop buf p end (fx- end p)))
-
-  ;; ==========================================================================
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64 (skip-ws-loop buf p end (fx- end p)))
   ;; 3. JSON string, number and literal leaf scanners
-  ;; ==========================================================================
-
   ;; Decode 4 hex digits at buf[p..p+4). Returns (value errOff).
   (def- hex4-val ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64)
-    (cond
-      ((or (fx>= p end) (not (is-hex? (get-u8 buf p)))) (values -1 p))
+    (cond ((or (fx>= p end) (not (is-hex? (get-u8 buf p)))) (values -1 p))
       ((or (fx>= (fx+ p 1) end) (not (is-hex? (get-u8 buf (fx+ p 1))))) (values -1 (fx+ p 1)))
       ((or (fx>= (fx+ p 2) end) (not (is-hex? (get-u8 buf (fx+ p 2))))) (values -1 (fx+ p 2)))
       ((or (fx>= (fx+ p 3) end) (not (is-hex? (get-u8 buf (fx+ p 3))))) (values -1 (fx+ p 3)))
-      (t (values (fx+ (fx+ (fx* (hex-val (get-u8 buf p)) 4096)
-                         (fx* (hex-val (get-u8 buf (fx+ p 1))) 256))
-                       (fx+ (fx* (hex-val (get-u8 buf (fx+ p 2))) 16)
-                            (hex-val (get-u8 buf (fx+ p 3))))) -1))))
+      (t (values (fx+ (fx+ (fx* (hex-val (get-u8 buf p)) 4096) (fx* (hex-val (get-u8 buf (fx+ p 1))) 256))
+                   (fx+ (fx* (hex-val (get-u8 buf (fx+ p 2))) 16) (hex-val (get-u8 buf (fx+ p 3))))) -1))))
   ;; Scan a JSON string starting just after the opening quote.
   ;; Returns (next rc errOff): rc 0 with next past closing quote, else -10/-11.
   (def- scan-string-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> (values i64 i64 i64)
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) (values end -11 end))
-      ((fx<= rem 0) (values end -11 end))
-      (t
-       (let ((c (get-u8 buf p)))
-         (cond
-           ((fx= c 34) (values (fx+ p 1) 0 -1))
-           ((fx< c 32) (values p -11 p))
-           ((fx= c 92)
-            (cond
-              ((fx>= (fx+ p 1) end) (values end -11 end))
-              (t
-               (let ((e (get-u8 buf (fx+ p 1))))
-                 (cond
-                   ((fx= e 117)
-                    (bind (u1 he) (hex4-val buf (fx+ p 2) end)
-                      (cond
-                        ((fx< u1 0) (values he -11 he))
-                        ((and (fx>= u1 55296) (fx<= u1 56319))
-                         (cond
-                           ((or (fx>= (fx+ p 6) end) (fx< (fx+ p 6) 0)
-                                (not (fx= (get-u8 buf (fx+ p 6)) 92)))
-                            (values (fx+ p 6) -11 (fx+ p 6)))
-                           ((or (fx>= (fx+ p 7) end) (not (fx= (get-u8 buf (fx+ p 7)) 117)))
-                            (values (fx+ p 7) -11 (fx+ p 7)))
-                           (t
-                            (bind (u2 he2) (hex4-val buf (fx+ p 8) end)
-                              (cond
-                                ((fx< u2 0) (values he2 -11 he2))
-                                ((or (fx< u2 56320) (fx> u2 57343))
-                                 (values (fx+ p 8) -11 (fx+ p 8)))
-                                (t
-                                 (scan-string-loop buf (fx+ p 12) end (fx- rem 1))))))))
-                        ((and (fx>= u1 56320) (fx<= u1 57343))
-                         (values p -11 p))
-                        (t (scan-string-loop buf (fx+ p 6) end (fx- rem 1))))))
-                   ((or (fx= e 34) (fx= e 92) (fx= e 47) (fx= e 98) (fx= e 102)
-                        (fx= e 110) (fx= e 114) (fx= e 116))
-                    (scan-string-loop buf (fx+ p 2) end (fx- rem 1)))
-                   (t (values (fx+ p 1) -11 (fx+ p 1))))))))
-           ((fx< c 128) (scan-string-loop buf (fx+ p 1) end (fx- rem 1)))
-           (t
-            (let ((w (utf8-step buf p end)))
-              (if (fx<= w 0) (values p -10 p)
-                (scan-string-loop buf (fx+ p w) end (fx- rem 1))))))))))
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) (values end -11 end)) ((fx<= rem 0) (values end -11 end))
+      (t (let ((c (get-u8 buf p)))
+           (cond ((fx= c 34) (values (fx+ p 1) 0 -1)) ((fx< c 32) (values p -11 p))
+             ((fx= c 92) (cond ((fx>= (fx+ p 1) end) (values end -11 end))
+                           (t (let ((e (get-u8 buf (fx+ p 1))))
+                                (cond
+                                  ((fx= e 117)
+                                    (bind (u1 he) (hex4-val buf (fx+ p 2) end)
+                                      (cond ((fx< u1 0) (values he -11 he))
+                                        ((and (fx>= u1 55296) (fx<= u1 56319))
+                                          (cond
+                                            ((or (fx>= (fx+ p 6) end) (fx< (fx+ p 6) 0)
+                                               (not (fx= (get-u8 buf (fx+ p 6)) 92)))
+                                              (values (fx+ p 6) -11 (fx+ p 6)))
+                                            ((or (fx>= (fx+ p 7) end) (not (fx= (get-u8 buf (fx+ p 7)) 117)))
+                                              (values (fx+ p 7) -11 (fx+ p 7)))
+                                            (t
+                                              (bind (u2 he2) (hex4-val buf (fx+ p 8) end)
+                                                (cond ((fx< u2 0) (values he2 -11 he2))
+                                                  ((or (fx< u2 56320) (fx> u2 57343))
+                                                    (values (fx+ p 8) -11 (fx+ p 8)))
+                                                  (t (scan-string-loop buf (fx+ p 12) end (fx- rem 1))))))))
+                                        ((and (fx>= u1 56320) (fx<= u1 57343)) (values p -11 p))
+                                        (t (scan-string-loop buf (fx+ p 6) end (fx- rem 1))))))
+                                  ((or (fx= e 34) (fx= e 92) (fx= e 47) (fx= e 98) (fx= e 102) (fx= e 110) (fx= e 114)
+                                     (fx= e 116)) (scan-string-loop buf (fx+ p 2) end (fx- rem 1)))
+                                  (t (values (fx+ p 1) -11 (fx+ p 1))))))))
+             ((fx< c 128) (scan-string-loop buf (fx+ p 1) end (fx- rem 1)))
+             (t (let ((w (utf8-step buf p end)))
+                  (if (fx<= w 0) (values p -10 p) (scan-string-loop buf (fx+ p w) end (fx- rem 1))))))))))
   ;; Consume decimal digits from p up to end.
   (def- scan-digits-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= p end) p)
-      ((fx<= rem 0) p)
-      ((is-digit? (get-u8 buf p)) (scan-digits-loop buf (fx+ p 1) end (fx- rem 1)))
-      (t p)))
+    (cond ((fx>= p end) p) ((fx<= rem 0) p)
+      ((is-digit? (get-u8 buf p)) (scan-digits-loop buf (fx+ p 1) end (fx- rem 1))) (t p)))
   ;; Exponent tail after e/E at p. Returns (next rc errOff).
   (def- scan-exp ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
-    (let* ((r (fx+ p 1))
-           (s (if (and (fx< r end) (or (fx= (get-u8 buf r) 43) (fx= (get-u8 buf r) 45)))
-                 (fx+ r 1) r)))
-      (cond
-        ((or (fx>= s end) (not (is-digit? (get-u8 buf s)))) (values s -12 s))
+    (let* ((r (fx+ p 1)) (s (if (and (fx< r end) (or (fx= (get-u8 buf r) 43) (fx= (get-u8 buf r) 45))) (fx+ r 1) r)))
+      (cond ((or (fx>= s end) (not (is-digit? (get-u8 buf s)))) (values s -12 s))
         (t (values (scan-digits-loop buf s end (fx- end s)) 0 -1)))))
   ;; Fraction tail after dot at p. Returns (next rc errOff).
   (def- scan-frac ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
     (let ((q (fx+ p 1)))
-      (cond
-        ((or (fx>= q end) (not (is-digit? (get-u8 buf q)))) (values q -12 q))
-        (t
-         (let ((d (scan-digits-loop buf q end (fx- end q))))
-           (cond
-             ((and (fx< d end) (or (fx= (get-u8 buf d) 101) (fx= (get-u8 buf d) 69)))
-              (scan-exp buf d end))
-             (t (values d 0 -1))))))))
+      (cond ((or (fx>= q end) (not (is-digit? (get-u8 buf q)))) (values q -12 q))
+        (t (let ((d (scan-digits-loop buf q end (fx- end q))))
+             (cond ((and (fx< d end) (or (fx= (get-u8 buf d) 101) (fx= (get-u8 buf d) 69))) (scan-exp buf d end))
+               (t (values d 0 -1))))))))
   ;; Number tail after the integer part ending at p. Returns (next rc errOff).
   (def- scan-num-tail ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
-    (cond
-      ((and (fx< p end) (fx= (get-u8 buf p) 46)) (scan-frac buf p end))
-      ((and (fx< p end) (or (fx= (get-u8 buf p) 101) (fx= (get-u8 buf p) 69)))
-       (scan-exp buf p end))
+    (cond ((and (fx< p end) (fx= (get-u8 buf p) 46)) (scan-frac buf p end))
+      ((and (fx< p end) (or (fx= (get-u8 buf p) 101) (fx= (get-u8 buf p) 69))) (scan-exp buf p end))
       (t (values p 0 -1))))
   ;; Scan a JSON number starting at p. Returns (next rc errOff).
   (def- scan-number ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
     (let ((q (if (and (fx< p end) (fx= (get-u8 buf p) 45)) (fx+ p 1) p)))
-      (cond
-        ((or (fx>= q end) (not (is-digit? (get-u8 buf q)))) (values q -12 q))
-        ((fx= (get-u8 buf q) 48)
-         (cond
-           ((and (fx< (fx+ q 1) end) (is-digit? (get-u8 buf (fx+ q 1))))
-            (values (fx+ q 1) -12 (fx+ q 1)))
-           (t (scan-num-tail buf (fx+ q 1) end))))
-        (t
-         (let ((d (scan-digits-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))))
-           (scan-num-tail buf d end))))))
+      (cond ((or (fx>= q end) (not (is-digit? (get-u8 buf q)))) (values q -12 q))
+        ((fx= (get-u8 buf q) 48) (cond
+                                   ((and (fx< (fx+ q 1) end) (is-digit? (get-u8 buf (fx+ q 1))))
+                                     (values (fx+ q 1) -12 (fx+ q 1))) (t (scan-num-tail buf (fx+ q 1) end))))
+        (t (let ((d (scan-digits-loop buf (fx+ q 1) end (fx- end (fx+ q 1))))) (scan-num-tail buf d end))))))
   ;; True iff buf[p..end) starts with true (4 bytes).
   (def- is-true? ((buf &u8-vec) (p i64) (end i64)) -> bool
     (and (fx<= (fx+ p 4) end) (fx= (get-u8 buf p) 116) (fx= (get-u8 buf (fx+ p 1)) 114)
-         (fx= (get-u8 buf (fx+ p 2)) 117) (fx= (get-u8 buf (fx+ p 3)) 101)))
+      (fx= (get-u8 buf (fx+ p 2)) 117) (fx= (get-u8 buf (fx+ p 3)) 101)))
   ;; True iff buf[p..end) starts with false (5 bytes).
   (def- is-false? ((buf &u8-vec) (p i64) (end i64)) -> bool
     (and (fx<= (fx+ p 5) end) (fx= (get-u8 buf p) 102) (fx= (get-u8 buf (fx+ p 1)) 97)
-         (fx= (get-u8 buf (fx+ p 2)) 108) (fx= (get-u8 buf (fx+ p 3)) 115)
-         (fx= (get-u8 buf (fx+ p 4)) 101)))
+      (fx= (get-u8 buf (fx+ p 2)) 108) (fx= (get-u8 buf (fx+ p 3)) 115) (fx= (get-u8 buf (fx+ p 4)) 101)))
   ;; True iff buf[p..end) starts with null (4 bytes).
   (def- is-null? ((buf &u8-vec) (p i64) (end i64)) -> bool
     (and (fx<= (fx+ p 4) end) (fx= (get-u8 buf p) 110) (fx= (get-u8 buf (fx+ p 1)) 117)
-         (fx= (get-u8 buf (fx+ p 2)) 108) (fx= (get-u8 buf (fx+ p 3)) 108)))
-
-  ;; ==========================================================================
+      (fx= (get-u8 buf (fx+ p 2)) 108) (fx= (get-u8 buf (fx+ p 3)) 108)))
   ;; 4. Fixed-size bitstack and single-record JSON state machine
-  ;; ==========================================================================
-
   ;; True iff the top open container is an object (bit depth-1 is 1).
-  (def- top-is-obj? ((depth i64) (bits i64)) -> bool
-    (fx= (fxand (fxshr bits (fx- depth 1)) 1) 1))
+  (def- top-is-obj? ((depth i64) (bits i64)) -> bool (fx= (fxand (fxshr bits (fx- depth 1)) 1) 1))
   ;; Bitstack after pushing type isObj at depth into bits.
-  (def- push-bits ((bits i64) (depth i64) (is-obj i64)) -> i64
-    (if (fx= is-obj 1) (fxor bits (fxshl 1 depth)) bits))
+  (def- push-bits ((bits i64) (depth i64) (is-obj i64)) -> i64 (if (fx= is-obj 1) (fxor bits (fxshl 1 depth)) bits))
   ;; Bitstack after popping to newDepth.
   (def- pop-bits ((bits i64) (new-depth i64)) -> i64
-    (if (fx<= new-depth 0) 0
-      (fxand bits (fx- (fxshl 1 new-depth) 1))))
+    (if (fx<= new-depth 0) 0 (fxand bits (fx- (fxshl 1 new-depth) 1))))
   ;; State after a value completes: 9 root end, 3 array after, 8 object after.
-  (def- after-val-state ((depth i64) (bits i64)) -> i64
-    (cond
-      ((fx<= depth 0) 9)
-      ((top-is-obj? depth bits) 8)
-      (t 3)))
+  (def- after-val-state ((depth i64) (bits i64)) -> i64 (cond ((fx<= depth 0) 9) ((top-is-obj? depth bits) 8) (t 3)))
   ;; Scalar at q: returns (next rc errOff). rc 0 means ok.
   (def- scan-scalar ((buf &u8-vec) (q i64) (end i64)) -> (values i64 i64 i64)
     (let ((c (get-u8 buf q)))
-      (cond
-        ((fx= c 34)
-         (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))
-           (values nx rc eo)))
-        ((fx= c 116)
-         (if (is-true? buf q end) (values (fx+ q 4) 0 -1) (values q -13 q)))
-        ((fx= c 102)
-         (if (is-false? buf q end) (values (fx+ q 5) 0 -1) (values q -13 q)))
-        ((fx= c 110)
-         (if (is-null? buf q end) (values (fx+ q 4) 0 -1) (values q -13 q)))
-        ((or (fx= c 45) (is-digit? c)) (scan-number buf q end))
-        (t (values q -14 q)))))
+      (cond ((fx= c 34) (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1))) (values nx rc eo)))
+        ((fx= c 116) (if (is-true? buf q end) (values (fx+ q 4) 0 -1) (values q -13 q)))
+        ((fx= c 102) (if (is-false? buf q end) (values (fx+ q 5) 0 -1) (values q -13 q)))
+        ((fx= c 110) (if (is-null? buf q end) (values (fx+ q 4) 0 -1) (values q -13 q)))
+        ((or (fx= c 45) (is-digit? c)) (scan-number buf q end)) (t (values q -14 q)))))
   ;; One value starting at q, with push for containers.
   ;; Returns (next nextState newDepth newBits newMax rc errOff).
-  (def- step-value ((buf &u8-vec) (q i64) (end i64) (depth i64) (bits i64)
-                    (max-seen i64) (max-depth i64))
-                   -> (values i64 i64 i64 i64 i64 i64 i64)
+  (def- step-value ((buf &u8-vec) (q i64) (end i64) (depth i64) (bits i64) (max-seen i64) (max-depth i64)) ->
+    (values i64 i64 i64 i64 i64 i64 i64)
     (let ((c (get-u8 buf q)))
-      (cond
-        ((fx= c 123)
-         (cond
-           ((fx> (fx+ depth 1) max-depth) (values q -1 -1 -1 max-seen -15 q))
-           (t (values (fx+ q 1) 4 (fx+ depth 1) (push-bits bits depth 1)
-                      (if (fx> (fx+ depth 1) max-seen) (fx+ depth 1) max-seen) 0 -1))))
-        ((fx= c 91)
-         (cond
-           ((fx> (fx+ depth 1) max-depth) (values q -1 -1 -1 max-seen -15 q))
-           (t (values (fx+ q 1) 1 (fx+ depth 1) (push-bits bits depth 0)
-                      (if (fx> (fx+ depth 1) max-seen) (fx+ depth 1) max-seen) 0 -1))))
-        (t
-         (bind (nx rc eo) (scan-scalar buf q end)
-           (if (fx< rc 0)
-             (values eo -1 -1 -1 max-seen rc eo)
-             (values nx (after-val-state depth bits) depth bits max-seen 0 -1)))))))
+      (cond ((fx= c 123) (cond ((fx> (fx+ depth 1) max-depth) (values q -1 -1 -1 max-seen -15 q))
+                           (t (values (fx+ q 1) 4 (fx+ depth 1) (push-bits bits depth 1)
+                                (if (fx> (fx+ depth 1) max-seen) (fx+ depth 1) max-seen) 0 -1))))
+        ((fx= c 91) (cond ((fx> (fx+ depth 1) max-depth) (values q -1 -1 -1 max-seen -15 q))
+                      (t (values (fx+ q 1) 1 (fx+ depth 1) (push-bits bits depth 0)
+                           (if (fx> (fx+ depth 1) max-seen) (fx+ depth 1) max-seen) 0 -1))))
+        (t (bind (nx rc eo) (scan-scalar buf q end)
+             (if (fx< rc 0) (values eo -1 -1 -1 max-seen rc eo)
+               (values nx (after-val-state depth bits) depth bits max-seen 0 -1)))))))
   ;; Iterative JSON text validator for one record slice [start..end).
   ;; Bitstack in one i64 keeps depth O(1) with zero heap. States:
   ;; 0 root start, 1 array first, 2 array value, 3 array after value,
   ;; 4 object first, 5 object key, 6 object colon, 7 object value,
   ;; 8 object after value, 9 root after value. Only self tail recursion.
-  (def- json-loop ((buf &u8-vec) (p i64) (end i64) (state i64) (depth i64)
-                   (bits i64) (max-seen i64) (max-depth i64) (only-objs i64)
-                   (rem i64)) -> (values i64 i64 i64)
+  (def- json-loop ((buf &u8-vec) (p i64) (end i64) (state i64) (depth i64) (bits i64) (max-seen i64) (max-depth i64)
+                    (only-objs i64) (rem i64)) -> (values i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx<= rem 0) (values -1 p max-seen))
-      (t
-       (let ((q (skip-ws buf p end)))
-         (cond
-           ((fx= state 0)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((and (fx= only-objs 1) (not (fx= (get-u8 buf q) 123))) (values -16 q max-seen))
-              (t
-               (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
-                 (if (fx< rc 0) (values rc eo nm)
-                   (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
-           ((fx= state 1)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 93)
-               (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
-                 (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen
-                            max-depth only-objs (fx- rem 1))))
-              (t
-               (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
-                 (if (fx< rc 0) (values rc eo nm)
-                   (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
-           ((fx= state 2)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              (t
-               (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
-                 (if (fx< rc 0) (values rc eo nm)
-                   (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
-           ((fx= state 3)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 44)
-               (json-loop buf (fx+ q 1) end 2 depth bits max-seen max-depth only-objs (fx- rem 1)))
-              ((fx= (get-u8 buf q) 93)
-               (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
-                 (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen
-                            max-depth only-objs (fx- rem 1))))
-              (t (values -14 q max-seen))))
-           ((fx= state 4)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 125)
-               (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
-                 (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen
-                            max-depth only-objs (fx- rem 1))))
-              ((fx= (get-u8 buf q) 34)
-               (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))
-                 (if (fx< rc 0) (values rc eo max-seen)
-                   (json-loop buf nx end 6 depth bits max-seen max-depth only-objs (fx- rem 1)))))
-              (t (values -14 q max-seen))))
-           ((fx= state 5)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 34)
-               (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))
-                 (if (fx< rc 0) (values rc eo max-seen)
-                   (json-loop buf nx end 6 depth bits max-seen max-depth only-objs (fx- rem 1)))))
-              (t (values -14 q max-seen))))
-           ((fx= state 6)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 58)
-               (json-loop buf (fx+ q 1) end 7 depth bits max-seen max-depth only-objs (fx- rem 1)))
-              (t (values -14 q max-seen))))
-           ((fx= state 7)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              (t
-               (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
-                 (if (fx< rc 0) (values rc eo nm)
-                   (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
-           ((fx= state 8)
-            (cond
-              ((fx>= q end) (values -14 q max-seen))
-              ((fx= (get-u8 buf q) 44)
-               (json-loop buf (fx+ q 1) end 5 depth bits max-seen max-depth only-objs (fx- rem 1)))
-              ((fx= (get-u8 buf q) 125)
-               (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
-                 (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen
-                            max-depth only-objs (fx- rem 1))))
-              (t (values -14 q max-seen))))
-           (t
-            (cond
-              ((fx>= q end) (values 0 -1 max-seen))
-              (t (values -14 q max-seen)))))))))
+    (cond ((fx<= rem 0) (values -1 p max-seen))
+      (t (let ((q (skip-ws buf p end)))
+           (cond ((fx= state 0) (cond ((fx>= q end) (values -14 q max-seen))
+                                  ((and (fx= only-objs 1) (not (fx= (get-u8 buf q) 123))) (values -16 q max-seen))
+                                  (t
+                                    (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
+                                      (if (fx< rc 0) (values rc eo nm)
+                                        (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
+             ((fx= state 1) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 93)
+                                (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
+                                  (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen max-depth
+                                    only-objs (fx- rem 1))))
+                              (t (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
+                                   (if (fx< rc 0) (values rc eo nm)
+                                     (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
+             ((fx= state 2) (cond ((fx>= q end) (values -14 q max-seen))
+                              (t (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
+                                   (if (fx< rc 0) (values rc eo nm)
+                                     (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
+             ((fx= state 3) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 44)
+                                (json-loop buf (fx+ q 1) end 2 depth bits max-seen max-depth only-objs (fx- rem 1)))
+                              ((fx= (get-u8 buf q) 93)
+                                (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
+                                  (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen max-depth
+                                    only-objs (fx- rem 1)))) (t (values -14 q max-seen))))
+             ((fx= state 4) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 125)
+                                (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
+                                  (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen max-depth
+                                    only-objs (fx- rem 1))))
+                              ((fx= (get-u8 buf q) 34)
+                                (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))
+                                  (if (fx< rc 0) (values rc eo max-seen)
+                                    (json-loop buf nx end 6 depth bits max-seen max-depth only-objs (fx- rem 1)))))
+                              (t (values -14 q max-seen))))
+             ((fx= state 5) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 34)
+                                (bind (nx rc eo) (scan-string-loop buf (fx+ q 1) end (fx- end (fx+ q 1)))
+                                  (if (fx< rc 0) (values rc eo max-seen)
+                                    (json-loop buf nx end 6 depth bits max-seen max-depth only-objs (fx- rem 1)))))
+                              (t (values -14 q max-seen))))
+             ((fx= state 6) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 58)
+                                (json-loop buf (fx+ q 1) end 7 depth bits max-seen max-depth only-objs (fx- rem 1)))
+                              (t (values -14 q max-seen))))
+             ((fx= state 7) (cond ((fx>= q end) (values -14 q max-seen))
+                              (t (bind (nx ns nd nb nm rc eo) (step-value buf q end depth bits max-seen max-depth)
+                                   (if (fx< rc 0) (values rc eo nm)
+                                     (json-loop buf nx end ns nd nb nm max-depth only-objs (fx- rem 1)))))))
+             ((fx= state 8) (cond ((fx>= q end) (values -14 q max-seen))
+                              ((fx= (get-u8 buf q) 44)
+                                (json-loop buf (fx+ q 1) end 5 depth bits max-seen max-depth only-objs (fx- rem 1)))
+                              ((fx= (get-u8 buf q) 125)
+                                (let* ((nd (fx- depth 1)) (nb (pop-bits bits nd)))
+                                  (json-loop buf (fx+ q 1) end (after-val-state nd nb) nd nb max-seen max-depth
+                                    only-objs (fx- rem 1)))) (t (values -14 q max-seen))))
+             (t (cond ((fx>= q end) (values 0 -1 max-seen)) (t (values -14 q max-seen)))))))))
   ;; Validate one JSON text slice. Returns (rc errOff depth).
-  (def- json-text ((buf &u8-vec) (start i64) (end i64) (max-depth i64)
-                   (only-objs i64)) -> (values i64 i64 i64)
+  (def- json-text ((buf &u8-vec) (start i64) (end i64) (max-depth i64) (only-objs i64)) -> (values i64 i64 i64)
     (json-loop buf start end 0 0 0 0 max-depth only-objs (fx+ (fx- end start) 1)))
   ;; True iff buf[s..e) holds byte c anywhere.
   (def- has-byte-loop ((buf &u8-vec) (p i64) (end i64) (c i64) (rem i64)) -> bool
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= p end) nil)
-      ((fx<= rem 0) nil)
-      ((fx= (get-u8 buf p) c) t)
+    (cond ((fx>= p end) nil) ((fx<= rem 0) nil) ((fx= (get-u8 buf p) c) t)
       (t (has-byte-loop buf (fx+ p 1) end c (fx- rem 1)))))
   ;; First LF or RS in buf[p..end), else end with byte 0.
   ;; Returns (pos byte): pos end means no delimiter found.
-  (def- scan-delim-loop ((buf &u8-vec) (p i64) (end i64) (rem i64))
-                        -> (values i64 i64)
+  (def- scan-delim-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> (values i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= p end) (values end 0))
-      ((fx<= rem 0) (values end 0))
-      (t
-       (let ((c (get-u8 buf p)))
-         (cond
-           ((fx= c 10) (values p 10))
-           ((fx= c 30) (values p 30))
-           (t (scan-delim-loop buf (fx+ p 1) end (fx- rem 1))))))))
+    (cond ((fx>= p end) (values end 0)) ((fx<= rem 0) (values end 0))
+      (t (let ((c (get-u8 buf p)))
+           (cond ((fx= c 10) (values p 10)) ((fx= c 30) (values p 30))
+             (t (scan-delim-loop buf (fx+ p 1) end (fx- rem 1))))))))
   ;; First LF in buf[p..end), else end.
   (def- find-lf-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= p end) end)
-      ((fx<= rem 0) end)
-      ((fx= (get-u8 buf p) 10) p)
+    (cond ((fx>= p end) end) ((fx<= rem 0) end) ((fx= (get-u8 buf p) 10) p)
       (t (find-lf-loop buf (fx+ p 1) end (fx- rem 1)))))
   ;; First LF in buf[p..end), else end.
-  (def- find-lf ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (find-lf-loop buf p end (fx- end p)))
-
-  ;; ==========================================================================
+  (def- find-lf ((buf &u8-vec) (p i64) (end i64)) -> i64 (find-lf-loop buf p end (fx- end p)))
   ;; 5. Whole-span framing folds (Mode 0 and Mode 1)
-  ;; ==========================================================================
-
   ;; Validate one JSON slice [s..e), framed at fs, then fold one record.
   ;; Returns (rc errOff records maxSeen totalBytes maxRecLen).
-  (def- fold-ndjson-one ((buf &u8-vec) (fs i64) (s i64) (e i64) (records i64)
-                         (max-seen i64) (total i64) (max-rec i64)
-                         (max-depth i64) (only-objs i64) (max-records i64))
-                        -> (values i64 i64 i64 i64 i64 i64)
-    (cond
-      ((fx>= records max-records) (values -3 fs records max-seen total max-rec))
-      (t
-       (bind (rc eo dp) (json-text buf s e max-depth only-objs)
-         (if (fx< rc 0) (values rc eo records max-seen total max-rec)
-           (values 0 -1 (fx+ records 1)
-                   (if (fx> dp max-seen) dp max-seen)
-                   (fx+ total (fx- e s))
-                   (if (fx> (fx- e s) max-rec) (fx- e s) max-rec)))))))
+  (def- fold-ndjson-one ((buf &u8-vec) (fs i64) (s i64) (e i64) (records i64) (max-seen i64) (total i64) (max-rec i64)
+                          (max-depth i64) (only-objs i64) (max-records i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (cond ((fx>= records max-records) (values -3 fs records max-seen total max-rec))
+      (t (bind (rc eo dp) (json-text buf s e max-depth only-objs)
+           (if (fx< rc 0) (values rc eo records max-seen total max-rec)
+             (values 0 -1 (fx+ records 1) (if (fx> dp max-seen) dp max-seen) (fx+ total (fx- e s))
+               (if (fx> (fx- e s) max-rec) (fx- e s) max-rec)))))))
   ;; Tail-recursive Mode 0 fold over buf[pos..end).
-  (def- fold-ndjson ((buf &u8-vec) (pos i64) (end i64) (flags i64)
-                     (max-depth i64) (max-records i64)
-                     (records i64) (max-seen i64) (total i64) (max-rec i64)
-                     (rem i64)) -> (values i64 i64 i64 i64 i64 i64)
+  (def- fold-ndjson ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-depth i64) (max-records i64) (records i64)
+                      (max-seen i64) (total i64) (max-rec i64) (rem i64)) -> (values i64 i64 i64 i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= pos end) (values 0 -1 records max-seen total max-rec))
+    (cond ((fx>= pos end) (values 0 -1 records max-seen total max-rec))
       ((fx<= rem 0) (values -1 pos records max-seen total max-rec))
-      (t
-       (let ((q (find-lf buf pos end)))
-         (cond
-           ((fx>= q end)
-            (cond
-              ((flag-set? flags 4) (values -5 end records max-seen total max-rec))
-              (t
-               (bind (rp rb) (scan-delim-loop buf pos end (fx- end pos))
-                 (if (fx= rb 30) (values -7 rp records max-seen total max-rec)
-                   (bind (rc eo records1 max1 total1 maxr1)
-                     (fold-ndjson-one buf pos pos end records max-seen total max-rec
-                                      max-depth (if (flag-set? flags 8) 1 0) max-records)
-                     (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
-                       (values 0 -1 records1 max1 total1 maxr1))))))))
-           (t
-            (cond
-              ((and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13)
-                    (not (flag-set? flags 1)))
-               (values -6 (fx- q 1) records max-seen total max-rec))
-              (t
-               (let* ((se (if (and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13))
-                           (fx- q 1) q))
-                      (next (fx+ q 1)))
-                 (cond
-                   ((fx>= se pos)
-                    (cond
-                      ((fx= se pos)
-                       (if (flag-set? flags 2)
-                         (fold-ndjson buf next end flags max-depth max-records
-                                      records max-seen total max-rec (fx- rem 1))
-                         (values -4 pos records max-seen total max-rec)))
-                      (t
-                       (bind (rp rb) (scan-delim-loop buf pos se (fx- se pos))
-                         (if (fx= rb 30) (values -7 rp records max-seen total max-rec)
-                           (bind (rc eo records1 max1 total1 maxr1)
-                             (fold-ndjson-one buf pos pos se records max-seen total max-rec
-                                              max-depth (if (flag-set? flags 8) 1 0) max-records)
-                             (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
-                               (fold-ndjson buf next end flags max-depth max-records
-                                            records1 max1 total1 maxr1 (fx- rem 1)))))))))
-                   (t (values -1 pos records max-seen total max-rec))))))))))))
+      (t (let ((q (find-lf buf pos end)))
+           (cond ((fx>= q end) (cond ((flag-set? flags 4) (values -5 end records max-seen total max-rec))
+                                 (t (bind (rp rb) (scan-delim-loop buf pos end (fx- end pos))
+                                      (if (fx= rb 30) (values -7 rp records max-seen total max-rec)
+                                        (bind (rc eo records1 max1 total1 maxr1)
+                                          (fold-ndjson-one buf pos pos end records max-seen total max-rec max-depth
+                                            (if (flag-set? flags 8) 1 0) max-records)
+                                          (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
+                                            (values 0 -1 records1 max1 total1 maxr1))))))))
+             (t (cond ((and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13) (not (flag-set? flags 1)))
+                        (values -6 (fx- q 1) records max-seen total max-rec))
+                  (t (let* ((se (if (and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13)) (fx- q 1) q)) (next (fx+ q 1)))
+                       (cond ((fx>= se pos)
+                               (cond
+                                 ((fx= se pos)
+                                   (if (flag-set? flags 2)
+                                     (fold-ndjson buf next end flags max-depth max-records records max-seen total
+                                       max-rec (fx- rem 1)) (values -4 pos records max-seen total max-rec)))
+                                 (t (bind (rp rb) (scan-delim-loop buf pos se (fx- se pos))
+                                      (if (fx= rb 30) (values -7 rp records max-seen total max-rec)
+                                        (bind (rc eo records1 max1 total1 maxr1)
+                                          (fold-ndjson-one buf pos pos se records max-seen total max-rec max-depth
+                                            (if (flag-set? flags 8) 1 0) max-records)
+                                          (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
+                                            (fold-ndjson buf next end flags max-depth max-records records1 max1 total1
+                                              maxr1 (fx- rem 1)))))))))
+                         (t (values -1 pos records max-seen total max-rec))))))))))))
   ;; Tail-recursive Mode 1 fold over buf[pos..end).
-  (def- fold-rs ((buf &u8-vec) (pos i64) (end i64) (flags i64)
-                 (max-depth i64) (max-records i64)
-                 (records i64) (max-seen i64) (total i64) (max-rec i64)
-                 (rem i64)) -> (values i64 i64 i64 i64 i64 i64)
+  (def- fold-rs ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-depth i64) (max-records i64) (records i64)
+                  (max-seen i64) (total i64) (max-rec i64) (rem i64)) -> (values i64 i64 i64 i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= pos end) (values 0 -1 records max-seen total max-rec))
+    (cond ((fx>= pos end) (values 0 -1 records max-seen total max-rec))
       ((fx<= rem 0) (values -1 pos records max-seen total max-rec))
-      (t
-       (cond
-         ((not (fx= (get-u8 buf pos) 30)) (values -7 pos records max-seen total max-rec))
-         (t
-          (bind (dq db) (scan-delim-loop buf (fx+ pos 1) end (fx- end (fx+ pos 1)))
-            (cond
-              ((fx= db 0)
-               (cond
-                 ((not (flag-set? flags 16)) (values -8 end records max-seen total max-rec))
-                 ((fx>= (fx+ pos 1) end)
-                  (if (flag-set? flags 2)
-                    (values 0 -1 records max-seen total max-rec)
-                    (values -4 pos records max-seen total max-rec)))
-                 (t
-                  (bind (rc eo records1 max1 total1 maxr1)
-                    (fold-ndjson-one buf pos (fx+ pos 1) end records max-seen total max-rec
-                                     max-depth (if (flag-set? flags 8) 1 0) max-records)
-                    (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
-                      (values 0 -1 records1 max1 total1 maxr1))))))
-              ((fx= db 30) (values -7 dq records max-seen total max-rec))
-              (t
-               (let* ((se dq) (next (fx+ dq 1)))
-                 (cond
-                   ((fx= se (fx+ pos 1))
-                    (if (flag-set? flags 2)
-                      (fold-rs buf next end flags max-depth max-records
-                               records max-seen total max-rec (fx- rem 1))
-                      (values -4 pos records max-seen total max-rec)))
-                   (t
-                    (bind (rc eo records1 max1 total1 maxr1)
-                      (fold-ndjson-one buf pos (fx+ pos 1) se records max-seen total max-rec
-                                       max-depth (if (flag-set? flags 8) 1 0) max-records)
-                      (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
-                        (fold-rs buf next end flags max-depth max-records
-                                 records1 max1 total1 maxr1 (fx- rem 1)))))))))))))))
+      (t (cond ((not (fx= (get-u8 buf pos) 30)) (values -7 pos records max-seen total max-rec))
+           (t (bind (dq db) (scan-delim-loop buf (fx+ pos 1) end (fx- end (fx+ pos 1)))
+                (cond ((fx= db 0) (cond ((not (flag-set? flags 16)) (values -8 end records max-seen total max-rec))
+                                    ((fx>= (fx+ pos 1) end)
+                                      (if (flag-set? flags 2) (values 0 -1 records max-seen total max-rec)
+                                        (values -4 pos records max-seen total max-rec)))
+                                    (t
+                                      (bind (rc eo records1 max1 total1 maxr1)
+                                        (fold-ndjson-one buf pos (fx+ pos 1) end records max-seen total max-rec
+                                          max-depth (if (flag-set? flags 8) 1 0) max-records)
+                                        (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
+                                          (values 0 -1 records1 max1 total1 maxr1))))))
+                  ((fx= db 30) (values -7 dq records max-seen total max-rec))
+                  (t (let* ((se dq) (next (fx+ dq 1)))
+                       (cond ((fx= se (fx+ pos 1))
+                               (if (flag-set? flags 2)
+                                 (fold-rs buf next end flags max-depth max-records records max-seen total max-rec
+                                   (fx- rem 1)) (values -4 pos records max-seen total max-rec)))
+                         (t (bind (rc eo records1 max1 total1 maxr1)
+                              (fold-ndjson-one buf pos (fx+ pos 1) se records max-seen total max-rec max-depth
+                                (if (flag-set? flags 8) 1 0) max-records)
+                              (if (fx< rc 0) (values rc eo records1 max1 total1 maxr1)
+                                (fold-rs buf next end flags max-depth max-records records1 max1 total1 maxr1
+                                  (fx- rem 1)))))))))))))))
   ;; Whole-span check returning only the error code (0 ok).
-  (def ndjson-validate-check ((buf &u8-vec) (start i64) (end i64) (mode i64)
-                              (flags i64) (max-len i64) (max-records i64)
-                              (max-depth i64)) -> i64
+  (def ndjson-validate-check
+    ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64) (max-records i64) (max-depth i64)) ->
+    i64
     (let ((rc (admit buf start end mode flags max-len max-records max-depth)))
-      (cond
-        ((fx< rc 0) rc)
-        ((fx= start end) 0)
-        ((fx= mode 0)
-         (bind (r eo records max-seen total max-rec)
-             (fold-ndjson buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
-           r))
-        (t
-         (bind (r eo records max-seen total max-rec)
-             (fold-rs buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
-           r)))))
+      (cond ((fx< rc 0) rc) ((fx= start end) 0)
+        ((fx= mode 0) (bind (r eo records max-seen total max-rec)
+                        (fold-ndjson buf start end flags max-depth max-records 0 0 0 0 (fx- end start)) r))
+        (t (bind (r eo records max-seen total max-rec)
+             (fold-rs buf start end flags max-depth max-records 0 0 0 0 (fx- end start)) r)))))
   ;; Zero-GC whole-span validator populating all 10 slots of meta.
-  (def ndjson-validate-into ((buf &u8-vec) (start i64) (end i64) (mode i64)
-                             (flags i64) (max-len i64) (max-records i64)
-                             (max-depth i64) (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len meta) 10) (clear-short meta))
-      (t
-       (let ((rc (admit buf start end mode flags max-len max-records max-depth)))
-         (cond
-           ((fx< rc 0)
-            (meta-fail meta rc (if (fx= rc -2) (fx+ start max-len) -1)))
-           ((fx= start end) (meta-write meta 0 0 0 0 0 flags mode 0 0 -1))
-           ((fx= mode 0)
-            (bind (r eo records max-seen total max-rec)
-                (fold-ndjson buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
-              (if (fx< r 0) (meta-fail meta r eo)
-                (meta-write meta records max-seen total (fx- end start) max-rec
-                            flags mode 0 0 -1))))
-           (t
-            (bind (r eo records max-seen total max-rec)
-                (fold-rs buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
-              (if (fx< r 0) (meta-fail meta r eo)
-                (meta-write meta records max-seen total (fx- end start) max-rec
-                            flags mode 0 0 -1)))))))))
+  (def ndjson-validate-into ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64)
+                              (max-records i64) (max-depth i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 10) (clear-short meta))
+      (t (let ((rc (admit buf start end mode flags max-len max-records max-depth)))
+           (cond ((fx< rc 0) (meta-fail meta rc (if (fx= rc -2) (fx+ start max-len) -1)))
+             ((fx= start end) (meta-write meta 0 0 0 0 0 flags mode 0 0 -1))
+             ((fx= mode 0) (bind (r eo records max-seen total max-rec)
+                             (fold-ndjson buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
+                             (if (fx< r 0) (meta-fail meta r eo)
+                               (meta-write meta records max-seen total (fx- end start) max-rec flags mode 0 0 -1))))
+             (t (bind (r eo records max-seen total max-rec)
+                  (fold-rs buf start end flags max-depth max-records 0 0 0 0 (fx- end start))
+                  (if (fx< r 0) (meta-fail meta r eo)
+                    (meta-write meta records max-seen total (fx- end start) max-rec flags mode 0 0 -1)))))))))
   ;; Convenience validator returning 0 on valid input or -1..-16 on error.
-  (def ndjson-validate ((buf &u8-vec) (start i64) (end i64) (mode i64)
-                        (flags i64) (max-len i64) (max-records i64)
-                        (max-depth i64)) -> i64
-    (ndjson-meta-rc
-      (ndjson-validate-into buf start end mode flags max-len max-records max-depth
-                            (ndjson-meta-new))))
+  (def ndjson-validate
+    ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64) (max-records i64) (max-depth i64)) ->
+    i64
+    (ndjson-meta-rc (ndjson-validate-into buf start end mode flags max-len max-records max-depth (ndjson-meta-new))))
   ;; Convenience predicate true iff ndjson-validate succeeds.
-  (def ndjson-valid? ((buf &u8-vec) (start i64) (end i64) (mode i64)
-                      (flags i64) (max-len i64) (max-records i64)
-                      (max-depth i64)) -> bool
+  (def ndjson-valid?
+    ((buf &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-len i64) (max-records i64) (max-depth i64)) ->
+    bool
     (fx>= (ndjson-validate buf start end mode flags max-len max-records max-depth) 0))
-
-  ;; ==========================================================================
   ;; 6. Streaming record iterator
-  ;; ==========================================================================
-
   ;; Write a successful record into out.
   (def- rec-item ((out !i64-vec) (s i64) (e i64) (np i64) (dp i64) (io i64)) -> !i64-vec
     (rec-write out s e np dp (fx- e s) io -1 0))
   ;; True iff first non-whitespace byte in buf[s..e) is open brace.
   (def- is-obj-at ((buf &u8-vec) (s i64) (e i64)) -> i64
-    (let ((q (skip-ws buf s e)))
-      (if (and (fx< q e) (fx= (get-u8 buf q) 123)) 1 0)))
+    (let ((q (skip-ws buf s e))) (if (and (fx< q e) (fx= (get-u8 buf q) 123)) 1 0)))
   ;; Emit one NDJSON record at pos into out; self tail skips empty lines.
-  (def- next-ndjson ((buf &u8-vec) (start i64) (end i64) (pos i64)
-                     (flags i64) (max-depth i64) (out !i64-vec) (rem i64)) -> !i64-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= pos end) (rec-none out end 1 -1))
-      ((fx<= rem 0) (rec-none out -1 -1 -1))
-      (t
-       (let ((q (find-lf buf pos end)))
-         (cond
-           ((fx>= q end)
-            (cond
-              ((flag-set? flags 4) (rec-none out -1 -5 end))
-              (t
-               (bind (rp rb) (scan-delim-loop buf pos end (fx- end pos))
-                 (cond
-                   ((fx= rb 30) (rec-none out -1 -7 rp))
-                   ((fx= pos end) (rec-none out end 1 -1))
-                   (t
-                    (bind (rc eo dp) (json-text buf pos end max-depth
-                                               (if (flag-set? flags 8) 1 0))
-                      (if (fx< rc 0) (rec-none out -1 rc eo)
-                        (rec-item out pos end end dp
-                                  (is-obj-at buf pos end))))))))))
-           (t
-            (cond
-              ((and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13)
-                    (not (flag-set? flags 1)))
-               (rec-none out -1 -6 (fx- q 1)))
-              (t
-               (let* ((se (if (and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13))
-                           (fx- q 1) q))
-                      (next (fx+ q 1)))
-                 (cond
-                   ((fx= se pos)
-                    (if (flag-set? flags 2)
-                      (next-ndjson buf start end next flags max-depth out (fx- rem 1))
-                      (rec-none out -1 -4 pos)))
-                   (t
-                    (bind (rp rb) (scan-delim-loop buf pos se (fx- se pos))
-                      (if (fx= rb 30) (rec-none out -1 -7 rp)
-                        (bind (rc eo dp) (json-text buf pos se max-depth
-                                                   (if (flag-set? flags 8) 1 0))
-                          (if (fx< rc 0) (rec-none out -1 rc eo)
-                            (rec-item out pos se next dp
-                                      (is-obj-at buf pos se)))))))))))))))))
-  ;; Emit one RFC 7464 record at pos into out; self tail skips RS-LF empties.
-  (def- next-rs ((buf &u8-vec) (start i64) (end i64) (pos i64)
-                 (flags i64) (max-depth i64) (out !i64-vec) (rem i64)) -> !i64-vec
+  (def- next-ndjson
+    ((buf &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (max-depth i64) (out !i64-vec) (rem i64)) -> !i64-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx>= pos end) (rec-none out end 1 -1))
-      ((fx<= rem 0) (rec-none out -1 -1 -1))
-      (t
-       (cond
-         ((not (fx= (get-u8 buf pos) 30)) (rec-none out -1 -7 pos))
-         (t
-          (bind (dq db) (scan-delim-loop buf (fx+ pos 1) end (fx- end (fx+ pos 1)))
-            (cond
-              ((fx= db 0)
-               (cond
-                 ((not (flag-set? flags 16)) (rec-none out -1 -8 end))
-                 ((fx>= (fx+ pos 1) end)
-                  (if (flag-set? flags 2) (rec-none out end 1 -1) (rec-none out -1 -4 pos)))
-                 (t
-                  (bind (rc eo dp) (json-text buf (fx+ pos 1) end max-depth
-                                             (if (flag-set? flags 8) 1 0))
-                    (if (fx< rc 0) (rec-none out -1 rc eo)
-                      (rec-item out (fx+ pos 1) end end dp
-                                (is-obj-at buf (fx+ pos 1) end)))))))
-              ((fx= db 30) (rec-none out -1 -7 dq))
-              (t
-               (cond
-                 ((fx= dq (fx+ pos 1))
-                  (if (flag-set? flags 2)
-                    (next-rs buf start end (fx+ dq 1) flags max-depth out (fx- rem 1))
-                    (rec-none out -1 -4 pos)))
-                 (t
-                  (bind (rc eo dp) (json-text buf (fx+ pos 1) dq max-depth
-                                             (if (flag-set? flags 8) 1 0))
-                    (if (fx< rc 0) (rec-none out -1 rc eo)
-                      (rec-item out (fx+ pos 1) dq (fx+ dq 1) dp
-                                (is-obj-at buf (fx+ pos 1) dq))))))))))))))
+    (cond ((fx>= pos end) (rec-none out end 1 -1)) ((fx<= rem 0) (rec-none out -1 -1 -1))
+      (t (let ((q (find-lf buf pos end)))
+           (cond ((fx>= q end) (cond ((flag-set? flags 4) (rec-none out -1 -5 end))
+                                 (t (bind (rp rb) (scan-delim-loop buf pos end (fx- end pos))
+                                      (cond ((fx= rb 30) (rec-none out -1 -7 rp))
+                                        ((fx= pos end) (rec-none out end 1 -1))
+                                        (t
+                                          (bind (rc eo dp)
+                                            (json-text buf pos end max-depth (if (flag-set? flags 8) 1 0))
+                                            (if (fx< rc 0) (rec-none out -1 rc eo)
+                                              (rec-item out pos end end dp (is-obj-at buf pos end))))))))))
+             (t (cond ((and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13) (not (flag-set? flags 1)))
+                        (rec-none out -1 -6 (fx- q 1)))
+                  (t (let* ((se (if (and (fx> q pos) (fx= (get-u8 buf (fx- q 1)) 13)) (fx- q 1) q)) (next (fx+ q 1)))
+                       (cond ((fx= se pos)
+                               (if (flag-set? flags 2)
+                                 (next-ndjson buf start end next flags max-depth out (fx- rem 1))
+                                 (rec-none out -1 -4 pos)))
+                         (t (bind (rp rb) (scan-delim-loop buf pos se (fx- se pos))
+                              (if (fx= rb 30) (rec-none out -1 -7 rp)
+                                (bind (rc eo dp) (json-text buf pos se max-depth (if (flag-set? flags 8) 1 0))
+                                  (if (fx< rc 0) (rec-none out -1 rc eo)
+                                    (rec-item out pos se next dp (is-obj-at buf pos se)))))))))))))))))
+  ;; Emit one RFC 7464 record at pos into out; self tail skips RS-LF empties.
+  (def- next-rs ((buf &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (max-depth i64) (out !i64-vec) (rem i64))
+    -> !i64-vec
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= pos end) (rec-none out end 1 -1)) ((fx<= rem 0) (rec-none out -1 -1 -1))
+      (t (cond ((not (fx= (get-u8 buf pos) 30)) (rec-none out -1 -7 pos))
+           (t (bind (dq db) (scan-delim-loop buf (fx+ pos 1) end (fx- end (fx+ pos 1)))
+                (cond ((fx= db 0) (cond ((not (flag-set? flags 16)) (rec-none out -1 -8 end))
+                                    ((fx>= (fx+ pos 1) end)
+                                      (if (flag-set? flags 2) (rec-none out end 1 -1) (rec-none out -1 -4 pos)))
+                                    (t
+                                      (bind (rc eo dp)
+                                        (json-text buf (fx+ pos 1) end max-depth (if (flag-set? flags 8) 1 0))
+                                        (if (fx< rc 0) (rec-none out -1 rc eo)
+                                          (rec-item out (fx+ pos 1) end end dp (is-obj-at buf (fx+ pos 1) end)))))))
+                  ((fx= db 30) (rec-none out -1 -7 dq))
+                  (t (cond ((fx= dq (fx+ pos 1))
+                             (if (flag-set? flags 2)
+                               (next-rs buf start end (fx+ dq 1) flags max-depth out (fx- rem 1))
+                               (rec-none out -1 -4 pos)))
+                       (t (bind (rc eo dp) (json-text buf (fx+ pos 1) dq max-depth (if (flag-set? flags 8) 1 0))
+                            (if (fx< rc 0) (rec-none out -1 rc eo)
+                              (rec-item out (fx+ pos 1) dq (fx+ dq 1) dp (is-obj-at buf (fx+ pos 1) dq))))))))))))))
   ;; Zero-alloc streaming record scanner over buf[pos..end).
   ;; pos must be start or the previous result slot 2, else -1.
-  (def ndjson-next-record-into ((buf &u8-vec) (start i64) (end i64) (pos i64)
-                                (mode i64) (flags i64) (max-depth i64)
-                                (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len out) 8) (clear-short out))
-      ((not (and (size? start) (size? end) (size? pos)
-                 (fx<= start end) (fx<= end (u8-vec-len buf))
-                 (fx>= pos start) (fx<= pos end)
-                 (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)))
-       (rec-none out -1 -1 -1))
-      (t
-       (if (fx= mode 0)
-         (next-ndjson buf start end pos flags max-depth out (fx- end start))
-         (next-rs buf start end pos flags max-depth out (fx- end start))))))
-
-  ;; ==========================================================================
+  (def ndjson-next-record-into
+    ((buf &u8-vec) (start i64) (end i64) (pos i64) (mode i64) (flags i64) (max-depth i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 8) (clear-short out))
+      ((not (and (size? start) (size? end) (size? pos) (fx<= start end) (fx<= end (u8-vec-len buf)) (fx>= pos start)
+              (fx<= pos end) (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)))
+        (rec-none out -1 -1 -1))
+      (t (if (fx= mode 0) (next-ndjson buf start end pos flags max-depth out (fx- end start))
+           (next-rs buf start end pos flags max-depth out (fx- end start))))))
   ;; 7. Chunked stream feeder with sticky errors
-  ;; ==========================================================================
-
   ;; Copy rem bytes from src[sp..) into pending[wp..).
   (def- copy-loop ((pending !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx<= rem 0) pending)
+    (cond ((fx<= rem 0) pending)
       ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len pending)))
-       (copy-loop (put-u8 pending wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
-      (t pending)))
+        (copy-loop (put-u8 pending wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1))) (t pending)))
   ;; Compact pending[src..src+rem) to pending[dst..). Returns new pending.
   (def- compact-loop ((pending !u8-vec) (dst i64) (src i64) (rem i64)) -> !u8-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx<= rem 0) pending)
+    (cond ((fx<= rem 0) pending)
       ((and (fx>= src 0) (fx< src (u8-vec-len pending)) (fx>= dst 0) (fx< dst (u8-vec-len pending)))
-       (let ((v (u8-vec-ref pending src)))
-         (compact-loop (put-u8 pending dst v)
-                       (fx+ dst 1) (fx+ src 1) (fx- rem 1))))
-      (t pending)))
+        (let ((v (u8-vec-ref pending src)))
+          (compact-loop (put-u8 pending dst v) (fx+ dst 1) (fx+ src 1) (fx- rem 1)))) (t pending)))
   ;; Set sticky (code, off) and fail the count slots closed to -1.
   (def- stream-fail ((state !i64-vec) (code i64) (off i64)) -> !i64-vec
-    (put-i64 (put-i64 (put-i64 (put-i64
-      (put-i64 (put-i64 state 5 -1) 6 -1) 7 -1) 8 -1) 11 code) 12 off))
+    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 state 5 -1) 6 -1) 7 -1) 8 -1) 11 code) 12 off))
+  ;; Record the unconsumed tail length and where the tail starts in the stream.
+  (defmacro stream-tail (state pend-len base abs-base)
+    `(put-i64 (put-i64 ,state 9 (fx- ,pend-len ,base)) 13 (fx+ ,abs-base ,base)))
+  ;; Count one accepted record of n bytes at depth dp, keeping both maxima.
+  ;; The count slots are read here, before any store, which is the order the
+  ;; feeders and finishers used when they open-coded these four stores.
+  ;; These two are macros, because calls here would grow whole-program binaries instead of shrinking them.
+  (def- stream-count ((state !i64-vec) (dp i64) (n i64)) -> !i64-vec
+    (let* ((rec (get-i64 state 5)) (d0 (get-i64 state 6)) (t0 (get-i64 state 7)) (m0 (get-i64 state 8)))
+      (put-i64 (put-i64 (put-i64 (put-i64 state 5 (fx+ rec 1)) 6 (if (fx> dp d0) dp d0)) 7 (fx+ t0 n)) 8
+        (if (fx> n m0) n m0))))
   ;; Append chunk[start..end) to pending[at..). Caller owns pending.
-  (def ndjson-stream-append-into ((pending !u8-vec) (at i64)
-                                  (chunk &u8-vec) (start i64) (end i64)) -> !u8-vec
-    (if (and (size? at) (size? start) (size? end) (fx>= at 0)
-             (fx<= at (u8-vec-len pending)) (fx<= start end)
-             (fx<= end (u8-vec-len chunk))
-             (fx<= (fx- end start) (fx- (u8-vec-len pending) at)))
-      (copy-loop pending at chunk start (fx- end start))
-      pending))
+  (def ndjson-stream-append-into ((pending !u8-vec) (at i64) (chunk &u8-vec) (start i64) (end i64)) -> !u8-vec
+    (if (and (size? at) (size? start) (size? end) (fx>= at 0) (fx<= at (u8-vec-len pending)) (fx<= start end)
+          (fx<= end (u8-vec-len chunk)) (fx<= (fx- end start) (fx- (u8-vec-len pending) at)))
+      (copy-loop pending at chunk start (fx- end start)) pending))
   ;; Shift pending[consumed..pend-len) to the front. Caller owns pending.
   ;; A consumed count of 0 leaves the tail exactly where it is, so the
   ;; copy is skipped outright; without that, a caller feeding one growing
   ;; record in small chunks and compacting after each one would recopy the
   ;; whole tail onto itself every chunk, which is quadratic in the record.
   (def ndjson-stream-compact-into ((pending !u8-vec) (consumed i64) (pend-len i64)) -> !u8-vec
-    (if (and (size? consumed) (size? pend-len) (fx>= consumed 0)
-             (fx<= consumed pend-len) (fx<= pend-len (u8-vec-len pending))
-             (fx> consumed 0))
-      (compact-loop pending 0 consumed (fx- pend-len consumed))
-      pending))
+    (if (and (size? consumed) (size? pend-len) (fx>= consumed 0) (fx<= consumed pend-len)
+          (fx<= pend-len (u8-vec-len pending)) (fx> consumed 0))
+      (compact-loop pending 0 consumed (fx- pend-len consumed)) pending))
   ;; Validate complete NDJSON records in pending[base..pend-len), where
   ;; pend-len is the caller's end and abs-base maps pending[0] to the
   ;; absolute stream (it can be negative for a shifted buffer). scan is
   ;; the first new byte, so only new bytes are scanned for LF and
   ;; byte-at-a-time feeding stays linear.
-  (def- stream-feed-ndjson ((state !i64-vec) (pending &u8-vec) (base i64)
-                            (pend-len i64) (abs-base i64) (scan i64)
-                            (rem i64)) -> !i64-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (let* ((flags (get-i64 state 1))
-           (md (get-i64 state 2))
-           (rec (get-i64 state 5))
-           (mx (get-i64 state 4))
-           (d0 (get-i64 state 6))
-           (t0 (get-i64 state 7))
-           (m0 (get-i64 state 8))
-           (st (get-i64 state 11)))
-      (cond
-        ((fx>= base pend-len)
-         (let* (((s1 !i64-vec) (put-i64 state 9 (fx- pend-len base)))
-                ((s2 !i64-vec) (put-i64 s1 13 (fx+ abs-base base))))
-           s2))
+  (def- stream-feed-ndjson
+    ((state !i64-vec) (pending &u8-vec) (base i64) (pend-len i64) (abs-base i64) (scan i64) (rem i64)) -> !i64-vec
+    (requires (fx>= rem 0)) (decreases rem)
+    (let* ((flags (get-i64 state 1)) (md (get-i64 state 2)) (rec (get-i64 state 5)) (mx (get-i64 state 4))
+            (st (get-i64 state 11)))
+      (cond ((fx>= base pend-len) (stream-tail state pend-len base abs-base))
         ((fx<= rem 0) (stream-fail state -1 (fx+ abs-base base)))
-        (t
-         (let ((q (find-lf pending scan pend-len)))
-           (cond
-             ((fx>= q pend-len)
-              (let* (((s1 !i64-vec) (put-i64 state 9 (fx- pend-len base)))
-                     ((s2 !i64-vec) (put-i64 s1 13 (fx+ abs-base base))))
-                s2))
-             (t
-              (cond
-                ((and (fx> q base) (fx= (get-u8 pending (fx- q 1)) 13)
-                      (not (flag-set? flags 1)))
-                 (stream-fail state -6 (fx+ abs-base (fx- q 1))))
-                (t
-                 (let* ((se (if (and (fx> q base) (fx= (get-u8 pending (fx- q 1)) 13))
-                             (fx- q 1) q))
-                        (next (fx+ q 1)))
-                   (cond
-                     ((fx= se base)
-                      (if (flag-set? flags 2)
-                        (stream-feed-ndjson (put-i64 state 11 st) pending next pend-len abs-base next (fx- rem 1))
-                        (stream-fail state -4 (fx+ abs-base base))))
-                     (t
-                      (bind (rp rb) (scan-delim-loop pending base se (fx- se base))
-                        (cond
-                          ((fx= rb 30)
-                           (stream-fail state -7 (fx+ abs-base rp)))
-                          ((fx>= rec mx)
-                           (stream-fail state -3 (fx+ abs-base base)))
-                          (t
-                           (bind (rc eo dp) (json-text pending base se
-                                                    md
-                                                    (if (flag-set? flags 8) 1 0))
-                           (if (fx< rc 0)
-                             (stream-fail state rc (fx+ abs-base eo))
-                             (let* (((s1 !i64-vec) (put-i64 state 5 (fx+ rec 1)))
-                                    ((s2 !i64-vec) (put-i64 s1 6 (if (fx> dp d0) dp d0)))
-                                    ((s3 !i64-vec) (put-i64 s2 7 (fx+ t0 (fx- se base))))
-                                    ((s4 !i64-vec) (put-i64 s3 8
-                                                        (if (fx> (fx- se base) m0)
-                                                          (fx- se base) m0))))
-                               (stream-feed-ndjson s4 pending next pend-len abs-base next (fx- rem 1))))))))))))))))))))
+        (t (let ((q (find-lf pending scan pend-len)))
+             (cond ((fx>= q pend-len) (stream-tail state pend-len base abs-base))
+               (t (cond ((and (fx> q base) (fx= (get-u8 pending (fx- q 1)) 13) (not (flag-set? flags 1)))
+                          (stream-fail state -6 (fx+ abs-base (fx- q 1))))
+                    (t (let* ((se (if (and (fx> q base) (fx= (get-u8 pending (fx- q 1)) 13)) (fx- q 1) q))
+                               (next (fx+ q 1)))
+                         (cond ((fx= se base)
+                                 (if (flag-set? flags 2)
+                                   (stream-feed-ndjson (put-i64 state 11 st) pending next pend-len abs-base next
+                                     (fx- rem 1)) (stream-fail state -4 (fx+ abs-base base))))
+                           (t (bind (rp rb) (scan-delim-loop pending base se (fx- se base))
+                                (cond ((fx= rb 30) (stream-fail state -7 (fx+ abs-base rp)))
+                                  ((fx>= rec mx) (stream-fail state -3 (fx+ abs-base base)))
+                                  (t
+                                    (bind (rc eo dp) (json-text pending base se md (if (flag-set? flags 8) 1 0))
+                                      (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo))
+                                        (stream-feed-ndjson (stream-count state dp (fx- se base)) pending next
+                                          pend-len abs-base next (fx- rem 1)))))))))))))))))))
   ;; Validate complete RFC 7464 records in pending[base..pend-len), on
   ;; the same explicit-span terms as the NDJSON feeder. Only new bytes
   ;; are scanned for LF/RS so small-chunk feeding stays linear.
-  (def- stream-feed-rs ((state !i64-vec) (pending &u8-vec) (base i64)
-                        (pend-len i64) (abs-base i64) (scan i64)
-                        (rem i64)) -> !i64-vec
+  (def- stream-feed-rs
+    ((state !i64-vec) (pending &u8-vec) (base i64) (pend-len i64) (abs-base i64) (scan i64) (rem i64)) -> !i64-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (let* ((flags (get-i64 state 1)) (md (get-i64 state 2))
-           (rec (get-i64 state 5))
-           (mx (get-i64 state 4)) (d0 (get-i64 state 6))
-           (t0 (get-i64 state 7)) (m0 (get-i64 state 8))
-           (st (get-i64 state 11)))
-      (cond
-        ((fx>= base pend-len)
-         (let* (((s1 !i64-vec) (put-i64 state 9 (fx- pend-len base)))
-                ((s2 !i64-vec) (put-i64 s1 13 (fx+ abs-base base))))
-           s2))
+    (let* ((flags (get-i64 state 1)) (md (get-i64 state 2)) (rec (get-i64 state 5)) (mx (get-i64 state 4))
+            (st (get-i64 state 11)))
+      (cond ((fx>= base pend-len) (stream-tail state pend-len base abs-base))
         ((fx<= rem 0) (stream-fail state -1 (fx+ abs-base base)))
-        (t
-         (cond
-           ((not (fx= (get-u8 pending base) 30))
-            (stream-fail state -7 (fx+ abs-base base)))
-           (t
-            (bind (dq db) (scan-delim-loop pending (if (fx< scan (fx+ base 1)) (fx+ base 1) scan) pend-len
-                                           (fx- pend-len (if (fx< scan (fx+ base 1)) (fx+ base 1) scan)))
-              (cond
-                ((fx= db 0)
-                 (let* (((s1 !i64-vec) (put-i64 state 9 (fx- pend-len base)))
-                        ((s2 !i64-vec) (put-i64 s1 13 (fx+ abs-base base))))
-                   s2))
-                ((fx= db 30)
-                 (stream-fail state -7 (fx+ abs-base dq)))
-                ((fx= dq (fx+ base 1))
-                 (if (flag-set? flags 2)
-                   (stream-feed-rs (put-i64 state 11 st) pending (fx+ dq 1) pend-len abs-base (fx+ dq 1) (fx- rem 1))
-                   (stream-fail state -4 (fx+ abs-base base))))
-                ((fx>= rec mx)
-                 (stream-fail state -3 (fx+ abs-base base)))
-                (t
-                 (bind (rc eo dp) (json-text pending (fx+ base 1) dq
-                                            md
-                                            (if (flag-set? flags 8) 1 0))
-                   (if (fx< rc 0)
-                     (stream-fail state rc (fx+ abs-base eo))
-                     (let* (((s1 !i64-vec) (put-i64 state 5 (fx+ rec 1)))
-                            ((s2 !i64-vec) (put-i64 s1 6 (if (fx> dp d0) dp d0)))
-                            ((s3 !i64-vec) (put-i64 s2 7 (fx+ t0 (fx- dq (fx+ base 1)))))
-                            ((s4 !i64-vec) (put-i64 s3 8
-                                                (if (fx> (fx- dq (fx+ base 1)) m0)
-                                                  (fx- dq (fx+ base 1)) m0))))
-                       (stream-feed-rs s4 pending (fx+ dq 1) pend-len abs-base (fx+ dq 1) (fx- rem 1))))))))))))))
-
+        (t (cond ((not (fx= (get-u8 pending base) 30)) (stream-fail state -7 (fx+ abs-base base)))
+             (t (bind (dq db)
+                  (scan-delim-loop pending (if (fx< scan (fx+ base 1)) (fx+ base 1) scan) pend-len
+                    (fx- pend-len (if (fx< scan (fx+ base 1)) (fx+ base 1) scan)))
+                  (cond ((fx= db 0) (stream-tail state pend-len base abs-base))
+                    ((fx= db 30) (stream-fail state -7 (fx+ abs-base dq)))
+                    ((fx= dq (fx+ base 1))
+                      (if (flag-set? flags 2)
+                        (stream-feed-rs (put-i64 state 11 st) pending (fx+ dq 1) pend-len abs-base (fx+ dq 1)
+                          (fx- rem 1)) (stream-fail state -4 (fx+ abs-base base))))
+                    ((fx>= rec mx) (stream-fail state -3 (fx+ abs-base base)))
+                    (t (bind (rc eo dp) (json-text pending (fx+ base 1) dq md (if (flag-set? flags 8) 1 0))
+                         (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo))
+                           (stream-feed-rs (stream-count state dp (fx- dq (fx+ base 1))) pending (fx+ dq 1) pend-len
+                             abs-base (fx+ dq 1) (fx- rem 1)))))))))))))
   ;; Raw u64< bound for every stream slot, so a foreign 64-bit word in
   ;; any slot (2^60, INT64_MAX, INT64_MIN, -19) never gets boxed.
   (def- stream-raw-ok? ((state &i64-vec)) -> bool
-    (and (fx>= (i64-vec-len state) 16)
-         (u64< (i64-vec-ref state 0) 2)
-         (u64< (i64-vec-ref state 1) 32)
-         (u64< (i64-vec-ref state 2) 61)
-         (u64< (i64-vec-ref state 3) 1152921504606846976)
-         (u64< (i64-vec-ref state 4) 1152921504606846976)
-         (or (u64< -2 (i64-vec-ref state 5))
-             (u64< (i64-vec-ref state 5) 1152921504606846976))
-         (or (u64< -2 (i64-vec-ref state 6)) (u64< (i64-vec-ref state 6) 61))
-         (or (u64< -2 (i64-vec-ref state 7))
-             (u64< (i64-vec-ref state 7) 1152921504606846976))
-         (or (u64< -2 (i64-vec-ref state 8))
-             (u64< (i64-vec-ref state 8) 1152921504606846976))
-         (u64< (i64-vec-ref state 9) 1152921504606846976)
-         (u64< (i64-vec-ref state 10) 1152921504606846976)
-         (or (u64< (i64-vec-ref state 11) 1) (u64< -17 (i64-vec-ref state 11)))
-         (or (u64< -2 (i64-vec-ref state 12))
-             (u64< (i64-vec-ref state 12) 1152921504606846976))
-         (u64< (i64-vec-ref state 13) 1152921504606846976)
-         (u64< (i64-vec-ref state 14) 1)
-         (u64< (i64-vec-ref state 15) 2)))
+    (and (fx>= (i64-vec-len state) 16) (u64< (i64-vec-ref state 0) 2) (u64< (i64-vec-ref state 1) 32)
+      (u64< (i64-vec-ref state 2) 61) (u64< (i64-vec-ref state 3) 1152921504606846976)
+      (u64< (i64-vec-ref state 4) 1152921504606846976)
+      (or (u64< -2 (i64-vec-ref state 5)) (u64< (i64-vec-ref state 5) 1152921504606846976))
+      (or (u64< -2 (i64-vec-ref state 6)) (u64< (i64-vec-ref state 6) 61))
+      (or (u64< -2 (i64-vec-ref state 7)) (u64< (i64-vec-ref state 7) 1152921504606846976))
+      (or (u64< -2 (i64-vec-ref state 8)) (u64< (i64-vec-ref state 8) 1152921504606846976))
+      (u64< (i64-vec-ref state 9) 1152921504606846976) (u64< (i64-vec-ref state 10) 1152921504606846976)
+      (or (u64< (i64-vec-ref state 11) 1) (u64< -17 (i64-vec-ref state 11)))
+      (or (u64< -2 (i64-vec-ref state 12)) (u64< (i64-vec-ref state 12) 1152921504606846976))
+      (u64< (i64-vec-ref state 13) 1152921504606846976) (u64< (i64-vec-ref state 14) 1)
+      (u64< (i64-vec-ref state 15) 2)))
   ;; The count slots of a running stream, as one consistent set. Records
   ;; fit the budget, each one holds at least a byte (two under
   ;; ONLY-OBJECTS, where the depth is also at least one), the longest
@@ -1199,30 +847,18 @@
   ;; subtract rather than double a count, which keeps every word inside
   ;; the raw 2^60 admission.
   (def- stream-counts-ok? ((state &i64-vec)) -> bool
-    (let* ((mode (get-i64 state 0)) (flags (get-i64 state 1))
-           (md (get-i64 state 2)) (mx (get-i64 state 4))
-           (rec (get-i64 state 5)) (seen (get-i64 state 6))
-           (tb (get-i64 state 7)) (mr (get-i64 state 8))
-           (used (get-i64 state 13)) (fin (get-i64 state 15))
-           (frame (fx- used tb)))
-      (and (fx>= rec 0) (fx>= seen 0) (fx>= tb 0) (fx>= mr 0)
-           (fx<= rec mx) (fx<= seen md) (fx<= tb used)
-           (cond
-             ((fx= rec 0) (and (fx= seen 0) (fx= tb 0) (fx= mr 0)))
-             ((fx<= mr 0) nil)
-             (t (and (or (not (flag-set? flags 8)) (fx<= rec (fx- tb rec)))
-                     (or (not (flag-set? flags 8)) (fx>= seen 1))
-                     (fx<= mr (fx+ (fx- tb rec) 1))
-                     (fx<= (fx/ (fx- tb 1) mr) (fx- rec 1))
-                     (fx<= (fx* 2 seen) mr))))
-           (if (fx= mode 0)
-             (and (fx>= frame (if (or (fx= fin 0) (flag-set? flags 4) (fx= rec 0))
-                                rec (fx- rec 1)))
-                  (or (flag-set? flags 2)
-                      (fx<= (fx- frame rec) (if (flag-set? flags 1) rec 0))))
-             (and (fx>= (fx- frame rec)
-                        (if (and (fx= fin 1) (flag-set? flags 16)) (fx- rec 1) rec))
-                  (or (flag-set? flags 2) (fx<= (fx- frame rec) rec)))))))
+    (let* ((mode (get-i64 state 0)) (flags (get-i64 state 1)) (md (get-i64 state 2)) (mx (get-i64 state 4))
+            (rec (get-i64 state 5)) (seen (get-i64 state 6)) (tb (get-i64 state 7)) (mr (get-i64 state 8))
+            (used (get-i64 state 13)) (fin (get-i64 state 15)) (frame (fx- used tb)))
+      (and (fx>= rec 0) (fx>= seen 0) (fx>= tb 0) (fx>= mr 0) (fx<= rec mx) (fx<= seen md) (fx<= tb used)
+        (cond ((fx= rec 0) (and (fx= seen 0) (fx= tb 0) (fx= mr 0))) ((fx<= mr 0) nil)
+          (t (and (or (not (flag-set? flags 8)) (fx<= rec (fx- tb rec))) (or (not (flag-set? flags 8)) (fx>= seen 1))
+               (fx<= mr (fx+ (fx- tb rec) 1)) (fx<= (fx/ (fx- tb 1) mr) (fx- rec 1)) (fx<= (fx* 2 seen) mr))))
+        (if (fx= mode 0)
+          (and (fx>= frame (if (or (fx= fin 0) (flag-set? flags 4) (fx= rec 0)) rec (fx- rec 1)))
+            (or (flag-set? flags 2) (fx<= (fx- frame rec) (if (flag-set? flags 1) rec 0))))
+          (and (fx>= (fx- frame rec) (if (and (fx= fin 1) (flag-set? flags 16)) (fx- rec 1) rec))
+            (or (flag-set? flags 2) (fx<= (fx- frame rec) rec)))))))
   ;; The status slot against the rest of the state. A running stream has
   ;; no offset and fits max-len. The emitter-only -9 never appears, and
   ;; every other error but the sticky -1 closed the tail, consumed a byte
@@ -1232,32 +868,20 @@
   ;; at one that exists, and the flag-gated codes absent when the flag that
   ;; permits or forbids them says otherwise.
   (def- stream-status-ok? ((state &i64-vec)) -> bool
-    (let* ((mode (get-i64 state 0)) (flags (get-i64 state 1))
-           (ml (get-i64 state 3)) (tail (get-i64 state 9))
-           (total (get-i64 state 10)) (rc (get-i64 state 11))
-           (eo (get-i64 state 12)) (fin (get-i64 state 15)))
-      (cond
-        ((fx= rc 0) (and (fx= eo -1) (fx<= total ml)))
-        ((fx= rc -1) (or (fx= eo -1) (fx<= eo total)))
+    (let* ((mode (get-i64 state 0)) (flags (get-i64 state 1)) (ml (get-i64 state 3)) (tail (get-i64 state 9))
+            (total (get-i64 state 10)) (rc (get-i64 state 11)) (eo (get-i64 state 12)) (fin (get-i64 state 15)))
+      (cond ((fx= rc 0) (and (fx= eo -1) (fx<= total ml))) ((fx= rc -1) (or (fx= eo -1) (fx<= eo total)))
         ((fx= rc -9) nil)
         (t (and (fx= tail 0) (fx> total 0) (fx>= eo 0)
-                (cond
-                  ((fx= rc -2) (and (fx> total ml) (fx= eo ml)))
-                  ((fx= rc -5)
-                   (and (fx= mode 0) (flag-set? flags 4) (fx= fin 1)
-                        (fx= eo total) (fx<= total ml)))
-                  ((fx= rc -8)
-                   (and (fx= mode 1) (not (flag-set? flags 16)) (fx= fin 1)
-                        (fx= eo total) (fx<= total ml)))
-                  (t (and (fx<= total ml) (fx<= eo total)
-                          (or (not (or (fx= rc -3) (fx= rc -4) (fx= rc -6)
-                                       (fx= rc -7) (fx= rc -10) (fx= rc -13)
-                                       (fx= rc -15) (fx= rc -16)))
-                              (fx< eo total))
-                          (or (not (fx= rc -4)) (not (flag-set? flags 2)))
-                          (or (not (fx= rc -6))
-                              (and (fx= mode 0) (not (flag-set? flags 1))))
-                          (or (not (fx= rc -16)) (flag-set? flags 8))))))))))
+             (cond ((fx= rc -2) (and (fx> total ml) (fx= eo ml)))
+               ((fx= rc -5) (and (fx= mode 0) (flag-set? flags 4) (fx= fin 1) (fx= eo total) (fx<= total ml)))
+               ((fx= rc -8) (and (fx= mode 1) (not (flag-set? flags 16)) (fx= fin 1) (fx= eo total) (fx<= total ml)))
+               (t (and (fx<= total ml) (fx<= eo total)
+                    (or (not (or (fx= rc -3) (fx= rc -4) (fx= rc -6) (fx= rc -7) (fx= rc -10) (fx= rc -13)
+                               (fx= rc -15) (fx= rc -16))) (fx< eo total))
+                    (or (not (fx= rc -4)) (not (flag-set? flags 2)))
+                    (or (not (fx= rc -6)) (and (fx= mode 0) (not (flag-set? flags 1))))
+                    (or (not (fx= rc -16)) (flag-set? flags 8))))))))))
   ;; Every invariant a state this module produced satisfies. Slots are
   ;; read only after the raw guard, and the status decides the counts
   ;; outright: a running stream carries the consistent live set above,
@@ -1268,22 +892,16 @@
   ;; finish touches a buffer or does arithmetic that could wrap.
   (def- stream-args-ok? ((state &i64-vec)) -> bool
     (and (stream-raw-ok? state)
-         (let* ((rec (get-i64 state 5)) (seen (get-i64 state 6))
-                (tb (get-i64 state 7)) (mr (get-i64 state 8))
-                (tail (get-i64 state 9)) (total (get-i64 state 10))
-                (rc (get-i64 state 11)) (used (get-i64 state 13))
-                (fin (get-i64 state 15)))
-           (and (fx<= tail total) (fx= used (fx- total tail))
-                (or (fx= fin 0) (fx= tail 0))
-                (if (fx= rc 0)
-                  (stream-counts-ok? state)
-                  (and (fx= rec -1) (fx= seen -1) (fx= tb -1) (fx= mr -1)))
-                (stream-status-ok? state)))))
+      (let* ((rec (get-i64 state 5)) (seen (get-i64 state 6)) (tb (get-i64 state 7)) (mr (get-i64 state 8))
+              (tail (get-i64 state 9)) (total (get-i64 state 10)) (rc (get-i64 state 11)) (used (get-i64 state 13))
+              (fin (get-i64 state 15)))
+        (and (fx<= tail total) (fx= used (fx- total tail)) (or (fx= fin 0) (fx= tail 0))
+          (if (fx= rc 0) (stream-counts-ok? state) (and (fx= rec -1) (fx= seen -1) (fx= tb -1) (fx= mr -1)))
+          (stream-status-ok? state)))))
   ;; True iff [start..end) is a span of pending, checked before any
   ;; subtraction so hostile words cannot wrap into a small length.
   (def- span? ((pending &u8-vec) (start i64) (end i64)) -> bool
-    (and (size? start) (size? end) (fx<= start end)
-         (fx<= end (u8-vec-len pending))))
+    (and (size? start) (size? end) (fx<= start end) (fx<= end (u8-vec-len pending))))
   ;; Close the tail: nothing pending, every fed byte consumed.
   (def- stream-close ((state !i64-vec) (total i64) (fin i64)) -> !i64-vec
     (put-i64 (put-i64 (put-i64 state 9 0) 13 total) 15 fin))
@@ -1294,201 +912,106 @@
   ;; A bad span is -1 with the tail kept. Once a syntax or budget error
   ;; is sticky the tail is 0 and feeds only grow the total, which is
   ;; what lets a later -2 take the precedence one-shot admission gives it.
-  (def ndjson-stream-feed-into ((state !i64-vec) (pending &u8-vec)
-                                (start i64) (end i64)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len state) 16) (clear-short state))
-      ((not (stream-args-ok? state)) (stream-fail state -1 -1))
-      (t
-       (let* ((rc0 (get-i64 state 11)) (tail (get-i64 state 9))
-              (total (get-i64 state 10)) (ml (get-i64 state 3))
-              (mode (get-i64 state 0)) (fin (get-i64 state 15)))
-         (cond
-           ((fx= fin 1) (if (fx< rc0 0) state (stream-fail state -1 total)))
-           ((fx= rc0 -1) state)
-           ((not (and (span? pending start end) (fx>= (fx- end start) tail)))
-            (stream-fail state -1 total))
-           (t
-            (let ((fresh (fx- (fx- end start) tail)))
-              (cond
-                ((fx> fresh (fx- 1152921504606846975 total)) (stream-fail state -1 total))
-                (t
-                 (let* ((new-total (fx+ total fresh))
-                        ((s1 !i64-vec) (put-i64 state 10 new-total)))
-                   (cond
-                     ((fx> new-total ml)
-                      (stream-close (stream-fail s1 -2 ml) new-total 0))
-                     ((fx< rc0 0) (stream-close s1 new-total 0))
-                     (t
-                      (let* ((abs-base (fx- (fx- total tail) start))
-                             (scan0 (fx+ start tail))
-                             ((s2 !i64-vec)
-                              (if (fx= mode 0)
-                                (stream-feed-ndjson s1 pending start end abs-base scan0
-                                                    (fx- end start))
-                                (stream-feed-rs s1 pending start end abs-base scan0
-                                                (fx- end start)))))
-                        (if (fx< (get-i64 s2 11) 0)
-                          (stream-close s2 new-total 0) s2))))))))))))))
+  (def ndjson-stream-feed-into ((state !i64-vec) (pending &u8-vec) (start i64) (end i64)) -> !i64-vec
+    (cond ((fx< (i64-vec-len state) 16) (clear-short state)) ((not (stream-args-ok? state)) (stream-fail state -1 -1))
+      (t (let* ((rc0 (get-i64 state 11)) (tail (get-i64 state 9)) (total (get-i64 state 10)) (ml (get-i64 state 3))
+                 (mode (get-i64 state 0)) (fin (get-i64 state 15)))
+           (cond ((fx= fin 1) (if (fx< rc0 0) state (stream-fail state -1 total))) ((fx= rc0 -1) state)
+             ((not (and (span? pending start end) (fx>= (fx- end start) tail))) (stream-fail state -1 total))
+             (t (let ((fresh (fx- (fx- end start) tail)))
+                  (cond ((fx> fresh (fx- 1152921504606846975 total)) (stream-fail state -1 total))
+                    (t (let* ((new-total (fx+ total fresh)) ((s1 !i64-vec) (put-i64 state 10 new-total)))
+                         (cond ((fx> new-total ml) (stream-close (stream-fail s1 -2 ml) new-total 0))
+                           ((fx< rc0 0) (stream-close s1 new-total 0))
+                           (t (let* ((abs-base (fx- (fx- total tail) start)) (scan0 (fx+ start tail))
+                                      ((s2 !i64-vec)
+                                        (if (fx= mode 0)
+                                          (stream-feed-ndjson s1 pending start end abs-base scan0 (fx- end start))
+                                          (stream-feed-rs s1 pending start end abs-base scan0 (fx- end start)))))
+                                (if (fx< (get-i64 s2 11) 0) (stream-close s2 new-total 0) s2))))))))))))))
   ;; Mode 0 tail (NDJSON remainder as one last record). A proper tail
   ;; holds no LF, since feed would have completed that record, so an LF
   ;; here means the slots were forged and the answer is -1.
-  (def- finish-ndjson ((state !i64-vec) (pending &u8-vec) (start i64)
-                       (end i64) (flags i64) (total i64)) -> !i64-vec
-    (let* ((md (get-i64 state 2)) (rec (get-i64 state 5))
-           (mx (get-i64 state 4)) (d0 (get-i64 state 6))
-           (t0 (get-i64 state 7)) (m0 (get-i64 state 8))
-           (n (fx- end start)) (abs-base (fx- (fx- total n) start)))
+  (def- finish-ndjson ((state !i64-vec) (pending &u8-vec) (start i64) (end i64) (flags i64) (total i64)) -> !i64-vec
+    (let* ((md (get-i64 state 2)) (rec (get-i64 state 5)) (mx (get-i64 state 4)) (n (fx- end start))
+            (abs-base (fx- (fx- total n) start)))
       (bind (rp rb) (scan-delim-loop pending start end n)
-        (cond
-          ((fx= rb 10) (stream-fail state -1 total))
-          ((flag-set? flags 4) (stream-fail state -5 total))
-          ((fx= rb 30) (stream-fail state -7 (fx+ abs-base rp)))
-          ((fx>= rec mx) (stream-fail state -3 (fx- total n)))
-          (t
-           (bind (rc eo dp) (json-text pending start end md
-                                       (if (flag-set? flags 8) 1 0))
-             (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo))
-               (let* (((s1 !i64-vec) (put-i64 state 5 (fx+ rec 1)))
-                      ((s2 !i64-vec) (put-i64 s1 6 (if (fx> dp d0) dp d0)))
-                      ((s3 !i64-vec) (put-i64 s2 7 (fx+ t0 n))))
-                 (put-i64 s3 8 (if (fx> n m0) n m0))))))))))
+        (cond ((fx= rb 10) (stream-fail state -1 total)) ((flag-set? flags 4) (stream-fail state -5 total))
+          ((fx= rb 30) (stream-fail state -7 (fx+ abs-base rp))) ((fx>= rec mx) (stream-fail state -3 (fx- total n)))
+          (t (bind (rc eo dp) (json-text pending start end md (if (flag-set? flags 8) 1 0))
+               (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo)) (stream-count state dp n))))))))
   ;; Mode 1 tail (RFC 7464 remainder as one last record). A proper tail
   ;; is one RS plus JSON with no further delimiter, so a delimiter here
   ;; means the slots were forged and the answer is -1.
-  (def- finish-rs ((state !i64-vec) (pending &u8-vec) (start i64)
-                   (end i64) (flags i64) (total i64)) -> !i64-vec
-    (let* ((md (get-i64 state 2)) (rec (get-i64 state 5)) (mx (get-i64 state 4))
-           (d0 (get-i64 state 6)) (t0 (get-i64 state 7)) (m0 (get-i64 state 8))
-           (n (fx- end start)) (abs-base (fx- (fx- total n) start)))
+  (def- finish-rs ((state !i64-vec) (pending &u8-vec) (start i64) (end i64) (flags i64) (total i64)) -> !i64-vec
+    (let* ((md (get-i64 state 2)) (rec (get-i64 state 5)) (mx (get-i64 state 4)) (n (fx- end start))
+            (abs-base (fx- (fx- total n) start)))
       (bind (dq db) (scan-delim-loop pending (fx+ start 1) end (fx- n 1))
-        (cond
-          ((not (fx= db 0)) (stream-fail state -1 total))
+        (cond ((not (fx= db 0)) (stream-fail state -1 total))
           ((not (flag-set? flags 16)) (stream-fail state -8 total))
-          ((not (fx= (get-u8 pending start) 30))
-           (stream-fail state -7 (fx- total n)))
-          ((fx= n 1)
-           (if (flag-set? flags 2) state (stream-fail state -4 (fx- total n))))
+          ((not (fx= (get-u8 pending start) 30)) (stream-fail state -7 (fx- total n)))
+          ((fx= n 1) (if (flag-set? flags 2) state (stream-fail state -4 (fx- total n))))
           ((fx>= rec mx) (stream-fail state -3 (fx- total n)))
-          (t
-           (bind (rc eo dp) (json-text pending (fx+ start 1) end md
-                                       (if (flag-set? flags 8) 1 0))
-             (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo))
-               (let* (((s1 !i64-vec) (put-i64 state 5 (fx+ rec 1)))
-                      ((s2 !i64-vec) (put-i64 s1 6 (if (fx> dp d0) dp d0)))
-                      ((s3 !i64-vec) (put-i64 s2 7 (fx+ t0 (fx- n 1)))))
-                 (put-i64 s3 8 (if (fx> (fx- n 1) m0) (fx- n 1) m0))))))))))
+          (t (bind (rc eo dp) (json-text pending (fx+ start 1) end md (if (flag-set? flags 8) 1 0))
+               (if (fx< rc 0) (stream-fail state rc (fx+ abs-base eo)) (stream-count state dp (fx- n 1)))))))))
   ;; Finalize once. pending[start..end) holds exactly the current tail
   ;; (slot 9 bytes), which fixes the old bug where finish read the front
   ;; of a cumulative buffer instead of its tail. Terminal either way,
   ;; and idempotent afterwards with an empty span.
-  (def ndjson-stream-finish-into ((state !i64-vec) (pending &u8-vec)
-                                  (start i64) (end i64)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len state) 16) (clear-short state))
-      ((not (stream-args-ok? state)) (stream-fail state -1 -1))
-      (t
-       (let* ((rc0 (get-i64 state 11)) (tail (get-i64 state 9))
-              (flags (get-i64 state 1)) (mode (get-i64 state 0))
-              (total (get-i64 state 10)) (fin (get-i64 state 15)))
-         (cond
-           ((not (and (span? pending start end) (fx= (fx- end start) tail)))
-            (stream-fail state -1 total))
-           ((fx= fin 1) state)
-           ((or (fx< rc0 0) (fx= tail 0)) (stream-close state total 1))
-           (t
-            (stream-close
-              (if (fx= mode 0)
-                (finish-ndjson state pending start end flags total)
-                (finish-rs state pending start end flags total))
-              total 1)))))))
+  (def ndjson-stream-finish-into ((state !i64-vec) (pending &u8-vec) (start i64) (end i64)) -> !i64-vec
+    (cond ((fx< (i64-vec-len state) 16) (clear-short state)) ((not (stream-args-ok? state)) (stream-fail state -1 -1))
+      (t (let* ((rc0 (get-i64 state 11)) (tail (get-i64 state 9)) (flags (get-i64 state 1)) (mode (get-i64 state 0))
+                 (total (get-i64 state 10)) (fin (get-i64 state 15)))
+           (cond ((not (and (span? pending start end) (fx= (fx- end start) tail))) (stream-fail state -1 total))
+             ((fx= fin 1) state) ((or (fx< rc0 0) (fx= tail 0)) (stream-close state total 1))
+             (t (stream-close (if (fx= mode 0) (finish-ndjson state pending start end flags total)
+                                (finish-rs state pending start end flags total)) total 1)))))))
   ;; Copy rem bytes from src[sp..) into dst[wp..).
   (def- emit-copy-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
     (requires (fx>= rem 0)) (decreases rem)
-    (cond
-      ((fx<= rem 0) dst)
+    (cond ((fx<= rem 0) dst)
       ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len dst)))
-       (emit-copy-loop (put-u8 dst wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
-      (t dst)))
+        (emit-copy-loop (put-u8 dst wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1))) (t dst)))
   ;; Exact framed size of one raw JSON text, or a validator error code.
   ;; Mode 0: len + 1, Mode 1: len + 2. Rejects raw RS or LF in src (-9).
   ;; Rejects a trailing CR in Mode 0 without ALLOW-CRLF (-9), because the
   ;; framed output would hold CR before LF which the validator rejects (-6).
-  (def ndjson-frame-size ((src &u8-vec) (start i64) (end i64) (mode i64)
-                          (flags i64) (max-depth i64)) -> i64
-    (cond
-      ((not (and (size? start) (size? end) (fx<= start end)
-                 (fx<= end (u8-vec-len src))
-                 (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)))
-       -1)
-      (t
-       (cond
-         ((has-byte-loop src start end 30 (fx- end start)) -9)
-         ((has-byte-loop src start end 10 (fx- end start)) -9)
-         ((and (fx= mode 0) (not (flag-set? flags 1))
-               (fx< start end) (fx= (get-u8 src (fx- end 1)) 13)) -9)
-         (t
-          (bind (rc eo dp)
-            (json-text src start end max-depth
-                       (if (flag-set? flags 8) 1 0))
-            (cond
-              ((fx< rc 0) rc)
-              ((fx= mode 0) (fx+ (fx- end start) 1))
-              (t (fx+ (fx- end start) 2)))))))))
+  (def ndjson-frame-size ((src &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-depth i64)) -> i64
+    (cond ((not (and (size? start) (size? end) (fx<= start end) (fx<= end (u8-vec-len src)) (mode-valid? mode)
+                  (flags-valid? flags) (depth-valid? max-depth))) -1)
+      (t (cond ((has-byte-loop src start end 30 (fx- end start)) -9)
+           ((has-byte-loop src start end 10 (fx- end start)) -9)
+           ((and (fx= mode 0) (not (flag-set? flags 1)) (fx< start end) (fx= (get-u8 src (fx- end 1)) 13)) -9)
+           (t (bind (rc eo dp) (json-text src start end max-depth (if (flag-set? flags 8) 1 0))
+                (cond ((fx< rc 0) rc) ((fx= mode 0) (fx+ (fx- end start) 1)) (t (fx+ (fx- end start) 2)))))))))
   ;; Preflight dst room and src validity for ndjson-emit-into.
   ;; Compares remaining room against the full framed size, not raw src size.
-  (def ndjson-emit-check ((src &u8-vec) (start i64) (end i64) (mode i64)
-                          (flags i64) (max-depth i64) (size i64)
-                          (dst-len i64) (wp i64)) -> i64
-    (cond
-      ((not (and (size? start) (size? end) (size? size) (size? dst-len) (size? wp)
-                 (fx<= start end) (fx<= end (u8-vec-len src))
-                 (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)
-                 (fx>= wp 0) (fx<= wp dst-len)))
-       -1)
-      (t
-       (let ((n (ndjson-frame-size src start end mode flags max-depth)))
-         (cond
-           ((fx< n 0) n)
-           ((fx> n (fx- dst-len wp)) -1)
-           ((fx= n size) 0)
-           (t -1))))))
+  (def ndjson-emit-check
+    ((src &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-depth i64) (size i64) (dst-len i64) (wp i64)) ->
+    i64
+    (cond ((not (and (size? start) (size? end) (size? size) (size? dst-len) (size? wp) (fx<= start end)
+                  (fx<= end (u8-vec-len src)) (mode-valid? mode) (flags-valid? flags) (depth-valid? max-depth)
+                  (fx>= wp 0) (fx<= wp dst-len))) -1)
+      (t (let ((n (ndjson-frame-size src start end mode flags max-depth)))
+           (cond ((fx< n 0) n) ((fx> n (fx- dst-len wp)) -1) ((fx= n size) 0) (t -1))))))
   ;; Zero-GC canonical framer: RS? + src + LF at wp. Leaves dst untouched on error.
-  (def ndjson-emit-into ((dst !u8-vec) (wp i64)
-                         (src &u8-vec) (start i64) (end i64)
-                         (mode i64) (flags i64) (max-depth i64)) -> !u8-vec
+  (def ndjson-emit-into
+    ((dst !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (mode i64) (flags i64) (max-depth i64)) -> !u8-vec
     (let ((sz (ndjson-frame-size src start end mode flags max-depth)))
-      (cond
-        ((fx< sz 0) dst)
-        ((not (and (size? wp) (fx>= wp 0) (fx<= wp (u8-vec-len dst))
-                   (fx<= sz (fx- (u8-vec-len dst) wp)))) dst)
-        (t
-         (if (fx= mode 0)
-           (let* (((d1 !u8-vec) (emit-copy-loop dst wp src start (fx- end start)))
-                  ((d2 !u8-vec) (put-u8 d1 (fx+ wp (fx- end start)) 10)))
-             d2)
-           (let* (((d1 !u8-vec) (put-u8 dst wp 30))
-                  ((d2 !u8-vec) (emit-copy-loop d1 (fx+ wp 1) src start (fx- end start)))
-                  ((d3 !u8-vec) (put-u8 d2 (fx+ wp (fx+ (fx- end start) 1)) 10)))
-             d3))))))
+      (cond ((fx< sz 0) dst)
+        ((not (and (size? wp) (fx>= wp 0) (fx<= wp (u8-vec-len dst)) (fx<= sz (fx- (u8-vec-len dst) wp)))) dst)
+        (t (if (fx= mode 0)
+             (let* (((d1 !u8-vec) (emit-copy-loop dst wp src start (fx- end start)))
+                     ((d2 !u8-vec) (put-u8 d1 (fx+ wp (fx- end start)) 10))) d2)
+             (let* (((d1 !u8-vec) (put-u8 dst wp 30))
+                     ((d2 !u8-vec) (emit-copy-loop d1 (fx+ wp 1) src start (fx- end start)))
+                     ((d3 !u8-vec) (put-u8 d2 (fx+ wp (fx+ (fx- end start) 1)) 10))) d3))))))
   ;; Human-readable diagnostic for deterministic error codes 0 and -1..-16.
   (def ndjson-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok")
-      (-1 "bad arguments, bounds, budgets, flags, mode, depth or short vectors")
-      (-2 "max-len budget exceeded")
-      (-3 "max-records budget exceeded")
-      (-4 "empty line or empty RS-LF record")
-      (-5 "missing trailing LF")
-      (-6 "CRLF without allow flag")
-      (-7 "RS framing error or embedded RS/LF")
-      (-8 "truncated RS record")
-      (-9 "emitter source holds raw RS or LF")
-      (-10 "invalid UTF-8 sequence")
-      (-11 "invalid string, escape or surrogate pair")
-      (-12 "invalid number")
-      (-13 "invalid literal")
-      (-14 "invalid JSON structure")
-      (-15 "depth exceeded")
-      (-16 "root is not an object")
+    (case rc (0 "ok") (-1 "bad arguments, bounds, budgets, flags, mode, depth or short vectors")
+      (-2 "max-len budget exceeded") (-3 "max-records budget exceeded") (-4 "empty line or empty RS-LF record")
+      (-5 "missing trailing LF") (-6 "CRLF without allow flag") (-7 "RS framing error or embedded RS/LF")
+      (-8 "truncated RS record") (-9 "emitter source holds raw RS or LF") (-10 "invalid UTF-8 sequence")
+      (-11 "invalid string, escape or surrogate pair") (-12 "invalid number") (-13 "invalid literal")
+      (-14 "invalid JSON structure") (-15 "depth exceeded") (-16 "root is not an object")
       (else "unknown ndjson_checked error"))))
