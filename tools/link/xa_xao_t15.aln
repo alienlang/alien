@@ -41,7 +41,12 @@
     (t nil)))
 
 ;; Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
+;; Declared effect parameters form a set once, so a method naming many of them does not rescan the list per entry.
 (def xal-t15-methods-p (ms (eparams xal-StrList)) -> bool
+  (xal-t15-methods-loop ms (xal-t15-str-set eparams (map))))
+
+;; Method loop of `xal-t15-methods-p`, with the declared effect parameters as a set.
+(def- xal-t15-methods-loop (ms (eparams xal-StrSet)) -> bool
   (cond
     ((null ms) t)
     ((not (pairp ms)) nil)
@@ -50,7 +55,7 @@
        (and (pairp m) (xal-xif-proper-list-p m) (fx= (xal-list-len m) 5) (xal-t15-str-p (nth 0 m))
             (xal-xif-trait-params-p (nth 1 m)) (not (null (nth 2 m))) (xal-t18-method-effs-p (nth 3 m) eparams)
             (or (null (nth 4 m)) (xal-xif-trait-ctrs-p (nth 4 m)))
-            (xal-t15-methods-p (cdr ms) eparams))))))
+            (xal-t15-methods-loop (cdr ms) eparams))))))
 
 ;; Validates the supertrait slot: `("<super>" idx ...)` entries indexing the trait's own parameters.
 (def xal-t15-supers-p (ss (n i64)) -> bool
@@ -103,21 +108,30 @@
     ((equal (string-downcase (car (car sm))) (string-downcase tlow)) t)
     (t (xal-t15-self-super-p (cdr sm) tlow))))
 
-;; Tests whether every declared impl variable occurs in the published patterns.
+;; Builds a set from a list of names.
+(def xal-t15-str-set ((xs xal-StrList) (acc xal-StrSet)) -> xal-StrSet
+  (if (null xs) acc (xal-t15-str-set (cdr xs) (put acc (car xs) t))))
+
+;; Tests whether every declared impl variable occurs in the published patterns, collecting the pattern
+;; symbols once: rescanning the patterns per variable made a record with N variables cost O(N^2).
 (def xal-t15-ivars-used-p ((ivs xal-StrList) pats) -> bool
+  (xal-t15-all-in-p ivs (xal-t15-pat-syms (list pats) (map))))
+
+;; Tests whether every name of `xs` is in `seen`.
+(def- xal-t15-all-in-p ((xs xal-StrList) (seen xal-StrSet)) -> bool
   (cond
-    ((null ivs) t)
-    ((xal-t15-mentions-p (list pats) (car ivs)) (xal-t15-ivars-used-p (cdr ivs) pats))
+    ((null xs) t)
+    ((has seen (car xs)) (xal-t15-all-in-p (cdr xs) seen))
     (t nil)))
 
-;; Explicit-stack test of whether a symbol named `nm` (lowercase) occurs in a list of patterns.
-(def xal-t15-mentions-p (stk (nm str)) -> bool
+;; Explicit-stack collection of every lowercase symbol name occurring in a list of patterns.
+(def- xal-t15-pat-syms (stk (acc xal-StrSet)) -> xal-StrSet
   (cond
-    ((null stk) nil)
+    ((null stk) acc)
     ((and (symbolp (car stk)) (not (null (car stk))))
-     (if (equal (string-downcase (str (car stk))) nm) t (xal-t15-mentions-p (cdr stk) nm)))
-    ((pairp (car stk)) (xal-t15-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) nm))
-    (t (xal-t15-mentions-p (cdr stk) nm))))
+     (xal-t15-pat-syms (cdr stk) (put acc (string-downcase (str (car stk))) t)))
+    ((pairp (car stk)) (xal-t15-pat-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
+    (t (xal-t15-pat-syms (cdr stk) acc))))
 
 ;; Lowercase variable names of a validated `(("<var>" "<trait>" ...) ...)` slot.
 (def xal-t15-ivar-names (es (acc xal-StrList)) -> xal-StrList
@@ -132,29 +146,34 @@
     (t nil)))
 
 ;; Validates the patterns of an impl record: linear (each variable once), every variable declared, anchored (some
-;; concrete or constructor position whenever the impl declares variables).
+;; concrete or constructor position whenever the impl declares variables). Declared names go into a set first,
+;; because checking each pattern variable against the declared list also made the record cost O(N^2).
 (def xal-t15-pats-p (ps (ivs xal-StrList) (seen xal-StrSet) anchored) -> bool
+  (xal-t15-pats-loop ps (xal-t15-str-set ivs (map)) seen anchored))
+
+;; Pattern loop of `xal-t15-pats-p`, with the declared variables as a set.
+(def- xal-t15-pats-loop (ps (ivs xal-StrSet) (seen xal-StrSet) anchored) -> bool
   (cond
-    ((null ps) (or anchored (null ivs)))
+    ((null ps) (or anchored (fx= (len ivs) 0)))
     ((not (pairp ps)) nil)
-    ((xal-t15-str-p (car ps)) (xal-t15-pats-p (cdr ps) ivs seen t))
+    ((xal-t15-str-p (car ps)) (xal-t15-pats-loop (cdr ps) ivs seen t))
     ((and (symbolp (car ps)) (not (null (car ps))))
      (let ((v (string-downcase (str (car ps)))))
-       (and (xal-t15-member-p v ivs) (not (has seen v)) (xal-t15-pats-p (cdr ps) ivs (put seen v t) anchored))))
+       (and (has ivs v) (not (has seen v)) (xal-t15-pats-loop (cdr ps) ivs (put seen v t) anchored))))
     ((and (pairp (car ps)) (xal-xif-proper-list-p (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))))
      (let ((r (xal-t15-ctor-vars (cdr (car ps)) ivs seen)))
-       (and (not (null r)) (xal-t15-pats-p (cdr ps) ivs (cdr r) t))))
+       (and (not (null r)) (xal-t15-pats-loop (cdr ps) ivs (cdr r) t))))
     (t nil)))
 
 ;; Adds the distinct declared variables of one constructor pattern to `seen`, or nil when one is not a fresh
 ;; declared variable.
-(def xal-t15-ctor-vars (vs (ivs xal-StrList) (seen xal-StrSet))
+(def xal-t15-ctor-vars (vs (ivs xal-StrSet) (seen xal-StrSet))
   (cond
     ((null vs) (cons t seen))
     ((not (and (symbolp (car vs)) (not (null (car vs))))) nil)
     (t
      (let ((v (string-downcase (str (car vs)))))
-       (if (or (has seen v) (not (xal-t15-member-p v ivs))) nil (xal-t15-ctor-vars (cdr vs) ivs (put seen v t)))))))
+       (if (or (has seen v) (not (has ivs v))) nil (xal-t15-ctor-vars (cdr vs) ivs (put seen v t)))))))
 
 ;; Tests whether a string is in a list.
 (def xal-t15-member-p ((s str) (xs xal-StrList)) -> bool
@@ -280,6 +299,21 @@
     (let ((r (xal-t15-overlap-unit (at (get imap i) 1) i prev paths)))
       (if (car r) (car r) (xal-t15-overlap-check (fx+ i 1) n imap paths (cdr r))))))
 
+;; Pattern variables `v0` through `v<n-1>` as space-prefixed text chunks.
+(def- xal-t15-st-vars ((i i64) (n i64) (acc xal-StrList)) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc)) (xal-t15-st-vars (fx+ i 1) n (cons (cat " v" (str i)) acc))))
+
+;; Declared variable entries from `v<i>` down to `v0`, so declared order opposes pattern order.
+(def- xal-t15-st-ivars ((i i64) (acc xal-StrList)) -> str
+  (if (fx< i 0) (bytes-concat (reverse acc)) (xal-t15-st-ivars (fx- i 1) (cons (cat " (\"v" (str i) "\")") acc))))
+
+;; An impl record whose one constructor pattern carries `n` variables, with an unused declaration when asked.
+;; At 12,000 variables the old per-variable pattern and declared-list scans needed roughly 0.8 seconds for one
+;; record and grew with the square of the count, while the set-based validation stays in the tens of milliseconds.
+(def- xal-t15-st-wide-meta ((n i64) (unused bool)) -> str
+  (cat "(__xa_impl_meta2 \"convert\" ((pair" (xal-t15-st-vars 0 n nil) ")) () ("
+       (if unused " (\"zzunused\")" "") (xal-t15-st-ivars (fx- n 1) nil) ") ())"))
+
 ;; Wave-T15 linker checks: well-formed meta2 records and the feature marker accepted, malformed ones (wrong slot
 ;; counts, a non-linear or unanchored pattern, an out-of-range supertrait index, an undeclared variable, a bad
 ;; binding, a capitalized head) rejected; exact head matching; associated types counted as trait members; and the
@@ -324,6 +358,9 @@
       ((or (xal-t15-where-p (list (list '= (list 'elem 'c) (list 'f64-vec -1))))
            (xal-t15-where-p (list (list '= (list 'elem 'c) (list 'f64-vec 1.5)))))
        "Self-test failed: XIF1 accepted a negative or floating-point literal in a :where constraint")
+      ((not (and (xal-xif-valid-meta-p (xal-t15-st-wide-meta 12000 nil))
+                 (not (xal-xif-valid-meta-p (xal-t15-st-wide-meta 12000 t)))))
+       "Self-test failed: XIF1 wide impl record validation is wrong at scale")
       (t nil))))
 
 ;; A `:where` constraint tail of a published template header (Wave-T15): at least one constraint, each a proper

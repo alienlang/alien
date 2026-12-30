@@ -85,17 +85,17 @@
 
 ;; The mangled component of a target list (the compiler's `xa-trxu-targets-comp`): per position `zv` for an impl
 ;; variable, the z-encoded name of a named type, the z-encoded head of a constructor pattern, joined by `__`; nil
-;; for any other shape.
-(def xal-xu-targets-comp (ts (ivs xal-StrList) acc) -> any
+;; otherwise. Chunks in `acc` join once and `ivs` is a set, so a wide target list stays linear.
+(def xal-xu-targets-comp (ts (ivs xal-StrSet) (acc xal-StrList)) -> any
   (if (not (pairp ts))
-    acc
+    (if (null acc) nil (bytes-concat (reverse acc)))
     (let* ((t0 (car ts))
            (c (cond
-                ((and (symbolp t0) (not (null t0)) (xal-t15-member-p (string-downcase (str t0)) ivs)) "zv")
+                ((and (symbolp t0) (not (null t0)) (has ivs (string-downcase (str t0)))) "zv")
                 ((and (symbolp t0) (not (null t0))) (xal-xu-zenc (str t0)))
                 ((and (pairp t0) (symbolp (car t0)) (not (null (car t0)))) (xal-xu-zenc (str (car t0))))
                 (t nil))))
-      (if (null c) nil (xal-xu-targets-comp (cdr ts) ivs (if (null acc) c (cat acc (cat "__" c))))))))
+      (if (null c) nil (xal-xu-targets-comp (cdr ts) ivs (cons (if (null acc) c (cat "__" c)) acc))))))
 
 ;; A mangled component: non-empty lowercase letters, digits and `_`.
 (def xal-xu-comp-p (s) -> bool
@@ -189,7 +189,7 @@
           (and (fx= (xal-list-len f) 9) (xal-xu-comp-p (nth 2 f)) (xal-xu-targets-p (nth 3 f))
                (xal-xif-proper-list-p (nth 4 f)) (xal-xu-ivars-p (nth 4 f) (map)) (xal-xu-owner-p (nth 5 f))
                (xal-t15-ivars-used-p (xal-t15-ivar-names (nth 4 f) nil) (nth 3 f))
-               (equal (xal-xu-targets-comp (nth 3 f) (xal-t15-ivar-names (nth 4 f) nil) nil) (nth 2 f))
+               (equal (xal-xu-targets-comp (nth 3 f) (xal-t15-str-set (xal-t15-ivar-names (nth 4 f) nil) (map)) nil) (nth 2 f))
                (pairp (nth 6 f)) (xal-xu-bdefs-p (nth 6 f) (xal-xu-bimpl-pfx (nth 1 f) (nth 2 f)) (map))
                (xal-xu-links-p (nth 7 f) (nth 5 f)) (xal-tgen-frees-p (nth 8 f))))
          ((equal h "__xa_tdef_meta")
@@ -255,16 +255,16 @@
 ;; targets with every declared variable as a pattern variable and every other position a constructor pattern or
 ;; a concrete key, the shape `xal-t15-overlap-p` compares.
 (def xal-xu-target ((f any) (idx i64))
-  (vec (nth 1 f) (xal-xu-pats (nth 3 f) (xal-t15-ivar-names (nth 4 f) nil) nil) (xal-t15-pats-show (nth 3 f) nil) idx))
+  (vec (nth 1 f) (xal-xu-pats (nth 3 f) (xal-t15-str-set (xal-t15-ivar-names (nth 4 f) nil) (map)) nil) (xal-t15-pats-show (nth 3 f) nil) idx))
 
-;; Pattern form of a target list.
-(def xal-xu-pats (ts (ivs xal-StrList) (acc (list any))) -> (list any)
+;; Pattern form of a target list, with the declared variables as a set.
+(def xal-xu-pats (ts (ivs xal-StrSet) (acc (list any))) -> (list any)
   (if (not (pairp ts))
     (reverse acc)
     (let ((t0 (car ts)))
       (xal-xu-pats (cdr ts) ivs
         (cons (cond
-                ((and (symbolp t0) (not (null t0)) (xal-t15-member-p (string-downcase (str t0)) ivs)) t0)
+                ((and (symbolp t0) (not (null t0)) (has ivs (string-downcase (str t0)))) t0)
                 ((and (pairp t0) (symbolp (car t0))) t0)
                 ((symbolp t0) (string-downcase (str t0)))
                 (t (format-sexp t0)))

@@ -364,14 +364,14 @@
        (fx= (xal-list-len (nth 1 slot)) (xal-list-len (nth 2 slot)))))
 
 ;; True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
-(def xal-t18-method-eff-ok-p (e (eparams xal-StrList)) -> bool
+(def xal-t18-method-eff-ok-p (e (eparams xal-StrSet)) -> bool
   (and (stringp e)
        (or (equal e "!pure")
            (xal-t18-cap-str-p e)
-           (xal-t15-member-p e eparams))))
+           (has eparams e))))
 
 ;; Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
-(def xal-t18-method-effs-p (es (eparams xal-StrList)) -> bool
+(def xal-t18-method-effs-p (es (eparams xal-StrSet)) -> bool
   (cond
     ((null es) t)
     ((not (pairp es)) nil)
@@ -388,27 +388,27 @@
     (t nil)))
 
 ;; Validates a normal-form effect list in `impl_meta2` index 6: strictly ascending valid capability or listed param strings, no `"!pure"`.
-(def xal-t18-eff-norm-list-p (xs (eparams xal-StrList) (prev (? str))) -> bool
+(def xal-t18-eff-norm-list-p (xs (eparams xal-StrSet) (prev (? str))) -> bool
   (cond
     ((null xs) t)
     ((not (pairp xs)) nil)
     (t
      (let ((s (car xs)))
        (and (stringp s)
-            (or (xal-t18-cap-str-p s) (xal-t15-member-p s eparams))
+            (or (xal-t18-cap-str-p s) (has eparams s))
             (or (null prev) (xal-t18-str-lt-p prev s))
             (xal-t18-eff-norm-list-p (cdr xs) eparams s))))))
 
 ;; Validates one effect argument `E` in `impl_meta2` index 6: either a normal-form list or a bare listed `"!e"` string.
-(def xal-t18-eff-arg-p (e (eparams xal-StrList)) -> bool
+(def xal-t18-eff-arg-p (e (eparams xal-StrSet)) -> bool
   (cond
-    ((stringp e) (xal-t15-member-p e eparams))
+    ((stringp e) (has eparams e))
     ((null e) t)
     ((and (pairp e) (xal-xif-proper-list-p e)) (xal-t18-eff-norm-list-p e eparams nil))
     (t nil)))
 
 ;; Validates a proper list of effect arguments in `impl_meta2` index 6.
-(def xal-t18-eff-args-p (es (eparams xal-StrList)) -> bool
+(def xal-t18-eff-args-p (es (eparams xal-StrSet)) -> bool
   (cond
     ((null es) t)
     ((not (pairp es)) nil)
@@ -416,17 +416,17 @@
     (t nil)))
 
 ;; Records any listed effect parameters appearing in a validated effect argument `e` into `det`.
-(def xal-t18-collect-det (e (eparams xal-StrList) (det xal-StrSet)) -> xal-StrSet
+(def xal-t18-collect-det (e (eparams xal-StrSet) (det xal-StrSet)) -> xal-StrSet
   (cond
     ((null e) det)
-    ((stringp e) (if (xal-t15-member-p e eparams) (put det e t) det))
+    ((stringp e) (if (has eparams e) (put det e t) det))
     ((pairp e)
-     (let ((d1 (if (and (stringp (car e)) (xal-t15-member-p (car e) eparams)) (put det (car e) t) det)))
+     (let ((d1 (if (and (stringp (car e)) (has eparams (car e))) (put det (car e) t) det)))
        (xal-t18-collect-det (cdr e) eparams d1)))
     (t det)))
 
 ;; Validates the effect-argument tail of one `:where` constraint in `impl_meta2` index 6 and tracks determined params.
-(def xal-t18-cons-effs-p (es (eparams xal-StrList) (det xal-StrSet))
+(def xal-t18-cons-effs-p (es (eparams xal-StrSet) (det xal-StrSet))
   (cond
     ((null es) (cons t det))
     ((not (pairp es)) nil)
@@ -435,19 +435,19 @@
     (t nil)))
 
 ;; Validates the type-argument prefix and effect-argument tail of one `:where` constraint in `impl_meta2` index 6.
-(def xal-t18-cons-args-p (args (ivars xal-StrList) (eparams xal-StrList) (ntys i64) (det xal-StrSet))
+(def xal-t18-cons-args-p (args (ivars xal-StrSet) (eparams xal-StrSet) (ntys i64) (det xal-StrSet))
   (cond
     ((null args) (if (fx> ntys 0) (cons t det) nil))
     ((not (pairp args)) nil)
     ((and (stringp (car args)) (fx> (len (car args)) 0) (not (fx= (at (car args) 0) 33)))
-     (if (and (equal (car args) (string-downcase (car args))) (or (xal-t15-member-p (car args) ivars) (fx= (at (car args) 0) 40)))
+     (if (and (equal (car args) (string-downcase (car args))) (or (has ivars (car args)) (fx= (at (car args) 0) 40)))
        (xal-t18-cons-args-p (cdr args) ivars eparams (fx+ ntys 1) det)
        nil))
     ((fx> ntys 0) (xal-t18-cons-effs-p args eparams det))
     (t nil)))
 
 ;; Validates all `:where` constraints in `impl_meta2` index 6, returning `(cons t det-set)` or nil.
-(def xal-t18-cons-list-p (cs (ivars xal-StrList) (eparams xal-StrList) (det xal-StrSet))
+(def xal-t18-cons-list-p (cs (ivars xal-StrSet) (eparams xal-StrSet) (det xal-StrSet))
   (cond
     ((null cs) (cons t det))
     ((not (pairp cs)) nil)
@@ -472,8 +472,9 @@
        (xal-t18-eff-vars-p (nth 1 slot))
        (xal-t15-distinct-p (nth 1 slot) (map))
        (or (pairp (nth 1 slot)) (pairp (nth 2 slot)))
-       (xal-t18-eff-args-p (nth 2 slot) (nth 1 slot))
-       (let ((r (xal-t18-cons-list-p (nth 3 slot) ivars (nth 1 slot) (map))))
+       (let* ((eps (xal-t15-str-set (nth 1 slot) (map)))
+              (r (and (xal-t18-eff-args-p (nth 2 slot) eps)
+                      (xal-t18-cons-list-p (nth 3 slot) (xal-t15-str-set ivars (map)) eps (map)))))
          (and (not (null r)) (xal-t18-all-det-p (nth 1 slot) (cdr r))))))
 
 ;; True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
