@@ -958,9 +958,9 @@
                 (lookup-v6 (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 1) (lpmnode-hi n) (lpmnode-lo n))
                   (fxor (fxshl (fx+ p 1) 32) w0) w1 w2 w3 next))))))))
 
-  ;; Zero-alloc IPv4 longest-prefix match returning the matched route or default on miss.
+  ;; Zero-alloc IPv4 longest-prefix match returning the matched route or default on miss (masks the u32 word like lpm-flat-lookup-v4).
   (def (lpm-lookup-v4-or a) ((trie (LpmTrie a)) (w0 i64) (default a)) -> a
-    (let ((hit (lookup-v4 (lpmtrie-v4 trie) w0 0 nil)))
+    (let ((hit (lookup-v4 (lpmtrie-v4 trie) (fxand w0 4294967295) 0 nil)))
       (if (null hit) default (match hit ((res/Some x) x) ((res/None) default)))))
 
   ;; Zero-alloc IPv6 longest-prefix match returning the matched route or default on miss (masks all 4 u32 words like lpm-flat-lookup-v6).

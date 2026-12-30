@@ -420,12 +420,17 @@
                      (fx= (c/lpm-flat-lookup-v6 hb-f 8589934591 8589934591 8589934591 8589934591) -5000000000005)
                      (fx= (c/lpm-flat-lookup-v6 hb-f -1 0 0 1) 4000000000004)
                      (fx= (c/lpm-flat-lookup-v6 hb-f 8589934591 0 0 1) 4000000000004)
-                     (fx= (c/lpm-flat-lookup-v6 hb-f 4294967296 0 0 1) -99))))
+                     (fx= (c/lpm-flat-lookup-v6 hb-f 4294967296 0 0 1) -99)
+                     (fx= (c/lpm-lookup-v4-or hb-trie -1 -99) 3000000000003)
+                     (fx= (c/lpm-lookup-v4-or hb-trie -1062731519 -99) -2000000000002)
+                     (fx= (c/lpm-lookup-v4-or hb-trie 7527203073 -99) -2000000000002)
+                     (fx= (c/lpm-lookup-v4-or hb-trie 4294967296 -99) -99)
+                     (fx= (c/lpm-lookup-v6-or hb-trie -1 -1 -1 -1 -99) -5000000000005))))
     (->> fails
       (check "register IPv6 all pre/post :: and embedded IPv4 forms" v6-ok)
       (check "register IPv6/IPv4 hostile grammar rejections" v6-bad)
       (check "cidr-parse-span-into! 1-digit /0 and 3-digit /128 high-bit" (and p0-ok p128-ok))
-      (check "i32-vec LpmFlat empty & high-bit-31 IPv4/IPv6 + 64-bit payloads" hb-ok))))
+      (check "i32-vec LpmFlat empty & high-bit-31 IPv4/IPv6 raw masking + 64-bit payloads" hb-ok))))
 
 ;; Check all six raw fields, including the host bits before masking.
 (def- raw-span-tests ((f (list str))) -> (list str)
