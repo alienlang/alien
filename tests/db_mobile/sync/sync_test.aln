@@ -14,16 +14,30 @@
 ;;;    winners, pushes are acknowledged in input order, and far, limit, zero and overflowing stamps fold exactly.
 ;;; 10. Heap-total accounting after populated-row tombstone replacement (cell and row granularity, local and across
 ;;;     sync steps) and exact responder heap budget boundary (charge accepted, charge - 1 refused with unchanged state).
+;;; 11. Boundaries of one replica: a key behind another column, a migration's heap total and clock skew, stamps at time zero.
+;;; 12. A responder's exact log room and row limit, and the kind, table and prefix of each query that finds no room.
+;;; 13. Answers that name another table, prefix or row count, leaves of 64 rows, slices of 64 keys, and a refused push.
+;;; 14. A write over a row from a clock far ahead, and four peers on a network that loses, repeats, reorders and damages
+;;;     messages, with a crash and a migration in the middle of a round: every peer ends with the latest write of every row.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed check stops with its name.
 ;;; Topic checks live beside this file in sync_test_*.aln.
 
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.registers :as rg)
 (import sync_fixtures :as f)
 (import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
 (import db_mobile.sync_persist :as sp)
-(import sync_test_replicas :only (TBLS peer put1 put2 cell gran))
+(import sync_test_replicas :only (TBLS peer far-pt row1 row2 put1 put2 del1 del2 put-range put-later table-of cell gran
+                                  err-code hdr ask status items clock-is children replicas-roots-eq-p))
+(import sync_test_requester :only (start reply-status reply failed asks rejects sum empties roots child end-a end-b drive
+                                   converged trips))
 (import sync_test_responder :only (g-binding g-receive-once g-limits g-wide-rows g-clock-and-resend
-                                   g-budget-and-order))
+                                   g-budget-and-order key-in-nib))
 (import sync_test_passes :only (g-reconcile g-paused g-manager g-final-roots))
 (import sync_test_answers :only (g-malformed g-children g-batch-limit g-slices g-depth-16))
 (import sync_test_persist :only (g-hardening))
@@ -246,6 +260,343 @@
                 (first-finished-p p1-after-bad))
          (f/chk "failing keeps both siblings" (siblings-kept-p (car bad) r)))))
 
+;; ---- 11: boundaries of one replica
+
+;; Table tid whose key is its second column: text, key, integer; with cell or row granularity and this range of keys.
+(def- key-second ((tid i64) (g val/SyncGran) (keys val/ColLimit)) -> val/MobileTable
+  (val/make-mobiletable
+    (dbt/make-tableschema tid (cat "k" (cd/u60-to-dec tid)) 1 "id"
+      (list (dbt/make-coldef "name" 'str t "") (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 t ""))
+      nil (match g ((val/SyncCell) 'cell) (_ 'row)))
+    (vec 7 1 4) (vec (val/col-limit-bytes 32) keys (val/col-limit-none)) g nil 0))
+
+;; Key-second replica rid with tables 1 (cells) and 2 (rows), whose keys are 1 to 9, and its row 5 in both of them.
+(def- key-second-peer ((rid i64)) -> sy/SyncReplica
+  (let ((keys (val/col-limit-int-range 1 9)))
+    (f/replica rid 555 (list (key-second 1 (val/SyncCell) keys) (key-second 2 (val/SyncRow) keys)) nil)))
+(def- row5 ((name str) (n i64)) -> dbt/DbRow (dbt/make-dbrow 5 (vec (dbt/DbText name) (dbt/DbInt 5) (dbt/DbInt n))))
+(def- put-row5 ((r sy/SyncReplica) (name str) (n i64) (pt i64)) -> sy/SyncReplica
+  (f/must "row 5 by row" (sy/sync-local-upsert-row (f/must "row 5 by cell" (sy/sync-local-upsert-cell r 1 (row5 name n) pt))
+                                                   2 (row5 name n) pt)))
+(def- shows ((r sy/SyncReplica) (tid i64) (pk i64)) -> (? dbt/DbRow) (f/must "read" (sy/sync-replica-read-row r tid pk)))
+
+;; Heap charge of a replica counted again from its rows and tree nodes, and whether it is the one that the replica keeps.
+(def- charge ((t sy/SyncTable) (cs (list i64)) (rs (list i64)) (acc i64)) -> i64
+  (cond ((not (null cs)) (charge t (cdr cs) rs (fx+ acc (sy/sync-row-heap-bytes t (sy/SyncRowCell (get (sy/synctable-cell-rows t) (car cs)))))))
+        ((not (null rs)) (charge t nil (cdr rs) (fx+ acc (sy/sync-row-heap-bytes t (sy/SyncRowGran (get (sy/synctable-row-rows t) (car rs)))))))
+        (t (fx+ acc (fx* 128 (ft/fptree-node-count (sy/synctable-fp-tree t)))))))
+(def- charged-p ((r sy/SyncReplica)) -> bool
+  (let ((of (lambda ((tid i64)) -> i64
+              (let ((t (table-of r tid))) (charge t (map-keys (sy/synctable-cell-rows t)) (map-keys (sy/synctable-row-rows t)) 0)))))
+    (fx= (sy/sync-replica-est-bytes r) (fx+ (of 1) (of 2)))))
+
+;; A key column behind another column: both columns around it are stored, travel to a peer that has an older version, and
+;; count for the heap. A key outside its range can't be deleted.
+(def- g-key-second () -> bool
+  (let* ((a (put-row5 (key-second-peer 11001) "old" 1 5000)) (e (drive (key-second-peer 11002) a (start (key-second-peer 11002) 9) 5100 10 9))
+         (b (put-row5 (end-b e) "new" 2 5200)) (e2 (drive (end-a e) b (start (end-a e) 9) 5300 10 9)) (r (end-a e2)))
+    (and (converged "key behind a column" e) (converged "update of a key behind a column" e2)
+         (f/chk "both columns arrive" (and (equal (shows r 1 5) (row5 "new" 2)) (equal (shows r 2 5) (row5 "new" 2))))
+         (f/chk "heap of rows with the key behind a column" (and (charged-p b) (charged-p r)))
+         (f/want "delete of the last key" 0 (err-code (sy/sync-local-delete-cell r 1 9 5400)))
+         (f/want "delete by cell of a key out of range" 14 (err-code (sy/sync-local-delete-cell r 1 10 5400)))
+         (f/want "delete by row of a key out of range" 14 (err-code (sy/sync-local-delete-row r 2 10 5400))))))
+
+;; A replica joins a group only when every table is empty. It has at most 256 tables, a pass id is at least one, a write at
+;; the end of the clock is clock-exhausted, and busy and storage-full keep their wire codes.
+(def- g-limits-of-replicas () -> bool
+  (let* ((new (lambda ((ts (list val/MobileTable))) -> (res/Result sy/SyncReplica sy/SyncErr) (sy/sync-replica-new 11003 ts nil nil 0)))
+         (many (lambda ((n i64)) -> i64
+                 (err-code (new (f/tabulate 1 n (lambda ((i i64)) -> val/MobileTable (f/table i (val/SyncRow) (list 'i64) 0)))))))
+         (r (f/must "new" (new (TBLS)))))
+    (and (f/want "a row in the second table only" 4 (err-code (sy/sync-join-group (put2 r 2 1 "b" 5000) 555)))
+         (f/want "256 tables" 0 (many 256)) (f/want "257 tables" 1 (many 257))
+         (f/want "pass id one" 0 (err-code (sy/sync-pass-start (peer 11003) "p" 1 9)))
+         (f/want "pass id zero" 1 (err-code (sy/sync-pass-start (peer 11003) "p" 0 9)))
+         (f/want "write at the end of the clock" 6
+                 (err-code (sy/sync-local-upsert-row (peer 11003) 2 (row2 1 "x") (rg/HLC-CEILING-MS))))
+         (f/want "busy" 1 (sy/sync-resp-status-code (sy/RespBusy)))
+         (f/want "storage full" 8 (sy/sync-resp-status-code (sy/RespStorageFull))))))
+
+;; Headers below the version or above the fingerprint length get no answer, and a push of the other granularity is refused.
+(def- g-refused-shapes () -> bool
+  (let* ((r (peer 11004)) (fp (sy/syncreplica-schema-fp r)) (v (f/version 5000 7))
+         (go (lambda ((ver i64) (s str)) -> i64
+               (status (sy/sync-respond r (sy/make-syncreq (sy/make-syncmsghdr ver 555 s 1 1) (list (sy/ReqRoots))) 5000 10))))
+         (push (lambda ((tid i64) (x sy/SyncRow)) -> i64 (status (ask r (list (sy/ReqPush tid (list x))) 5000 10))))
+         (cell1 (f/cell-row 1 v (rg/LiveAlive) (map))) (row1 (f/gran-row 1 v (vec))))
+    (and (f/want "version one" 0 (go 1 fp)) (f/want "version zero" -1 (go 0 fp)) (f/want "33 byte fingerprint" -1 (go 1 (cat fp "x")))
+         (f/want "cells for cells" 0 (push 1 cell1)) (f/want "a row for rows" 0 (push 2 row1))
+         (f/want "cells for rows" 6 (push 2 cell1)) (f/want "a row for cells" 6 (push 1 row1)))))
+
+;; A migration recounts the rows of its own table only, and keeps the allowed clock skew.
+(def- g-migrated () -> bool
+  (let* ((ts (TBLS)) (r (put2 (put1 (put1 (peer 11005) 1 "a" 1.0 5000) 2 "b" 2.0 5000) 2 3 "c" 5000))
+         (x (f/must "extend 1" (sy/sync-replica-extend r 1 1 (list (f/table 1 (val/SyncCell) (list 'str 'f64 'i64) 32) (nth 1 ts)))))
+         (y (f/must "extend 2" (sy/sync-replica-extend r 2 1 (list (car ts) (f/table 2 (val/SyncRow) (list 'str 'i64) 32)))))
+         (last (fx+ 5000 (rg/HLC-DEFAULT-MAX-SKEW-MS)))
+         (skew (lambda ((ms i64)) -> bool (sy/respondresult-clock-skew-diag (ask x (list (sy/ReqPush 2 (list (f/gran-dead 9 (f/version ms 7))))) 5000 10)))))
+    (and (f/chk "heap before a migration" (charged-p r)) (f/chk "heap after a column for cells" (charged-p x))
+         (f/chk "heap after a column for rows" (charged-p y))
+         (f/want "a column costs each cell row 118 bytes" (fx+ (sy/sync-replica-est-bytes r) 236) (sy/sync-replica-est-bytes x))
+         (f/chk "the last allowed stamp after a migration" (not (skew last))) (f/chk "one more is ahead" (skew (fx+ last 1))))))
+
+;; At time zero without allowed skew only stamps of time zero count, for cells and rows. A row stamp exactly at the skew
+;; limit moves the clock. A column with stamp zero that joins a row is a change.
+(def- g-clock-edges () -> bool
+  (let* ((none (f/must "confirm" (sy/sync-confirm-group (f/must "join" (sy/sync-join-group
+                 (f/must "new" (sy/sync-replica-new 11006 (TBLS) nil nil 0)) 555)))))
+         (at (lambda ((r sy/SyncReplica) (tid i64) (ms i64) (pt i64)) -> sy/RespondResult
+               (ask r (list (sy/ReqPush tid (list (if (fx= tid 1) (f/cell-row 1 (f/version ms 7) (rg/LiveAlive) (map)) (f/gran-dead 1 (f/version ms 7)))))) pt 10)))
+         (ahead (lambda ((tid i64)) -> bool
+                  (let ((rr (at none tid 1 0)))
+                    (and (sy/respondresult-clock-skew-diag rr) (clock-is "a stamp ahead of time zero" rr 0 0)
+                         (not (sy/respondresult-clock-skew-diag (at none tid 0 0)))))))
+         (last (fx+ 5000 (rg/HLC-DEFAULT-MAX-SKEW-MS))) (r (sy/respondresult-replica (at (peer 11007) 1 0 0)))
+         (add (ask r (list (sy/ReqPush 1 (list (f/cell-row 1 (f/version 0 7) (rg/LiveAlive) (map 2 (f/text-reg 0 7 "zero")))))) 0 10)))
+    (and (f/chk "cells ahead of time zero" (ahead 1)) (f/chk "a row ahead of time zero" (ahead 2))
+         (clock-is "row at the skew limit" (at (peer 11007) 2 last 5000) last 1)
+         (f/chk "a column of stamp zero is stored"
+                (and (sy/respondresult-changed add)
+                     (equal (shows (sy/respondresult-replica add) 1 1) (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "zero") (dbt/DbNull)))))))))
+
+;; ---- 12: what a responder takes and answers
+
+;; Rows of a push that fill the log room to the byte are all merged. One byte less leaves the last row out, and a room
+;; smaller than the first row still takes that one. A delete marker of a row costs its exact log bytes.
+(def- g-room-edges () -> bool
+  (let* ((r (peer 12001)) (ks (f/visit-order 1 3)) (rows (f/map-list (lambda ((pk i64)) -> sy/SyncRow (f/gran-dead pk (f/version 5000 7))) ks))
+         (mt (sy/synctable-mt (table-of r 2))) (one (sy/sync-row-frame-bytes mt (car rows) (sy/sync-row-est-bytes (car rows))))
+         (took (lambda ((room i64)) -> i64
+                 (map-len (sy/synctable-row-rows (table-of (sy/respondresult-replica
+                   (sy/sync-respond-room r (sy/make-syncreq (hdr r) (list (sy/ReqPush 2 rows) (sy/ReqRowsFor 2 ks))) 5000 10 -1 room)) 2))))))
+    (and (f/want "estimate of a delete marker" 32 (sy/sync-row-est-bytes (car rows))) (f/want "log bytes of a delete marker" 41 one)
+         (f/want "log bytes of a cell delete" 41
+                 (let ((x (f/cell-row 1 (f/version 5000 7) (rg/LiveDeleted) (map))))
+                   (sy/sync-row-frame-bytes (sy/synctable-mt (table-of r 1)) x (sy/sync-row-est-bytes x))))
+         (f/want "exact room" 3 (took (fx* 3 one))) (f/want "a byte short" 2 (took (fx- (fx* 3 one) 1)))
+         (f/want "less than one row" 1 (took 1)))))
+
+;; A rows-for answer holds as many keys as rows are allowed. Queries that find no room left are named exactly, by kind,
+;; table and prefix, and the size of such an answer is exact.
+(def- g-no-room-left () -> bool
+  (let* ((r (put1 (put1 (put1 (peer 12002) 1 "a" 1.0 5000) 2 "b" 1.0 5000) 3 "c" 1.0 5000)) (ks (f/visit-order 1 4)) (root (ft/prefix-root))
+         (c0 (child root 0)) (all (sy/ReqRows 1 root nil (rg/make-mixedkey 0 0))) (pks (sy/ReqRowsFor 1 ks))
+         (n-of (lambda ((most i64)) -> i64
+                 (match (items (ask r (list pks) 5000 most)) ((cons (sy/AnsRowsFor 1 its more) nil) (if (eq more (fx< most 4)) (len its) -1)) (_ -2))))
+         (rest (cdr (items (ask r (list (sy/ReqRows 1 root nil (rg/make-mixedkey 0 0)) all pks) 5000 3))))
+         (full (f/drop 256 (items (ask r (append (children 256) (list (sy/ReqRoots) (sy/ReqChildren 1 c0) (sy/ReqKeys 1 root))) 5000 10))))
+         (sized (lambda ((its (list sy/SyncRespItem))) -> bool
+                  (match (syc/admc-encode-resp (sy/make-syncresp (hdr r) (sy/RespOk) its)) ((res/Ok b) (fx= (len b) (sy/sync-resp-wire-bytes its 70))) (_ nil)))))
+    (and (f/want "one key" 1 (n-of 1)) (f/want "two keys" 2 (n-of 2)) (f/want "three keys" 3 (n-of 3)) (f/want "four keys" 4 (n-of 4))
+         (f/chk "rows and keys without row room" (equal rest (list (sy/AnsRetry 4 1 root) (sy/AnsRetry 5 1 root))))
+         (f/chk "roots, children and keys without fingerprint room"
+                (equal full (list (sy/AnsRetry 1 0 root) (sy/AnsRetry 2 1 c0) (sy/AnsRetry 3 1 root))))
+         (f/chk "exact size with retries" (sized full)) (f/chk "exact size with an absent key" (sized (items (ask r (list pks) 5000 9)))))))
+
+;; ---- 13: what a requester sends and accepts
+
+;; Answers of a list, each of which must fail the pass, for table 1 changed to the tables around it.
+(def- other-tables ((name str) (r sy/SyncReplica) (st sy/PassStep) (its (fn (i64) (list sy/SyncRespItem)))) -> bool
+  (and (f/want name 0 (failed (reply r st (its 1)))) (rejects name r st (list (cons "table below" (its 0)) (cons "table above" (its 2))))))
+
+;; Every answer has to name the table, the prefix and the number of rows that the request had.
+(def- g-crossed-answers () -> bool
+  (let* ((r (put1 (peer 13001) 1 "a" 1.0 5000)) (root (ft/prefix-root)) (none (ft/fpsummary-empty)) (st (start r 20))
+         (keys (reply r st (roots (sum 2 9 9)))) (slice (reply r keys (list (sy/AnsKeys 1 root nil nil))))
+         (push (reply r st (roots none))) (pull (reply (peer 13002) (start (peer 13002) 20) (roots (sum 1 9 9))))
+         (row (f/cell-row 4 (f/version 5000 7) (rg/LiveAlive) (map))) (c1 (child root 1)) (c0 (child root 0))
+         (kids (lambda ((tid i64) (p ft/Prefix)) -> (list sy/SyncRespItem) (list (sy/AnsChildren tid p (empties 16)))))
+         (down (reply r st (roots (sum 65 9 9))))
+         (r3 (put1 (put1 (put1 (peer 13009) (key-in-nib 1 0) "x" 1.0 5000) (key-in-nib 1 1) "y" 1.0 5000) (key-in-nib 1 2) "z" 1.0 5000))
+         (two (reply r3 (reply r3 (start r3 20) (roots (sum 65 9 9)))
+                     (list (sy/AnsChildren 1 root (cons (sum 65 3 3) (cons (sum 65 4 4) (cons (sum 65 5 5) (empties 13))))))))
+         (retry (lambda ((tid i64) (kind i64) (p ft/Prefix)) -> (list sy/SyncRespItem)
+                  (append (kids 1 c0) (list (sy/AnsRetry kind tid p) (sy/AnsRetry 2 1 (child root 2))))))
+         (counted (lambda ((n i64)) -> (list sy/SyncRespItem) (list (sy/AnsPushOk 1 n) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 1)) nil)))))
+    (and (rejects "roots" r st (list (cons "tables below" (list (sy/AnsRoots (list (cons 0 none) (cons 2 none)))))
+                                     (cons "tables above" (list (sy/AnsRoots (list (cons 1 none) (cons 3 none)))))
+                                     (cons "one table" (list (sy/AnsRoots (list (cons 1 none)))))
+                                     (cons "roots twice" (append (roots none) (roots none)))))
+         (rejects "prefix below the root" r keys (list (cons "keys" (list (sy/AnsKeys 1 c0 nil nil)))))
+         (rejects "prefix below the root" r down (list (cons "children" (kids 1 c0))))
+         (rejects "prefix below the root" (peer 13002) pull (list (cons "rows" (list (sy/AnsRows 1 c0 nil nil)))))
+         (other-tables "keys" r keys (lambda ((tid i64)) -> (list sy/SyncRespItem) (list (sy/AnsKeys tid root nil nil))))
+         (other-tables "push" r push (lambda ((tid i64)) -> (list sy/SyncRespItem) (list (sy/AnsPushOk tid 1))))
+         (other-tables "rows" (peer 13002) pull (lambda ((tid i64)) -> (list sy/SyncRespItem) (list (sy/AnsRows tid root (list row) nil))))
+         (other-tables "children" r down (lambda ((tid i64)) -> (list sy/SyncRespItem) (kids tid root)))
+         (other-tables "slice" r slice (lambda ((tid i64)) -> (list sy/SyncRespItem)
+                                         (list (sy/AnsPushOk 1 1) (sy/AnsRowsFor tid (list (sy/SyncGotAbsent 1)) nil))))
+         (other-tables "push beside a slice" r slice (lambda ((tid i64)) -> (list sy/SyncRespItem)
+                                         (list (sy/AnsPushOk tid 1) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent 1)) nil))))
+         (other-tables "retry" r3 two (lambda ((tid i64)) -> (list sy/SyncRespItem) (retry tid 2 c1)))
+         (rejects "retry" r3 two (list (cons "kind above" (retry 1 3 c1)) (cons "prefix before" (retry 1 2 c0))
+                                      (cons "prefix after" (retry 1 2 (child root 3))) (cons "deeper" (retry 1 2 (child c1 0)))
+                                      (cons "shorter" (retry 1 2 root))))
+         (rejects "push" r push (list (cons "fewer rows" (list (sy/AnsPushOk 1 0)))))
+         (rejects "slice" r slice (list (cons "fewer rows" (counted 0)) (cons "more rows" (counted 2)))))))
+
+;; Up to 64 rows on both sides are compared by keys, more by children. Peers with 40 rows each that the other lacks settle
+;; one leaf in slices of 64 and 16 keys. A row at the first mixed key is pushed.
+(def- g-slice-edges () -> bool
+  (let* ((asks-of (lambda ((own i64) (far i64)) -> (list sy/SyncReqItem)
+                    (let ((r (put-later (peer 13003) 1 own))) (asks (reply r (start r 9) (roots (sum far 9 9)))))))
+         (root (ft/prefix-root)) (by-keys (list (sy/ReqKeys 1 root))) (by-kids (list (sy/ReqChildren 1 root)))
+         (a (put-range (peer 13004) 1 40 "a" 5000)) (b (put-range (peer 13005) 101 140 "b" 5000)) (e (drive a b (start a 9) 5100 1000 9))
+         (first (rg/unmix-pk (rg/make-mixedkey 0 0))) (z (put1 (peer 13006) first "first" 1.0 5000)))
+    (and (f/chk "64 and 64 rows" (equal (asks-of 64 64) by-keys)) (f/chk "65 and 64 rows" (equal (asks-of 65 64) by-kids))
+         (f/chk "64 and 65 rows" (equal (asks-of 64 65) by-kids))
+         (converged "40 rows on each side" e) (f/want "roots, keys, two slices, roots" 5 (trips e))
+         (converged "row at the first mixed key" (drive z (peer 13007) (start z 9) 5100 10 9)))))
+
+;; A refused push spends one round trip and is sent again with its first row alone when that takes more than half its bytes.
+(def- g-refused-push () -> bool
+  (let* ((ks (f/visit-order 1 2)) (r (put2 (put2 (peer 13008) 2 (car ks) (f/copies 65 30) 5000) 2 (nth 1 ks) "b" 5000))
+         (empty (list (sy/AnsRoots (list (cons 1 (ft/fpsummary-empty)) (cons 2 (ft/fpsummary-empty))))))
+         (refuse (lambda ((budget i64)) -> sy/PassStep (reply-status r (reply r (start r budget) empty) (sy/RespCapacityExceeded) nil))))
+    (and (f/chk "one row less" (equal (asks (refuse 3)) (list (sy/ReqPush 2 (list (gran r 2 (car ks)))))))
+         (f/want "round trips so far" 2 (match (refuse 3) ((sy/PassSendReq p _ _ _) (sy/syncpass-round-trips p)) (_ -1)))
+         (f/chk "a spent budget pauses" (match (refuse 2) ((sy/PassPaused _ _ _) t) (_ nil))))))
+
+;; ---- 14: several peers
+
+;; A row from a clock that is far ahead is kept without moving the own clock. A local write and a local delete still replace
+;; it, on every peer that has or gets the row.
+(def- g-far-row-replaced () -> bool
+  (let* ((far (far-pt 5000)) (b (put2 (put1 (peer 14001) 1 "far" 1.0 far) 2 1 "far" far))
+         (e (drive (peer 14002) b (start (peer 14002) 9) 5000 10 9)) (a (end-a e)) (w (put2 (put1 a 1 "near" 2.0 5001) 2 1 "near" 5001))
+         (e2 (drive (peer 14003) w (start (peer 14003) 9) 5000 10 9))
+         (e3 (drive (end-a e2) b (start (end-a e2) 9) 5000 10 9))
+         (d (del2 (del1 w 1 5002) 1 5002)) (e4 (drive (end-b e3) d (start (end-b e3) 9) 5000 10 9)))
+    (and (converged "far rows" e) (f/chk "the far row is shown" (equal (shows a 1 1) (row1 1 "far" 1.0)))
+         (f/want "clock after writes over far rows" 5001 (rg/hlc-ms (sy/syncreplica-hlc w)))
+         (converged "third peer" e2) (converged "peer that is ahead" e3) (converged "after the delete" e4)
+         (f/chk "the write replaces the far rows" (and (equal (shows (end-b e3) 1 1) (row1 1 "near" 2.0)) (equal (shows (end-b e3) 2 1) (row2 1 "near"))))
+         (f/chk "the delete replaces the write" (and (null (shows (end-a e4) 1 1)) (null (shows (end-a e4) 2 1)))))))
+
+;; A peer: its replica and passes, and how far its wall clock is ahead. A message with its receiver and sender.
+(struct Node (rep sy/SyncReplica) (mgr sy/SyncManager) (ahead i64))
+(struct Mail (to i64) (from i64) (ask? bool) (wire str))
+;; All peers, the messages on their way, every message ever sent, the time, and for each row (1,000 times the table plus the
+;; key) the version and values of its latest write, kept apart from the merge code.
+(struct Won (ver rg/RegVer) (row (? dbt/DbRow)))
+(struct Net (nodes (vec Node)) (mail (list Mail)) (sent (list Mail)) (now i64) (won (map i64 Won)) (done i64))
+(def- node ((w Net) (i i64)) -> Node (vec-ref (net-nodes w) i))
+(def- rep-of ((w Net) (i i64)) -> sy/SyncReplica (node-rep (node w i)))
+
+;; Net after peer i got this replica and these passes, which must keep its clock and heap total right.
+(def- with-node ((w Net) (i i64) (r sy/SyncReplica) (m sy/SyncManager)) -> Net
+  (progn (f/chk "clocks never go back" (fx>= (rg/hlc-cmp (sy/syncreplica-hlc r) (sy/syncreplica-hlc (rep-of w i))) 0))
+         (f/chk "heap total" (charged-p r))
+         (make-net (vec-set (net-nodes w) i (make-node r m (node-ahead (node w i)))) (net-mail w) (net-sent w) (net-now w) (net-won w) (net-done w))))
+(def- send ((w Net) (m Mail)) -> Net
+  (make-net (net-nodes w) (cons m (net-mail w)) (cons m (net-sent w)) (net-now w) (net-won w) (net-done w)))
+(def- with-mail ((w Net) (mail (list Mail))) -> Net (make-net (net-nodes w) mail (net-sent w) (net-now w) (net-won w) (net-done w)))
+
+;; Row of table 2, with an empty last column once the table has three.
+(def- row2-of ((r sy/SyncReplica) (pk i64) (name str)) -> dbt/DbRow
+  (if (fx= (vec-len (val/mobiletable-col-ids (sy/synctable-mt (table-of r 2)))) 2) (row2 pk name)
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText name) (dbt/DbNull)))))
+;; Local write k of peer i: it deletes or sets the row, and the net notes it when its version is the latest.
+(def- wrote ((w Net) (i i64) (tid i64) (pk i64) (k i64)) -> Net
+  (let* ((n (node w i)) (r (node-rep n)) (pt (fx+ (net-now w) (node-ahead n))) (name (cat "w" (cd/u60-to-dec k))) (dead (fx= (fxmod k 5) 0))
+         (r1 (cond ((fx= tid 1) (if dead (del1 r pk pt) (put1 r pk name (f64 k) pt))) (dead (del2 r pk pt))
+                   (t (f/must "write" (sy/sync-local-upsert-row r 2 (row2-of r pk name) pt)))))
+         (v (match (if (fx= tid 1) (cell r1 pk) (gran r1 2 pk)) ((sy/SyncRowCell c) (rg/livereg-ver (rg/cellrow-live c))) ((sy/SyncRowGran g) (rg/rowgranrow-ver g))))
+         (key (fx+ (fx* 1000 tid) pk)) (old (get-or (net-won w) key nil)) (w1 (with-node w i r1 (node-mgr n))))
+    (make-net (net-nodes w1) (net-mail w1) (net-sent w1) (fx+ (net-now w1) (fxmod k 2))
+              (if (or (null old) (fx> (rg/regver-cmp v (won-ver old)) 0)) (put (net-won w1) key (make-won v (shows r1 tid pk))) (net-won w1)) (net-done w1))))
+(def- writes ((w Net) (x i64) (k i64) (n i64)) -> Net
+  (if (fx> k n) w (writes (wrote w (f/pick x 4) (fx+ 1 (f/pick (f/next-rand x) 2)) (fx+ 1 (f/pick (f/next-rand (fx+ x 7)) 30)) k) (f/next-rand (fx+ x 3)) (fx+ k 1) n)))
+
+;; Net after a pass step of peer i with peer j. No clock here is too far ahead, so no step may say so.
+(def- stepped ((w Net) (i i64) (j i64) (m sy/SyncManager) (st sy/PassStep)) -> Net
+  (match st
+    ((sy/PassSendReq _ q r skew)
+     (progn (f/chk "no skew" (not skew)) (send (with-node w i r m) (make-mail j i t (f/must "request" (syc/admc-encode-req q))))))
+    ((sy/PassDone _ r skew)
+     (let ((w1 (with-node w i r m)))
+       (progn (f/chk "no skew" (not skew)) (make-net (net-nodes w1) (net-mail w1) (net-sent w1) (net-now w1) (net-won w1) (fx+ (net-done w1) 1)))))
+    ((sy/PassPaused _ r skew) (progn (f/chk "no skew" (not skew)) (with-node w i r m)))
+    ((sy/PassFailed _ e r) (progn (f/want "only another schema fails a pass" 9 (sy/sync-err-code e)) (with-node w i r m)))))
+(def- begin ((w Net) (i i64) (j i64) (budget i64)) -> Net
+  (let ((s (mgr-start-budget (node-mgr (node w i)) (rep-of w i) (cat "peer" (cd/u60-to-dec j)) (fx+ 1 (len (net-sent w))) budget))) (stepped w i j (car s) (cdr s))))
+
+;; Net after a message arrives. A request is answered with at most `rows` rows; a refusal changes nothing.
+(def- arrives ((w Net) (m Mail) (rows i64)) -> Net
+  (let* ((i (mail-to m)) (n (node w i)) (r (node-rep n)) (pt (fx+ (net-now w) (node-ahead n))))
+    (if (mail-ask? m)
+      (let* ((rr (sy/sync-respond r (f/must "request" (syc/admc-decode-req (mail-wire m))) pt rows)) (r1 (sy/respondresult-replica rr)) (a (sy/respondresult-resp rr)))
+        (f/chk "answers are normal or name another schema" (or (fx= (status rr) 0) (and (fx= (status rr) 4) (eq r1 r))))
+        (if (null a) (error "FAIL: no answer")
+          (send (with-node w i r1 (node-mgr n)) (make-mail (mail-from m) i nil (f/must "answer" (syc/admc-encode-resp a))))))
+      (let ((s (sy/sync-mgr-on-resp (node-mgr n) r (cat "peer" (cd/u60-to-dec (mail-from m))) (f/must "answer" (syc/admc-decode-resp (mail-wire m))) pt)))
+        (match (cdr s) (nil w) (st (stepped w i (mail-from m) (car s) st)))))))
+
+;; True when neither message kind decodes from these bytes.
+(def- garbage-p ((b str)) -> bool (and (res/err-p (syc/admc-decode-req b)) (res/err-p (syc/admc-decode-resp b))))
+;; Deliver up to `fuel` messages, any of them first. With `rough` every third one arrives twice,
+;; every ninth one is lost while any earlier one arrives again, and cut or damaged messages are refused.
+(def- deliver ((w Net) (x i64) (rough bool) (rows i64) (fuel i64)) -> Net
+  (if (or (null (net-mail w)) (fx= fuel 0)) w
+    (let* ((k (f/pick x (len (net-mail w)))) (m (nth k (net-mail w))) (left (with-mail w (append (f/take k (net-mail w)) (f/drop (fx+ k 1) (net-mail w)))))
+           (b (mail-wire m)) (at (f/pick (f/next-rand x) (len b))) (once (arrives left m rows)))
+      (f/chk "a cut or damaged message is refused"
+             (or (not rough) (and (garbage-p (sub b 0 at)) (garbage-p (cat (sub b 0 at) (bytes-byte (fxxor 64 (char-code-at b at))) (sub b (fx+ at 1) (len b)))))))
+      (deliver (cond ((not rough) once)
+                     ((fx= (fxmod fuel 9) 0) (arrives left (nth (f/pick (f/next-rand (fx+ x 1)) (len (net-sent w))) (net-sent w)) rows))
+                     ((fx= (fxmod fuel 3) 0) (arrives once m rows)) (t once))
+               (f/next-rand (fx+ x 5)) rough rows (fx- fuel 1)))))
+
+;; Peer i after a crash: its passes are gone, and a checkpoint gives back its registers, clock and group.
+(def- crashed ((w Net) (i i64)) -> Net
+  (let* ((r (rep-of w i)) (raw (f/must "ADRG" (sp/adrg-encode r)))
+         (r1 (f/must "restore" (sp/sync-restore-from-adrg (f/must "new" (sy/sync-replica-new (fx+ 14020 i) (tables-of r) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS)))
+                                                         (f/must "ADRG decode" (sp/adrg-decode raw)) nil))))
+    (progn (f/chk "restored registers" (replicas-roots-eq-p r r1 (list 1 2)))
+           (f/chk "restored binding and clock"
+                  (and (equal (sy/syncreplica-bind r) (sy/syncreplica-bind r1)) (equal (sy/syncreplica-hlc r) (sy/syncreplica-hlc r1))))
+           (with-node w i r1 (sy/sync-mgr-empty)))))
+(def- tables-of ((r sy/SyncReplica)) -> (list val/MobileTable) (list (sy/synctable-mt (table-of r 1)) (sy/synctable-mt (table-of r 2))))
+;; Peer i with a new column in table 2, in the middle of its passes.
+(def- migrated ((w Net) (i i64)) -> Net
+  (with-node w i (f/must "extend" (sy/sync-replica-extend (rep-of w i) 2 1 (list (car (TBLS)) (f/table 2 (val/SyncRow) (list 'str 'i64) 32)))) (node-mgr (node w i))))
+
+;; Every pair of neighbours syncs at once, with this round-trip budget.
+(def- ring ((w Net) (i i64) (budget i64)) -> Net (if (fx>= i 4) w (ring (begin w i (fxmod (fx+ i 1) 4) budget) (fx+ i 1) budget)))
+;; Rough round n: the messages, writes of all peers between them, and a new start of what was lost.
+(def- rounds ((w Net) (x i64) (n i64) (rows i64)) -> Net
+  (if (fx= n 0) w
+    (let ((w1 (deliver (ring (writes w x (fx* 10 n) (fx+ (fx* 10 n) 9)) 0 (fx+ 2 n)) (f/next-rand x) t rows 3000)))
+      (progn (f/chk "messages end" (null (net-mail w1))) (rounds w1 (f/next-rand (fx+ x 1)) (fx- n 1) rows)))))
+;; Peers 1..3 sync with peer 0 one after another, `n` times.
+(def- star ((w Net) (i i64) (n i64)) -> Net
+  (cond ((fx= n 0) w) ((fx= i 4) (star w 1 (fx- n 1)))
+        (t (let ((w1 (deliver (begin (with-node w i (rep-of w i) (sy/sync-mgr-empty)) i 0 1000) 1 nil 1000 3000)))
+             (progn (f/want "a quiet pass ends" (fx+ (net-done w) 1) (net-done w1))
+                    (f/chk "a finished pass leaves equal replicas" (replicas-roots-eq-p (rep-of w1 i) (rep-of w1 0) (list 1 2)))
+                    (star w1 (fx+ i 1) n))))))
+
+;; First values of a row, without the column that a migration adds.
+(def- values-of ((row (? dbt/DbRow)) (tid i64)) -> (list dbt/DbVal)
+  (if (null row) nil
+    (let ((vs (dbt/dbrow-vals row))) (if (fx= tid 1) (list (vec-ref vs 1) (vec-ref vs 2)) (list (vec-ref vs 1))))))
+(def- latest-p ((w Net) (i i64) (keys (list i64))) -> bool
+  (or (null keys)
+      (let* ((k (car keys)) (tid (fx/ k 1000)) (pk (fxmod k 1000)))
+        (and (equal (values-of (shows (rep-of w i) tid pk) tid) (values-of (won-row (get (net-won w) k)) tid)) (latest-p w i (cdr keys))))))
+
+;; Four peers that share 120 rows write to 30 keys of both tables over a rough network. In the middle of a round one crashes
+;; and another migrates, after which peers of both schemas refuse each other. Once all have migrated, quiet passes give
+;; every peer the latest write of every row.
+(def- g-four-peers ((seed i64) (rows i64)) -> bool
+  (let* ((new (lambda ((i i64)) -> Node (make-node (peer (fx+ 14010 i)) (sy/sync-mgr-empty) (at (vec 0 40 -30 7) i))))
+         (n0 (new 0)) (full (make-node (put-range (node-rep n0) 31 150 "base" 9000) (node-mgr n0) 0))
+         (w (star (make-net (vec full (new 1) (new 2) (new 3)) nil nil 10000 (map) 0) 1 1))
+         (w1 (rounds w seed 3 rows)) (w2 (rounds (migrated (crashed (deliver (ring w1 0 2) seed t rows 6) 2) 0) (fx+ seed 1) 2 rows))
+         (w3 (rounds (migrated (migrated (migrated w2 1) 2) 3) (fx+ seed 2) 2 rows)) (w4 (star w3 1 2)) (keys (map-keys (net-won w4))))
+    (and (f/chk "many rows were written" (fx> (len keys) 20))
+         (f/chk "every peer shows the latest writes" (and (latest-p w4 0 keys) (latest-p w4 1 keys) (latest-p w4 2 keys) (latest-p w4 3 keys))))))
 
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
@@ -264,5 +615,8 @@
            (f/chk "responder exact budget boundary" (g-responder-budget-exact))
            (f/chk "rows changed since an older schema" (g-extract-from-older-schema))
            (g-correlation) (g-stale-request) (g-busy-empty) (g-busy)
-                               (g-siblings))
+           (g-siblings)
+           (g-key-second) (g-limits-of-replicas) (g-refused-shapes) (g-migrated) (g-clock-edges)
+           (g-room-edges) (g-no-room-left) (g-crossed-answers) (g-slice-edges) (g-refused-push)
+           (g-far-row-replaced) (g-four-peers 41 1000) (g-four-peers 1977 3))
     0 1))
