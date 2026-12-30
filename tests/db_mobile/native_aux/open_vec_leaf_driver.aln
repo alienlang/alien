@@ -158,20 +158,33 @@
 (def- tag64s ((p int) (xs (list i64))) -> int !ffi (if (null xs) p (tag64s (tag64 p (car xs)) (cdr xs))))
 (def- zero-at ((p int)) -> int !ffi (ffi-write-u8 p 0 0) (ffi-ptr-add p 1))
 
-;; The value at p as text and its length: - for null, f and t, numbers, names, #n.b for n bytes that start with b, and lists.
-(def- shown ((p int)) -> (pair str i64) !ffi
-  (let ((tag (ffi-read-u8 p 0)))
-    (cond ((fx= tag 0) (cons "-" 1)) ((fx= tag 1) (cons "f" 1)) ((fx= tag 2) (cons "t" 1))
-          ((fx= tag 3) (cons (str (small-signed (ffi-read-i64 p 1))) 9))
-          (t (let ((n (ffi-read-i32 p 1)))
-               (cond ((fx= tag 7) (shown-list p n 5 "["))
-                     ((fx= tag 5) (cons (ffi-read-str (ffi-ptr-add p 5) n) (fx+ 5 n)))
-                     (t (cons (cat "#" (str n) (if (fx= n 0) "" (cat "." (str (ffi-read-u8 p 5))))) (fx+ 5 n)))))))))
-(def- shown-list ((p int) (n i64) (o i64) (acc str)) -> (pair str i64) !ffi
-  (if (fx= n 0)
-    (cons (cat acc "]") o)
-    (let ((x (shown (ffi-ptr-add p o))))
-      (shown-list p (fx- n 1) (fx+ o (cdr x)) (cat acc (if (equal acc "[") "" ",") (car x))))))
+;; The value at p within lim bytes as text and its length: - for null, f and t, numbers, names, #n.b for n bytes that start
+;; with b, lists, and ? for truncated or unknown payloads (such as uninitialized memory under a planted fault).
+(def- shown ((p int) (lim i64)) -> (pair str i64) !ffi
+  (if (fx<= lim 0)
+    (cons "?" 0)
+    (let ((tag (ffi-read-u8 p 0)))
+      (cond ((fx= tag 0) (cons "-" 1))
+            ((fx= tag 1) (cons "f" 1))
+            ((fx= tag 2) (cons "t" 1))
+            ((fx= tag 3) (if (fx< lim 9) (cons "?" lim) (cons (str (small-signed (ffi-read-i64 p 1))) 9)))
+            ((or (fx= tag 5) (fx= tag 6) (fx= tag 7))
+             (if (fx< lim 5)
+               (cons "?" lim)
+               (let ((n (ffi-read-i32 p 1)))
+                 (cond ((fx< n 0) (cons "?" lim))
+                       ((fx= tag 7) (shown-list p n 5 lim "["))
+                       ((fx> n (fx- lim 5)) (cons "?" lim))
+                       ((fx= tag 5) (cons (ffi-read-str (ffi-ptr-add p 5) n) (fx+ 5 n)))
+                       (t (cons (cat "#" (str n) (if (fx= n 0) "" (cat "." (str (ffi-read-u8 p 5))))) (fx+ 5 n)))))))
+            (t (cons "?" lim))))))
+(def- shown-list ((p int) (n i64) (o i64) (lim i64) (acc str)) -> (pair str i64) !ffi
+  (cond ((fx= n 0) (cons (cat acc "]") o))
+        ((fx>= o lim) (cons "?" lim))
+        (t (let ((x (shown (ffi-ptr-add p o) (fx- lim o))))
+             (if (fx<= (cdr x) 0)
+               (cons "?" lim)
+               (shown-list p (fx- n 1) (fx+ o (cdr x)) lim (cat acc (if (equal acc "[") "" ",") (car x))))))))
 (def- small-signed ((v int)) -> i64 (if (fixnump v) v 0))
 
 ;; Finish the ADMR at r whose body ends at e, with status s; its length.
@@ -233,11 +246,12 @@
   (cond ((fx= op 2) (select-body b)) ((fx= op 4) (if (= (w (x-files)) 0) (inspect-body b) (files-body b))) ((fx= op 5) (load-body b)) ((fx= op 6) (end-body b (ffi-read-u8 (ffi-ptr-add (w 2) 8) (abi-off "AdmStoreHandle" "writable")))) (t (zero-at b))))
 
 ;; Engine request req. Its reply is a block of its own, which the module frees.
-(def- on-send ((_h int) (req int) (_n i64) (own i64) (r int)) -> i64 !ffi
+(def- on-send ((_h int) (req int) (req-n i64) (own i64) (r int)) -> i64 !ffi
   (let* ((op (ffi-read-i32 req 12)) (d (c-calloc 1 70000)) (bad (or (= (w (x-refuse)) op) (= (w (x-flag)) (t-once))))
-         (n (finish d (body op (ffi-ptr-add d 16)) (if bad 110 0))))
+         (n (finish d (body op (ffi-ptr-add d 16)) (if bad 110 0)))
+         (body-lim (if (fx> req-n 20) (fx- req-n 20) 0)))
     (if (= (w (x-flag)) (t-once)) (w! (x-flag) 0) 0)
-    (note (cat "send:" (str op) (if (fx= own 1) "" ".borrowed") (if (= (w (x-files)) 0) "" (car (shown (ffi-ptr-add req 16))))))
+    (note (cat "send:" (str op) (if (fx= own 1) "" ".borrowed") (if (= (w (x-files)) 0) "" (car (shown (ffi-ptr-add req 16) body-lim)))))
     (ffi-write-ptr r 0 d) (ffi-write-u64 r 8 n) (ffi-write-u64 r 16 (if bad 110 0)) (ffi-write-ptr r 24 (ffi-ptr-add d 16))
     (ffi-write-u64 r 32 (fx- n 20))
     0))
