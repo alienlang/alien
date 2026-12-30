@@ -83,7 +83,7 @@
          (fx= (u8-vec-u32-at (cv/canvasstatev16-rgba f) 56) 2169910290)
          (fx= (u8-vec-u32-at (cv/canvasstatev16-rgba c) 0) 0))))
 
-;; The sink is declared before two filters. The original emitted callback pins coefficient order and repeated fan-in.
+;; The sink is declared before two filters, so the emitted callback CRC pins coefficient order, repeated fan-in and the ring drain's event-stage capacity guards.
 (def- audio-ok? () -> bool
   (let* ((g (dsp/make-webaudiograph "mix" 48000 128 nil
               (list (dsp/make-webaudionode 2 "sum" (dsp/WAGain 1.0) (list 0 1 0 1))
@@ -91,7 +91,7 @@
                     (dsp/make-webaudionode 1 "b" (dsp/WAIir (list 0.5) (list 1.0 -0.2)) (list -1))) 2))
          (sched (res/ok-val (dsp/web-audio-lower-graph g)))
          (stages (res/ok-val (dsp/web-audio-compile-wasm sched nil))))
-    (and (fx= (len stages) 1) (fx= (crc (dsp/webaudiowasmstage-wasm-bytes (car stages))) 3201870237))))
+    (and (fx= (len stages) 1) (fx= (crc (dsp/webaudiowasmstage-wasm-bytes (car stages))) 942926660))))
 
 ;; Same entry for native and compact Wasm32, without host imports.
 (def main () -> i64
