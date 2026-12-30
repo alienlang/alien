@@ -1153,6 +1153,53 @@
       (cons "retiring a graph keeps the larger spare instead of the smaller lease" (and (good? retire) (good? held)
         (= (seen td 'free) 1) (equal (last-args (Mock-trace td) 'free) (list p))
         (= (rt/Buffer-ptr (rt/Outcome-value held)) lp) (= (seen (rt/Outcome-driver held) 'alloc) (seen td 'alloc)))))))
+
+;; Native int leading dimensions, the BGRADB staging cap, and the BGRADA
+;; bias-gradient length each keep their exact boundary. Every refusal runs
+;; against a session that already launched, so its state and trace are
+;; nonzero and must come back untouched.
+(def model-boundary-checks () -> (list any)
+  (let* ((i (rt/initialize (rt/session-new 2) (fixture)))
+         (warm (gemm (rt/Outcome-session i) (rt/Outcome-driver i) (standard) 0))
+         (s (rt/Outcome-session warm)) (d (rt/Outcome-driver warm))
+         (a (tensor (ptr-a) 0 1024)) (b (tensor (ptr-b) 0 1024)) (out (tensor (ptr-d) 0 1024))
+         (cap 2147483647)
+         (ld (lambda ((v int) (which sym))
+               (cond ((eq which 'lda) (m/make-LtKey 1 32 16 0 0 v 0 0 0 1 0 0))
+                     ((eq which 'ldb) (m/make-LtKey 16 32 1 0 0 0 v 0 0 1 0 0))
+                     (t (m/make-LtKey 1 32 16 0 0 0 0 v 0 1 0 0)))))
+         (ld-ok (lambda ((which sym)) (m/operands-valid? (ld cap which) a b nil out nil nil)))
+         (ld-bad (lambda ((which sym)) (m/operands-valid? (ld (+ cap 1) which) a b nil out nil nil)))
+         (ld-run (rt/execute s d (stream-a) 0 (ld (+ cap 1) 'lda) a b nil out nil nil t))
+         (stage (lambda ((n int))
+                  (m/operands-valid? (m/make-LtKey 1 n 1024 0 1 0 0 0 0 256 0 0)
+                    (tensor 65536 0 1024) (tensor 268435456 0 (* n 1024)) nil
+                    (tensor 137438953472 0 n) (tensor 274877906944 0 n) nil)))
+         (stage-run (rt/execute s d (stream-a) 0 (m/make-LtKey 1 16777217 1024 0 1 0 0 0 0 256 0 0)
+                      (tensor 65536 0 1024) (tensor 268435456 0 (* 16777217 1024)) nil
+                      (tensor 137438953472 0 16777217) (tensor 274877906944 0 16777217) nil t))
+         (bg (m/make-LtKey 13 23 11 0 0 0 0 0 0 512 0 0))
+         (bg-run (rt/execute s d (stream-a) 0 bg (tensor (ptr-a) 0 512) (tensor (ptr-b) 0 1024)
+                   nil (tensor (ptr-d) 0 512) (tensor (ptr-x) 0 13) nil t))
+         (bg-short (rt/execute s d (stream-a) 0 bg (tensor (ptr-a) 0 512) (tensor (ptr-b) 0 1024)
+                     nil (tensor (ptr-d) 0 512) (tensor (ptr-x) 0 12) nil t)))
+    (list (cons "leading dimensions stop at the native int ceiling"
+            (and (good? warm) (> (len (Mock-trace d)) 0)
+              (ld-ok 'lda) (ld-ok 'ldb) (ld-ok 'ldc)
+              (not (ld-bad 'lda)) (not (ld-bad 'ldb)) (not (ld-bad 'ldc))
+              (rejected-before-call? ld-run d)
+              (equal (rt/Outcome-session ld-run) s) (equal (rt/Outcome-driver ld-run) d)))
+      (cons "BGRADB staging stops at exactly 64 GiB"
+        (and (= (* 1024 16777216 4) 68719476736) (stage 16777216) (not (stage 16777217))
+          (rejected-before-call? stage-run d)
+          (equal (rt/Outcome-session stage-run) s) (equal (rt/Outcome-driver stage-run) d)))
+      (cons "BGRADA bias gradient has one entry per row"
+        (and (good? bg-run) (= (seen (rt/Outcome-driver bg-run) 'matmul) (+ 1 (seen d 'matmul)))
+          (not (m/operands-valid? bg (tensor (ptr-a) 0 512) (tensor (ptr-b) 0 1024)
+                 nil (tensor (ptr-d) 0 512) (tensor (ptr-x) 0 12) nil))
+          (rejected-before-call? bg-short d)
+          (equal (rt/Outcome-session bg-short) s) (equal (rt/Outcome-driver bg-short) d))))))
+
 ;; Flatten check groups without deeply nested append calls.
 (def join-checks ((groups (list (list any)))) -> (list any)
   (if (null groups) nil (append (car groups) (join-checks (cdr groups)))))
@@ -1169,6 +1216,6 @@
     (standard-checks) (lifetime-checks) (capture-checks) (poison-checks) (fp8-checks) (fp8-extra-checks)
     (standard-abi-checks) (strict-fp8-checks) (fp8-output-abi-checks) (qgemm-abi-checks) (execution-status-checks)
     (graph-pool-checks) (descriptor-refusal-checks) (secondary-checks) (fatal-query-checks) (capture-retry-checks) (backend-checks) (reduction-policy-checks)
-    (qgemm-fallback-checks) (range-checks) (deterministic-checks) (stream-release-checks) (spare-replacement-checks))) 0 0))
+    (qgemm-fallback-checks) (range-checks) (deterministic-checks) (stream-release-checks) (spare-replacement-checks) (model-boundary-checks))) 0 0))
 ;; The compiled runner uses the standard Alien entry point.
 (def main () -> int !io (xa-cli-main))
