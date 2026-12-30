@@ -51,8 +51,8 @@
 (def- ptx-non-h-lit-budget () -> i64 131072)
 ;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files (tightened to 384 KiB after the combined P2-W3D + P2-W3E retirements; measured 81,353 B).
 (def- all-ptx-lit-budget () -> i64 393216)
-;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (including GIR variable-name literals across 401 emitters (measured 703,891 B after P2-W3D + P2-W3E); raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
-(def- aln-ptx-emitter-budget () -> i64 1245184)
+;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (522 emitters, measured 1,809,349 B after cca4e8c890 replaced ~9 MB of compiled GIR-builder calls with compact printable ASCII GIR templates, shrinking the stripped catalog driver 42.7% and daemon 35.7%; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
+(def- aln-ptx-emitter-budget () -> i64 1966080)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
 ;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 2,943,964 B after P2-W3D + P2-W3E).
