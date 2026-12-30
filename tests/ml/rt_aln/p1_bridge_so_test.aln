@@ -403,8 +403,9 @@
 
 ;; Fail unless the guard before dst, dst[start..71] and dst[cap..cap+7] still hold
 ;; the 0xA5 canary, refusing a cap past the span or a start outside it outright.
+;; A start past cap can leave bytes between the two ranges unread, so that is refused too.
 (def- check-tail-poison ((dst int) (cap i64) (start i64) (label str)) -> nil (!ffi !io)
-  (if (or (fx< cap 0) (fx> cap 64) (fx< start 0) (fx> start 72))
+  (if (or (fx< cap 0) (fx> cap 64) (fx< start 0) (fx> start 72) (fx> start cap))
     (error (cat "check-tail-poison bounds: " label))
     (check (and (fx= (ffi-read-u8 (ffi-ptr-add dst -1) 0) 165)
                 (canary-ok? dst start 72)
@@ -465,9 +466,12 @@
     (check-tail-poison out 64 0 "NULL dst row keeps the full canary")
     (poison-dst out)
     (ffi-write-bytes buf 32 "PING")
-    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 4 out 0) -1)
+    ;; Clear the NULL dst row's error, which would otherwise satisfy this one.
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" st)
+    (check (and (equal (last-error lib) "")
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd st buf 4 out 0) -1)
                 (s/starts-with (last-error lib) "ERR_INVALID_ARG"))
-      "zero capacity is refused before dispatch")
+      "zero capacity is refused before dispatch and sets its own last error")
     (check-tail-poison out 0 0 "zero capacity keeps the full canary")
     (poison-dst out)
     (ffi-write-bytes buf 32 (cat "PI" (bytes-byte 0) "NG"))
@@ -546,6 +550,40 @@
                 (fx= (ffi-read-u8 out 41) 0))
       "oversize line reports its exact full error text")
     (check-tail-poison out 64 42 "oversize text keeps canary beyond its NUL")))
+
+;; Send one line at cap 64 and require its exact reply, its NUL and an untouched tail.
+(def- check-reply ((lib int) (st int) (buf int) (line str) (want str) (label str)) -> nil (!ffi !io)
+  (let ((out (ffi-ptr-add buf 33)) (n (len want)))
+    (poison-dst out)
+    (ffi-write-bytes buf 32 line)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) (sym lib "alien_ml_ffi_exec_cmd")
+                       st buf (len line) out 64) n)
+                (equal (ffi-read-cstr out 64) want) (fx= (ffi-read-u8 out n) 0)) label)
+    (check-tail-poison out 64 (fx+ n 1) (cat label ", with canary beyond its NUL"))))
+
+;; Each verb echoes a second id, so a constant reply to the ids used elsewhere fails here.
+;; SHUTDOWN takes a context of its own, which leaves the main session open for the dispatch rows.
+(def- check-exec-ids ((lib int) (st int) (buf int)) -> nil (!ffi !io)
+  (let ((tmp (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
+    (check-reply lib st buf "V1 18446744073709551615 PING" "OK 18446744073709551615 PONG\n"
+      "req_id 2^64-1 is the largest one accepted")
+    (check-reply lib st buf "V1 18446744073709551614 PING" "OK 18446744073709551614 PONG\n" "req_id 2^64-2 is no special case")
+    (check-reply lib st buf "V1 6 SYNC" "OK 6\n" "SYNC echoes a second id")
+    (check (> tmp 0) "independent context for a second SHUTDOWN id")
+    (ffi-write-bytes buf 32 "SHUTDOWN")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) (sym lib "alien_ml_ffi_exec_cmd") tmp buf 8 (ffi-ptr-add buf 33) 0) -1)
+                (fx= (session-call lib "alien_ml_ffi_cuda_sync" tmp) 0))
+      "zero capacity refuses SHUTDOWN before it closes the session")
+    (check-reply lib tmp buf "V1 23 SHUTDOWN" "OK 23 BYE\n" "SHUTDOWN echoes a second id")
+    (check (fx= (session-call lib "alien_ml_ffi_destroy" tmp) 0) "second SHUTDOWN context destroyed")))
+
+;; An intact canary proves the refusal comes from the bounds, not from the bytes.
+(def- check-tail-helper ((buf int)) -> nil (!ffi !io !try)
+  (let ((out (ffi-ptr-add buf 33)))
+    (poison-dst out)
+    (let ((r (xa-try (lambda () -> nil (check-tail-poison out 8 9 "start past cap")))))
+      (check (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) "check-tail-poison bounds: start past cap"))
+        "tail helper refuses a start past cap"))))
 
 ;; The second half pins dispatched replies, then closes the session last.
 (def- check-exec-dispatch ((lib int) (st int) (buf int)) -> nil (!ffi !io)
@@ -683,9 +721,10 @@
       "SYNC after SHUTDOWN is refused on the closed session")
     (check-tail-poison out 64 0 "refused SYNC keeps the full canary")))
 
-;; Run capacity rows before dispatch rows, because SHUTDOWN ends the session.
-(def- check-exec ((lib int) (st int) (buf int)) -> nil (!ffi !io)
-  (progn (check-exec-capacity lib st buf) (check-exec-dispatch lib st buf)))
+;; Run the dispatch rows last, because their SHUTDOWN ends the session.
+(def- check-exec ((lib int) (st int) (buf int)) -> nil (!ffi !io !try)
+  (progn (check-tail-helper buf) (check-exec-capacity lib st buf) (check-exec-ids lib st buf)
+         (check-exec-dispatch lib st buf)))
 
 ;; Pin CPU-only stream, backend and pool behavior without initializing a GPU driver.
 (def- check-controls ((lib int) (st int) (buf int)) -> nil (!ffi !io)
@@ -838,7 +877,7 @@
     (c-free mem)))
 
 ;; Exercise every requested symbol, then cleanly tear down both the bridge and its embedding runtime.
-(def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io !fs-ro)
+(def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io !fs-ro !try)
   (check (and (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_ffi_abi_version")) 1)
               (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_dlpack_abi_version")) 1)) "both ABI versions are 1")
   (check-fork lib 0 buf 'dispose "child with an uninitialized registry can dispose on its first call")

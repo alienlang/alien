@@ -253,9 +253,10 @@
          (t7 (chk t6 (and (g/cabi-op-known? 'dw-close) (g/cabi-op-known? 'dlpack-load-ptx)
                           (not (g/cabi-op-known? 'abi-version)) (not (g/cabi-op-known? 'not-an-export)))
                   "handleless exports and unknown names aren't gate operations"))
-         (t8 (chk t7 (equal (g/ERR-OOM) "ERR_OOM") "OOM wire code is ERR_OOM")))
-    (chk t8 (equal (g/RtErr-code (cdr (g/rt-err (g/ERR-OOM) "boom"))) "ERR_OOM")
-         "OOM error record preserves ERR_OOM")))
+         (t8 (chk t7 (equal (g/ERR-OOM) "ERR_OOM") "OOM wire code is ERR_OOM"))
+         (r (g/rt-err (g/ERR-OOM) "boom")))
+    (chk t8 (and (eq (car r) 'err) (equal (g/RtErr-code (cdr r)) "ERR_OOM") (equal (g/RtErr-msg (cdr r)) "boom"))
+         "OOM error is tagged err and its record preserves ERR_OOM and the message")))
 
 ;; Creates contexts i..63, checking slot, generation, session id and token shape for each one.
 (def- fill! ((tbl g/CabiTable) (i i64) (acc Fill)) -> Fill (!io !ffi)

@@ -20,7 +20,7 @@ This document specifies the standalone, **100% Pure-Alien (`.aln`) + Freestandin
 - **Retired Leaf Module (1 file):**
   - `ext/ml/rocm/rocm_leaves.aln` (131 LOC) is no longer a build input. The four checks the C-ABI used are pure functions in `rocm_abi.aln`, and the file stays only until the legacy leaves are deleted.
 - **Direct FFI, Checked C-ABI & Benchmark CLI Modules (3 files):**
-  - `ext/ml/rocm/rocm_drv.aln` (1,697 LOC): Direct `(extern-c ...)` bindings for `libamdhip64`, `libhiprtc`, and minimal `libhipblaslt` version probe, certified 2-tier race-free fork-safe `O(1)` warm-path singleton, sticky fatal HIP taint latch, ROCm 7.0.x version + `gfx942`/`gfx950` Wave64 admission, HSACO compilation with mandatory `localSizeBytes == 0` spill check, and zero-alloc pre-mapped `gs` scratch `kparam` launch path.
+  - `ext/ml/rocm/rocm_drv.aln` (1,662 LOC): Direct `(extern-c ...)` bindings for `libamdhip64`, `libhiprtc`, and minimal `libhipblaslt` version probe, certified 2-tier race-free fork-safe `O(1)` warm-path singleton, sticky fatal HIP taint latch, ROCm 7.0.x version + `gfx942`/`gfx950` Wave64 admission, HSACO compilation with mandatory `localSizeBytes == 0` spill check, and zero-alloc pre-mapped `gs` scratch `kparam` launch path.
   - `ext/ml/rocm/rocm_c_abi.aln` (646 LOC): 16 checked neutral C-ABI exports (`(export-c ...)`) for `libalien_rocm_rt.so`, using the pure span/overlap/FSM validators of `rocm_abi.aln` with explicit `i64` element-capacity and HIP 32-bit grid-dimension checks.
   - `ext/ml/rocm/rocm_bench_cli.aln` (1,076 LOC): Gate B hardware poisoned-output full-element parity, `hipGraph` replay, and `hipEventElapsedTime` benchmark CLI (`build/rocm/alien_rocm_bench`).
 - **Build Manifest (1 file):**

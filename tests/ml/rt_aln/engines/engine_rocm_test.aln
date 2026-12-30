@@ -132,6 +132,9 @@
       ((equal op "module-unload") (release m op x "module"))
       ((equal op "malloc") (issue m h "alloc" 0))
       ((equal op "free") (release m op x "alloc"))
+      ;; Stops the test even if the engine throws away the state that recorded this call.
+      ((equal op "memcpy")
+       (if (a/rocm-spans-overlap x (e/rocmcall-z c) y (e/rocmcall-z c)) (error "an overlapping memcpy reached the driver") m))
       ((equal op "device-sync") (drain-device-handles m (map-keys (mock-handles m))))
       ((equal op "stream-create") (issue m h "stream" 0))
       ((equal op "stream-capturing") (need-stream m op x t) m)
@@ -172,6 +175,24 @@
 ;; Snapshot the driver's ownership, not the session's possibly incorrect account of it.
 (def- owed ((x (e/RocmSession Mock)) (kind str)) -> i64
   (let ((m (e/rocmsession-world x))) (outstanding m (map-keys (mock-handles m)) kind)))
+
+;; The HIP codes from lo to hi that taint a session. All others must be the ordinary HIP error.
+(def- sticky-codes ((lo i64) (hi i64)) -> (list i64)
+  (if (fx> lo hi) nil
+    (let ((status (a/rocm-hip-status lo)) (rest (sticky-codes (fx+ lo 1) hi)))
+      (cond ((fx= status -12) (cons lo rest)) ((fx= status -2) rest) (t (cons -1 rest))))))
+
+;; Kinds in a session's own resource list, newest first, to hold against the mock's table.
+(def- kinds-of ((xs (list e/RocmRes))) -> (list str)
+  (if (null xs) nil (cons (e/rocmres-kind (car xs)) (kinds-of (cdr xs)))))
+;; Kinds of the resources a session still tracks.
+(def- tracked ((x (e/RocmSession Mock))) -> (list str) (kinds-of (e/rocmsession-resources x)))
+
+;; Handles of the graphs a session still tracks.
+(def- graphs-in ((xs (list e/RocmRes))) -> (list int)
+  (cond ((null xs) nil) ((equal (e/rocmres-kind (car xs)) "graph") (cons (e/rocmres-handle (car xs)) (graphs-in (cdr xs))))
+        (t (graphs-in (cdr xs)))))
+(def- graphs-of ((x (e/RocmSession Mock))) -> (list int) (graphs-in (e/rocmsession-resources x)))
 
 ;; Pure recording driver.
 (impl (e/RocmDriver Mock)
@@ -257,6 +278,17 @@
       (chk "fp8 negative alpha ok" (a/rocm-fp8-gemm-valid 28 28 0 0 -1.0 nil))
       ;; The limit binds the magnitude, so a negative alpha past it is refused like a positive one.
       (chk "fp8 negative alpha past limit refused" (not (a/rocm-fp8-gemm-valid 28 28 0 0 -1.0e+38 t)))
+      ;; Each refused alpha is the next double past its limit.
+      (same "fp8 alpha limit is exact without a transcode, negative and positive"
+            (list (a/rocm-fp8-gemm-valid 28 28 0 0 -3.4028234663852886e+38 nil)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 -3.402823466385289e+38 nil)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 3.4028234663852886e+38 nil)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 3.402823466385289e+38 nil)) '(t nil t nil))
+      (same "fp8 alpha limit is exact under a transcode, negative and positive"
+            (list (a/rocm-fp8-gemm-valid 28 28 0 0 -8.5070586659632215e+37 t)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 -8.507058665963222e+37 t)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 8.5070586659632215e+37 t)
+                  (a/rocm-fp8-gemm-valid 28 28 0 0 8.507058665963222e+37 t)) '(t nil t nil))
       (same "span high" (a/rocm-span-check 9223372036854775808 16 8) 0)
       (same "span 2^62" (a/rocm-span-check 4611686018427387904 16 8) 0)
       (same "span last representable end" (a/rocm-span-check 18446744073709551600 15 8) 0)
@@ -267,11 +299,7 @@
       (same "safe mul cap" (a/rocm-safe-mul 576460752303423487 2) -1)
       (same "safe mul zero" (a/rocm-safe-mul 0 2) -1)
       (chk "cap wide" (a/rocm-cap-ok 10 9223372036854775807))
-      (same "every sticky fatal HIP code taints, neighbours do not"
-            (list (a/rocm-hip-status 699) (a/rocm-hip-status 700) (a/rocm-hip-status 709)
-                  (a/rocm-hip-status 710) (a/rocm-hip-status 716) (a/rocm-hip-status 717)
-                  (a/rocm-hip-status 718) (a/rocm-hip-status 719) (a/rocm-hip-status 720))
-            '(-2 -12 -12 -12 -12 -12 -12 -12 -2))
+      (same "exactly seven HIP codes from 699 to 720 taint" (sticky-codes 699 720) '(700 709 710 716 717 718 719))
       (same "ordinary hip" (a/rocm-hip-status 201) -2)
       (same "verb count" (a/rocm-verb-count) 96)
       (chk "manifest sorted" (a/rocm-manifest-sorted))
@@ -606,18 +634,38 @@
                     (e/rocmans-rc (e/rocm-memcpy (sess (mock)) (+ (p 1) 4096) (p 1) 4096 3))
                     (e/rocmans-rc (e/rocm-memcpy (sess (mock)) (p 1) (+ (p 1) 4095) 4096 3)))
               '(0 0 -5))
+        (same "memcpy one shared byte is refused before HIP is called, with the destination above and below the source"
+              (let ((above (e/rocm-memcpy (sess (mock)) (+ (p 1) 4095) (p 1) 4096 3))
+                    (below (e/rocm-memcpy (sess (mock)) (p 1) (+ (p 1) 4095) 4096 3)))
+                (list (e/rocmans-rc above) (ops (sx above)) (e/rocmans-rc below) (ops (sx below))))
+              '(-5 nil -5 nil))
         (same "device sync drains once and a blocked session never reaches the driver"
               (let* ((ok (e/rocm-device-sync (sess (mock))))
                      (forked (sx (e/rocm-enter (sess (mock)) 9999)))
                      (bad (e/rocm-device-sync forked)))
                 (list (e/rocmans-rc ok) (ops (sx ok)) (e/rocmans-rc bad) (ops (sx bad))))
               '(0 ("device-sync") -11 nil))
+        ;; The mock refuses a graph whose native handle is gone, so instantiating shows that the right one was destroyed.
+        (same "with two graphs, destroying one keeps the other listed and usable"
+              (let* ((two (e/rocm-capture-end (sx (e/rocm-capture-begin (sx launch) stream 0)) stream))
+                     (g1 (e/rocmans-handle graph)) (g2 (e/rocmans-handle two))
+                     (y1 (sx (e/rocm-graph-destroy (sx two) g1))) (y2 (sx (e/rocm-graph-destroy (sx two) g2))))
+                (list (e/rocmans-rc two) (= g1 g2) (equal (graphs-of y1) (list g2)) (equal (graphs-of y2) (list g1))
+                      (owed (sx two) "graph") (owed y1 "graph") (owed y2 "graph")
+                      (e/rocmans-rc (e/rocm-graph-instantiate y1 g2)) (e/rocmans-rc (e/rocm-graph-instantiate y2 g1))
+                      (e/rocmans-rc (e/rocm-graph-instantiate y1 g1)) (e/rocmans-rc (e/rocm-graph-instantiate y2 g2))))
+              '(0 nil t t 2 1 1 0 0 -1 -1))
         (same "graph destroy drains and releases only the graph, twice is local"
               (let* ((r (e/rocm-graph-destroy (sx launch) (e/rocmans-handle graph))) (y (sx r))
                      (again (e/rocm-graph-destroy y (e/rocmans-handle graph))))
                 (list (e/rocmans-rc r) (owed y "graph") (owed y "graph_exec")
                       (e/rocmans-rc again) (equal (ops (sx again)) (ops y))))
               '(0 0 1 -1 t))
+        (same "session's own list drops the destroyed graph, then its executor"
+              (let* ((y (sx (e/rocm-graph-destroy (sx launch) (e/rocmans-handle graph))))
+                     (z (sx (e/rocm-graph-exec-destroy y (e/rocmans-handle exec)))))
+                (list (tracked (sx launch)) (tracked y) (tracked z)))
+              '(("graph-exec" "graph" "event" "stream") ("graph-exec" "event" "stream") ("event" "stream")))
         (same "memset" (e/rocmans-rc (e/rocm-memset (sess (mock)) (p 1) 255 4096)) 0)
         (same "memset byte" (e/rocmans-rc (e/rocm-memset (sess (mock)) (p 1) 256 4096)) -1)
         (chk "stream handle" (> stream 0))

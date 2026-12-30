@@ -595,6 +595,7 @@
           (list 'm-msl-lost 'mtl-lost 9 "metal" -5 lib-fail)
           (list 'm-dummy-oom 'mtl-alloc 9 "metal" -3 (cat create library alloc release))
           (list 'm-pipeline-unsupported 'pipe-unsupported 9 "metal" -1 mtl-fail)
+          (list 'm-pipeline-lost 'pipe-lost 9 "metal" -5 mtl-fail)
           (list 'm-pipeline-compile 'mtl-compile 9 "metal" -4 mtl-fail))))))
 
 ;; No optional pipeline survives an incomplete pair. Both may be explicitly enabled after an env disable.
@@ -610,14 +611,16 @@
       (check (cat tag "-release16-on-close") have (strlib/contains log (tape/event-line 'mtl-release-pipe '(22 316)))))))
 
 ;; A scalar library builds no optional pipelines, and device loss there unwinds the whole open.
-;; An ordinary optional-pipeline compile failure keeps the scalar library, so only the lost case must fail.
+;; An ordinary optional-pipeline compile failure keeps the simdgroup library, so only the lost cases must fail.
 (def- test-metal-library-gaps ((file str)) -> i64 (!fs !fs-ro)
   (let* ((d (tape/make-tape file "" 'scalar "")) (_reset (tape/reset-tape file))
          (s (opened (m/mtl-open d 6 "metal"))) (log (read-file file))
          (split (m/mtl-configure s nil 2))
          (closed (m/mtl-close d (car split)))
          (bad (tape/make-tape file "" 'sg-lost "")) (_reset2 (tape/reset-tape file))
-         (lost (m/mtl-open bad 6 "metal")) (lost-log (read-file file)))
+         (lost (m/mtl-open bad 6 "metal")) (lost-log (read-file file))
+         (bad2 (tape/make-tape file "" 'sg-second-lost "")) (_reset3 (tape/reset-tape file))
+         (lost2 (m/mtl-open bad2 6 "metal")) (lost2-log (read-file file)))
     (+ (check "m-scalar-last-pipeline" t
          (strlib/ends-with log (tape/event-line 'mtl-compile '(22 15 "alien_copy_strided_f32"))))
       (check "m-scalar-no-simdgroup" nil (c/session-sg s))
@@ -627,7 +630,13 @@
       (check "m-sg-device-lost" (cons -5 nil) lost)
       (check "m-sg-lost-unwinds-dummy" t (strlib/contains lost-log (tape/event-line 'mtl-free '(22 100))))
       (check "m-sg-lost-releases-device-last" t
-        (strlib/ends-with lost-log (tape/event-line 'mtl-release '(22)))))))
+        (strlib/ends-with lost-log (tape/event-line 'mtl-release '(22))))
+      (check "m-sg-second-device-lost" (cons -5 nil) lost2)
+      (check "m-sg-second-lost-unwinds-all" t
+        (strlib/ends-with lost2-log
+          (cat (tape/event-line 'mtl-compile '(22 17 "alien_gemm_f16_sg")) (tape/event-line 'mtl-release-pipe '(22 316))
+            (release-pipes 'mtl-release-pipe 22 300 316) (tape/event-line 'mtl-free '(22 100))
+            (tape/event-line 'mtl-release '(22))))))))
 
 ;; Inject recording or submit failure and, independently, failure of the abort itself.
 (def- test-abort ((file str) (fault sym) (metal bool) (primary i64) (prior i64)) -> i64 (!fs !fs-ro)
