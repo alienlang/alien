@@ -1,0 +1,94 @@
+;;; Timed scaling guard for the matcher of `accept_checked` (`--caps io`, for `sys-time-ns`). Many ranges `a/b;x=1` are
+;;; matched against a media type with 16 parameters, `x` in the middle, so a matcher that reads the media type again for
+;;; each range, from either end, takes time in proportion to the product of both lengths.
+;;; - ranges: 4 times as many ranges against the same media type
+;;; - values, names: 4 times as many ranges and 4 times as long values or names in the media type. Linear work takes
+;;;   about 4 times as long and the product 16 times, while the first case alone gives 4 for both
+;;; Each must take less than 6 times as long. Then many ranges that all have a parameter with one name of 256 bytes are
+;;; matched against media types without this name but with other names that begin like it, first one and then 16:
+;;; - alike: they differ from it in the last byte
+;;; - short: the same with names of 4 bytes
+;;; - earlier: 15 differ from it further and further back by an earlier letter, and one near the end by a later letter
+;;; - later: the same the other way around
+;;; 16 must take less than twice as long as one, so the name is not read again for each. The best of several rounds
+;;; counts, so a busy host does not fail it.
+(import accept_checked :as a)
+
+;; Append `n` copies of `s` to `sb`.
+(def- rep-loop ((n i64) (s str) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (rep-loop (fx- n 1) s (strbuf-push-str! sb s))))
+
+;; `n` copies of `s`.
+(def- rep ((n i64) (s str)) -> str
+  (strbuf-to-str (rep-loop n s (strbuf-new (fx+ 1 (fx* n (len s)))))))
+
+;; Copy the bytes of `s` from index `i` on to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `n` media ranges `a/b` with the parameter `name` of value 1.
+(def- ranges ((n i64) (name str)) -> !u8-vec
+  (vec-of (cat (rep (fx- n 1) (cat "a/b;" name "=1,")) "a/b;" name "=1")))
+
+;; Parameters `i` to `n-1`, with `name` in their names and the value `value`.
+(def- others ((i i64) (n i64) (name str) (value str)) -> str
+  (if (fx>= i n) "" (cat ";p" (str (fx+ i 10)) name "=" value (others (fx+ i 1) n name value))))
+
+;; Media type with 15 such parameters around `x=1`.
+(def- offer ((name str) (value str)) -> !u8-vec
+  (vec-of (cat "a/b" (others 0 8 name value) ";x=1" (others 8 15 name value))))
+
+;; Name of `size` bytes, all `n` but the one at `k`, which is `c`, with the value 1, as a parameter.
+(def- odd-one ((size i64) (k i64) (c str)) -> str
+  (cat ";" (rep k "n") c (rep (fx- (fx- size 1) k) "n") "=1"))
+
+;; Parameters `i` to 15 with names of `size` bytes that differ in the last one.
+(def- alikes ((i i64) (size i64)) -> str
+  (if (fx>= i 16) "" (cat (odd-one size (fx- size 1) (sub "abcdefghijklmopq" i (fx+ i 1))) (alikes (fx+ i 1) size))))
+
+;; Parameters `i` to 14 with names of 256 bytes that differ from all `n` further and further back by the letter `c`.
+(def- stairs ((i i64) (c str)) -> str
+  (if (fx>= i 15) "" (cat (odd-one 256 (fx+ 120 (fx* 8 i)) c) (stairs (fx+ i 1) c))))
+
+;; Media type with the parameters `ps`.
+(def- typed ((ps str)) -> !u8-vec
+  (vec-of (cat "a/b" ps)))
+
+;; About 256 KiB of media ranges with a parameter whose name is `size` times `n`, and `*/*`, which is all that matches.
+(def- misses ((size i64)) -> !u8-vec
+  (vec-of (cat (rep (fx/ 262144 (fx+ size 7)) (cat "a/b;" (rep size "n") "=1,")) "*/*")))
+
+;; Nanoseconds of one match in the buffer `w`, which must find the weight 1000.
+(def- match-ns ((v &u8-vec) (u &u8-vec) (w !i64-vec)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) ((w1 !i64-vec) (a/accept-match-into v 0 (u8-vec-len v) 0 u 0 (u8-vec-len u) w)) (ns (fx- (sys-time-ns) t0)))
+    (if (fx= (a/accept-match-q w1) 1000) ns (error "accept_checked_time: wrong weight"))))
+
+;; Best times `b1` of `v1` against `u1` and `b4` of `v4` against `u4`, in thousandths of `b4 / b1`. Up to `left` more
+;; rounds; at least 7 of the 400 are run, and then it stops as soon as the ratio is under `limit`.
+(def- ratio ((v1 &u8-vec) (u1 &u8-vec) (v4 &u8-vec) (u4 &u8-vec) (limit i64) (left i64) (b1 i64) (b4 i64)) -> i64 !io
+  (let ((r (fx/ (fx* 1000 b4) b1)))
+    (if (or (fx<= left 0) (and (fx<= left 393) (fx< r limit))) r
+      (let ((x1 (match-ns v1 u1 (a/accept-match-new))) (x4 (match-ns v4 u4 (a/accept-match-new))))
+        (ratio v1 u1 v4 u4 limit (fx- left 1) (if (fx< x1 b1) x1 b1) (if (fx< x4 b4) x4 b4))))))
+
+;; Fail unless the second pair takes less than `limit` thousandths of the time of the first one; gives the ratio as text.
+(def- linear! ((name str) (limit i64) (v1 &u8-vec) (u1 &u8-vec) (v4 &u8-vec) (u4 &u8-vec)) -> str !io
+  (let ((r (ratio v1 u1 v4 u4 limit 400 1000000000000 1000000000000)))
+    (if (fx< r limit) (cat " " name "=" (str r))
+      (error (cat "accept_checked_time: " name " takes " (str r) "/1000 times as long, limit " (str limit) "/1000")))))
+
+;; Run the seven cases.
+(def main () -> str !io
+  (let* ((v1 (ranges 2048 "x")) (v4 (ranges 8192 "x")) (mid (rep 256 "n")) (long (rep 1024 "n")) (v (misses 256)) (one (typed (alikes 15 256)))
+         (r1 (linear! "ranges" 6000 v1 (offer "" long) v4 (offer "" long)))
+         (r2 (linear! "values" 6000 v1 (offer "" mid) v4 (offer "" long)))
+         (r3 (linear! "names" 6000 v1 (offer mid "1") v4 (offer long "1")))
+         (r4 (linear! "alike" 2000 v one v (typed (alikes 0 256))))
+         (r5 (linear! "short" 2000 (misses 4) (typed (alikes 15 4)) (misses 4) (typed (alikes 0 4))))
+         (r6 (linear! "earlier" 2000 v one v (typed (cat (stairs 0 "a") (odd-one 256 250 "z")))))
+         (r7 (linear! "later" 2000 v one v (typed (cat (stairs 0 "z") (odd-one 256 250 "a"))))))
+    (cat "ACCEPT_CHECKED_TIME_OK per mille:" r1 r2 r3 r4 r5 r6 r7)))
