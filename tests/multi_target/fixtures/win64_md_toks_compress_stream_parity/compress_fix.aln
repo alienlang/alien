@@ -1,0 +1,309 @@
+;;; Compress stream parity probe: streaming gzip/zlib, chunk framing and E4 sidecar digest.
+;;; Covers every exported symbol of web.compress_stream with distinct payloads.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import web.compress_stream :as cs)
+(import web.compress_core :as cmpc)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import deflate :as df)
+(import result :as res)
+(import compress_show :as w)
+
+;; Repeat string body n times starting from acc.
+(def- rep ((body str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep body (fx- n 1) (cat acc body))))
+
+;; n copies of byte b.
+(def- bytes-rep ((b i64) (n i64)) -> str (rep (bytes-byte b) n ""))
+
+;; Pattern byte i mod 251.
+(def- pat-from ((b !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str b) (pat-from (strbuf-push-byte! b (fxmod i 251)) (fx+ i 1) n)))
+
+;; n pattern bytes.
+(def- pat ((n i64)) -> str (pat-from (strbuf-new n) 0 n))
+
+;; One stream check as out plus total plus finished.
+(def- stream-info ((s cs/CStream)) -> str
+  (cat (w/out-info (cs/cstream-out s)) ":tot=" (str (cs/cstream-total-in s)) ":fin=" (w/b01 (cs/cstream-finished-p s))))
+
+;; Header and trailer of a complete wire.
+(def- head-tail ((wire str) (hlen i64) (tlen i64)) -> str
+  (cat (w/hexs (sub wire 0 hlen)) ":" (w/hexs (sub wire (fx- (len wire) tlen) (len wire)))))
+
+;; gzip header and trailer.
+(def- gz-head-tail ((wire str)) -> str (head-tail wire 10 8))
+
+;; zlib header and trailer.
+(def- zl-head-tail ((wire str)) -> str (head-tail wire 2 4))
+
+;; Decompressed digest check text.
+(def- decomp-ok ((wire str) (want str) (is-gzip bool)) -> str
+  (match (if is-gzip (df/gzip-decompress wire) (df/zlib-decompress wire))
+    ((res/Ok got) (cat (w/b01 (equal got want)) ":" (w/hexs got)))
+    ((res/Err e) (cat "err:" e))))
+
+;; Repeated payload whose stored gzip push is 50 bytes, so a compressed push is shorter.
+(def- level-payload () -> str "hello world hello world hello world")
+
+;; Push and finish the repeated payload: push length, total, finished flag and decompressed bytes.
+(def- level-push-info ((s cs/CStream) (is-gzip bool)) -> str
+  (let* (((s1 cs/CStream) (cs/cstream-push! s (level-payload)))
+         (b1 (match (cs/cstream-out s1) ((res/Ok b) b) ((res/Err e) "")))
+         ((s2 cs/CStream) (cs/cstream-finish! s1))
+         (b2 (match (cs/cstream-out s2) ((res/Ok b) b) ((res/Err e) ""))))
+    (cat (str (len b1)) ":" (str (cs/cstream-total-in s2)) ":" (w/b01 (cs/cstream-finished-p s2))
+      ":" (decomp-ok (cat b1 b2) (level-payload) is-gzip))))
+
+;; cstream-new rows: levels and codings, plus a push from each nonzero level.
+(def- emit-new () -> i64 !io
+  (progn
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamGzip) 0)))
+      (w/emit "new.gz0" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamGzip) 9)))
+      (w/emit "new.gz9" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamZlib) 0)))
+      (w/emit "new.zl0" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamZlib) 6)))
+      (w/emit "new.zl6" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamGzip) -1)))
+      (w/emit "new.neg" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-new (cs/StreamGzip) 10)))
+      (w/emit "new.over" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-init (cs/StreamGzip) 1)))
+      (w/emit "init.gz1" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-init (cs/StreamZlib) 2)))
+      (w/emit "init.zl2" (stream-info s)))
+    (let (((s cs/CStream) (cs/cstream-init (cs/StreamGzip) 99)))
+      (w/emit "init.bad" (stream-info s)))
+    (w/emit "init.gz1-push" (level-push-info (cs/cstream-init (cs/StreamGzip) 1) t))
+    (w/emit "init.zl2-push" (level-push-info (cs/cstream-init (cs/StreamZlib) 2) nil))
+    (w/emit "new.zl6-push" (level-push-info (cs/cstream-new (cs/StreamZlib) 6) nil))
+    (w/emit "new.gz9-push" (level-push-info (cs/cstream-new (cs/StreamGzip) 9) t))
+    0))
+
+;; Level-0 push/finish exact wires for gzip.
+(def- emit-gz0 () -> i64 !io
+  (progn
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "hello")))
+      (w/emit "gz0.push-hello" (w/out-info (cs/cstream-out s1)))
+      (w/emit "gz0.tot-hello" (str (cs/cstream-total-in s1)))
+      (let (((s2 cs/CStream) (cs/cstream-finish! s1)))
+        (w/emit "gz0.fin-hello" (w/out-info (cs/cstream-out s2))))))
+  (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+         ((s1 cs/CStream) (cs/cstream-finish! s0)))
+    (w/emit "gz0.fin-empty" (w/out-info (cs/cstream-out s1))))
+  (let (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0)))
+    (let* (((s1 cs/CStream) (cs/cstream-push! s0 "ab"))
+           ((s2 cs/CStream) (cs/cstream-push! s1 "")))
+      (w/emit "gz0.push-empty" (w/out-info (cs/cstream-out s2)))
+      (let (((s3 cs/CStream) (cs/cstream-push! s2 "cd")))
+        (w/emit "gz0.push-cd" (w/out-info (cs/cstream-out s3)))
+        (let (((s4 cs/CStream) (cs/cstream-finish! s3)))
+          (w/emit "gz0.fin-abcd" (w/out-info (cs/cstream-out s4))))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 (pat 100))))
+      (w/emit "gz0.push-pat100" (w/out-info (cs/cstream-out s1)))
+      (let (((s2 cs/CStream) (cs/cstream-finish! s1)))
+        (w/emit "gz0.fin-pat100" (w/out-info (cs/cstream-out s2)))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "x")))
+      (w/emit "gz0.push-one" (w/out-info (cs/cstream-out s1)))
+      (let (((s2 cs/CStream) (cs/cstream-finish! s1)))
+        (w/emit "gz0.fin-one" (w/out-info (cs/cstream-out s2)))))
+    0))
+
+;; Level-0 push/finish exact wires for zlib.
+(def- emit-zl0 () -> i64 !io
+  (progn
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamZlib) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "hello")))
+      (w/emit "zl0.push-hello" (w/out-info (cs/cstream-out s1)))
+      (let (((s2 cs/CStream) (cs/cstream-finish! s1)))
+        (w/emit "zl0.fin-hello" (w/out-info (cs/cstream-out s2)))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamZlib) 0))
+           ((s1 cs/CStream) (cs/cstream-finish! s0)))
+      (w/emit "zl0.fin-empty" (w/out-info (cs/cstream-out s1))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamZlib) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "ab"))
+           ((s2 cs/CStream) (cs/cstream-push! s1 "cd")))
+      (w/emit "zl0.push-abcd2" (w/out-info (cs/cstream-out s2)))
+      (let (((s3 cs/CStream) (cs/cstream-finish! s2)))
+        (w/emit "zl0.fin-abcd" (w/out-info (cs/cstream-out s3)))))
+    0))
+
+;; Push refusals: oversize, finished, invalid level closed.
+(def- emit-push-err () -> i64 !io
+  (progn
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 (bytes-rep 65 65536))))
+      (w/emit "push.too-large" (w/out-info (cs/cstream-out s1)))
+      (w/emit "push.too-large-tot" (str (cs/cstream-total-in s1))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-push! s0 (bytes-rep 66 65535)))
+           (b1 (match (cs/cstream-out s1) ((res/Ok b) b) ((res/Err e) ""))))
+      (w/emit "push.max-ok" (cat (w/hexs (sub b1 0 10)) ":" (cs/sidecar-digest-bytes b1) ":" (str (len b1)) ":" (str (cs/cstream-total-in s1))))
+      (let (((s2 cs/CStream) (cs/cstream-finish! s1)))
+        (w/emit "push.max-fin" (cat (w/out-info (cs/cstream-out s2)) ":tot=" (str (cs/cstream-total-in s2)) ":fin=" (w/b01 (cs/cstream-finished-p s2))))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 0))
+           ((s1 cs/CStream) (cs/cstream-finish! s0))
+           ((s2 cs/CStream) (cs/cstream-push! s1 "x")))
+      (w/emit "push.finished" (w/out-info (cs/cstream-out s2)))
+      (let (((s3 cs/CStream) (cs/cstream-finish! s2)))
+        (w/emit "fin.finished" (w/out-info (cs/cstream-out s3)))))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 99))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "x")))
+      (w/emit "push.closed" (w/out-info (cs/cstream-out s1))))
+    0))
+
+;; Higher levels: header, trailer, total and decompress checks (exact bytes are implementation-chosen).
+(def- emit-levels () -> i64 !io
+  (progn
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 6))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "hello world hello world hello world"))
+           (b1 (match (cs/cstream-out s1) ((res/Ok b) b) ((res/Err e) "")))
+           ((s2 cs/CStream) (cs/cstream-finish! s1))
+           (b2 (match (cs/cstream-out s2) ((res/Ok b) b) ((res/Err e) "")))
+           (wire (cat b1 b2)))
+      (w/emit "gz6.head-tail" (gz-head-tail wire))
+      (w/emit "gz6.tot" (str (cs/cstream-total-in s2)))
+      (w/emit "gz6.decomp" (decomp-ok wire "hello world hello world hello world" t)))
+    (let* (((s0 cs/CStream) (cs/cstream-new (cs/StreamZlib) 9))
+           ((s1 cs/CStream) (cs/cstream-push! s0 "abcdefg"))
+           (b1 (match (cs/cstream-out s1) ((res/Ok b) b) ((res/Err e) "")))
+           ((s2 cs/CStream) (cs/cstream-finish! s1))
+           (b2 (match (cs/cstream-out s2) ((res/Ok b) b) ((res/Err e) "")))
+           (wire (cat b1 b2)))
+      (w/emit "zl9.head-tail" (zl-head-tail wire))
+      (w/emit "zl9.decomp" (decomp-ok wire "abcdefg" nil)))
+    0))
+
+;; HTTP chunk framing.
+(def- emit-chunk () -> i64 !io
+  (progn
+    (w/emit "chunk.empty" (w/hexs (cs/http-chunk-frame "")))
+    (w/emit "chunk.one" (w/hexs (cs/http-chunk-frame "A")))
+    (w/emit "chunk.abc" (w/hexs (cs/http-chunk-frame "abc")))
+    (w/emit "chunk.9" (w/hexs (cs/http-chunk-frame (bytes-rep 69 9))))
+    (w/emit "chunk.10" (w/hexs (cs/http-chunk-frame (bytes-rep 70 10))))
+    (w/emit "chunk.15" (w/hexs (cs/http-chunk-frame (bytes-rep 65 15))))
+    (w/emit "chunk.16" (w/hexs (cs/http-chunk-frame (bytes-rep 66 16))))
+    (w/emit "chunk.255" (cat (str (len (cs/http-chunk-frame (bytes-rep 67 255)))) ":" (w/hexs (sub (cs/http-chunk-frame (bytes-rep 67 255)) 0 10))))
+    (w/emit "chunk.256" (cat (str (len (cs/http-chunk-frame (bytes-rep 68 256)))) ":" (w/hexs (sub (cs/http-chunk-frame (bytes-rep 68 256)) 0 10))))
+    (let ((f (cs/http-chunk-frame (pat 1000))))
+      (w/emit "chunk.1000-len" (cat (str (len f)) ":" (w/hexs (sub f 0 12)) ":" (w/hexs (sub f (fx- (len f) 8) (len f))))))
+    (w/emit "chunk.last" (w/hexs (cs/http-chunk-last)))
+    0))
+
+;; Sidecar helpers.
+(def- emit-sidecar () -> i64 !io
+  (progn
+    (w/emit "sidecar.header" (w/hexs (cs/sidecar-gzip-header)))
+    (w/emit "sidecar.hex-header" (cs/sidecar-bytes->hex (cs/sidecar-gzip-header)))
+    (w/emit "sidecar.hex-empty" (cs/sidecar-bytes->hex ""))
+    (w/emit "sidecar.hex-00" (cs/sidecar-bytes->hex (bytes-byte 0)))
+    (w/emit "sidecar.hex-ff" (cs/sidecar-bytes->hex (bytes-byte 255)))
+    (w/emit "sidecar.hex-seq" (cs/sidecar-bytes->hex (cat (bytes-byte 0) (bytes-byte 15) (bytes-byte 16) (bytes-byte 255))))
+    (w/emit "sidecar.max-0" (str (cs/sidecar-max-size 0)))
+    (w/emit "sidecar.max-neg" (str (cs/sidecar-max-size -1)))
+    (w/emit "sidecar.max-1" (str (cs/sidecar-max-size 1)))
+    (w/emit "sidecar.max-65535" (str (cs/sidecar-max-size 65535)))
+    (w/emit "sidecar.max-65536" (str (cs/sidecar-max-size 65536)))
+    (w/emit "sidecar.max-100000" (str (cs/sidecar-max-size 100000)))
+    (w/emit "sidecar.max-131070" (str (cs/sidecar-max-size 131070)))
+    (w/emit "sidecar.max-131071" (str (cs/sidecar-max-size 131071)))
+    (w/emit "sidecar.max-huge" (str (cs/sidecar-max-size 1152921504606846975)))
+    (w/emit "sidecar.max-huge-m1" (str (cs/sidecar-max-size 1152921504606846974)))
+    (w/emit "sidecar.max-bnd-good" (str (cs/sidecar-max-size 1152815959543029719)))
+    (w/emit "sidecar.max-bnd-bad" (str (cs/sidecar-max-size 1152815959543029720)))
+    0))
+
+;; Sidecar digest one-shot rows.
+(def- emit-digest () -> i64 !io
+  (progn
+    (w/emit "digest.empty" (cs/sidecar-digest-bytes ""))
+    (w/emit "digest.hello" (cs/sidecar-digest-bytes "hello"))
+    (w/emit "digest.pat100" (cs/sidecar-digest-bytes (pat 100)))
+    (w/emit "digest.65535" (cs/sidecar-digest-bytes (bytes-rep 65 65535)))
+    (w/emit "digest.65536" (cs/sidecar-digest-bytes (bytes-rep 66 65536)))
+    (w/emit "digest.65537" (cs/sidecar-digest-bytes (bytes-rep 67 65537)))
+    (w/emit "digest.131072" (cs/sidecar-digest-bytes (pat 131072)))
+    (w/emit "digest.hex-new" (cs/sidecar-digest-hex (cs/sidecar-digest-new)))
+    (w/emit "digest.finish-new" (w/hexs (cs/sidecar-digest-finish (cs/sidecar-digest-new))))
+    (w/emit "digest.split" (cs/sidecar-digest-hex (cs/sidecar-digest-update (cs/sidecar-digest-update (cs/sidecar-digest-new) "hel") "lo")))
+    (w/emit "digest.split-pat" (cs/sidecar-digest-hex (cs/sidecar-digest-update (cs/sidecar-digest-new) (pat 65536))))
+    (w/emit "digest.split-65535-1" (cs/sidecar-digest-hex (cs/sidecar-digest-update (cs/sidecar-digest-update (cs/sidecar-digest-new) (bytes-rep 71 65535)) (bytes-rep 72 1))))
+    (w/emit "digest.split-1-65535" (cs/sidecar-digest-hex (cs/sidecar-digest-update (cs/sidecar-digest-update (cs/sidecar-digest-new) (bytes-rep 73 1)) (bytes-rep 74 65535))))
+    0))
+
+;; Decision helpers.
+(def- skip-name ((r cmpc/SkipReason)) -> str
+  (match r
+    ((cmpc/SkipPolicy) "policy")
+    ((cmpc/SkipFloor) "floor")
+    ((cmpc/SkipPrivate) "private")
+    ((cmpc/SkipHtml) "html")
+    ((cmpc/SkipMethodOrRange) "method-range")
+    ((cmpc/SkipEncoded) "encoded")
+    ((cmpc/SkipMime) "mime")
+    ((cmpc/SkipSizeOrBody) "size")
+    ((cmpc/SkipIdentityChosen) "identity")
+    ((cmpc/SkipNotSmaller) "not-smaller")))
+
+;; Decision as apply:coding or skip:reason:eligible.
+(def- dec-info ((d cmpc/CompressDecision)) -> str
+  (match d
+    ((cmpc/CompressApply c) (cat "apply:" (hc/coding-token c)))
+    ((cmpc/CompressSkip r e) (cat "skip:" (skip-name r) ":" (w/b01 e)))))
+
+;; Validate a plan or fail.
+(def- must-plan ((cfg cmpc/CompressCfg)) -> cmpc/CompressPlan
+  (match (cmpc/compress-cfg-validate cfg)
+    ((res/Ok p) p)
+    ((res/Err e) (error e))))
+
+;; Standard plan for decisions.
+(def- plan () -> cmpc/CompressPlan
+  (must-plan (cmpc/make-compresscfg 6 1 100000 (list (hc/CodingGzip)) (cmpc/EtagWeaken) nil)))
+
+;; Plain GET request with gzip.
+(def- req-get () -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/x" "" "h" (list (cons "accept-encoding" "gzip")) (vec) (wt/ReqEmpty) "" "" 0 "r1"))
+
+;; Plain env.
+(def- env () -> wt/ReqEnv (wt/make-reqenv 0 0 "n" nil "" ""))
+
+;; Plain text response.
+(def- resp-plain ((body str)) -> wt/WebResp
+  (wt/make-webresp 200 (list (cons "content-type" "text/plain")) nil (wt/RespBytes body) nil))
+
+;; Decision emit.
+(def- emit-decide () -> i64 !io
+  (progn
+    (w/emit "decide.never" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressNever) (req-get) (env) (resp-plain "hello world hello world hello world"))))
+    (w/emit "decide.explicit" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressExplicitOptInNoSecrets "r") (req-get) (env) (resp-plain "hello world hello world hello world"))))
+    (w/emit "decide.public-apply" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (resp-plain "hello world hello world hello world"))))
+    (w/emit "decide.public-size" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (resp-plain ""))))
+    (w/emit "decide.public-mime" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (wt/make-webresp 200 (list (cons "content-type" "image/png")) nil (wt/RespBytes "hello world hello world hello world") nil))))
+    (w/emit "decide.public-method" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "h" (list (cons "accept-encoding" "gzip")) (vec) (wt/ReqEmpty) "" "" 0 "r1") (env) (resp-plain "hello world hello world hello world"))))
+    (w/emit "decide.public-encoded" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (wt/make-webresp 200 (list (cons "content-type" "text/plain") (cons "content-encoding" "br")) nil (wt/RespBytes "hello world hello world hello world") nil))))
+    (w/emit "decide.public-private" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (wt/make-webresp 200 (list (cons "content-type" "text/plain") (cons "cache-control" "private")) nil (wt/RespBytes "hello world hello world hello world") nil))))
+    (w/emit "decide.public-identity" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (wt/make-webreq (wt/ProtoH1) "GET" "/x" "" "h" nil (vec) (wt/ReqEmpty) "" "" 0 "r1") (env) (resp-plain "hello world hello world hello world"))))
+    (w/emit "decide.public-floor" (dec-info (cs/compress-stream-decide (plan) (cmpc/CompressPublic "audited") (req-get) (env) (wt/make-webresp 200 (list (cons "content-type" "text/plain")) (list (cons "set-cookie" "a=b")) (wt/RespBytes "hello world hello world hello world") nil))))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-new)
+    (emit-gz0)
+    (emit-zl0)
+    (emit-push-err)
+    (emit-levels)
+    (emit-chunk)
+    (emit-sidecar)
+    (emit-digest)
+    (emit-decide)
+    (print "complete")
+    0))
