@@ -2190,14 +2190,26 @@
         (and (not (null alown)) (not (null albase)) (equal (get alown id) (get c "fn"))
              (let ((base (get albase id))) (and (numberp base) (or (not (numberp cur-sp)) (fx> cur-sp base))))))))
 
-;; Parse a signed decimal integer in `s` from index `i` up to `':'` (58) or end `n`; returns `i64` or `nil`.
+;; Parse `s[i..n)` as a signed decimal offset up to `':'` or the end, returning nil on 61-bit fixnum overflow.
+;; Negatives accumulate downwards from 0 so the endpoint `-2^60` is exact with no wrapping negation step.
 (def- xcb-parse-al-off ((s str) (i i64) (n i64) (neg bool) (acc i64) (got bool))
   (cond
-    ((or (fx>= i n) (fx= (byte s i) 58)) (if got (if neg (fx- 0 acc) acc) nil))
+    ((or (fx>= i n) (fx= (byte s i) 58)) (if got acc nil))
     ((and (not got) (not neg) (fx= (byte s i) 45)) (xcb-parse-al-off s (fx+ i 1) n t 0 nil))
     (t (let ((b (byte s i)))
          (if (and (fx>= b 48) (fx<= b 57))
-           (xcb-parse-al-off s (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- b 48)) t)
+           (let ((d (fx- b 48)))
+             (cond
+               (neg
+                (if (or (fx< acc -115292150460684697)
+                        (and (fx= acc -115292150460684697) (fx> d 6)))
+                  nil
+                  (xcb-parse-al-off s (fx+ i 1) n neg (fx- (fx* acc 10) d) t)))
+               (t
+                (if (or (fx> acc 115292150460684697)
+                        (and (fx= acc 115292150460684697) (fx> d 5)))
+                  nil
+                  (xcb-parse-al-off s (fx+ i 1) n neg (fx+ (fx* acc 10) d) t)))))
            nil)))))
 
 ;; True when `al:` key `k` starts with `pfx` (length `plen`) and is released (`sp` is nil or `sp > eff`).

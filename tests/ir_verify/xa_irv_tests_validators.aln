@@ -1361,6 +1361,40 @@
       ((pairp err2) (cons nil (cat "raw-word CSP bound cases failed: " (str err2))))
       (t (cons t (cat "raw-word-csp=" (str (fx+ (fx+ (xav-list-len good) (xav-list-len bad)) 10)) "+bound" (str (xav-list-len cs))))))))
 
+
+;; Regression: the `al:` alloca offset parser must return nil on 61-bit fixnum overflow instead of wrapping
+;; into a fake small offset that flips the stack-release comparison in `xcb-al-key-rel-p`, while still
+;; accepting both exact endpoints of the signed 61-bit range (notably the minimum `-2^60`).
+(def- xav-vt-run-al-off-regressions () -> (pair bool str)
+  (let* ((s12 "al:f@12") (sneg "al:f@-12") (sbig "al:f@2305843009213693952") (sbign "al:f@-2305843009213693952")
+         (smin "al:f@-1152921504606846976") (sminp1 "al:f@-1152921504606846975"))
+    (cond
+      ((not (fx= (xcb-parse-al-off s12 5 (len s12) nil 0 nil) 12))
+       (cons nil "al-off regression: plain offset 12 misparsed"))
+      ((not (fx= (xcb-parse-al-off sneg 5 (len sneg) nil 0 nil) -12))
+       (cons nil "al-off regression: negative offset -12 misparsed"))
+      ((not (fx= (xcb-parse-al-off smin 5 (len smin) nil 0 nil) -1152921504606846976))
+       (cons nil "al-off regression: minimum offset -2^60 misparsed"))
+      ((not (fx= (xcb-parse-al-off sminp1 5 (len sminp1) nil 0 nil) -1152921504606846975))
+       (cons nil "al-off regression: minimum+1 offset misparsed"))
+      ((not (fx= (xcb-parse-al-off "al:f@-1152921504606846976:x" 5 27 nil 0 nil) -1152921504606846976))
+       (cons nil "al-off regression: minimum offset before colon misparsed"))
+      ((not (null (xcb-parse-al-off sbig 5 (len sbig) nil 0 nil)))
+       (cons nil "al-off regression: overflowing offset did not fail closed"))
+      ((not (null (xcb-parse-al-off sbign 5 (len sbign) nil 0 nil)))
+       (cons nil "al-off regression: overflowing negative offset did not fail closed"))
+      ((not (null (xcb-parse-al-off "al:f@-1152921504606846977" 5 25 nil 0 nil)))
+       (cons nil "al-off regression: first negative overflow did not fail closed"))
+      ((not (null (xcb-parse-al-off "al:f@-11529215046068469760" 5 26 nil 0 nil)))
+       (cons nil "al-off regression: extra-digit negative overflow did not fail closed"))
+      ((not (null (xcb-parse-al-off "al:f@" 5 5 nil 0 nil)))
+       (cons nil "al-off regression: empty offset did not fail closed"))
+      ((xcb-al-key-rel-p sbig "al:f@" 5 200)
+       (cons nil "al-off regression: overflowing key counted as released"))
+      ((not (xcb-al-key-rel-p smin "al:f@" 5 0))
+       (cons nil "al-off regression: minimum offset key must count as released at sp 0"))
+      (t (cons t "al-off=11+rel")))))
+
 ;; Exported validator self-test runner invoked by `tools/xa_ir_verify.aln --self-test`.
 (def xav-run-validator-tests () -> (pair bool str) !io
   (let* ((rs (list (xav-vt-run-alloc-cases (xav-vt-alloc-cases-1) 0)
@@ -1375,7 +1409,8 @@
                    (xav-vt-run-r4-regressions)
                    (xav-vt-run-r5-regressions)
                    (xav-vt-run-rem-slot-regressions)
-                   (xav-vt-run-raw-word-csp)))
+                   (xav-vt-run-raw-word-csp)
+                   (xav-vt-run-al-off-regressions)))
          (err (xav-vt-rem-check-list rs)))
     (if (null (car err))
       err
