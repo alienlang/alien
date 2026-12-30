@@ -1,0 +1,74 @@
+;;; tests/db/db_types_crc32c_test.aln -- Regression tests for db.types/crc32c parity against table oracle.
+;;; Verifies RFC 3720 check vector, empty/single-byte/binary inputs, alignment offsets 0..15,
+;;; lengths 0..512 plus larger boundaries, and sensitivity to slice bounds and seed.
+
+(import db.types :as dbt)
+
+;; Print a labelled failure and return ok-p so checks chain cleanly.
+(def- chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p
+    t
+    (progn (print (cat "[FAIL] db_types_crc32c: " label)) nil)))
+
+;; Append n deterministic LCG bytes seeded by x into sb and return the byte string.
+(def- fill-bytes ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((x2 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (fill-bytes (fx- n 1) x2 (strbuf-push-byte! sb (fxand (fxshr x2 16) 255))))))
+
+;; Verify all 256 single-byte strings (including NUL and invalid UTF-8 bytes 0x80..0xFF).
+(def- check-single-bytes ((tbl i64-vec) (b i64) (bad i64)) -> i64
+  (if (fx>= b 256)
+    bad
+    (let* ((s (bytes-byte b))
+           (got (dbt/crc32c s))
+           (ref (dbt/crc32c-with-table tbl s 0 1)))
+      (check-single-bytes tbl (fx+ b 1) (if (fx= got ref) bad (fx+ bad 1))))))
+
+;; Verify dbt/crc32c matches table oracle for every length 0..max-n at offset (n mod 16).
+(def- check-lengths ((tbl i64-vec) (buf str) (n i64) (max-n i64) (bad i64)) -> i64
+  (if (fx> n max-n)
+    bad
+    (let* ((off (fxand n 15))
+           (s (sub buf off (fx+ off n)))
+           (got (dbt/crc32c s))
+           (ref (dbt/crc32c-with-table tbl s 0 n)))
+      (check-lengths tbl buf (fx+ n 1) max-n (if (fx= got ref) bad (fx+ bad 1))))))
+
+;; Verify dbt/crc32c matches table oracle across selected large and unaligned buffer sizes.
+(def- check-large ((tbl i64-vec) (buf str) (sizes (list i64)) (bad i64)) -> i64
+  (if (null sizes)
+    bad
+    (let* ((n (car sizes))
+           (s (sub buf 0 n))
+           (got (dbt/crc32c s))
+           (ref (dbt/crc32c-with-table tbl s 0 n)))
+      (check-large tbl buf (cdr sizes) (if (fx= got ref) bad (fx+ bad 1))))))
+
+;; Entry point returning 0 on pass and 1 on any failure.
+(def xa-cli-main () -> i64 !io
+  (let* ((tbl (dbt/crc32c-make-table))
+         (buf (fill-bytes 65552 1337 (strbuf-new 65552)))
+         (rfc-ok (fx= (dbt/crc32c "123456789") 3808858755))
+         (empty-ok (fx= (dbt/crc32c "") 0))
+         (bytes-bad (check-single-bytes tbl 0 0))
+         (len-bad (check-lengths tbl buf 0 512 0))
+         (large-sizes (list 513 1023 1024 1025 2048 4095 4096 4097 16384 65535 65536))
+         (large-bad (check-large tbl buf large-sizes 0))
+         (seed-ne (not (fx= (dbt/crc32c "123456789") (crc32c-str 1 "123456789" 0 9))))
+         (tail-ne (not (fx= (dbt/crc32c "123456789") (dbt/crc32c "12345678"))))
+         (head-ne (not (fx= (dbt/crc32c "123456789") (dbt/crc32c "23456789"))))
+         (poly-ne (not (fx= (dbt/crc32c "123456789") (crc32-ieee-str 0 "123456789" 0 9))))
+         (ok (and (chk "rfc-3720" rfc-ok)
+                  (chk "empty-zero" empty-ok)
+                  (chk "single-bytes-0-255" (fx= bytes-bad 0))
+                  (chk "lengths-0-512-align-16" (fx= len-bad 0))
+                  (chk "large-sizes-up-to-64k" (fx= large-bad 0))
+                  (chk "non-zero-seed-differs" seed-ne)
+                  (chk "tail-truncation-differs" tail-ne)
+                  (chk "head-skip-differs" head-ne)
+                  (chk "ieee-poly-differs" poly-ne))))
+    (if ok
+      (progn (print "[PASS] db_types_crc32c") 0)
+      1)))
