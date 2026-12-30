@@ -4,7 +4,8 @@
   (import result :as res)
   (import db_mobile.segment :as sg)
   (import segment_test_mods.segment_shared :only (admn all-of base-manifest err-code err= flip fp32 genesis-entry log-at mk-logs mk-segs mk-structs ok-str ok-with ok= picks reseal set-byte std-manifest zero8))
-  (export g-hardening g-admn-padding g-admn-prefix-length g-select-pairs g-far-duplicates g-padding-pairs)
+  (export g-hardening g-admn-padding g-admn-prefix-length g-select-pairs g-far-duplicates g-padding-pairs
+    g-manifest-wire-edges g-adms-wire-edges)
 
   ;; Replace 8 bytes starting at off with little-endian u64 v.
   (def- put-u64 ((raw str) (off i64) (v i64)) -> str
@@ -215,5 +216,97 @@
       (and (ok= (sg/admn-decode s) m)
            (all-of (list (cons 232 239) (cons 246 253) (cons 232 246))
              (lambda (row) (err= (sg/admn-decode (reseal (flip (flip s (car row)) (cdr row)))) 8))))))
+
+  ;; A string of exactly n zero bytes, for probing the padding scanner on its own.
+  (def- zero-bytes ((n i64)) -> str (strbuf-to-str (sg/push-zeros! (strbuf-new n) n)))
+
+  ;; The scanner sees every byte of a short tail and the first byte of each 4 KiB block. Segment names need
+  ;; both the prefix and the suffix, real decimal digits, a second dash, and they cover the vector kind too.
+  (def- scan-and-name-edges-p () -> bool
+    (let ((tail (zero-bytes 6)) (blocks (zero-bytes 8192)))
+      (and (sg/all-zero-p tail 0 6) (sg/all-zero-p blocks 0 8192)
+           (all-of (list 0 1 2 5) (lambda (i) (not (sg/all-zero-p (flip tail i) 0 6))))
+           (all-of (list 4095 4096 4097 8191) (lambda (i) (not (sg/all-zero-p (flip blocks i) 0 8192))))
+           (sg/all-zero-p (flip blocks 4096) 4097 8192)
+           (sg/seg-filename-valid-p 6 "seg-1-0.adms") (sg/seg-filename-valid-p 2 "seg-10-0.adms")
+           (all-of (list (cons 7 "seg-1-0.adms") (cons 2 "seg-1:-0.adms") (cons 2 "xeg-1-0.adms")
+                         (cons 2 "seg-1-0.xdms") (cons 2 "seg-123456.adms") (cons 6 "seg-1-0.adml"))
+             (lambda (row) (not (sg/seg-filename-valid-p (car row) (cdr row))))))))
+
+  ;; Smallest legal manifest values round trip through a real slot, and the encoder refuses values that sit
+  ;; one step outside them. A feature flag needs a row segment that a v2 envelope could actually have made.
+  (def- manifest-value-edges-p () -> bool
+    (let* ((l1 (list (log-at 1 1 0)))
+           (rows (lambda ((n i64)) -> (list sg/SegEntry)
+                   (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" n 1 0 0 0))))
+           (feat (lambda ((ff i64) (n i64)) -> sg/Manifest
+                   (sg/make-manifest-feat 3 2 2 1000 (fp32) 1 0 0 1 nil (rows n) l1 ff)))
+           (small (sg/make-manifest 1 2 2 1 (fp32) 1 0 0 1 nil
+                    (list (sg/make-segentry 1 "genesis.adms" 100 0 0 0 0)) l1))
+           (long-name (std-manifest 0 0 1 nil
+                        (list (genesis-entry)
+                              (sg/make-segentry 2 "seg-1152921504606846975-123.adms" 100 1 0 0 0)) l1))
+           (first (base-manifest 1 2 2)))
+      (and (ok= (sg/admn-decode (admn small)) small)
+           (fx= (len "seg-1152921504606846975-123.adms") 32) (ok= (sg/admn-decode (admn long-name)) long-name)
+           (ok= (sg/admn-decode (admn (feat 1 100))) (feat 1 100))
+           (err= (sg/admn-encode (feat 1 99)) 8)
+           (all-of (list -1 2 3) (lambda (ff) (err= (sg/admn-encode (feat ff 100)) 8)))
+           (err= (sg/admn-encode (std-manifest 0 0 1 nil (list (genesis-entry))
+                                   (list (sg/make-logentry 0 "log-0.adml" "SALT0001" 1 0)))) 11)
+           (err= (sg/admn-encode (std-manifest 0 0 1 nil (list (genesis-entry))
+                                   (list (sg/make-logentry 1 "log-1.adml" "SALT00001" 1 0)))) 11)
+           (err= (sg/admn-encode (sg/make-manifest 1 2 2 1000 (cat (fp32) "x") 1 0 0 1 nil
+                                   (list (genesis-entry)) l1)) 5)
+           ;; Generation one is a real prefix, not the refusal that generation zero gets.
+           (ok= (sg/admn-decode-prefix (sub (admn first) 0 232)) first))))
+
+  ;; Resealed slots carry a good CRC, so only the field checks can refuse them, and the checks report the
+  ;; first field that is wrong. Offsets in the base slot: genesis segment at 96, its one log at 168.
+  (def- manifest-wire-edges-p () -> bool
+    (let* ((m (base-manifest 5 2 2)) (s (admn m))
+           (sealed8 (reseal (set-byte (admn (base-manifest 1 2 2)) 18 9)))
+           (newer (admn (base-manifest 2 2 2))))
+      (and (ok= (sg/admn-decode s) m)
+           ;; A zero name length is a bad segment, even though the old name bytes also break the padding.
+           (err= (sg/admn-decode (reseal (set-byte s 100 0))) 10)
+           ;; A segment length with its top bits set wins over damaged padding in the log that follows it.
+           (err= (sg/admn-decode (reseal (flip (set-byte s 143 16) 220))) 10)
+           ;; So does a zero log sequence, while a one-byte log name leaves the rest of the name as padding.
+           (err= (sg/admn-decode (reseal (flip (zero8 s 168) 220))) 11)
+           (err= (sg/admn-decode (reseal (set-byte s 200 1))) 8)
+           ;; Version 257 is not version one, and a sealed suite in bit 3 alone still refuses the pair.
+           (err= (sg/admn-decode (reseal (set-byte s 5 1))) 3)
+           (err= (sg/admn-decode (reseal (flip s 7))) 3)
+           (both-err= sealed8 newer 8) (picks newer (flip sealed8 10) 0 2))))
+
+  ;; Group 24: padding scans, segment names, smallest manifest values and resealed field errors.
+  (def g-manifest-wire-edges () -> bool
+    (and (scan-and-name-edges-p) (manifest-value-edges-p) (manifest-wire-edges-p)))
+
+  ;; An owned header keeps every byte of its owner and definition version apart. Version tracking acts only
+  ;; on version two and only on a name the caller really gave, and a negative payload has no valid footer.
+  (def g-adms-wire-edges () -> bool
+    (let* ((hdr (sg/make-segheader 4 (fp32) 7 16909060 287454020 11 5 13))
+           (raw (ok-str (sg/adms-encode hdr "terms")))
+           (row-seg (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0))
+           (blank (sg/make-segentry 2 "" 100 1 0 0 0))
+           (kept (sg/seg-vers-update-for-segs (list blank row-seg) (put (map) "" 2) "" 1))
+           ;; A footer that is internally sound for a payload of minus one bytes: it starts inside the header,
+           ;; and its checksum covers both, so the payload range is the only thing that can refuse it.
+           (body (cat (zero-bytes 79) "ADMB" (bytes-u32 65536) (bytes-u32 0) (bytes-u32 0)))
+           (mcrc (crc32c-str (crc32c-str 0 body 0 80) body 79 16))
+           (short-v2 (cat body (bytes-u32 mcrc)))
+           (empty-hdr (sg/make-segheader 2 (fp32) 1 0 0 0 0 1))
+           (empty-v2 (ok-str (sg/adms-encode-v2 empty-hdr ""))))
+      (and (ok-with (sg/adms-decode raw)
+             (lambda (seg) (and (equal (sg/segment-header seg) hdr) (equal (sg/segment-payload seg) "terms"))))
+           (fx= (sg/compute-feat-flags (list row-seg) (put (map) "seg-1-0.adms" 2)) 1)
+           (all-of (list 0 1 3 4)
+             (lambda (v) (fx= (sg/compute-feat-flags (list row-seg) (put (map) "seg-1-0.adms" v)) 0)))
+           (equal kept (put (put (map) "" 2) "seg-1-0.adms" 1))
+           (fx= (len empty-v2) 100) (err= (sg/adms-v2-verify-footer-ext (ext-bytes-from-str empty-v2) empty-hdr) 0)
+           (err= (sg/adms-v2-verify-footer-ext (ext-bytes-from-str short-v2)
+                   (sg/make-segheader 2 (fp32) 1 0 0 0 -1 1)) 1))))
 
 )
