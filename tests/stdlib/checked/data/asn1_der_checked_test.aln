@@ -1,0 +1,1497 @@
+;;; Tests for lib/checked_data_mods/asn1_der_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - one valid vector and one exact-offset refusal for every universal rule and every error code
+;;; - budgets, flags, nonzero `start`, bytes outside the span that would change the answer
+;;; - cursor walks that agree with the validator boundary by boundary
+;;; - canonical encoder bytes, exact fit, one byte short, canaries, round trips, OID arcs
+;;; - every two-byte UTF8String payload, UTF-8 continuation and code point edges, every
+;;;   signed INTEGER width boundary, wide first OID subidentifiers, equal SET OF neighbours
+;;;   and the empty BIT STRING
+;;; - a second recursive implementation compared on short inputs, random inputs and mutated
+;;;   structured documents (validity, result code and offset all compared)
+;;; - pinned differential digest over 100,000+ cases, a 5,000-TLV stress document and
+;;; - tag, length and OID guards exactly at the fixnum boundary, including the
+;;;   wrapped spellings a looser guard would read back as small values
+;;; - allocation probes that total real validation, cursor and emission work per round,
+;;;   including -2^60, -2^63, -2^63 + 1, 2^63 - 1 and 2^60 as INTEGERs in every
+;;;   ordinary round, forged wide work, cursor and OID arc slots in every forged
+;;;   round, and a planted allocating control
+(import asn1_der_checked :as a)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Value of one hex digit, or -1 when `b` is not one.
+(def- hex-nib ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+;; Bytes produced by `vec-of`: each textual xNN escape (read as x, then two hex digits) is one byte.
+(def- vec-count ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len s)) acc)
+    ((and (fx= (byte s i) 120) (fx< (fx+ i 2) (len s))
+          (fx>= (hex-nib (byte s (fx+ i 1))) 0) (fx>= (hex-nib (byte s (fx+ i 2))) 0))
+     (vec-count s (fx+ i 3) (fx+ acc 1)))
+    (t (vec-count s (fx+ i 1) (fx+ acc 1)))))
+
+;; Fill `out[wp..)` with bytes decoded from `s`; see `vec-count`.
+(def- vec-fill ((out !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+  (cond
+    ((fx>= i (len s)) out)
+    ((and (fx= (byte s i) 120) (fx< (fx+ i 2) (len s))
+          (fx>= (hex-nib (byte s (fx+ i 1))) 0) (fx>= (hex-nib (byte s (fx+ i 2))) 0))
+     (vec-fill (u8-vec-set out wp (fx+ (fx* (hex-nib (byte s (fx+ i 1))) 16) (hex-nib (byte s (fx+ i 2)))))
+               (fx+ wp 1) s (fx+ i 3)))
+    (t (vec-fill (u8-vec-set out wp (byte s i)) (fx+ wp 1) s (fx+ i 1)))))
+
+;; Bytes for a string; xNN escapes are decoded as single bytes, other characters are literal.
+(def- vec-of ((s str)) -> !u8-vec
+  (vec-fill (u8-vec-make (vec-count s 0 0) 0) 0 s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of byte `x` as a fresh vector.
+(def- rep-loop ((n i64) (x i64) (out !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i n) out (rep-loop n x (u8-vec-set out i x) (fx+ i 1))))
+
+;; `n` copies of byte `x` as a fresh vector.
+(def- rep ((n i64) (x i64)) -> !u8-vec
+  (rep-loop n x (u8-vec-make n 0) 0))
+
+;; `n` copies of byte `x` as a string.
+(def- rep-str-loop ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-loop (fx- n 1) x (strbuf-push-byte! sb x))))
+
+;; `n` copies of byte `x` as a string.
+(def- rep-str ((n i64) (x i64)) -> str
+  (rep-str-loop n x (strbuf-new n)))
+
+;; Work buffer for `depth` frames plus three spare slots, full of junk.
+(def- dirty ((depth i64)) -> !i64-vec
+  (i64-vec-make (fx+ (a/asn1-work-len depth) 3) 7777))
+
+;; Check that the three spare slots of a `dirty` buffer still hold junk.
+(def- spare! ((name str) (w &i64-vec)) -> i64
+  (let ((n (i64-vec-len w)))
+    (progn (eq! (cat name " spare 1") (i64-vec-ref w (fx- n 1)) 7777)
+           (eq! (cat name " spare 2") (i64-vec-ref w (fx- n 2)) 7777)
+           (eq! (cat name " spare 3") (i64-vec-ref w (fx- n 3)) 7777))))
+
+;; Check that slots `i..6` of `w` hold -1.
+(def- cleared! ((name str) (w &i64-vec) (i i64)) -> i64
+  (if (fx>= i 7) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) -1) (cleared! name w (fx+ i 1)))))
+
+;; Check that `w` reports `rc` at `off` and nothing else.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (eq! (cat name " rc") (a/asn1-meta-rc w) rc)
+    (eq! (cat name " off") (i64-vec-ref w 18) off)
+    (cleared! name w 0)))
+
+;; Result code of a validator work buffer.
+(def- brc ((w &i64-vec)) -> i64
+  (a/asn1-meta-rc w))
+
+;; Error offset of a validator work buffer.
+(def- broff ((w &i64-vec)) -> i64
+  (i64-vec-ref w 18))
+
+;; Expect error `rc` at text offset `off` from a buffer with `pre` prefix bytes before.
+(def- bad-at ((name str) (text str) (post str) (depth i64) (items i64) (flags i64) (rc i64)
+              (off i64) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (rep-str pre 57) text post))) (n (vec-count text 0 0)) (end (fx+ pre n))
+         ((w !i64-vec) (a/asn1-validate-into v pre end n depth items flags (dirty depth))))
+    (progn
+      (failed! name w rc (fx+ pre off))
+      (spare! name w)
+      (eq! (cat name " validate") (a/asn1-validate v pre end n depth items flags) rc)
+      (ok! (cat name " valid?") (not (a/asn1-valid? v pre end n depth items flags))))))
+
+;; `bad-at` at three start offsets.
+(def- bad-with ((name str) (text str) (depth i64) (items i64) (flags i64) (rc i64) (off i64)) -> i64
+  (progn
+    (bad-at name text "eeeeeeeeeeee" depth items flags rc off 0)
+    (bad-at (cat name " +1") text ":ee1:ae" depth items flags rc off 1)
+    (bad-at (cat name " +7") text "0123456789e" depth items flags rc off 7)))
+
+;; `bad-with` under roomy budgets and no flags.
+(def- bad! ((name str) (text str) (rc i64) (off i64)) -> i64
+  (bad-with name text 40 1000 0 rc off))
+
+;; Expect `text` to validate with `want` bytes consumed at start 0 and `items` TLV nodes.
+(def- good-at ((name str) (text str) (flags i64) (depth i64) (items i64)) -> i64
+  (let* ((v (vec-of (cat text "zz"))) (n (vec-count text 0 0))
+         ((w !i64-vec) (a/asn1-validate-into v 0 n n depth items flags (dirty depth))))
+    (progn
+      (eq! (cat name " code") (a/asn1-meta-rc w) 0)
+      (eq! (cat name " consumed") (i64-vec-ref w 0) n)
+      (eq! (cat name " root end") (i64-vec-ref w 9) n)
+      (eq! (cat name " items") (i64-vec-ref w 1) items)
+      (spare! name w)
+      (eq! (cat name " validate") (a/asn1-validate v 0 n n depth items flags) 0)
+      (ok! (cat name " valid?") (a/asn1-valid? v 0 n n depth items flags)))))
+
+;; `good-at` with roomy budgets and no flags.
+(def- good! ((name str) (text str) (items i64)) -> i64
+  (good-at name text 0 40 items))
+
+;; ============================================================================
+;; Rules and error codes
+;; ============================================================================
+
+;; Every universal rule and every error code with its exact absolute offset.
+(def- test-rules () -> i64
+  (progn
+    (good! "bool-false" "\x01\x01\x00" 1)
+    (good! "bool-true" "\x01\x01\xFF" 1)
+    (good! "int-zero" "\x02\x01\x00" 1)
+    (good! "int-neg128" "\x02\x01\x80" 1)
+    (good! "int-128" "\x02\x02\x00\x80" 1)
+    (good! "int-neg129" "\x02\x02\xFF\x7F" 1)
+    (good! "bitstr-ok" "\x03\x02\x03\xF0" 1)
+    (good! "octet" "\x04\x03abc" 1)
+    (good! "null" "\x05\x00" 1)
+    (good! "oid-126" "\x06\x02\x2B\x06" 1)
+    (good! "oid-12" "\x06\x01\x2B" 1)
+    (good! "utf8-eacute" "\x0C\x02\xC3\xA9" 1)
+    (good! "utf8-ascii" "\x0C\x03abc" 1)
+    (good! "printable" "\x13\x03a b" 1)
+    (good! "ia5" "\x16\x03a b" 1)
+    (good! "utc" "\x17\x0D000101000000Z" 1)
+    (good! "utc-leap" "\x17\x0D000229000000Z" 1)
+    (good! "gen" "\x18\x0F20240229000000Z" 1)
+    (good! "gen-frac" "\x18\x1120240229000000.5Z" 1)
+    (good! "seq-empty" "\x30\x00" 1)
+    (good! "set-empty" "\x31\x00" 1)
+    (good! "seq-two" "\x30\x06\x02\x01\x01\x02\x01\x02" 3)
+    (good! "set-sorted" "\x31\x06\x02\x01\x00\x02\x01\x01" 3)
+    (good! "seq-nested" "\x30\x05\x30\x03\x02\x01\x00" 3)
+    (good! "ctx-tag" "\x80\x01\xFF" 1)
+    (good! "ctx-constructed" "\xA0\x02\x05\x00" 2)
+    (good! "app-tag" "\x41\x01\x00" 1)
+    (good! "priv-tag" "\xC1\x01\x00" 1)
+    (good! "hightag" "\x9F\x81\x02\x01\x00" 1)
+    (good! "longlen" (cat "\x04\x81\x80" (str-of (rep 128 65))) 1)
+    (bad! "e-off-empty" "" -3 0)
+    (bad! "e-off-tag" "\x30" -3 1)
+    (bad! "e-off-len" "\x30\x81" -3 2)
+    (bad! "e-off-len2" "\x30\x82\x01" -3 3)
+    (bad! "e-off-child" "\x30\x03\x02\x01" -7 1)
+    (bad! "e-tag-leading" "\x1F\x80\x01" -4 0)
+    (bad! "e-tag-low" "\x1F\x1E" -4 0)
+    (bad! "e-tag-overflow" "\x1F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F" -4 0)
+    (bad! "e-len-indef" "\x02\x80" -5 1)
+    (bad! "e-len-reserved" "\x02\xFF" -5 1)
+    (bad! "e-len-zero8" "\x02\x81\x00" -6 1)
+    (bad! "e-len-short8" "\x02\x81\x01\x00" -6 1)
+    (bad! "e-len-big" "\x30\x84\xFF\xFF\xFF\xFF" -7 1)
+    (bad! "e-len-child" "\x30\x02\x02\x01\x00" -7 3)
+    (bad! "e-len-past" "\x30\x05\x02\x01\x00" -7 1)
+    (bad! "e-shape-bool" "\x21\x01\xFF" -8 0)
+    (bad! "e-shape-seq" "\x10\x00" -8 0)
+    (bad! "e-shape-unknown" "\x0F\x00" -8 0)
+    (bad! "e-bool-val" "\x01\x01\x01" -9 2)
+    (bad! "e-bool-len" "\x01\x00" -9 2)
+    (bad! "e-int-redundant0" "\x02\x02\x00\x00" -10 2)
+    (bad! "e-int-redundantFF" "\x02\x02\xFF\xFF" -10 2)
+    (bad! "e-int-redundant7f" "\x02\x02\x00\x7F" -10 2)
+    (bad! "e-int-redundant80" "\x02\x02\xFF\x80" -10 2)
+    (bad! "e-bitstr-unused8" "\x03\x02\x08\x00" -11 2)
+    (bad! "e-int-empty" "\x02\x00" -10 2)
+    (bad! "e-bitstr-unused" "\x03\x01\x08" -11 2)
+    (bad! "e-bitstr-pad" "\x03\x02\x01\x01" -11 3)
+    (bad! "e-bitstr-len1" "\x03\x01\x01" -11 2)
+    (bad! "e-bitstr-empty" "\x03\x00" -11 2)
+    (bad! "e-oid-empty" "\x06\x00" -12 2)
+    (bad! "e-oid-orphan" "\x06\x01\x80" -12 2)
+    (bad! "e-oid-leading" "\x06\x02\x80\x01" -12 2)
+    (bad! "e-oid-trunc" "\x06\x02\x81\x80" -12 3)
+    (bad! "e-utf8-cont" "\x0C\x01\x80" -13 2)
+    (bad! "e-utf8-overlong" "\x0C\x02\xC0\x80" -13 2)
+    (bad! "e-utf8-surrogate" "\x0C\x03\xED\xA0\x80" -13 2)
+    (bad! "e-utf8-trunc" "\x0C\x01\xC3" -13 2)
+    (bad! "e-print" "\x13\x01\x01" -14 2)
+    (bad! "e-ia5" "\x16\x01\x80" -14 2)
+    (bad! "e-utc-len" "\x17\x0C250101000000" -15 2)
+    (bad! "e-utc-month" "\x17\x0D251301000000Z" -15 4)
+    (bad! "e-utc-feb29" "\x17\x0D230229000000Z" -15 6)
+    (bad! "e-utc-hour" "\x17\x0D251012240000Z" -15 8)
+    (bad! "e-utc-z" "\x17\x0D251012120000X" -15 14)
+    (bad! "e-gen-len" "\x18\x0E2402290000000Z" -16 2)
+    (bad! "e-gen-month" "\x18\x0F20241301000000Z" -16 6)
+    (bad! "e-gen-feb29" "\x18\x0F20230229000000Z" -16 8)
+    (bad! "e-gen-frac0" "\x18\x1220240229000000.50Z" -16 18)
+    (bad! "e-gen-then-z" "\x18\x1020240229000000ZZ" -16 17)
+    (bad! "e-null-len" "\x05\x01\x00" -21 2)
+    0))
+
+;; ============================================================================
+;; Budgets, flags and nesting
+;; ============================================================================
+
+;; Depth, item and span budgets plus the three flags.
+(def- test-budgets () -> i64
+  (progn
+    (eq! "depth0-seq" (a/asn1-validate (vec-of "\x30\x00") 0 2 2 0 10 0) -18)
+    (eq! "depth0-scalar" (a/asn1-validate (vec-of "\x05\x00") 0 2 2 0 10 0) 0)
+    (eq! "depth1-nest" (a/asn1-validate (vec-of "\x30\x02\x30\x00") 0 4 4 1 10 0) -18)
+    (eq! "depth2-nest" (a/asn1-validate (vec-of "\x30\x02\x30\x00") 0 4 4 2 10 0) 0)
+    (eq! "depth-via-into"
+      (brc (a/asn1-validate-into (vec-of "\x30\x02\x30\x00") 0 4 4 1 10 0 (a/asn1-work-new 1))) -18)
+    (eq! "items0" (a/asn1-validate (vec-of "\x05\x00") 0 2 2 9 0 0) -19)
+    (eq! "items2-seq" (a/asn1-validate (vec-of "\x30\x06\x02\x01\x01\x02\x01\x02") 0 8 8 9 2 0) -19)
+    (eq! "items3-seq" (a/asn1-validate (vec-of "\x30\x06\x02\x01\x01\x02\x01\x02") 0 8 8 9 3 0) 0)
+    (eq! "items-off"
+      (broff
+        (a/asn1-validate-into (vec-of "\x30\x06\x02\x01\x01\x02\x01\x02") 0 8 8 9 2 0 (a/asn1-work-new 9))) 5)
+    (eq! "len-short" (a/asn1-validate (vec-of "\x04\x03abc") 0 5 4 9 9 0) -2)
+    (eq! "len-short-off" (broff (a/asn1-validate-into (vec-of "\x04\x03abc") 0 5 4 9 9 0 (a/asn1-work-new 9)))
+      4)
+    (eq! "len-exact" (a/asn1-validate (vec-of "\x04\x03abc") 0 5 5 9 9 0) 0)
+    (eq! "trailing" (a/asn1-validate (vec-of "\x05\x00\x05\x00") 0 4 4 9 9 0) -20)
+    (eq! "trailing-off"
+      (broff (a/asn1-validate-into (vec-of "\x05\x00\x05\x00") 0 4 4 9 9 0 (a/asn1-work-new 9))) 2)
+    (eq! "trailing-ok" (a/asn1-validate (vec-of "\x05\x00\x05\x00") 0 4 4 9 9 1) 0)
+    (eq! "unsorted" (a/asn1-validate (vec-of "\x31\x06\x02\x01\x01\x02\x01\x00") 0 8 8 9 9 0) -17)
+    (eq! "unsorted-off"
+      (broff
+        (a/asn1-validate-into (vec-of "\x31\x06\x02\x01\x01\x02\x01\x00") 0 8 8 9 9 0 (a/asn1-work-new 9))) 5)
+    (eq! "unsorted-ok" (a/asn1-validate (vec-of "\x31\x06\x02\x01\x01\x02\x01\x00") 0 8 8 9 9 2) 0)
+    (eq! "dup-set" (a/asn1-validate (vec-of "\x31\x06\x02\x01\x00\x02\x01\x00") 0 8 8 9 9 0) 0)
+    (eq! "unknown-4" (a/asn1-validate (vec-of "\x0F\x00") 0 2 2 9 9 4) 0)
+    (eq! "unknown-4-ctor" (a/asn1-validate (vec-of "\x2F\x00") 0 2 2 9 9 4) 0)
+    (eq! "flags-neg" (a/asn1-validate (vec-of "\x05\x00") 0 2 2 9 9 -1) -1)
+    (eq! "flags-big" (a/asn1-validate (vec-of "\x05\x00") 0 2 2 9 9 8) -1)
+    (eq! "frames-refused"
+      (a/asn1-validate (deep-doc 70) 0 (u8-vec-len (deep-doc 70)) (u8-vec-len (deep-doc 70)) 64 200 0) -18)
+    (eq! "frames-ok"
+      (a/asn1-validate (deep-doc 70) 0 (u8-vec-len (deep-doc 70)) (u8-vec-len (deep-doc 70)) 70 200 0) 0)
+    (eq! "frames-into"
+      (brc
+        (a/asn1-validate-into (deep-doc 70) 0 (u8-vec-len (deep-doc 70)) (u8-vec-len (deep-doc 70)) 3 200 0
+          (a/asn1-work-new 3))) -18)
+    0))
+
+;; One raw byte as document text (used only by the nesting builder below).
+(def- byte-str ((x i64)) -> str (str-of (rep 1 x)))
+
+;; Wrap `doc` (which decodes to `content` bytes) in `n` SEQUENCE headers, innermost first.
+(def- deep-wrap ((n i64) (content i64) (doc str)) -> str
+  (cond
+    ((fx<= n 0) doc)
+    ((fx< content 128)
+     (deep-wrap (fx- n 1) (fx+ content 2) (cat "\x30" (byte-str content) doc)))
+    (t
+     (deep-wrap (fx- n 1) (fx+ content 3) (cat "\x30" (byte-str 129) (byte-str content) doc)))))
+
+;; A document of `n` nested SEQUENCEs.
+(def- deep-doc ((n i64)) -> !u8-vec
+  (vec-of (deep-wrap n 0 "")))
+
+;; ============================================================================
+;; Cursor walks
+;; ============================================================================
+
+;; Walk siblings from `pos` to `end`, comparing every frame (7 fields per child).
+(def- walk-seq! ((name str) (v &u8-vec) (pos i64) (end i64) (want (list i64))) -> i64
+  (let* (((o1 !i64-vec) (a/asn1-next-tlv-into v pos end (a/asn1-tlv-new)))
+         (tlv0 (nth 0 want)) (tlv1 (nth 1 want)) (vs (nth 2 want)) (ve (nth 3 want))
+         (cls (nth 4 want)) (ctor (nth 5 want)) (num (nth 6 want)))
+    (progn
+      (eq! (cat name " tlv-start") (i64-vec-ref o1 0) tlv0)
+      (eq! (cat name " tlv-end") (i64-vec-ref o1 1) tlv1)
+      (eq! (cat name " val-start") (i64-vec-ref o1 2) vs)
+      (eq! (cat name " val-end") (i64-vec-ref o1 3) ve)
+      (eq! (cat name " cls") (i64-vec-ref o1 4) cls)
+      (eq! (cat name " ctor") (i64-vec-ref o1 5) ctor)
+      (eq! (cat name " num") (i64-vec-ref o1 6) num)
+      (eq! (cat name " rc") (i64-vec-ref o1 7) 0)
+      (if (fx>= (len want) 8) (walk-seq! name v tlv1 end (drop-7 want 7)) 0))))
+
+;; Cursor walks agree with the validator boundary by boundary.
+(def- test-cursor () -> i64
+  (progn
+    (eq! "seq-frame-num"
+      (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x06\x02\x01\x01\x02\x01\x02") 0 8 (a/asn1-tlv-new)) 6)
+      16)
+    (walk-seq! "kids" (vec-of "\x30\x06\x02\x01\x01\x02\x01\x02") 2 8 (list 2 5 4 5 0 0 2 5 8 7 8 0 0 2))
+    (walk-seq! "ctx-kids" (vec-of "\xA0\x02\x05\x00") 2 4 (list 2 4 4 4 0 0 5))
+    (eq! "cur-err-rc" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x81") 0 2 (a/asn1-tlv-new)) 7) -3)
+    (eq! "cur-err-off" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x81") 0 2 (a/asn1-tlv-new)) 8) 2)
+    (eq! "cur-err-fields" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x81") 0 2 (a/asn1-tlv-new)) 0) -1)
+    (eq! "cur-badargs" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x00") 3 2 (a/asn1-tlv-new)) 7) -1)
+    (eq! "cur-eof" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x00") 2 2 (a/asn1-tlv-new)) 7) -3)
+    (eq! "cur-short" (i64-vec-ref (a/asn1-next-tlv-into (vec-of "\x30\x00") 0 2 (i64-vec-make 5 777)) 4) 777)
+    0))
+
+;; ============================================================================
+;; Encoders
+;; ============================================================================
+
+;; Index of the first byte where the decoded `want` differs from `out` (`n` when equal).
+(def- emit-first ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) (emit-first a b (fx+ i 1) n))
+    (t i)))
+
+;; Compare the first `len want` bytes of `out` with `want`.
+(def- emit-check! ((name str) (out !u8-vec) (want str)) -> i64
+  (eq! name (emit-first out (vec-of want) 0 (u8-vec-len (vec-of want))) (u8-vec-len (vec-of want))))
+
+;; Canary bytes for untouched checks.
+(def- canary ((v &u8-vec) (i i64)) -> i64
+  (cond
+    ((fx>= i (u8-vec-len v)) 0)
+    ((fx= (u8-vec-ref v i) 170) (canary v (fx+ i 1)))
+    (t -1)))
+
+;; Canonical encoder bytes, exact fit, one byte short, canaries and round trips.
+(def- test-encoders () -> i64
+  (progn
+    (eq! "size-tlv" (a/asn1-tlv-wire-size 0 0 4 3) 5)
+    (eq! "size-tlv-long" (a/asn1-tlv-wire-size 0 0 4 128) 131)
+    (eq! "size-bad" (a/asn1-tlv-wire-size 0 0 4 -1) -1)
+    (eq! "size-bad-cls" (a/asn1-tlv-wire-size 4 0 4 3) -1)
+    (eq! "bool-size" (a/asn1-bool-wire-size) 3)
+    (eq! "int-size-128" (a/asn1-int-wire-size 128) 4)
+    (eq! "int-size-0" (a/asn1-int-wire-size 0) 3)
+    (eq! "int-size-neg129" (a/asn1-int-wire-size -129) 4)
+    (eq! "int-size-max" (a/asn1-int-wire-size 9223372036854775807) 10)
+    (eq! "int-size-min" (a/asn1-int-wire-size -9223372036854775808) 10)
+    (eq! "null-size" (a/asn1-null-wire-size) 2)
+    (eq! "octet-size" (a/asn1-octet-wire-size 3) 5)
+    (eq! "utf8-size" (a/asn1-utf8-wire-size 2) 4)
+    (eq! "bitstr-size" (a/asn1-bitstr-wire-size 1 3) 4)
+    (eq! "bitstr-ok" (a/asn1-bitstr-wire-size 1 4) 4)
+    (eq! "bitstr-empty-size" (a/asn1-bitstr-wire-size 0 0) 3)
+    (emit-check! "bool-true-bytes" (a/asn1-emit-bool-into (rep 40 170) 0 t) "\x01\x01\xFF")
+    (emit-check! "bool-false-bytes" (a/asn1-emit-bool-into (rep 40 170) 0 nil) "\x01\x01\x00")
+    (emit-check! "int-128-bytes" (a/asn1-emit-int-into (rep 40 170) 0 128) "\x02\x02\x00\x80")
+    (emit-check! "int-neg129-bytes" (a/asn1-emit-int-into (rep 40 170) 0 -129) "\x02\x02\xFF\x7F")
+    (emit-check! "null-bytes" (a/asn1-emit-null-into (rep 40 170) 0) "\x05\x00")
+    (emit-check! "int-max" (a/asn1-emit-int-into (rep 40 170) 0 9223372036854775807)
+      "\x02\x08\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFF")
+    (emit-check! "int-min" (a/asn1-emit-int-into (rep 40 170) 0 -9223372036854775808)
+      "\x02\x08\x80\x00\x00\x00\x00\x00\x00\x00")
+    (emit-check! "octet" (a/asn1-emit-octet-into (rep 40 170) 0 (vec-of "abc") 0 3) "\x04\x03abc")
+    (emit-check! "utf8" (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xC3\xA9") 0 2) "\x0C\x02\xC3\xA9")
+    (ok! "utf8-bad-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xC0\x80") 0 2) 0) 0))
+    (ok! "bitstr-pad-untouched"
+      (fx= (canary (a/asn1-emit-bitstr-into (rep 40 170) 0 (vec-of "\xF1") 0 1 3) 0) 0))
+    (emit-check! "bitstr" (a/asn1-emit-bitstr-into (rep 40 170) 0 (vec-of "\xF0") 0 1 3) "\x03\x02\x03\xF0")
+    (ok! "oob-src" (fx= (canary (a/asn1-emit-octet-into (rep 40 170) 0 (vec-of "ab") 1 5) 0) 0))
+    (ok! "short-out" (fx= (canary (a/asn1-emit-bool-into (u8-vec-make 2 170) 0 t) 0) 0))
+    (eq! "oid-arcs-size" (a/asn1-oid-wire-size (oid-arcs)) 8)
+    (emit-check! "oid-bytes" (a/asn1-emit-oid-into (rep 40 170) 0 (oid-arcs))
+      "\x06\x06\x2A\x86\x48\x86\xF7\x0D")
+    (ok! "oid-bad-untouched" (fx= (canary (a/asn1-emit-oid-into (rep 40 170) 0 (oid-arcs-bad)) 0) 0))
+    (ok! "oid-short-out" (fx= (canary (a/asn1-emit-oid-into (u8-vec-make 7 170) 0 (oid-arcs)) 0) 0))
+    0))
+
+;; OID arcs 1 2 840 113549 (1.2.840.113549).
+(def- oid-arcs () -> !i64-vec
+  (let* (((v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 1) 1 2) 2 840)
+                         3 113549)))
+    v))
+
+;; Bad OID arcs: 3 1.
+(def- oid-arcs-bad () -> !i64-vec
+  (let* (((v !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 3) 1 1)))
+    v))
+
+;; Encode then validate: the round trip must be exactly canonical.
+(def- test-roundtrip () -> i64
+  (progn
+    (eq! "rt-int" (a/asn1-validate (a/asn1-emit-int-into (rep 64 170) 0 200) 0 4 4 1 1 0) 0)
+    (eq! "rt-int-neg" (a/asn1-validate (a/asn1-emit-int-into (rep 64 170) 0 -129) 0 4 4 1 1 0) 0)
+    (eq! "rt-oid" (a/asn1-validate (a/asn1-emit-oid-into (rep 64 170) 0 (oid-arcs)) 0 8 8 1 1 0) 0)
+    (eq! "rt-bitstr" (a/asn1-validate (a/asn1-emit-bitstr-into (rep 64 170) 0 (vec-of "\xF0") 0 1 3) 0 4 4 1 1 0) 0)
+    0))
+
+
+;; ============================================================================
+;; Canonical DER edges: UTF-8, INTEGER, OID, SET OF order and BIT STRING
+;; ============================================================================
+
+;; Expected result for every two-byte UTF8String payload, from the RFC 3629
+;; table directly: two ASCII bytes, or one lead in C2..DF plus one
+;; continuation in 80..BF. Nothing else fits in two bytes.
+(def- utf8-2byte-expected ((b0 i64) (b1 i64)) -> i64
+  (if (or (and (fx< b0 128) (fx< b1 128))
+          (and (fx>= b0 194) (fx<= b0 223) (fx>= b1 128) (fx<= b1 191)))
+    0
+    -13))
+
+;; All 65,536 two-byte payloads through one reused buffer and work vector.
+(def- utf8-2byte-loop ((i i64) (buf !u8-vec) (w !i64-vec)) -> i64
+  (if (fx>= i 65536) 0
+    (let* ((b0 (fx/ i 256)) (b1 (fxmod i 256))
+           ((v !u8-vec) (u8-vec-set (u8-vec-set buf 2 b0) 3 b1))
+           ((w1 !i64-vec) (a/asn1-validate-into v 0 4 4 1 1 0 w)))
+      (if (fx= (a/asn1-meta-rc w1) (utf8-2byte-expected b0 b1))
+        (utf8-2byte-loop (fx+ i 1) v w1)
+        (error (cat "FAIL utf8 2-byte payload " (str i)))))))
+
+;; UTF-8 continuation bytes must lie in 80..BF at every position, and the
+;; overlong, surrogate and above-U+10FFFF edges stay exact on both sides.
+(def- test-utf8-edges () -> i64
+  (progn
+    (utf8-2byte-loop 0 (vec-of "\x0C\x02\x00\x00") (a/asn1-work-new 1))
+    (good! "utf8-u0080" "\x0C\x02\xC2\x80" 1)
+    (good! "utf8-u07ff" "\x0C\x02\xDF\xBF" 1)
+    (good! "utf8-u0800" "\x0C\x03\xE0\xA0\x80" 1)
+    (good! "utf8-euro" "\x0C\x03\xE2\x82\xAC" 1)
+    (good! "utf8-ud7ff" "\x0C\x03\xED\x9F\xBF" 1)
+    (good! "utf8-ue000" "\x0C\x03\xEE\x80\x80" 1)
+    (good! "utf8-uffff" "\x0C\x03\xEF\xBF\xBF" 1)
+    (good! "utf8-u10000" "\x0C\x04\xF0\x90\x80\x80" 1)
+    (good! "utf8-emoji" "\x0C\x04\xF0\x9F\x98\x80" 1)
+    (good! "utf8-u10ffff" "\x0C\x04\xF4\x8F\xBF\xBF" 1)
+    (bad! "e-utf8-c3c9" "\x0C\x02\xC3\xC9" -13 2)
+    (bad! "e-utf8-3cont1" "\x0C\x03\xE2\xC2\xAC" -13 2)
+    (bad! "e-utf8-3cont2" "\x0C\x03\xE2\x82\xEC" -13 2)
+    (bad! "e-utf8-3low1" "\x0C\x03\xE2\x7F\xAC" -13 2)
+    (bad! "e-utf8-3low2" "\x0C\x03\xE2\x82\x7F" -13 2)
+    (bad! "e-utf8-4cont1" "\x0C\x04\xF0\xD0\x90\x80" -13 2)
+    (bad! "e-utf8-4cont2" "\x0C\x04\xF0\x90\xC0\x80" -13 2)
+    (bad! "e-utf8-4cont3" "\x0C\x04\xF0\x90\x80\xFF" -13 2)
+    (bad! "e-utf8-4low3" "\x0C\x04\xF0\x90\x80\x7F" -13 2)
+    (bad! "e-utf8-over2" "\x0C\x02\xC1\xBF" -13 2)
+    (bad! "e-utf8-over3" "\x0C\x03\xE0\x9F\xBF" -13 2)
+    (bad! "e-utf8-over3b" "\x0C\x03\xE0\x80\x80" -13 2)
+    (bad! "e-utf8-over4" "\x0C\x04\xF0\x8F\xBF\xBF" -13 2)
+    (bad! "e-utf8-surr-lo" "\x0C\x03\xED\xA0\x80" -13 2)
+    (bad! "e-utf8-surr-hi" "\x0C\x03\xED\xBF\xBF" -13 2)
+    (bad! "e-utf8-above" "\x0C\x04\xF4\x90\x80\x80" -13 2)
+    (bad! "e-utf8-f5" "\x0C\x04\xF5\x80\x80\x80" -13 2)
+    (bad! "e-utf8-f8" "\x0C\x01\xF8" -13 2)
+    (bad! "e-utf8-fe" "\x0C\x01\xFE" -13 2)
+    (bad! "e-utf8-after-ascii" "\x0C\x03a\xC3\xC9" -13 3)
+    (bad! "e-utf8-after-good" "\x0C\x05\xC3\xA9\xE2\xC2\xAC" -13 4)
+    (ok! "utf8-emit-c3c9-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xC3\xC9") 0 2) 0) 0))
+    (ok! "utf8-emit-3bad-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 3 (vec-of "\xE2\xC2\xAC") 0 3) 0) 0))
+    (ok! "utf8-emit-4bad-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xF0\xD0\x90\x80") 0 4) 0) 0))
+    (ok! "utf8-emit-surr-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xED\xA0\x80") 0 3) 0) 0))
+    (ok! "utf8-emit-above-untouched"
+      (fx= (canary (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xF4\x90\x80\x80") 0 4) 0) 0))
+    (emit-check! "utf8-emit-4good" (a/asn1-emit-utf8-into (rep 40 170) 0 (vec-of "\xF0\x9F\x98\x80") 0 4)
+      "\x0C\x04\xF0\x9F\x98\x80")
+    0))
+
+;; One INTEGER exactly: reported size, minimal bytes, canary right after it,
+;; and a clean round trip through the validator.
+(def- int! ((n int) (want str)) -> i64
+  (let* ((k (vec-count want 0 0)) ((out !u8-vec) (a/asn1-emit-int-into (rep 16 170) 0 n)))
+    (progn
+      (eq! "int size" (a/asn1-int-wire-size n) k)
+      (eq! "int bytes" (emit-first out (vec-of want) 0 k) k)
+      (eq! "int canary" (u8-vec-ref out k) 170)
+      (eq! "int roundtrip" (a/asn1-validate out 0 k k 1 1 0) 0))))
+
+;; Every signed byte-width boundary from one byte through the i64 extremes,
+;; plus the plain values whose minimal form is easy to get wrong.
+(def- test-int-edges () -> i64
+  (progn
+    (int! 0 "\x02\x01\x00")
+    (int! 1 "\x02\x01\x01")
+    (int! -1 "\x02\x01\xFF")
+    (int! 255 "\x02\x02\x00\xFF")
+    (int! 256 "\x02\x02\x01\x00")
+    (int! -255 "\x02\x02\xFF\x01")
+    (int! -256 "\x02\x02\xFF\x00")
+    (int! 32767 "\x02\x02\x7F\xFF")
+    (int! 32768 "\x02\x03\x00\x80\x00")
+    (int! -32768 "\x02\x02\x80\x00")
+    (int! -32769 "\x02\x03\xFF\x7F\xFF")
+    (int! 65535 "\x02\x03\x00\xFF\xFF")
+    (int! 65536 "\x02\x03\x01\x00\x00")
+    (int! 127 "\x02\x01\x7F")
+    (int! 128 "\x02\x02\x00\x80")
+    (int! -128 "\x02\x01\x80")
+    (int! -129 "\x02\x02\xFF\x7F")
+    (int! 8388607 "\x02\x03\x7F\xFF\xFF")
+    (int! 8388608 "\x02\x04\x00\x80\x00\x00")
+    (int! -8388608 "\x02\x03\x80\x00\x00")
+    (int! -8388609 "\x02\x04\xFF\x7F\xFF\xFF")
+    (int! 2147483647 "\x02\x04\x7F\xFF\xFF\xFF")
+    (int! 2147483648 "\x02\x05\x00\x80\x00\x00\x00")
+    (int! -2147483648 "\x02\x04\x80\x00\x00\x00")
+    (int! -2147483649 "\x02\x05\xFF\x7F\xFF\xFF\xFF")
+    (int! 549755813887 "\x02\x05\x7F\xFF\xFF\xFF\xFF")
+    (int! 549755813888 "\x02\x06\x00\x80\x00\x00\x00\x00")
+    (int! -549755813888 "\x02\x05\x80\x00\x00\x00\x00")
+    (int! -549755813889 "\x02\x06\xFF\x7F\xFF\xFF\xFF\xFF")
+    (int! 140737488355327 "\x02\x06\x7F\xFF\xFF\xFF\xFF\xFF")
+    (int! 140737488355328 "\x02\x07\x00\x80\x00\x00\x00\x00\x00")
+    (int! -140737488355328 "\x02\x06\x80\x00\x00\x00\x00\x00")
+    (int! -140737488355329 "\x02\x07\xFF\x7F\xFF\xFF\xFF\xFF\xFF")
+    (int! 36028797018963967 "\x02\x07\x7F\xFF\xFF\xFF\xFF\xFF\xFF")
+    (int! 36028797018963968 "\x02\x08\x00\x80\x00\x00\x00\x00\x00\x00")
+    (int! -36028797018963968 "\x02\x07\x80\x00\x00\x00\x00\x00\x00")
+    (int! -36028797018963969 "\x02\x08\xFF\x7F\xFF\xFF\xFF\xFF\xFF\xFF")
+    (int! -1152921504606846976 "\x02\x08\xF0\x00\x00\x00\x00\x00\x00\x00")
+    (int! 1152921504606846976 "\x02\x08\x10\x00\x00\x00\x00\x00\x00\x00")
+    (int! 9223372036854775807 "\x02\x08\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFF")
+    (int! -9223372036854775808 "\x02\x08\x80\x00\x00\x00\x00\x00\x00\x00")
+    (int! 9223372036854775806 "\x02\x08\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFE")
+    (int! -9223372036854775807 "\x02\x08\x80\x00\x00\x00\x00\x00\x00\x01")
+    (eq! "int above i64" (a/asn1-int-wire-size 9223372036854775808) -1)
+    (eq! "int below i64" (a/asn1-int-wire-size -9223372036854775809) -1)
+    (eq! "int huge" (a/asn1-int-wire-size 170141183460469231731687303715884105727) -1)
+    (ok! "int above untouched" (fx= (canary (a/asn1-emit-int-into (rep 16 170) 0 9223372036854775808) 0) 0))
+    (ok! "int below untouched" (fx= (canary (a/asn1-emit-int-into (rep 16 170) 0 -9223372036854775809) 0) 0))
+    0))
+
+;; Two OID arcs as a fresh vector.
+(def- arcs2 ((x i64) (y i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 x) 1 y))
+
+;; Three OID arcs as a fresh vector.
+(def- arcs3 ((x i64) (y i64) (z i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 x) 1 y) 2 z))
+
+;; Five OID arcs as a fresh vector.
+(def- arcs5 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 0 a0) 1 a1) 2 a2) 3 a3) 4 a4))
+
+;; One OID exactly: size, bytes, canary and validator round trip.
+(def- oid! ((arcs &i64-vec) (want str)) -> i64
+  (let* ((k (vec-count want 0 0)) ((out !u8-vec) (a/asn1-emit-oid-into (rep 32 170) 0 arcs)))
+    (progn
+      (eq! "oid size" (a/asn1-oid-wire-size arcs) k)
+      (eq! "oid bytes" (emit-first out (vec-of want) 0 k) k)
+      (eq! "oid canary" (u8-vec-ref out k) 170)
+      (eq! "oid roundtrip" (a/asn1-validate out 0 k k 1 1 0) 0))))
+
+;; A refused OID reports -1 and leaves every destination byte untouched.
+(def- oid-bad! ((arcs &i64-vec)) -> i64
+  (progn
+    (eq! "oid bad size" (a/asn1-oid-wire-size arcs) -1)
+    (ok! "oid bad untouched" (fx= (canary (a/asn1-emit-oid-into (rep 32 170) 0 arcs) 0) 0))))
+
+;; The combined first subidentifier 40 * arc0 + arc1 uses minimal base 128
+;; like every later arc, right up to the arc cap under arc0 = 2.
+(def- test-oid-edges () -> i64
+  (progn
+    (oid! (arcs2 0 0) "\x06\x01\x00")
+    (oid! (arcs2 0 39) "\x06\x01\x27")
+    (oid! (arcs2 1 39) "\x06\x01\x4F")
+    (oid! (arcs2 2 47) "\x06\x01\x7F")
+    (oid! (arcs2 2 48) "\x06\x02\x81\x00")
+    (oid! (arcs2 2 999) "\x06\x02\x88\x37")
+    (oid! (arcs2 2 16303) "\x06\x02\xFF\x7F")
+    (oid! (arcs2 2 16304) "\x06\x03\x81\x80\x00")
+    (oid! (arcs3 2 999 840) "\x06\x04\x88\x37\x86\x48")
+    (oid! (arcs3 2 48 0) "\x06\x03\x81\x00\x00")
+    (oid! (arcs2 2 2097071) "\x06\x03\xFF\xFF\x7F")
+    (oid! (arcs2 2 2097072) "\x06\x04\x81\x80\x80\x00")
+    (oid! (arcs2 2 1152921504606846895) "\x06\x09\x8F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F")
+    (oid! (arcs3 2 999 1152921504606846975) "\x06\x0B\x88\x37\x8F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F")
+    (oid! (arcs5 2 999 0 127 128) "\x06\x06\x88\x37\x00\x7F\x81\x00")
+    (oid-bad! (arcs2 2 1152921504606846896))
+    (oid-bad! (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 2) 1 9223372036854775807))
+    (oid-bad! (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 2) 1 -9223372036854775808))
+    (oid-bad! (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 9223372036854775807) 1 0))
+    (oid-bad! (arcs2 2 -1))
+    (oid-bad! (arcs2 0 40))
+    (oid-bad! (arcs2 1 40))
+    (oid-bad! (arcs2 3 0))
+    (oid-bad! (arcs2 -1 0))
+    (oid-bad! (arcs3 2 999 -1))
+    (oid-bad! (i64-vec-set (arcs3 2 999 0) 2 1152921504606846976))
+    (oid-bad! (i64-vec-set (arcs3 2 999 0) 2 9223372036854775807))
+    0))
+
+;; DER SET OF order is nondecreasing (X.690 section 11.6): equal neighbours
+;; pass in the primitive and constructed paths, decreases still fail at -17.
+(def- test-set-edges () -> i64
+  (progn
+    (good! "set-dup-prim" "\x31\x06\x02\x01\x01\x02\x01\x01" 3)
+    (good! "set-dup-ctor" "\x31\x04\x30\x00\x30\x00" 3)
+    (good! "set-dup-triple" "\x31\x09\x02\x01\x01\x02\x01\x01\x02\x01\x01" 4)
+    (good! "set-dup-then-up" "\x31\x09\x02\x01\x01\x02\x01\x01\x02\x01\x02" 4)
+    (good! "set-up-then-dup" "\x31\x09\x02\x01\x00\x02\x01\x01\x02\x01\x01" 4)
+    (good! "set-dup-ctor-then-up" "\x31\x08\x30\x00\x30\x00\x30\x02\x05\x00" 5)
+    (good! "set-dup-nested-set" "\x31\x08\x31\x02\x05\x00\x31\x02\x05\x00" 5)
+    (good! "set-dup-bitstr" "\x31\x06\x03\x01\x00\x03\x01\x00" 3)
+    (bad! "e-set-down-prim" "\x31\x06\x02\x01\x02\x02\x01\x01" -17 5)
+    (bad! "e-set-down-ctor" "\x31\x06\x30\x02\x05\x00\x30\x00" -17 6)
+    (bad! "e-set-down-ctor-body" "\x31\x08\x30\x02\x05\x00\x30\x02\x04\x00" -17 6)
+    (bad! "e-set-dup-then-down" "\x31\x09\x02\x01\x02\x02\x01\x02\x02\x01\x01" -17 8)
+    (bad! "e-set-down-tag" "\x31\x05\x05\x00\x02\x01\x00" -17 4)
+    0))
+
+;; Empty BIT STRING is canonical 03 01 00; a nonzero unused count without
+;; data stays refused, with the destination untouched.
+(def- test-bitstr-edges () -> i64
+  (progn
+    (good! "bitstr-empty" "\x03\x01\x00" 1)
+    (eq! "bitstr-empty-size2" (a/asn1-bitstr-wire-size 0 0) 3)
+    (eq! "bitstr-empty-unused1" (a/asn1-bitstr-wire-size 0 1) -1)
+    (eq! "bitstr-empty-unused7" (a/asn1-bitstr-wire-size 0 7) -1)
+    (eq! "bitstr-empty-unused8" (a/asn1-bitstr-wire-size 0 8) -1)
+    (eq! "bitstr-neg" (a/asn1-bitstr-wire-size -1 0) -1)
+    (eq! "bitstr-unused8" (a/asn1-bitstr-wire-size 1 8) -1)
+    (eq! "bitstr-unused7" (a/asn1-bitstr-wire-size 1 7) 4)
+    (ok! "bitstr-unused8-untouched"
+      (fx= (canary (a/asn1-emit-bitstr-into (rep 16 170) 0 (vec-of "\x00") 0 1 8) 0) 0))
+    (emit-check! "bitstr-empty-bytes" (a/asn1-emit-bitstr-into (rep 16 170) 0 (vec-of "") 0 0 0)
+      "\x03\x01\x00")
+    (emit-check! "bitstr-empty-at-end" (a/asn1-emit-bitstr-into (rep 16 170) 0 (vec-of "ab") 2 0 0)
+      "\x03\x01\x00")
+    (eq! "bitstr-empty-rt"
+      (a/asn1-validate (a/asn1-emit-bitstr-into (rep 16 170) 0 (vec-of "") 0 0 0) 0 3 3 1 1 0) 0)
+    (ok! "bitstr-empty-unused-untouched"
+      (fx= (canary (a/asn1-emit-bitstr-into (rep 16 170) 0 (vec-of "") 0 0 1) 0) 0))
+    (ok! "bitstr-empty-short-untouched"
+      (fx= (canary (a/asn1-emit-bitstr-into (u8-vec-make 2 170) 0 (vec-of "") 0 0 0) 0) 0))
+    0))
+
+;; Tag numbers and OID subidentifiers stop at 2^60 - 1 and long lengths
+;; never wrap: each guard sits exactly one step before the multiply that
+;; could leave the 61-bit fixnum range, so the wrapped spellings below
+;; (which a looser guard reads back as small in-range values) stay refused.
+(def- test-overflow-edges () -> i64
+  (progn
+    (good! "tag-max" "\x9F\x8F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F\x00" 1)
+    (bad! "e-tag-2-60" "\x9F\x90\x80\x80\x80\x80\x80\x80\x80\x00\x00" -4 0)
+    (bad! "e-tag-wrap" "\x9F\x90\x80\x80\x80\x80\x80\x80\x80\x80\x00\x00" -4 0)
+    (bad! "e-tag-wrap-31" "\x9F\xA0\x80\x80\x80\x80\x80\x80\x80\x1F\x00" -4 0)
+    (good! "oid-sub-max" "\x06\x09\x8F\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F" 1)
+    (bad! "e-oid-sub-2-60" "\x06\x09\x90\x80\x80\x80\x80\x80\x80\x80\x00" -12 10)
+    (bad! "e-oid-sub-wrap" "\x06\x0A\x90\x80\x80\x80\x80\x80\x80\x80\x80\x00" -12 10)
+    (bad! "e-len-wrap-128" (cat "\x80\x88\x20\x00\x00\x00\x00\x00\x00\x80" (str-of (rep 128 65))) -7 1)
+    (bad! "e-len-2-60" "\x80\x88\x10\x00\x00\x00\x00\x00\x00\x00" -7 1)
+    (bad! "e-len-all-ff" "\x80\x88\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF" -7 1)
+    (eq! "tlv-size-max-tag" (a/asn1-tlv-wire-size 2 0 1152921504606846975 0) 11)
+    (eq! "tlv-size-fits" (a/asn1-tlv-wire-size 0 0 4 1152921504606846965) 1152921504606846975)
+    (eq! "tlv-size-over" (a/asn1-tlv-wire-size 0 0 4 1152921504606846966) -1)
+    (eq! "tlv-size-clen-max" (a/asn1-tlv-wire-size 0 0 4 1152921504606846975) -1)
+    (eq! "octet-size-over" (a/asn1-octet-wire-size 1152921504606846975) -1)
+    (eq! "bitstr-size-max" (a/asn1-bitstr-wire-size 1152921504606846975 0) -1)
+    0))
+
+;; ============================================================================
+;; Second (recursive) implementation for differential testing
+;; ============================================================================
+
+;; Slot `i` of `w`, or -1 when it is out of bounds.
+(defmacro el (w i)
+  `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len ,w))) (i64-vec-ref ,w ix) -1)))
+
+;; Store `v` in slot `i`; an out-of-range slot changes nothing.
+(def- put-i64 ((w !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (if (and (fx>= i 0) (fx< i (i64-vec-len w))) (i64-vec-set w i v) w))
+
+;; Reference children walk: after `ref-node` validated buf[pos..], recurse to the next sibling.
+(def- ref-children ((buf &u8-vec) (p i64) (cend i64) (e i64) (depth i64)
+                    (w !i64-vec) (prev-start i64) (prev-end i64) (isset i64)) -> !i64-vec
+  (if (fx>= p cend)
+    w
+    (let* (((w1 !i64-vec) (ref-node buf p cend e depth w))
+           (rc (el w1 0))
+           (nxt (el w1 1))
+           (cs (el w1 4))
+           (ce (el w1 5)))
+      (cond
+        ((fx< rc 0) w1)
+        ((and (fx= isset 1) (fx>= prev-start 0)
+              (fx< (cmp-loop buf prev-start prev-end cs ce) 0))
+         (fail-ref w1 -17 cs))
+        (t (ref-children buf nxt cend e depth w1 cs ce isset))))))
+
+;; Reference validator for one node at `p` inside `bound`, recursing into its children.
+;; Slots of `w`: code, next position or error offset, items left, flags, node span.
+(def- ref-node ((buf &u8-vec) (p i64) (bound i64) (e i64) (depth i64) (w !i64-vec)) -> !i64-vec
+  (let* (((o !i64-vec) (ref-hdr buf p bound e (i64-vec-make 7 0)))
+         (rc (el o 5))
+         (off (el o 6)))
+    (if (fx< rc 0)
+      (put-i64 (put-i64 w 0 rc) 1 off)
+      (let* ((cls (el o 0))
+             (ctor (el o 1))
+             (num (el o 2))
+             (vs (el o 3))
+             (vend (el o 4))
+             (flags (el w 3))
+             (remaining (el w 2)))
+        (cond
+          ((not (ref-shape cls ctor num flags)) (fail-ref w -8 p))
+          ((fx<= remaining 0) (fail-ref w -19 p))
+          (t
+           (let* (((w1 !i64-vec) (put-i64 w 2 (fx- remaining 1)))
+                  (err (if (and (fx= ctor 1) (fx<= depth 0)) -18 0)))
+             (cond
+               ((fx< err 0) (fail-ref w1 err p))
+               ((fx= ctor 0)
+                (let ((r (ref-value buf vs vend cls num)))
+                  (if (fx= r 0)
+                    (put-i64 (put-i64 (put-i64 (put-i64 w1 0 0) 1 vend) 4 p) 5 vend)
+                    (put-i64 (put-i64 w1 0 (fx- (fxmod (fx- r) 32))) 1 (fx/ (fx- r) 32)))))
+               (t
+                (let* (((w2 !i64-vec) (ref-children buf vs vend e (fx- depth 1) w1 -1 -1
+                                             (if (and (fx= cls 0) (fx= num 17) (fx= (fxand flags 2) 0)) 1 0)))
+                       (rc2 (el w2 0)))
+                  (if (fx< rc2 0) w2
+                    (put-i64 (put-i64 (put-i64 (put-i64 w2 0 0) 1 vend) 4 p) 5 vend))))))))))))
+
+;; Record a reference error code and offset.
+(def- fail-ref ((w !i64-vec) (rc i64) (off i64)) -> !i64-vec
+  (put-i64 (put-i64 w 0 rc) 1 off))
+
+;; Reference shape check in the same table as the library.
+(def- ref-shape ((cls i64) (ctor i64) (num i64) (flags i64)) -> bool
+  (if (fx= cls 0)
+    (if (or (fx= num 1) (fx= num 2) (fx= num 3) (fx= num 4) (fx= num 5) (fx= num 6)
+            (fx= num 12) (fx= num 16) (fx= num 17) (fx= num 19) (fx= num 22) (fx= num 23)
+            (fx= num 24))
+      (if (or (fx= num 16) (fx= num 17)) (fx= ctor 1) (fx= ctor 0))
+      (fx= (fxand flags 4) 4))
+    t))
+
+;; Reference header parse into `o` slots 0..6 (cls, ctor, num, vs, vend, rc, off).
+(def- ref-hdr ((buf &u8-vec) (p i64) (bound i64) (e i64) (o !i64-vec)) -> !i64-vec
+  (let* ((b0 (u8-vec-ref buf p)) (cls (fxshr b0 6)) (ctor (fxand (fxshr b0 5) 1))
+        (low (fxand b0 31))
+        ((o1 !i64-vec) (put-i64 (put-i64 o 0 cls) 1 ctor)))
+    (if (fx= low 31)
+      (ref-hdr-high buf p bound e (fx+ p 1) 0 o1)
+      (ref-len buf p bound e low 1 o1))))
+
+;; Reference high-tag form.
+(def- ref-hdr-high ((buf &u8-vec) (p i64) (bound i64) (e i64) (i i64) (num i64)
+                    (o !i64-vec)) -> !i64-vec
+  (cond
+    ((fx>= i bound) (ref-hdr-fail o -3 e))
+    ((fx= (u8-vec-ref buf i) 128) (ref-hdr-fail o -4 p))
+    (t (ref-base128 buf p bound e i num o))))
+
+;; Reference base-128 digits.
+(def- ref-base128 ((buf &u8-vec) (p i64) (bound i64) (e i64) (i i64) (num i64)
+                   (o !i64-vec)) -> !i64-vec
+  (if (fx> num 9007199254740991) (ref-hdr-fail o -4 p)
+    (let* ((b (u8-vec-ref buf i))
+           (n2 (fx+ (fx* num 128) (fxand b 127))))
+      (cond
+        ((fx< b 128)
+         (if (fx< n2 31) (ref-hdr-fail o -4 p)
+           (ref-len buf p bound e n2 (fx+ (fx- i p) 1) o)))
+        ((fx>= (fx+ i 1) bound) (ref-hdr-fail o -3 e))
+        (t (ref-base128 buf p bound e (fx+ i 1) n2 o))))))
+
+;; Reference header failure.
+(def- ref-hdr-fail ((o !i64-vec) (rc i64) (off i64)) -> !i64-vec
+  (put-i64 (put-i64 o 5 rc) 6 off))
+
+;; Reference length handling.
+(def- ref-len ((buf &u8-vec) (p i64) (bound i64) (e i64) (num i64) (taglen i64)
+               (o !i64-vec)) -> !i64-vec
+  (let ((lp (fx+ p taglen)))
+    (if (fx>= lp bound) (ref-hdr-fail o -3 e)
+      (let ((lb (u8-vec-ref buf lp)))
+        (cond
+          ((or (fx= lb 128) (fx= lb 255)) (ref-hdr-fail o -5 lp))
+          ((fx< lb 128)
+           (if (fx> lb (fx- bound (fx+ lp 1))) (ref-hdr-fail o -7 lp)
+             (ref-hdr-ok o num (fx+ lp 1) (fx+ (fx+ lp 1) lb))))
+          (t
+           (let ((nb (fx- lb 128)) (lpe (fx+ (fx+ lp 1) (fx- lb 128))))
+             (cond
+               ((fx> nb 8) (ref-hdr-fail o -7 lp))
+               ((fx> lpe bound) (ref-hdr-fail o -3 e))
+               ((fx= (u8-vec-ref buf (fx+ lp 1)) 0) (ref-hdr-fail o -6 lp))
+               (t
+                (let ((clen (ref-len-acc buf (fx+ lp 1) lpe 0)))
+                  (cond
+                    ((fx< clen 0) (ref-hdr-fail o -7 lp))
+                    ((fx< clen 128) (ref-hdr-fail o -6 lp))
+                    ((fx> clen (fx- bound lpe)) (ref-hdr-fail o -7 lp))
+                    (t (ref-hdr-ok o num lpe (fx+ lpe clen))))))))))))))
+
+;; Reference header success; class and constructed bit are already in slots 0 and 1.
+(def- ref-hdr-ok ((o !i64-vec) (num i64) (vs i64) (vend i64)) -> !i64-vec
+  (put-i64 (put-i64 (put-i64 o 2 num) 3 vs) 4 vend))
+
+;; Reference long-form accumulation.
+(def- ref-len-acc ((buf &u8-vec) (i i64) (e i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i e) acc)
+    ((fx> acc 4503599627370495) -1)
+    (t (ref-len-acc buf (fx+ i 1) e (fx+ (fx* acc 256) (u8-vec-ref buf i))))))
+
+;; Packed fault for the reference.
+(def- ref-fault ((off i64) (n i64)) -> i64
+  (fx- (fx+ (fx* off 32) n)))
+
+;; 2^u - 1 for u in 0..7 (reference).
+(def- ref-mask ((u i64)) -> i64
+  (if (fx<= u 0) 0 (fx+ (ref-mask (fx- u 1)) (fx+ (fx* (ref-mask (fx- u 1)) 2) 1))))
+
+;; Reference value checks in the same table as the library.
+(def- ref-value ((buf &u8-vec) (vs i64) (ve i64) (cls i64) (num i64)) -> i64
+  (if (fx= cls 0)
+    (cond
+      ((fx= num 1)
+       (if (fx= (fx- ve vs) 1)
+         (let ((v (u8-vec-ref buf vs))) (if (or (fx= v 0) (fx= v 255)) 0 (ref-fault vs 9)))
+         (ref-fault vs 9)))
+      ((fx= num 2)
+       (let ((len (fx- ve vs)))
+         (cond
+           ((fx<= len 0) (ref-fault vs 10))
+           ((fx< len 2) 0)
+           (t
+            (let ((b0 (u8-vec-ref buf vs)) (b1 (u8-vec-ref buf (fx+ vs 1))))
+              (if (or (and (fx= b0 0) (fx< b1 128)) (and (fx= b0 255) (fx>= b1 128)))
+                (ref-fault vs 10)
+                0))))))
+      ((fx= num 3)
+       (let ((len (fx- ve vs)))
+         (cond
+           ((fx<= len 0) (ref-fault vs 11))
+           ((fx> (u8-vec-ref buf vs) 7) (ref-fault vs 11))
+           ((and (fx= len 1) (fx> (u8-vec-ref buf vs) 0)) (ref-fault vs 11))
+           ((fx> (u8-vec-ref buf vs) 0)
+            (if (fx= (fxand (u8-vec-ref buf (fx- ve 1)) (ref-mask (u8-vec-ref buf vs))) 0) 0
+              (ref-fault (fx- ve 1) 11)))
+           (t 0))))
+      ((fx= num 4) 0)
+      ((fx= num 5) (if (fx= (fx- ve vs) 0) 0 (ref-fault vs 21)))
+      ((fx= num 6) (if (fx>= vs ve) (ref-fault vs 12) (ref-oid buf vs ve 0 0)))
+      ((fx= num 12) (ref-utf8 buf vs ve))
+      ((fx= num 19) (ref-print buf vs ve))
+      ((fx= num 22) (ref-ia5 buf vs ve))
+      ((fx= num 23) (ref-utc buf vs ve))
+      ((fx= num 24) (ref-gen buf vs ve))
+      (t 0))
+    0))
+
+;; Reference OID with an "in sub-identifier" state.
+(def- ref-oid ((buf &u8-vec) (i i64) (ve i64) (in i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i ve) (if (fx= in 1) (ref-fault (fx- ve 1) 12) 0))
+    (t
+     (let* ((b (u8-vec-ref buf i)))
+       (cond
+         ((fx= in 0)
+          (cond
+            ((fx= b 128) (ref-fault i 12))
+            ((fx< b 128) (ref-oid buf (fx+ i 1) ve 0 0))
+            (t (ref-oid buf (fx+ i 1) ve 1 (fxand b 127)))))
+         ((fx> acc 9007199254740991) (ref-fault i 12))
+         ((fx< b 128) (ref-oid buf (fx+ i 1) ve 0 0))
+         (t (ref-oid buf (fx+ i 1) ve 1 (fx+ (fx* acc 128) (fxand b 127)))))))))
+
+;; Reference UTF-8 scanner.
+(def- ref-utf8 ((buf &u8-vec) (i i64) (ve i64)) -> i64
+  (if (fx>= i ve) 0
+    (let* ((b (u8-vec-ref buf i)))
+      (cond
+        ((fx< b 128) (ref-utf8 buf (fx+ i 1) ve))
+        ((and (fx>= b 192) (fx<= b 223))
+         (if (fx> (fx+ i 2) ve) (ref-fault i 13)
+           (let* ((c (u8-vec-ref buf (fx+ i 1))))
+             (if (or (not (fx= (fxand c 192) 128))
+                     (fx< (fx+ (fx* (fxand b 31) 64) (fxand c 63)) 128))
+               (ref-fault i 13)
+               (ref-utf8 buf (fx+ i 2) ve)))))
+        ((and (fx>= b 224) (fx<= b 239))
+         (let ((r (ref-utf3 buf i ve (fx* (fxand b 15) 4096))))
+           (if (fx= r 0) (ref-utf8 buf (fx+ i 3) ve) r)))
+        ((and (fx>= b 240) (fx<= b 247))
+         (let ((r (ref-utf4 buf i ve (fx* (fxand b 7) 262144))))
+           (if (fx= r 0) (ref-utf8 buf (fx+ i 4) ve) r)))
+        (t (ref-fault i 13))))))
+
+;; Reference 3-byte continuation check.
+(def- ref-utf3 ((buf &u8-vec) (i i64) (ve i64) (cp0 i64)) -> i64
+  (if (fx> (fx+ i 3) ve) (ref-fault i 13)
+    (let ((c1 (u8-vec-ref buf (fx+ i 1))) (c2 (u8-vec-ref buf (fx+ i 2))))
+      (if (or (not (fx= (fxand c1 192) 128)) (not (fx= (fxand c2 192) 128))) (ref-fault i 13)
+        (let ((cp (fx+ (fx+ cp0 (fx* (fxand c1 63) 64)) (fxand c2 63))))
+          (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343))) (ref-fault i 13) 0))))))
+
+;; Reference 4-byte continuation check.
+(def- ref-utf4 ((buf &u8-vec) (i i64) (ve i64) (cp0 i64)) -> i64
+  (if (fx> (fx+ i 4) ve) (ref-fault i 13)
+    (let ((c1 (u8-vec-ref buf (fx+ i 1))) (c2 (u8-vec-ref buf (fx+ i 2)))
+          (c3 (u8-vec-ref buf (fx+ i 3))))
+      (if (or (not (fx= (fxand c1 192) 128)) (not (fx= (fxand c2 192) 128)) (not (fx= (fxand c3 192) 128)))
+        (ref-fault i 13)
+        (let ((cp (fx+ (fx+ (fx+ cp0 (fx* (fxand c1 63) 4096)) (fx* (fxand c2 63) 64)) (fxand c3 63))))
+          (if (or (fx< cp 65536) (fx> cp 1114111)) (ref-fault i 13) 0))))))
+
+;; Reference PrintableString scan.
+(def- ref-print ((buf &u8-vec) (i i64) (ve i64)) -> i64
+  (if (fx>= i ve) 0
+    (let* ((b (u8-vec-ref buf i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+              (and (fx>= b 97) (fx<= b 122)) (fx= b 32) (fx= b 39) (fx= b 40)
+              (fx= b 41) (fx= b 43) (fx= b 44) (fx= b 45) (fx= b 46) (fx= b 47)
+              (fx= b 58) (fx= b 61) (fx= b 63))
+        (ref-print buf (fx+ i 1) ve)
+        (ref-fault i 14)))))
+
+;; Reference IA5String scan.
+(def- ref-ia5 ((buf &u8-vec) (i i64) (ve i64)) -> i64
+  (cond
+    ((fx>= i ve) 0)
+    ((fx>= (u8-vec-ref buf i) 128) (ref-fault i 14))
+    (t (ref-ia5 buf (fx+ i 1) ve))))
+
+;; Reference UTCTime.
+(def- ref-utc ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+  (if (fx= (fx- ve vs) 13) (ref-utc-body buf vs 15) (ref-fault vs 15)))
+
+;; Reference UTCTime body in byte order.
+(def- ref-utc-body ((buf &u8-vec) (vs i64) (n i64)) -> i64
+  (let ((yy (ref-digit2 buf vs n)))
+    (if (fx< yy 0)
+      yy
+      (let ((mm (ref-digit2 buf (fx+ vs 2) n)))
+        (if (or (fx< mm 0) (fx< mm 1) (fx> mm 12))
+          (if (fx< mm 0) mm (ref-fault (fx+ vs 2) n))
+          (let ((dd (ref-digit2 buf (fx+ vs 4) n)))
+            (if (or (fx< dd 0) (fx< dd 1) (fx> dd (ref-days (if (fx< yy 50) (fx+ yy 2000) (fx+ yy 1900)) mm)))
+              (if (fx< dd 0) dd (ref-fault (fx+ vs 4) n))
+              (let ((hh (ref-digit2 buf (fx+ vs 6) n)))
+                (if (or (fx< hh 0) (fx> hh 23))
+                  (if (fx< hh 0) hh (ref-fault (fx+ vs 6) n))
+                  (let ((mi (ref-digit2 buf (fx+ vs 8) n)))
+                    (if (or (fx< mi 0) (fx> mi 59))
+                      (if (fx< mi 0) mi (ref-fault (fx+ vs 8) n))
+                      (let ((ss (ref-digit2 buf (fx+ vs 10) n)))
+                        (cond
+                          ((or (fx< ss 0) (fx> ss 59))
+                           (if (fx< ss 0) ss (ref-fault (fx+ vs 10) n)))
+                          ((fx= (u8-vec-ref buf (fx+ vs 12)) 90) 0)
+                          (t (ref-fault (fx+ vs 12) n)))))))))))))))
+
+;; Reference GeneralizedTime.
+(def- ref-gen ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+  (if (fx< (fx- ve vs) 15) (ref-fault vs 16) (ref-gen-body buf vs ve)))
+
+;; Reference GeneralizedTime body in byte order.
+(def- ref-gen-body ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+  (let ((yy (ref-digit4 buf vs 16)))
+    (if (fx< yy 0) yy
+      (let ((mm (ref-digit2 buf (fx+ vs 4) 16)))
+        (if (or (fx< mm 0) (fx< mm 1) (fx> mm 12))
+          (if (fx< mm 0) mm (ref-fault (fx+ vs 4) 16))
+          (let ((dd (ref-digit2 buf (fx+ vs 6) 16)))
+            (if (or (fx< dd 0) (fx< dd 1) (fx> dd (ref-days yy mm)))
+              (if (fx< dd 0) dd (ref-fault (fx+ vs 6) 16))
+              (let ((hh (ref-digit2 buf (fx+ vs 8) 16)))
+                (if (or (fx< hh 0) (fx> hh 23))
+                  (if (fx< hh 0) hh (ref-fault (fx+ vs 8) 16))
+                  (let ((mi (ref-digit2 buf (fx+ vs 10) 16)))
+                    (if (or (fx< mi 0) (fx> mi 59))
+                      (if (fx< mi 0) mi (ref-fault (fx+ vs 10) 16))
+                      (let ((ss (ref-digit2 buf (fx+ vs 12) 16)))
+                        (if (or (fx< ss 0) (fx> ss 59))
+                          (if (fx< ss 0) ss (ref-fault (fx+ vs 12) 16))
+                          (ref-gen-tail buf vs ve))))))))))))))
+
+;; Reference GeneralizedTime tail.
+(def- ref-gen-tail ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+  (let ((c (u8-vec-ref buf (fx+ vs 14))))
+    (cond
+      ((fx= c 90) (if (fx= (fx- ve vs) 15) 0 (ref-fault (fx+ vs 15) 16)))
+      ((fx= c 46)
+       (if (fx< (fx- ve vs) 17) (ref-fault (fx- ve 1) 16)
+         (let ((r (ref-frac buf (fx+ vs 15) (fx- ve 1))))
+           (cond
+             ((fx< r 0) r)
+             ((fx= (u8-vec-ref buf (fx- ve 1)) 90)
+              (if (fx= (u8-vec-ref buf (fx- ve 2)) 48) (ref-fault (fx- ve 2) 16) 0))
+             (t (ref-fault (fx- ve 1) 16))))))
+      (t (ref-fault (fx+ vs 14) 16)))))
+
+;; Reference fraction digits.
+(def- ref-frac ((buf &u8-vec) (i i64) (e i64)) -> i64
+  (cond
+    ((fx>= i e) 0)
+    ((or (fx< (u8-vec-ref buf i) 48) (fx> (u8-vec-ref buf i) 57))
+     (ref-fault i 16))
+    (t (ref-frac buf (fx+ i 1) e))))
+
+;; Reference two decimal digits.
+(def- ref-digit2 ((buf &u8-vec) (p i64) (n i64)) -> i64
+  (let* ((a (u8-vec-ref buf p)) (b (u8-vec-ref buf (fx+ p 1))))
+    (cond
+      ((fx< a 48) (ref-fault p n))
+      ((fx> a 57) (ref-fault p n))
+      ((fx< b 48) (ref-fault (fx+ p 1) n))
+      ((fx> b 57) (ref-fault (fx+ p 1) n))
+      (t (fx+ (fx* (fx- a 48) 10) (fx- b 48))))))
+
+;; Reference four decimal digits.
+(def- ref-digit4 ((buf &u8-vec) (p i64) (n i64)) -> i64
+  (let* ((a (u8-vec-ref buf p)) (b (u8-vec-ref buf (fx+ p 1))) (c (u8-vec-ref buf (fx+ p 2)))
+        (d (u8-vec-ref buf (fx+ p 3))))
+    (cond
+      ((fx< a 48) (ref-fault p n))
+      ((fx> a 57) (ref-fault p n))
+      ((fx< b 48) (ref-fault (fx+ p 1) n))
+      ((fx> b 57) (ref-fault (fx+ p 1) n))
+      ((fx< c 48) (ref-fault (fx+ p 2) n))
+      ((fx> c 57) (ref-fault (fx+ p 2) n))
+      ((fx< d 48) (ref-fault (fx+ p 3) n))
+      ((fx> d 57) (ref-fault (fx+ p 3) n))
+      (t (fx+ (fx+ (fx+ (fx* (fx- a 48) 1000) (fx* (fx- b 48) 100)) (fx* (fx- c 48) 10)) (fx- d 48))))))
+
+;; Reference leap year.
+(def- ref-leap ((y i64)) -> bool
+  (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+
+;; Reference days in month.
+(def- ref-days ((y i64) (m i64)) -> i64
+  (cond
+    ((fx= m 2) (if (ref-leap y) 29 28))
+    ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30)
+    (t 31)))
+
+;; Reference bytewise comparison.
+(def- cmp-loop ((buf &u8-vec) (a i64) (aend i64) (b i64) (bend i64)) -> i64
+  (cond
+    ((fx>= b bend) (if (fx>= a aend) 0 -1))
+    ((fx>= a aend) 1)
+    (t (let ((x (u8-vec-ref buf a)) (y (u8-vec-ref buf b)))
+         (cond ((fx> y x) 1) ((fx< y x) -1) (t (cmp-loop buf (fx+ a 1) aend (fx+ b 1) bend)))))))
+
+;; Reference result for buf[start..end) packed as off*64 plus (-rc), or 0 when valid.
+(def- ref-check ((buf &u8-vec) (start i64) (end i64) (max-depth i64) (max-items i64)
+                 (flags i64)) -> i64
+  (if (fx>= start end)
+    (fx+ (fx* end 64) 3)
+    (let* (((w !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 (i64-vec-make 8 0) 2 max-items) 3 flags) 0 0) 1 end))
+           ((w1 !i64-vec) (ref-node buf start end end max-depth w))
+           (rc (i64-vec-ref w1 0)))
+      (if (fx= rc 0) (fx* end 64) (fx+ (fx* (i64-vec-ref w1 1) 64) (fx- rc))))))
+
+;; ============================================================================
+;; Differential driver
+;; ============================================================================
+
+;; Last 7-element frame of `want` starting at `idx` as a fresh list.
+(def- drop-7 ((want (list i64)) (idx i64)) -> (list i64)
+  (if (fx<= (len want) idx) nil (cons (nth idx want) (drop-7 want (fx+ idx 1)))))
+
+;; Apply one library case and the packed library answer for it.
+(def- case-pack ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64)
+                 (max-items i64) (flags i64)) -> i64
+  (let* (((w1 !i64-vec) (a/asn1-validate-into buf start end max-len max-depth max-items flags
+                                          (a/asn1-work-new max-depth)))
+         (rc (a/asn1-meta-rc w1)) (off (i64-vec-ref w1 18)))
+    (if (fx= rc 0) (fx* end 64) (fx+ (fx* off 64) (fx- rc)))))
+
+;; Compare one case between the library and the reference; raise on any mismatch.
+(def- case-check ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                  (flags i64)) -> i64
+  (let ((got (case-pack buf start end max-len max-depth max-items flags))
+        (ref (ref-check buf start end max-depth max-items flags)))
+    (if (fx= got ref)
+      0
+      (error
+        (cat "DIFF case: b0=" (str (u8-vec-ref buf 0)) " b1=" (str (u8-vec-ref buf 1)) " b2="
+          (str (u8-vec-ref buf 2)) " b3=" (str (u8-vec-ref buf 3)) " b4=" (str (u8-vec-ref buf 4)) " b5="
+          (str (u8-vec-ref buf 5)) " b6=" (str (u8-vec-ref buf 6)) " b7=" (str (u8-vec-ref buf 7)) " b8="
+          (str (u8-vec-ref buf 8)) " b9=" (str (u8-vec-ref buf 9)) " b10=" (str (u8-vec-ref buf 10)) " b11="
+          (str (u8-vec-ref buf 11)) " b12=" (str (u8-vec-ref buf 12)) " b13=" (str (u8-vec-ref buf 13))
+          " b14=" (str (u8-vec-ref buf 14)) " b15=" (str (u8-vec-ref buf 15)) " b16="
+          (str (u8-vec-ref buf 16)) " b17=" (str (u8-vec-ref buf 17)) " b18=" (str (u8-vec-ref buf 18))
+          " b19=" (str (u8-vec-ref buf 19)) " b20=" (str (u8-vec-ref buf 20)) " b21="
+          (str (u8-vec-ref buf 21)) " len=" (str (u8-vec-len buf)) " flags=" (str flags) " got=" (str got)
+          " ref=" (str ref))))))
+
+;; Fold one packed case into the seed (no-overflow digest).
+(def- fold ((seed i64) (v i64)) -> i64
+  (fxand 281474976710655 (fx+ (fx* seed 8191) v)))
+
+;; Next Park-Miller value from `seed`, salted so one seed can draw several fields.
+(def- rand-from ((seed i64) (salt i64)) -> i64
+  (fxmod (fx+ (fx* seed 48271) (fx* salt 101)) 2147483647))
+
+;; A draw from `rand-from` reduced mod `m`.
+(def- rand-mod ((seed i64) (salt i64) (m i64)) -> i64
+  (fxmod (rand-from seed salt) m))
+
+;; Two bytes [a b] as a fresh vector.
+(def- two-byte-buf ((a i64) (b i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 a) 1 b))
+
+;; Enumerate every two-byte input with small budgets and fold (a reference check on every sixty-fourth input).
+(def- exhaustive2 ((seed i64) (a i64) (b i64)) -> i64
+  (cond
+    ((fx>= a 256) seed)
+    ((fx>= b 256) (exhaustive2 seed (fx+ a 1) 0))
+    (t
+     (let* ((buf (two-byte-buf a b)) (v (case-pack buf 0 2 2 4 100 0)))
+       (if (fx= (fxand (fx+ b (fx* a 256)) 63) 0)
+         (progn (case-check buf 0 2 2 4 100 0) (exhaustive2 (fold seed v) a (fx+ b 1)))
+         (exhaustive2 (fold seed v) a (fx+ b 1)))))))
+
+;; Fill v[0..len) with random bytes.
+(def- fill-rand ((v !u8-vec) (i i64) (len i64) (seed i64)) -> !u8-vec
+  (if (fx>= i len) v
+    (fill-rand (u8-vec-set v i (fxmod (rand-from seed (fx+ i 1)) 256)) (fx+ i 1) len
+               (rand-from seed 7))))
+
+;; Fold `n` random short inputs (budget equals input length, flags random).
+(def- rand-case ((seed i64) (n i64)) -> i64
+  (if (fx<= n 0) seed
+    (let* ((len (rand-mod seed 3 8)) ((v !u8-vec) (u8-vec-make (fx+ len 1) 0))
+           (v (fill-rand v 0 (fx+ len 1) (rand-from seed 4))) (flags (rand-mod seed 5 8)))
+      (rand-case (fold seed (case-pack v 0 (fx+ len 1) (fx+ len 1) 4 100 flags))
+                 (fx- n 1)))))
+
+;; Random child tag byte (only known tags).
+(def- pick-tag ((t i64) (ctor i64)) -> i64
+  (if (fx= ctor 1)
+    (cond ((fx= t 0) 48) ((fx= t 1) 48) ((fx= t 2) 49) ((fx= t 3) 49) (t 48))
+    (cond ((fx= t 0) 2) ((fx= t 1) 5) ((fx= t 2) 4) ((fx= t 3) 1) (t 4))))
+
+;; Concatenate two vectors.
+(def- cat-copy ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) out (cat-copy (u8-vec-set out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+
+;; Concatenate two vectors.
+(def- cat-u8 ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+  (let* (((out !u8-vec) (u8-vec-make (fx+ (u8-vec-len a) (u8-vec-len b)) 0))
+         ((o1 !u8-vec) (cat-copy out 0 a 0 (u8-vec-len a))))
+    (cat-copy o1 (u8-vec-len a) b 0 (u8-vec-len b))))
+
+;; Wrap body bytes into a constructed TLV with tag `t` (short length under 128 bytes).
+(def- cat-tag ((body &u8-vec) (tag i64)) -> !u8-vec
+  (let* ((n (u8-vec-len body)) ((out !u8-vec) (u8-vec-make (fx+ n 2) 0)))
+    (cat-copy (u8-vec-set (u8-vec-set out 0 tag) 1 n) 2 body 0 n)))
+
+;; One random small document.
+(def- gen-doc ((depth i64) (seed i64)) -> !u8-vec
+  (let* ((t (fxmod (rand-from seed 1) 7)))
+    (if (fx<= depth 0)
+      (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 (pick-tag t 0)) 1 0)
+      (let* ((kids (fxmod (rand-from seed 2) 3))
+             ((body !u8-vec) (gen-children kids depth (rand-from seed 3))))
+        (cat-tag body (pick-tag t 1))))))
+
+;; Content: `kids` children concatenated (bounded: at most about 80 bytes at depth 3).
+(def- gen-children ((kids i64) (depth i64) (seed i64)) -> !u8-vec
+  (gen-children-loop (u8-vec-make 0 0) kids depth seed))
+
+;; Recursive child collection.
+(def- gen-children-loop ((acc !u8-vec) (kids i64) (depth i64) (seed i64)) -> !u8-vec
+  (if (fx<= kids 0) acc
+    (gen-children-loop (cat-u8 acc (gen-doc (fx- depth 1) (rand-from seed 4))) (fx- kids 1) depth
+                       (rand-from seed 5))))
+
+;; Random byte faults on `v`.
+(def- mutate ((v !u8-vec) (count i64) (seed i64)) -> !u8-vec
+  (if (fx<= count 0) v
+    (let* ((i (fxmod (rand-from seed 1) (u8-vec-len v))))
+      (mutate (u8-vec-set v i (fxmod (rand-from seed (fx+ (u8-vec-len v) 2)) 256)) (fx- count 1)
+              (rand-from seed 6)))))
+
+;; Fold `m` mutated structured documents plus per-doc reference checks.
+(def- mutate-docs ((seed i64) (m i64)) -> i64
+  (if (fx<= m 0) seed
+    (let* (((d !u8-vec) (gen-doc 3 seed))
+           ((dm !u8-vec) (mutate d (fxmod (rand-from seed 1) 3) (rand-from seed 2)))
+           (len (u8-vec-len dm)))
+      (progn
+        (case-check dm 0 len len 6 200 (fxmod (rand-from seed 3) 8))
+        (mutate-docs (fold seed (case-pack dm 0 len len 6 200 (fxmod (rand-from seed 4) 8)))
+                     (fx- m 1))))))
+
+;; Every state of the differential suite: exhaust the short inputs, then fixed random mixes.
+(def- test-differential () -> i64
+  (let* ((ex (exhaustive2 146959 0 0))
+         (rd (rand-case ex 40000))
+         (md (mutate-docs (fx+ rd 20260712) 3000)))
+    (eq! "differential digest" md 40655880530794)))
+
+;; ============================================================================
+;; Stress, refusal and reuse loops
+;; ============================================================================
+
+;; Cursor end plus tag number, so each step of a walk feeds the probe total.
+(def- tlv-sum ((c &i64-vec)) -> i64
+  (fx+ (i64-vec-ref c 1) (i64-vec-ref c 6)))
+
+;; Sum of `v[i..e)`, so every emitted byte lands in a probe total.
+(def- sum-bytes ((v &u8-vec) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc (fx+ (u8-vec-ref v i) (sum-bytes v (fx+ i 1) e acc))))
+
+;; The probe document: a SEQUENCE holding a SET OF with duplicate INTEGERs, a
+;; four-byte UTF8String, a wide first OID subidentifier, a minimal INTEGER and
+;; the empty BIT STRING (28 bytes).
+(def- probe-doc () -> str
+  (cat "\x30\x1A\x31\x06\x02\x01\x01\x02\x01\x01\x0C\x04\xF0\x9F\x98\x80"
+       "\x06\x02\x88\x37\x02\x03\x00\x80\x00\x03\x01\x00"))
+
+;; One round of real codec work over reused buffers, repeated `n` times:
+;; validate a SET OF with duplicates, a four-byte UTF8String, a wide first
+;; OID arc, a minimal INTEGER and an empty BIT STRING; refuse a bad
+;; continuation byte; walk the cursor from the root through every child,
+;; taking each position from the previous frame; then emit the INTEGER,
+;; OID, empty BIT STRING, UTF8String, BOOLEAN and OCTET STRING again and
+;; round-trip the first two. The same round also sizes and emits -2^60,
+;; -2^63, -2^63 + 1, 2^63 - 1 and 2^60 as INTEGERs at bytes 32..82 and
+;; sums all fifty bytes: their magnitudes leave the 61-bit fixnum range,
+;; so a round that negates one into a bound or passed value boxes a heap
+;; integer and moves the allocation gate. The refused UTF-8 emission at byte 28 must
+;; leave its canary in place. Every result lands in the accumulator, so a
+;; round that stops early or skips a call changes the printed total.
+;; `plant` adds one allocating wrapper call per round as a positive control.
+(def- spin ((n i64) (plant i64) (good &u8-vec) (bad &u8-vec) (arcs &i64-vec) (out !u8-vec) (v1 int) (v2 int)
+            (v3 int) (v4 int) (v5 int) (w !i64-vec) (cur !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((w1 !i64-vec) (a/asn1-validate-into good 0 28 28 6 100 0 w))
+           (g (fx+ (i64-vec-ref w1 0) (fx+ (i64-vec-ref w1 1) (fx+ (i64-vec-ref w1 2) (i64-vec-ref w1 9)))))
+           ((w2 !i64-vec) (a/asn1-validate-into bad 0 4 4 6 100 0 w1))
+           (b (fx+ (fx- 0 (a/asn1-meta-rc w2)) (i64-vec-ref w2 18)))
+           ((c1 !i64-vec) (a/asn1-next-tlv-into good 0 28 cur))
+           (s1 (tlv-sum c1))
+           (p1 (i64-vec-ref c1 2))
+           ((c2 !i64-vec) (a/asn1-next-tlv-into good p1 28 c1))
+           (s2 (tlv-sum c2))
+           (p2 (i64-vec-ref c2 1))
+           ((c3 !i64-vec) (a/asn1-next-tlv-into good p2 28 c2))
+           (s3 (tlv-sum c3))
+           (p3 (i64-vec-ref c3 1))
+           ((c4 !i64-vec) (a/asn1-next-tlv-into good p3 28 c3))
+           (s4 (tlv-sum c4))
+           (p4 (i64-vec-ref c4 1))
+           ((c5 !i64-vec) (a/asn1-next-tlv-into good p4 28 c4))
+           (s5 (tlv-sum c5))
+           (p5 (i64-vec-ref c5 1))
+           ((c6 !i64-vec) (a/asn1-next-tlv-into good p5 28 c5))
+           (s6 (tlv-sum c6))
+           (sizes (fx+ (a/asn1-int-wire-size 32768)
+                    (fx+ (a/asn1-oid-wire-size arcs)
+                      (fx+ (a/asn1-bitstr-wire-size 0 0)
+                        (fx+ (a/asn1-utf8-wire-size 4)
+                          (fx+ (a/asn1-bool-wire-size)
+                            (fx+ (a/asn1-octet-wire-size 3)
+                              (fx+ (a/asn1-null-wire-size) (a/asn1-tlv-wire-size 0 1 16 26)))))))))
+           ((o1 !u8-vec) (a/asn1-emit-int-into out 0 32768))
+           ((o2 !u8-vec) (a/asn1-emit-oid-into o1 5 arcs))
+           ((o3 !u8-vec) (a/asn1-emit-bitstr-into o2 11 bad 4 0 0))
+           ((o4 !u8-vec) (a/asn1-emit-utf8-into o3 14 good 12 4))
+           ((o5 !u8-vec) (a/asn1-emit-bool-into o4 20 t))
+           ((o6 !u8-vec) (a/asn1-emit-octet-into o5 23 good 2 3))
+           ((o7 !u8-vec) (a/asn1-emit-utf8-into o6 28 bad 2 2))
+           (emitted (sum-bytes o7 0 29 0))
+           (wide-sizes (fx+ (a/asn1-int-wire-size v1)
+                         (fx+ (a/asn1-int-wire-size v2)
+                           (fx+ (a/asn1-int-wire-size v3)
+                             (fx+ (a/asn1-int-wire-size v4) (a/asn1-int-wire-size v5))))))
+           ((o8 !u8-vec) (a/asn1-emit-int-into o7 32 v1))
+           ((o9 !u8-vec) (a/asn1-emit-int-into o8 42 v2))
+           ((o10 !u8-vec) (a/asn1-emit-int-into o9 52 v3))
+           ((o11 !u8-vec) (a/asn1-emit-int-into o10 62 v4))
+           ((o12 !u8-vec) (a/asn1-emit-int-into o11 72 v5))
+           (wide (fx+ wide-sizes (sum-bytes o12 32 82 0)))
+           ((w3 !i64-vec) (a/asn1-validate-into o12 0 5 5 6 100 0 w2))
+           (r1 (i64-vec-ref w3 0))
+           ((w4 !i64-vec) (a/asn1-validate-into o12 5 11 6 6 100 0 w3))
+           (rt (fx+ r1 (i64-vec-ref w4 0)))
+           (planted (if (fx= plant 1) (fx+ 1 (a/asn1-validate good 0 28 28 6 100 0)) 0)))
+      (spin (fx- n 1) plant good bad arcs o12 v1 v2 v3 v4 v5 w4 c6
+        (fx+ acc
+          (fx+ g
+            (fx+ b
+              (fx+ s1
+                (fx+ s2
+                  (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ sizes (fx+ emitted (fx+ wide (fx+ rt planted)))))))))))))))))
+
+;; Identical setup for every ordinary probe, so the round count is the only
+;; difference between the baseline and the long run. The accumulator starts
+;; at a twelve-digit base, which keeps every pinned stdout the same length.
+(def- asn1-gc-loop ((n i64)) -> i64
+  (spin n 0
+    (vec-of (probe-doc))
+    (vec-of "\x0C\x02\xC3\xC9") (arcs3 2 999 840) (u8-vec-make 128 170) -1152921504606846976
+    -9223372036854775808 -9223372036854775807 9223372036854775807 1152921504606846976 (a/asn1-work-new 6)
+    (a/asn1-tlv-new) 100000000000))
+
+;; Setup cost alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> i64 (asn1-gc-loop 0))
+
+;; The same setup plus 10,000 real rounds; the runner requires the exact
+;; printed total and exactly the baseline allocation.
+(def gc-probe-10000 () -> i64 (asn1-gc-loop 10000))
+
+;; Planted positive control: 2,000 rounds that also call the allocating
+;; `asn1-validate` wrapper, so the gate has to see real growth.
+(def gc-probe-planted () -> i64
+  (spin 2000 1
+    (vec-of (probe-doc))
+    (vec-of "\x0C\x02\xC3\xC9") (arcs3 2 999 840) (u8-vec-make 128 170) -1152921504606846976
+    -9223372036854775808 -9223372036854775807 9223372036854775807 1152921504606846976 (a/asn1-work-new 6)
+    (a/asn1-tlv-new) 100000000000))
+
+;; Forged wide slots at 2^63 - 1, -2^63, 2^60 and an out-of-range code
+;; must read back as -1, and the same polluted work and cursor buffers must
+;; still validate and walk the good document without boxing the junk. The
+;; round then forges each of those three words into an OID arc slot in
+;; turn: sizing and emission must both refuse it (-1, canary intact), and
+;; the raw u64 guard has to run before the slot reaches a bound local.
+(def- forged-loop ((n i64) (good &u8-vec) (w !i64-vec) (cur !i64-vec) (arcs !i64-vec) (out !u8-vec) (acc i64))
+  -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((w1 !i64-vec) (i64-vec-set w 17 9223372036854775807))
+           (r1 (fx- 0 (a/asn1-meta-rc w1)))
+           ((w2 !i64-vec) (i64-vec-set w1 17 -9223372036854775808))
+           (r2 (fx- 0 (a/asn1-meta-rc w2)))
+           ((w3 !i64-vec) (i64-vec-set w2 17 1152921504606846976))
+           (r3 (fx- 0 (a/asn1-meta-rc w3)))
+           ((w4 !i64-vec) (i64-vec-set w3 17 -22))
+           (r4 (fx- 0 (a/asn1-meta-rc w4)))
+           ((w5 !i64-vec) (i64-vec-set
+                            (i64-vec-set
+                              (i64-vec-set (i64-vec-set w4 9 9223372036854775807) 19 -9223372036854775808) 20
+                              1152921504606846976) 24 9223372036854775807))
+           ((c1 !i64-vec) (i64-vec-set
+                            (i64-vec-set (i64-vec-set cur 0 9223372036854775807) 7 -9223372036854775808) 8
+                            1152921504606846976))
+           ((w6 !i64-vec) (a/asn1-validate-into good 0 28 28 6 100 0 w5))
+           (g (fx+ (i64-vec-ref w6 0) (i64-vec-ref w6 1)))
+           ((c2 !i64-vec) (a/asn1-next-tlv-into good 0 28 c1))
+           (cs (tlv-sum c2))
+           ((a1 !i64-vec) (i64-vec-set arcs 2 9223372036854775807))
+           ((o1 !u8-vec) (a/asn1-emit-oid-into out 0 a1))
+           (q1 (fx+ (u8-vec-ref o1 0) (fx- 0 (a/asn1-oid-wire-size a1))))
+           ((a2 !i64-vec) (i64-vec-set a1 2 -9223372036854775808))
+           ((o2 !u8-vec) (a/asn1-emit-oid-into o1 0 a2))
+           (q2 (fx+ (u8-vec-ref o2 0) (fx- 0 (a/asn1-oid-wire-size a2))))
+           ((a3 !i64-vec) (i64-vec-set a2 2 1152921504606846976))
+           ((o3 !u8-vec) (a/asn1-emit-oid-into o2 0 a3))
+           (q3 (fx+ (u8-vec-ref o3 0) (fx- 0 (a/asn1-oid-wire-size a3)))))
+      (forged-loop (fx- n 1) good w6 c2 a3 o3
+        (fx+ acc (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 (fx+ g (fx+ cs (fx+ q1 (fx+ q2 q3)))))))))))))
+
+;; Identical forged setup for the baseline and the 5,000-round run.
+(def- asn1-forged-loop ((n i64)) -> i64
+  (forged-loop n
+    (vec-of (probe-doc))
+    (a/asn1-work-new 6) (a/asn1-tlv-new) (arcs3 2 999 0) (u8-vec-make 32 170) 100000000000))
+
+;; Forged setup alone.
+(def gc-probe-forged-0 () -> i64 (asn1-forged-loop 0))
+
+;; Five thousand forged-wide-slot rounds over the same two buffers.
+(def gc-probe-forged-5000 () -> i64 (asn1-forged-loop 5000))
+
+;; Sum of `n` refusals of a 1 MiB buffer whose first byte is bad.
+(def- refuse-times ((n i64) (v &u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (refuse-times (fx- n 1) v (fx+ acc (a/asn1-validate v 0 (u8-vec-len v) 1048576 64 1000 0)))))
+
+;; 1,000 refusals of 1 MiB with an early bad byte (fast, no big-buffer copy loop).
+(def gc-refuse-1000 () -> str
+  (if (fx= (refuse-times 1000 (u8-vec-make 1048576 255) 0) -4000) "ASN1_DER_GC_OK" "ASN1_DER_GC_BAD"))
+
+;; Sum of `n` cursor calls over the first frame of `v`.
+(def- cursor-times ((n i64) (v &u8-vec) (o !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (cursor-times (fx- n 1) v (a/asn1-next-tlv-into v 0 (u8-vec-len v) o) (fx+ acc 1))))
+
+;; 5,000 cursor calls.
+(def gc-cursor-5000 () -> str
+  (if (fx= (cursor-times 5000 (vec-of "\x30\x06\x02\x01\x00\x02\x01\x01") (a/asn1-tlv-new) 0) 5000)
+    "ASN1_DER_GC_OK"
+    "ASN1_DER_GC_BAD"))
+
+;; Root SEQUENCE with 5,000 empty NULL children (5001 nodes, 10,004 bytes).
+(def stress-5000 () -> str
+  (if (fx= (a/asn1-validate (with-header (nulls 5000)) 0 10004 10004 3 6000 0) 0)
+    "ASN1_DER_GC_OK"
+    "ASN1_DER_GC_BAD"))
+
+;; `n` copies of the 05 00 NULL TLV.
+(def- nulls-loop ((n i64) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out
+    (let* (((o1 !u8-vec) (u8-vec-set out (fx* i 2) 5)) ((o2 !u8-vec) (u8-vec-set o1 (fx+ (fx* i 2) 1) 0)))
+      (nulls-loop n (fx+ i 1) o2))))
+
+;; `n` copies of the 05 00 NULL TLV (2n bytes).
+(def- nulls ((n i64)) -> !u8-vec
+  (nulls-loop n 0 (u8-vec-make (fx* n 2) 0)))
+
+;; Header for a 10,000 byte body: 30 82 27 10.
+(def- with-header ((body !u8-vec)) -> !u8-vec
+  (let* (((out !u8-vec) (u8-vec-make 10004 0))
+         ((h !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out 0 48) 1 130) 2 39) 3 16)))
+    (cat-copy h 4 body 0 10000)))
+
+;; ============================================================================
+;; Message checks and main
+;; ============================================================================
+
+;; Every documented message returns its text.
+(def- messages ((bad i64) (known str)) -> i64
+  (let* ((m1 (a/asn1-err-msg 0))
+         (m2 (a/asn1-err-msg -21))
+         (m3 (a/asn1-err-msg -22))
+         (m4 (a/asn1-err-msg 99)))
+    (if (and (equal m1 "ok") (equal m2 "NULL with a value") (equal m3 "unknown asn1_der_checked error")
+          (equal m3 m4) (equal known m1) (equal (a/asn1-err-msg -13) "bad UTF8String")
+          (equal (a/asn1-err-msg -17) "SET elements out of order"))
+      bad
+      (fx+ bad 1))))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-rules)
+    (test-budgets)
+    (test-cursor)
+    (test-encoders)
+    (test-roundtrip)
+    (test-utf8-edges)
+    (test-int-edges)
+    (test-oid-edges)
+    (test-set-edges)
+    (test-bitstr-edges)
+    (test-overflow-edges)
+    (test-differential)
+    (eq! "reuse" (asn1-gc-loop 100) 100000458800)
+    (eq! "forged reuse" (asn1-forged-loop 100) 100000059700)
+    (eq! "planted rounds" (gc-probe-planted) 100009178000)
+    (str! "refuse-1m" (gc-refuse-1000) "ASN1_DER_GC_OK")
+    (str! "cursor-5000" (gc-cursor-5000) "ASN1_DER_GC_OK")
+    (str! "stress-5000" (stress-5000) "ASN1_DER_GC_OK")
+    (eq! "messages" (messages 0 "ok") 0)
+    (str! "message unknown" (a/asn1-err-msg -22) (a/asn1-err-msg -22))
+    "ASN1_DER_CHECKED_OK ALL_TESTS_PASSED"))

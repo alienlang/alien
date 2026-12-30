@@ -1,0 +1,979 @@
+;;; Pure, zero-GC ITU-T X.690 Distinguished Encoding Rules (DER) validator, TLV cursor and canonical
+;;; encoder (`--caps none --strict-types --fail-on-opt-fallback`, no imports, no recursion on input: the
+;;; validator is one tail loop over a caller-owned stack of frames).
+;;;
+;;; The validator accepts one TLV in `[start, end)` -- a constructed root may nest -- and only the DER
+;;; spelling of it. Tags use the shortest base-128 form (a high tag names 31..2^60 - 1, with no leading
+;;; zero digit), lengths are definite and shortest (long form only at 128 bytes and up, in up to eight
+;;; bytes with no leading zero, and the content has to stay inside its container), and every known
+;;; universal type carries a canonical value: BOOLEAN 0 or 255, a minimal INTEGER, a BIT STRING whose
+;;; unused bits are zero (the empty one included), an OBJECT IDENTIFIER of shortest subidentifiers up
+;;; to 2^60 - 1, strict UTF8String (no overlong forms, surrogates or code points above U+10FFFF),
+;;; PrintableString and IA5String character sets, and UTCTime and GeneralizedTime in Z form with real
+;;; calendar dates and no leap second or trailing fraction zero. SET OF children must not decrease in
+;;; encoded byte order, so equal neighbours pass. Known universal types are 1, 2, 3, 4, 5, 6, 12, 16,
+;;; 17, 19, 22, 23 and 24; SEQUENCE and SET must be constructed and the rest primitive, while
+;;; application, context and private tags may be either and their primitive values are not checked.
+;;;
+;;; Flags, as a bitmask from 0 to 7:
+;;;   1  allow trailing bytes after the root item
+;;;   2  allow SET OF children in any order
+;;;   4  allow universal types this module does not know, primitive or constructed
+;;; Budgets are all nonnegative: `max-len` bounds the whole span, `max-depth` bounds the constructed
+;;; frames open at once (0 allows only a primitive root), and `max-items` bounds every TLV.
+;;;
+;;; Error codes run from -1 to -21 and `asn1-err-msg` spells each one out: -1 bad bounds, budgets,
+;;; flags or work buffer, -2 longer than `max-len`, -3 the input ends inside a TLV, -4 bad tag form,
+;;; -5 indefinite or reserved length, -6 non-minimal length, -7 a length that overflows or runs past
+;;; its container, -8 a wrong constructed bit or universal type, -9..-16 a bad value of the type the
+;;; tag names, -17 SET elements out of order, -18 or -19 a depth or item budget, -20 bytes after the
+;;; root item, and -21 NULL with a value. The length budget comes first, then the scan goes left to
+;;; right and the first failure wins. Offsets are absolute.
+;;;
+;;; Work buffer: one caller-owned `!i64-vec` of at least `19 + 5 * max-depth` slots, reusable without
+;;; clearing it first. Slot 0 holds the bytes consumed, 1 the items, 2 the deepest nesting, 3 and 4
+;;; the constructed and primitive counts, 5 and 6 the SEQUENCE and SET counts, 7 the root's universal
+;;; number or -1, 9 the offset just past the root, 17 the result code and 18 the error offset on a
+;;; failure, where slots 0..7 read -1. The rest is header scratch and parser frames, not output. A
+;;; buffer under 19 slots is left as it is, and `asn1-meta-rc` reports -1 for it.
+;;;
+;;; The cursor reads one header into nine slots (TLV start and end, value start and end, class,
+;;; constructed bit, tag number, code and error offset), without checking the value, so a walk sees
+;;; exactly the boundaries the validator used. Encoders write the canonical form and leave `out`
+;;; untouched on any refusal; a wire size is -1 when the value is out of range or the total would
+;;; leave the fixnum range. INTEGER values are `int`, because an `i64` holds only 61 bits.
+;;;
+;;; That last point shapes the arithmetic throughout. `fx` operations wrap at 61 bits, so offsets and
+;;; counts stay bounded by a buffer length, each base-128 and long-length guard sits exactly one step
+;;; before the multiply that could leave the range, and foreign `i64-vec` slots (a result code, an
+;;; OID arc) pass a raw `u64` range test before anything binds them -- a bound wide word would box a
+;;; heap integer, and a forged one has to cost nothing. The INTEGER encoder never negates its value
+;;; for the same reason: shifts and masks run as single unboxed `u64` expressions on the value itself,
+;;; which keeps -2^63 exactly as free as 0.
+(module asn1_der_checked
+  (export flag-allow-trailing-bytes flag-allow-unsorted-set flag-allow-any-universal asn1-work-len
+          asn1-work-new asn1-meta-rc asn1-err-msg asn1-validate-into asn1-validate asn1-valid? asn1-tlv-new
+          asn1-next-tlv-into asn1-tlv-wire-size asn1-emit-tlv-into asn1-bool-wire-size asn1-emit-bool-into
+          asn1-int-wire-size asn1-emit-int-into asn1-null-wire-size asn1-emit-null-into asn1-octet-wire-size
+          asn1-emit-octet-into asn1-utf8-wire-size asn1-emit-utf8-into asn1-bitstr-wire-size
+          asn1-emit-bitstr-into asn1-oid-wire-size asn1-emit-oid-into)
+
+  ;; ============================================================================
+  ;; Flags and buffer access
+  ;; ============================================================================
+
+  ;; Accept bytes after the root item; slot 9 then says where the root ended.
+  (def flag-allow-trailing-bytes nil -> i64 1)
+
+  ;; Skip the SET OF order comparison, so children may appear in any order.
+  (def flag-allow-unsorted-set nil -> i64 2)
+
+  ;; Accept universal types this module does not know, whatever their constructed bit.
+  (def flag-allow-any-universal nil -> i64 4)
+
+  ;; True iff `[pos, pos + n)` lies in a buffer of length `blen`. Nothing here can overflow.
+  (def- span-ok? ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Byte `i`, or 0 when it is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `i`; out-of-range arguments change nothing.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out i b) out))
+
+  ;; Store `v` in slot `i`; an out-of-range slot changes nothing.
+  (def- put-i64 ((w !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len w))) (i64-vec-set w i v) w))
+
+  ;; First slot of stack frame `sp`, which holds the container end and start, the previous
+  ;; child's span, and whether the frame is a strict SET.
+  (def- frame ((sp i64)) -> i64 (fx+ 14 (fx* 5 sp)))
+
+  ;; Slots needed for `max-depth`, or -1 when the depth is negative or no vector holds that many frames.
+  (def asn1-work-len ((max-depth i64)) -> i64
+    (if (or (fx< max-depth 0) (fx> max-depth 6710882)) -1 (fx+ 19 (fx* 5 max-depth))))
+
+  ;; Fresh work buffer for `max-depth`, all -1 so it reads as an error until a call fills it.
+  ;; A depth `asn1-work-len` refuses still gives the 19-slot minimum.
+  (def asn1-work-new ((max-depth i64)) -> !i64-vec
+    (let ((n (asn1-work-len max-depth))) (i64-vec-make (if (fx< n 19) 19 n) -1)))
+
+  ;; Result code in `w`: 0 or -1..-21, and -1 for a short buffer or an impossible code. The
+  ;; raw `u64` test runs on the slot itself, because foreign junk can be a full 64-bit word.
+  (def asn1-meta-rc ((w &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len w) 19) (u64<= (u64- 0 (i64-vec-ref w 17)) 21)) (i64-vec-ref w 17) -1))
+
+  ;; Set slots 0..7 to `v`, the code to `rc` and the error offset to `off`.
+  (def- meta-fill ((w !i64-vec) (v i64) (rc i64) (off i64)) -> !i64-vec
+    (let* (((w1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w 0 v) 1 v) 2 v) 3 v))
+           ((w2 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w1 4 v) 5 v) 6 v) 7 v)))
+      (put-i64 (put-i64 w2 17 rc) 18 off)))
+
+  ;; Record error `rc` at `off`, clearing every count so a failure cannot look like a document.
+  (def- fail ((w !i64-vec) (rc i64) (off i64)) -> !i64-vec (meta-fill w -1 rc off))
+
+  ;; Pack error `-n` at `off` into one negative fixnum, which the value checks return directly.
+  (def- fault ((off i64) (n i64)) -> i64 (fx- (fx+ (fx* off 32) n)))
+
+  ;; Record a header error in the scratch slots at `base`, leaving the document counts alone.
+  (def- hdr-fail ((w !i64-vec) (base i64) (rc i64) (off i64)) -> !i64-vec
+    (put-i64 (put-i64 w (fx+ base 7) rc) (fx+ base 8) off))
+
+  ;; Record a parsed header in the scratch slots at `base`: span, value span, class, bit and number.
+  (def- hdr-ok ((w !i64-vec) (base i64) (pos i64) (vend i64) (vs i64) (cls i64) (ctor i64) (num i64)) -> !i64-vec
+    (put-i64
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64 (put-i64 (put-i64 (put-i64 w (fx+ base 0) pos) (fx+ base 1) vend) (fx+ base 2) vs)
+              (fx+ base 3) vend) (fx+ base 4) cls) (fx+ base 5) ctor) (fx+ base 6) num) (fx+ base 7) 0))
+
+  ;; ============================================================================
+  ;; Tag and length headers
+  ;; ============================================================================
+
+  ;; Read long-form length bytes into `acc`, or -1 once the value outgrows a fixnum. The guard
+  ;; is exact: `(2^52 - 1) * 256 + 255` is `2^60 - 1`, so the multiply below it never wraps.
+  (def- len-accum ((buf &u8-vec) (i i64) (e i64) (acc i64)) -> i64
+    (decreases (fx- e i))
+    (cond
+      ((fx>= i e) acc)
+      ((fx> acc 4503599627370495) -1)
+      (t (len-accum buf (fx+ i 1) e (fx+ (fx* acc 256) (get-u8 buf i))))))
+
+  ;; Read the length that follows a tag of `taglen` bytes. Definite and shortest only, and
+  ;; the content has to end inside `bound`, which is the containing frame's end.
+  (def- len-at ((buf &u8-vec) (pos i64) (bound i64) (end i64) (cls i64) (ctor i64) (num i64) (taglen i64)
+                (base i64) (w !i64-vec)) -> !i64-vec
+    (let ((lp (fx+ pos taglen)))
+      (if (fx>= lp bound)
+        (hdr-fail w base -3 end)
+        (let ((lb (get-u8 buf lp)))
+          (cond
+            ((or (fx= lb 128) (fx= lb 255)) (hdr-fail w base -5 lp))
+            ((fx< lb 128)
+              (let ((vs (fx+ lp 1)))
+                (if (fx> lb (fx- bound vs))
+                  (hdr-fail w base -7 lp)
+                  (hdr-ok w base pos (fx+ vs lb) vs cls ctor num))))
+            (t
+              (let ((nb (fx- lb 128))
+                    (lpe (fx+ (fx+ lp 1) (fx- lb 128))))
+                (cond
+                  ((fx> nb 8) (hdr-fail w base -7 lp))
+                  ((fx> lpe bound) (hdr-fail w base -3 end))
+                  ((fx= (get-u8 buf (fx+ lp 1)) 0) (hdr-fail w base -6 lp))
+                  (t
+                    (let ((clen (len-accum buf (fx+ lp 1) lpe 0)))
+                      (cond
+                        ((fx< clen 0) (hdr-fail w base -7 lp))
+                        ((fx< clen 128) (hdr-fail w base -6 lp))
+                        ((fx> clen (fx- bound lpe)) (hdr-fail w base -7 lp))
+                        (t (hdr-ok w base pos (fx+ lpe clen) lpe cls ctor num)))))))))))))
+
+  ;; Read high-tag digits for at most `rem` more bytes. `(2^53 - 1) * 128 + 127` is `2^60 - 1`,
+  ;; so the guard keeps every tag number in range without relying on wraparound to spot a big one.
+  (def- base128 ((buf &u8-vec) (i i64) (bound i64) (end i64) (cls i64) (ctor i64) (pos i64) (base i64)
+                 (num i64) (rem i64) (w !i64-vec)) -> !i64-vec
+    (decreases (fx- bound i))
+    (cond
+      ((fx>= i bound) (hdr-fail w base -3 end))
+      ((fx<= rem 0) (hdr-fail w base -4 pos))
+      ((fx> num 9007199254740991) (hdr-fail w base -4 pos))
+      (t
+        (let ((b (get-u8 buf i))
+              (n2 (fx+ (fx* num 128) (fxand (get-u8 buf i) 127))))
+          (if (fx< b 128)
+            (if (fx< n2 31)
+              (hdr-fail w base -4 pos)
+              (len-at buf pos bound end cls ctor n2 (fx+ (fx- i pos) 1) base w))
+            (base128 buf (fx+ i 1) bound end cls ctor pos base n2 (fx- rem 1) w))))))
+
+  ;; Parse the whole header at `pos` into the scratch slots at `base`, value and budgets aside.
+  (def- parse-header ((buf &u8-vec) (pos i64) (bound i64) (end i64) (base i64) (w !i64-vec)) -> !i64-vec
+    (let* ((b0 (get-u8 buf pos))
+           (cls (fxshr b0 6))
+           (ctor (fxand (fxshr b0 5) 1))
+           (low (fxand b0 31)))
+      (if (fx= low 31)
+        (cond
+          ((fx>= (fx+ pos 1) bound) (hdr-fail w base -3 end))
+          ((fx= (get-u8 buf (fx+ pos 1)) 128) (hdr-fail w base -4 pos))
+          (t (base128 buf (fx+ pos 1) bound end cls ctor pos base 0 9 w)))
+        (len-at buf pos bound end cls ctor low 1 base w))))
+
+  ;; ============================================================================
+  ;; Value checks for the known universal types
+  ;; ============================================================================
+
+  ;; True iff `b` is an ASCII digit.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; `2^k - 1`, built by doubling: the mask over a BIT STRING's unused low bits.
+  (def- mask-loop ((k i64) (acc i64)) -> i64
+    (decreases k)
+    (if (fx<= k 0) (fx- acc 1) (mask-loop (fx- k 1) (fx* acc 2))))
+
+  ;; Packed fault for the first byte PrintableString does not allow, or 0.
+  (def- print-loop ((buf &u8-vec) (i i64) (ve i64)) -> i64
+    (decreases (fx- ve i))
+    (cond
+      ((fx>= i ve) 0)
+      (t
+        (let ((b (get-u8 buf i)))
+          (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                (fx= b 32) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 43) (fx= b 44) (fx= b 45) (fx= b 46)
+                (fx= b 47) (fx= b 58) (fx= b 61) (fx= b 63))
+            (print-loop buf (fx+ i 1) ve)
+            (fault i 14))))))
+
+  ;; Packed fault for the first byte above 127 in an IA5String, or 0.
+  (def- ia5-loop ((buf &u8-vec) (i i64) (ve i64)) -> i64
+    (decreases (fx- ve i))
+    (cond ((fx>= i ve) 0) ((fx>= (get-u8 buf i) 128) (fault i 14)) (t (ia5-loop buf (fx+ i 1) ve))))
+
+  ;; Packed fault for a bad OBJECT IDENTIFIER, or 0. `in` says whether a subidentifier is
+  ;; open, and the accumulator guard is the base-128 one, so no subidentifier passes 2^60 - 1.
+  (def- oid-loop ((buf &u8-vec) (i i64) (ve i64) (in i64) (acc i64) (rem i64)) -> i64
+    (decreases rem)
+    (cond
+      ((fx>= i ve) (if (fx= in 1) (fault (fx- ve 1) 12) 0))
+      ((fx<= rem 0) (fault (fx- ve 1) 12))
+      (t
+        (let ((b (get-u8 buf i)))
+          (cond
+            ((fx= in 0)
+              (cond
+                ((fx= b 128) (fault i 12))
+                ((fx< b 128) (oid-loop buf (fx+ i 1) ve 0 0 (fx- rem 1)))
+                (t (oid-loop buf (fx+ i 1) ve 1 (fxand b 127) (fx- rem 1)))))
+            ((fx> acc 9007199254740991) (fault i 12))
+            ((fx< b 128) (oid-loop buf (fx+ i 1) ve 0 0 (fx- rem 1)))
+            (t (oid-loop buf (fx+ i 1) ve 1 (fx+ (fx* acc 128) (fxand b 127)) (fx- rem 1))))))))
+
+  ;; Check the two continuation bytes of a three-byte UTF-8 sequence, overlongs and surrogates included.
+  (def- utf3-tail ((buf &u8-vec) (i i64) (ve i64) (cp0 i64)) -> i64
+    (if (fx> (fx+ i 3) ve)
+      (fault i 13)
+      (let ((c1 (get-u8 buf (fx+ i 1)))
+            (c2 (get-u8 buf (fx+ i 2))))
+        (if (or (not (fx= (fxand c1 192) 128)) (not (fx= (fxand c2 192) 128)))
+          (fault i 13)
+          (let ((cp (fx+ (fx+ cp0 (fx* (fxand c1 63) 64)) (fxand c2 63))))
+            (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343))) (fault i 13) 0))))))
+
+  ;; Check the three continuation bytes of a four-byte UTF-8 sequence, up to U+10FFFF.
+  (def- utf4-tail ((buf &u8-vec) (i i64) (ve i64) (cp0 i64)) -> i64
+    (if (fx> (fx+ i 4) ve)
+      (fault i 13)
+      (let ((c1 (get-u8 buf (fx+ i 1)))
+            (c2 (get-u8 buf (fx+ i 2)))
+            (c3 (get-u8 buf (fx+ i 3))))
+        (if (or (not (fx= (fxand c1 192) 128)) (not (fx= (fxand c2 192) 128)) (not (fx= (fxand c3 192) 128)))
+          (fault i 13)
+          (let ((cp (fx+ (fx+ (fx+ cp0 (fx* (fxand c1 63) 4096)) (fx* (fxand c2 63) 64)) (fxand c3 63))))
+            (if (or (fx< cp 65536) (fx> cp 1114111)) (fault i 13) 0))))))
+
+  ;; Packed fault for the first byte that cannot start or continue strict UTF-8, or 0.
+  (def- utf8-loop ((buf &u8-vec) (i i64) (ve i64)) -> i64
+    (decreases (fx- ve i))
+    (cond
+      ((fx>= i ve) 0)
+      (t
+        (let ((b (get-u8 buf i)))
+          (cond
+            ((fx< b 128) (utf8-loop buf (fx+ i 1) ve))
+            ((and (fx>= b 192) (fx<= b 223))
+              (if (fx> (fx+ i 2) ve)
+                (fault i 13)
+                (let ((c (get-u8 buf (fx+ i 1))))
+                  (if (or (not (fx= (fxand c 192) 128)) (fx< (fx+ (fx* (fxand b 31) 64) (fxand c 63)) 128))
+                    (fault i 13)
+                    (utf8-loop buf (fx+ i 2) ve)))))
+            ((and (fx>= b 224) (fx<= b 239))
+              (let ((r (utf3-tail buf i ve (fx* (fxand b 15) 4096))))
+                (if (fx= r 0) (utf8-loop buf (fx+ i 3) ve) r)))
+            ((and (fx>= b 240) (fx<= b 247))
+              (let ((r (utf4-tail buf i ve (fx* (fxand b 7) 262144))))
+                (if (fx= r 0) (utf8-loop buf (fx+ i 4) ve) r)))
+            (t (fault i 13)))))))
+
+  ;; Two decimal digits at `p`, or a packed fault naming the first byte that is not one.
+  (def- digit2 ((buf &u8-vec) (p i64) (n i64)) -> i64
+    (let ((a (get-u8 buf p))
+          (b (get-u8 buf (fx+ p 1))))
+      (cond
+        ((fx< a 48) (fault p n))
+        ((fx> a 57) (fault p n))
+        ((fx< b 48) (fault (fx+ p 1) n))
+        ((fx> b 57) (fault (fx+ p 1) n))
+        (t (fx+ (fx* (fx- a 48) 10) (fx- b 48))))))
+
+  ;; Four decimal digits at `p`, for a GeneralizedTime year.
+  (def- digit4 ((buf &u8-vec) (p i64) (n i64)) -> i64
+    (let ((a (get-u8 buf p))
+          (b (get-u8 buf (fx+ p 1)))
+          (c (get-u8 buf (fx+ p 2)))
+          (d (get-u8 buf (fx+ p 3))))
+      (cond
+        ((fx< a 48) (fault p n))
+        ((fx> a 57) (fault p n))
+        ((fx< b 48) (fault (fx+ p 1) n))
+        ((fx> b 57) (fault (fx+ p 1) n))
+        ((fx< c 48) (fault (fx+ p 2) n))
+        ((fx> c 57) (fault (fx+ p 2) n))
+        ((fx< d 48) (fault (fx+ p 3) n))
+        ((fx> d 57) (fault (fx+ p 3) n))
+        (t (fx+ (fx+ (fx+ (fx* (fx- a 48) 1000) (fx* (fx- b 48) 100)) (fx* (fx- c 48) 10)) (fx- d 48))))))
+
+  ;; True iff `y` is a leap year, century rule included.
+  (def- leap? ((y i64)) -> bool
+    (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+
+  ;; Days in month `m` of year `y`, so February knows about leap years.
+  (def- days-in-month ((y i64) (m i64)) -> i64
+    (cond ((fx= m 2) (if (leap? y) 29 28)) ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30) (t 31)))
+
+  ;; UTCTime month, then the rest of the date; the chain stops at the first bad field.
+  (def- utc-mm ((buf &u8-vec) (vs i64) (ve i64) (yy i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 2) 15)))
+      (cond ((fx< r 0) r) ((or (fx< r 1) (fx> r 12)) (fault (fx+ vs 2) 15)) (t (utc-dd buf vs ve yy r)))))
+
+  ;; UTCTime day, against the real length of its month (years under 50 are 20xx, the rest 19xx).
+  (def- utc-dd ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 4) 15)))
+      (cond
+        ((fx< r 0) r)
+        ((or (fx< r 1) (fx> r (days-in-month (if (fx< yy 50) (fx+ yy 2000) (fx+ yy 1900)) mm)))
+          (fault (fx+ vs 4) 15))
+        (t (utc-hh buf vs ve yy mm r)))))
+
+  ;; UTCTime hour, 0..23.
+  (def- utc-hh ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 6) 15)))
+      (cond ((fx< r 0) r) ((fx> r 23) (fault (fx+ vs 6) 15)) (t (utc-min buf vs ve yy mm dd r)))))
+
+  ;; UTCTime minute, 0..59.
+  (def- utc-min ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64) (hh i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 8) 15)))
+      (cond ((fx< r 0) r) ((fx> r 59) (fault (fx+ vs 8) 15)) (t (utc-sec buf vs ve yy mm dd hh r)))))
+
+  ;; UTCTime second and the closing Z. There is no leap second and no offset form.
+  (def- utc-sec ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64) (hh i64) (mi i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 10) 15)))
+      (cond
+        ((fx< r 0) r)
+        ((fx> r 59) (fault (fx+ vs 10) 15))
+        ((fx= (get-u8 buf (fx+ vs 12)) 90) 0)
+        (t (fault (fx+ vs 12) 15)))))
+
+  ;; Packed fault for a UTCTime, which is exactly thirteen bytes, or 0.
+  (def- utc-fault ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+    (if (fx= (fx- ve vs) 13)
+      (let ((r (digit2 buf vs 15))) (if (fx< r 0) r (utc-mm buf vs ve r)))
+      (fault vs 15)))
+
+  ;; Packed fault for the first non-digit in a GeneralizedTime fraction, or 0.
+  (def- frac-loop ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) 0) ((not (digit? (get-u8 buf i))) (fault i 16)) (t (frac-loop buf (fx+ i 1) e))))
+
+  ;; What follows a GeneralizedTime's seconds: Z at once, or a fraction with no trailing
+  ;; zero and then Z, and nothing after it either way.
+  (def- gen-tail ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+    (let ((c (get-u8 buf (fx+ vs 14))))
+      (cond
+        ((fx= c 90) (if (fx= (fx- ve vs) 15) 0 (fault (fx+ vs 15) 16)))
+        ((fx= c 46)
+          (if (fx< (fx- ve vs) 17)
+            (fault (fx- ve 1) 16)
+            (let ((r (frac-loop buf (fx+ vs 15) (fx- ve 1))))
+              (cond
+                ((fx< r 0) r)
+                ((fx= (get-u8 buf (fx- ve 1)) 90)
+                  (if (fx= (get-u8 buf (fx- ve 2)) 48) (fault (fx- ve 2) 16) 0))
+                (t (fault (fx- ve 1) 16))))))
+        (t (fault (fx+ vs 14) 16)))))
+
+  ;; GeneralizedTime month, then the rest of the date.
+  (def- gen-mm ((buf &u8-vec) (vs i64) (ve i64) (yy i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 4) 16)))
+      (cond ((fx< r 0) r) ((or (fx< r 1) (fx> r 12)) (fault (fx+ vs 4) 16)) (t (gen-dd buf vs ve yy r)))))
+
+  ;; GeneralizedTime day, against the real length of its month.
+  (def- gen-dd ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 6) 16)))
+      (cond
+        ((fx< r 0) r)
+        ((or (fx< r 1) (fx> r (days-in-month yy mm))) (fault (fx+ vs 6) 16))
+        (t (gen-hh buf vs ve yy mm r)))))
+
+  ;; GeneralizedTime hour, 0..23.
+  (def- gen-hh ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 8) 16)))
+      (cond ((fx< r 0) r) ((fx> r 23) (fault (fx+ vs 8) 16)) (t (gen-min buf vs ve yy mm dd r)))))
+
+  ;; GeneralizedTime minute, 0..59.
+  (def- gen-min ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64) (hh i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 10) 16)))
+      (cond ((fx< r 0) r) ((fx> r 59) (fault (fx+ vs 10) 16)) (t (gen-sec buf vs ve yy mm dd hh r)))))
+
+  ;; GeneralizedTime second, 0..59, then the tail.
+  (def- gen-sec ((buf &u8-vec) (vs i64) (ve i64) (yy i64) (mm i64) (dd i64) (hh i64) (mi i64)) -> i64
+    (let ((r (digit2 buf (fx+ vs 12) 16)))
+      (cond ((fx< r 0) r) ((fx> r 59) (fault (fx+ vs 12) 16)) (t (gen-tail buf vs ve)))))
+
+  ;; Packed fault for a GeneralizedTime, or 0.
+  (def- gen-fault ((buf &u8-vec) (vs i64) (ve i64)) -> i64
+    (if (fx< (fx- ve vs) 15)
+      (fault vs 16)
+      (let ((r (digit4 buf vs 16))) (if (fx< r 0) r (gen-mm buf vs ve r)))))
+
+  ;; Packed fault for a primitive universal value this module knows, or 0. Other classes
+  ;; and unknown universal types have no value rule to check here.
+  (def- value-fault ((buf &u8-vec) (vs i64) (ve i64) (cls i64) (num i64)) -> i64
+    (cond
+      ((fx= cls 0)
+        (cond
+          ((fx= num 1)
+            (cond
+              ((fx= (fx- ve vs) 1) (let ((v (get-u8 buf vs))) (if (or (fx= v 0) (fx= v 255)) 0 (fault vs 9))))
+              (t (fault vs 9))))
+          ((fx= num 2)
+            (let ((len (fx- ve vs)))
+              (cond
+                ((fx<= len 0) (fault vs 10))
+                ((fx< len 2) 0)
+                (t
+                  (let ((b0 (get-u8 buf vs))
+                        (b1 (get-u8 buf (fx+ vs 1))))
+                    (if (or (and (fx= b0 0) (fx< b1 128)) (and (fx= b0 255) (fx>= b1 128))) (fault vs 10) 0))))))
+          ((fx= num 3)
+            (let ((len (fx- ve vs)))
+              (cond
+                ((fx<= len 0) (fault vs 11))
+                ((fx> (get-u8 buf vs) 7) (fault vs 11))
+                ((and (fx= len 1) (fx> (get-u8 buf vs) 0)) (fault vs 11))
+                ((fx> (get-u8 buf vs) 0)
+                  (if (fx= (fxand (get-u8 buf (fx- ve 1)) (mask-loop (get-u8 buf vs) 1)) 0)
+                    0
+                    (fault (fx- ve 1) 11)))
+                (t 0))))
+          ((fx= num 4) 0)
+          ((fx= num 5) (if (fx= (fx- ve vs) 0) 0 (fault vs 21)))
+          ((fx= num 6) (if (fx>= vs ve) (fault vs 12) (oid-loop buf vs ve 0 0 (fx- ve vs))))
+          ((fx= num 12) (utf8-loop buf vs ve))
+          ((fx= num 19) (print-loop buf vs ve))
+          ((fx= num 22) (ia5-loop buf vs ve))
+          ((fx= num 23) (utc-fault buf vs ve))
+          ((fx= num 24) (gen-fault buf vs ve))
+          (t 0)))
+      (t 0)))
+
+  ;; Unpack a value fault into the header scratch slots, or clear the code when the value is fine.
+  (def- check-value ((buf &u8-vec) (vs i64) (ve i64) (cls i64) (num i64) (base i64) (w !i64-vec)) -> !i64-vec
+    (let ((r (value-fault buf vs ve cls num)))
+      (if (fx= r 0)
+        (put-i64 w (fx+ base 7) 0)
+        (put-i64 (put-i64 w (fx+ base 7) (fx- (fxmod (fx- r) 32))) (fx+ base 8) (fx/ (fx- r) 32)))))
+
+  ;; ============================================================================
+  ;; The scan: one tail loop over explicit frames
+  ;; ============================================================================
+
+  ;; True iff the constructed bit fits the type: SEQUENCE and SET constructed, the other
+  ;; known universal types primitive, and anything else as the flags allow.
+  (def- shape-ok? ((cls i64) (ctor i64) (num i64) (flags i64)) -> bool
+    (if (fx= cls 0)
+      (if (or (fx= num 1) (fx= num 2) (fx= num 3) (fx= num 4) (fx= num 5) (fx= num 6) (fx= num 12)
+            (fx= num 16) (fx= num 17) (fx= num 19) (fx= num 22) (fx= num 23) (fx= num 24))
+        (if (or (fx= num 16) (fx= num 17)) (fx= ctor 1) (fx= ctor 0))
+        (fx= (fxand flags 4) 4))
+      t))
+
+  ;; Sign of `buf[b, bend)` against `buf[a, aend)` in raw byte order, shorter first on a
+  ;; common prefix, which is the DER SET OF comparison.
+  (def- compare-loop ((buf &u8-vec) (a i64) (aend i64) (b i64) (bend i64)) -> i64
+    (decreases (fx- bend b))
+    (cond
+      ((fx>= b bend) (if (fx>= a aend) 0 -1))
+      ((fx>= a aend) 1)
+      (t
+        (let ((x (get-u8 buf a))
+              (y (get-u8 buf b)))
+          (cond ((fx> y x) 1) ((fx< y x) -1) (t (compare-loop buf (fx+ a 1) aend (fx+ b 1) bend)))))))
+
+  ;; Count one TLV by kind, and remember the first one's universal number as the root's.
+  (def- count-item ((w !i64-vec) (ctor i64) (cls i64) (num i64)) -> !i64-vec
+    (let* ((n (let ((ix 1)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+           (c3 (let ((ix 3)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+           (c4 (let ((ix 4)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+           (c5 (let ((ix 5)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+           (c6 (let ((ix 6)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+           ((w1 !i64-vec) (if (fx= n 0) (put-i64 w 7 (if (fx= cls 0) num -1)) w))
+           ((w2 !i64-vec) (put-i64 w1 1 (fx+ n 1)))
+           ((w3 !i64-vec) (put-i64 w2 (if (fx= ctor 1) 3 4) (fx+ (if (fx= ctor 1) c3 c4) 1)))
+           ((w4 !i64-vec) (if (and (fx= cls 0) (fx= num 16)) (put-i64 w3 5 (fx+ c5 1)) w3)))
+      (if (and (fx= cls 0) (fx= num 17)) (put-i64 w4 6 (fx+ c6 1)) w4)))
+
+  ;; Open frame `sp` for a constructed item, with no previous child yet, and track the deepest nesting.
+  (def- open-frame ((w !i64-vec) (sp i64) (pos i64) (vend i64) (isset i64)) -> !i64-vec
+    (let* ((f (frame sp))
+           ((w1 !i64-vec) (put-i64
+                            (put-i64 (put-i64 (put-i64 (put-i64 w f vend) (fx+ f 1) pos) (fx+ f 2) -1)
+                              (fx+ f 3) -1) (fx+ f 4) isset)))
+      (if (fx> sp (let ((ix 2)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+        (put-i64 w1 2 sp)
+        w1)))
+
+  ;; The validator itself. State 0 reads the root, 1 reads children of frame `sp` or closes
+  ;; that frame at its end, and 2 settles what follows the root. SET order is compared only inside an
+  ;; active strict SET frame that already holds a valid previous child span, in both the primitive and
+  ;; the constructed path, and every step either consumes a header or closes a frame.
+  (def- scan-loop ((buf &u8-vec) (pos i64) (end i64) (sp i64) (st i64) (max-depth i64) (max-items i64)
+                   (flags i64) (w !i64-vec)) -> !i64-vec
+    (decreases (fx+ (fx- end pos) sp))
+    (let* ((cend (if (fx= st 1)
+                   (let ((ix (frame sp)))
+                     (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1))
+                   end))
+           (bound (if (fx= st 1) cend end)))
+      (cond
+        ((fx= st 2) (if (or (fx>= pos end) (fx= (fxand flags 1) 1)) (put-i64 w 9 pos) (fail w -20 pos)))
+        ((and (fx= st 1) (fx= pos cend))
+          (let* ((fstart (let ((ix (fx+ (frame sp) 1)))
+                           (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1)))
+                 (pset (if (fx> sp 1)
+                         (let ((ix (fx+ (frame (fx- sp 1)) 4)))
+                           (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1))
+                         0))
+                 (ps (if (fx> sp 1)
+                       (let ((ix (fx+ (frame (fx- sp 1)) 2)))
+                         (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1))
+                       -1))
+                 (pe (if (fx> sp 1)
+                       (let ((ix (fx+ (frame (fx- sp 1)) 3)))
+                         (if (and (fx>= ix 0) (fx< ix (i64-vec-len w))) (i64-vec-ref w ix) -1))
+                       -1))
+                 (bad (if (and (fx= pset 1) (fx>= ps 0) (fx> pe ps) (fx<= pe fstart))
+                        (fx< (compare-loop buf ps pe fstart pos) 0)
+                        nil))
+                 ((w2 !i64-vec) (if (and (fx= pset 1) (fx>= sp 2))
+                                  (put-i64 (put-i64 w (fx+ (frame (fx- sp 1)) 2) fstart)
+                                    (fx+ (frame (fx- sp 1)) 3) pos)
+                                  w)))
+            (if bad
+              (fail w2 -17 fstart)
+              (scan-loop buf pos end (fx- sp 1) (if (fx= sp 1) 2 1) max-depth max-items flags w2))))
+        ((fx>= pos end) (fail w -3 end))
+        (t
+          (let* (((w1 !i64-vec) (parse-header buf pos bound end 10 w))
+                 (rc (let ((ix 17)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                 (off (let ((ix 18)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1))))
+            (if (fx< rc 0)
+              (fail w1 rc off)
+              (let* ((cls (let ((ix 14))
+                            (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                     (ctor (let ((ix 15))
+                             (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                     (num (let ((ix 16))
+                            (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                     (vs (let ((ix 12))
+                           (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                     (vend (let ((ix 13))
+                             (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)))
+                     (err (cond
+                            ((not (shape-ok? cls ctor num flags)) -8)
+                            ((fx>=
+                               (let ((ix 1))
+                                 (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1))
+                               max-items) -19)
+                            ((and (fx= ctor 1) (fx>= sp max-depth)) -18)
+                            (t 0)))
+                     ((w2 !i64-vec) (count-item w1 ctor cls num)))
+                (cond
+                  ((fx< err 0) (fail w2 err pos))
+                  ((fx= ctor 1)
+                    (scan-loop buf vs end (fx+ sp 1) 1 max-depth max-items flags
+                      (open-frame w2 (fx+ sp 1) pos vend
+                        (if (and (fx= cls 0) (fx= num 17) (fx= (fxand flags 2) 0)) 1 0))))
+                  (t
+                    (let* (((w3 !i64-vec) (check-value buf vs vend cls num 10 w2))
+                           (rc2 (let ((ix 17))
+                                  (if (and (fx>= ix 0) (fx< ix (i64-vec-len w3))) (i64-vec-ref w3 ix) -1)))
+                           (off2 (let ((ix 18))
+                                   (if (and (fx>= ix 0) (fx< ix (i64-vec-len w3))) (i64-vec-ref w3 ix) -1)))
+                           (prevs (if (fx> sp 0)
+                                    (let ((ix (fx+ (frame sp) 2)))
+                                      (if (and (fx>= ix 0) (fx< ix (i64-vec-len w3))) (i64-vec-ref w3 ix) -1))
+                                    -1))
+                           (preve (if (fx> sp 0)
+                                    (let ((ix (fx+ (frame sp) 3)))
+                                      (if (and (fx>= ix 0) (fx< ix (i64-vec-len w3))) (i64-vec-ref w3 ix) -1))
+                                    -1))
+                           (isset (if (fx> sp 0)
+                                    (let ((ix (fx+ (frame sp) 4)))
+                                      (if (and (fx>= ix 0) (fx< ix (i64-vec-len w3))) (i64-vec-ref w3 ix) -1))
+                                    0))
+                           (bad (if (and (fx> sp 0) (fx= isset 1) (fx>= prevs 0) (fx> preve prevs)
+                                      (fx<= preve pos))
+                                  (fx< (compare-loop buf prevs preve pos vend) 0)
+                                  nil)))
+                      (cond
+                        ((fx< rc2 0) (fail w3 rc2 off2))
+                        (bad (fail w3 -17 pos))
+                        ((fx= sp 0) (scan-loop buf vend end 0 2 max-depth max-items flags w3))
+                        (t
+                          (scan-loop buf vend end sp 1 max-depth max-items flags
+                            (put-i64 (put-i64 w3 (fx+ (frame sp) 2) pos) (fx+ (frame sp) 3) vend))))))))))))))
+
+  ;; ============================================================================
+  ;; Validation entry points and the TLV cursor
+  ;; ============================================================================
+
+  ;; True iff the span lies in the buffer and the budgets and flags are in range.
+  (def- args-ok? ((blen i64) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64) (flags i64))
+    -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end blen) (fx>= max-len 0) (fx>= max-depth 0)
+      (fx>= max-items 0) (fx>= flags 0) (fx<= flags 7)))
+
+  ;; Validate `[start, end)` into reused work `w`, allocating nothing in steady state.
+  ;; A buffer under 19 slots comes back untouched; one too small for `max-depth` is -1.
+  (def asn1-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                           (flags i64) (w !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len w) 19) w)
+      ((or (not (args-ok? (u8-vec-len buf) start end max-len max-depth max-items flags))
+         (fx> max-depth (fx/ (fx- (i64-vec-len w) 19) 5))) (fail w -1 -1))
+      ((fx> (fx- end start) max-len) (fail w -2 (fx+ start max-len)))
+      (t
+        (let (((w1 !i64-vec) (scan-loop buf start end 0 0 max-depth max-items flags (meta-fill w 0 0 0))))
+          (if (fx= (let ((ix 17)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1)) 0)
+            (let ((n (fx-
+                       (let ((ix 9)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len w1))) (i64-vec-ref w1 ix) -1))
+                       start)))
+              (put-i64 w1 0 n))
+            w1)))))
+
+  ;; The smaller of two fixnums.
+  (def- lesser ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Result code only, allocating its own work. It starts with at most 64 frames and
+  ;; retries once with room for the real depth, so ordinary documents stay cheap.
+  (def asn1-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                      (flags i64)) -> i64
+    (cond
+      ((not (args-ok? (u8-vec-len buf) start end max-len max-depth max-items flags)) -1)
+      ((fx> (fx- end start) max-len) -2)
+      (t
+        (let* ((depth (lesser (lesser max-depth 6710882) (lesser max-items (fx- end start))))
+               (small-depth (if (fx> depth 64) 64 depth))
+               (rc (asn1-meta-rc
+                     (asn1-validate-into buf start end max-len small-depth max-items flags
+                       (asn1-work-new small-depth)))))
+          (if (and (fx= rc -18) (fx> depth 64))
+            (asn1-meta-rc
+              (asn1-validate-into buf start end max-len depth max-items flags (asn1-work-new depth)))
+            rc)))))
+
+  ;; True iff `asn1-validate` accepts the span.
+  (def asn1-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                    (flags i64)) -> bool
+    (fx= (asn1-validate buf start end max-len max-depth max-items flags) 0))
+
+  ;; Fresh nine-slot cursor result, all -1.
+  (def asn1-tlv-new nil -> !i64-vec (i64-vec-make 9 -1))
+
+  ;; Read the header at `pos` into `out`, or record why it cannot be read. Fields are
+  ;; -1 on a failure, and a result under nine slots comes back untouched.
+  (def asn1-next-tlv-into ((buf &u8-vec) (pos i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 9)
+      out
+      (let* ((bad (or (fx< pos 0) (fx< end 0) (fx> pos end) (fx> end (u8-vec-len buf))))
+             (eof (fx>= pos end))
+             ((o1 !i64-vec) (if (or bad eof)
+                              (put-i64
+                                (put-i64
+                                  (put-i64
+                                    (put-i64
+                                      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 -1) 1 -1) 2 -1) 3 -1)
+                                        4 -1) 5 -1) 6 -1) 7 (if bad -1 -3)) 8 (if bad -1 end))
+                              (let (((o0 !i64-vec) (parse-header buf pos end end 0 out)))
+                                (if (fx<
+                                      (let ((ix 7))
+                                        (if (and (fx>= ix 0) (fx< ix (i64-vec-len o0)))
+                                          (i64-vec-ref o0 ix)
+                                          -1)) 0)
+                                  (put-i64
+                                    (put-i64
+                                      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 o0 0 -1) 1 -1) 2 -1) 3 -1)
+                                        4 -1) 5 -1) 6 -1)
+                                  o0)))))
+        (if (and (not bad) (not eof)
+              (fx>= (let ((ix 7)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len o1))) (i64-vec-ref o1 ix) -1)) 0))
+          (put-i64 o1 8 -1)
+          o1))))
+
+  ;; ============================================================================
+  ;; Canonical encoders
+  ;; ============================================================================
+
+  ;; Keep counting base-128 digits of `v` (each step drops one digit).
+  (def- b128-count-loop ((v i64) (k i64)) -> i64
+    (decreases v)
+    (if (fx< v 128) k (b128-count-loop (fx/ v 128) (fx+ k 1))))
+
+  ;; Base-128 digits in `v`, counting one for 0.
+  (def- b128-count ((v i64)) -> i64 (b128-count-loop v 1))
+
+  ;; Keep counting length bytes of `v` (each step drops one byte).
+  (def- long-len-loop ((v i64) (k i64)) -> i64
+    (decreases v)
+    (if (fx< v 256) k (long-len-loop (fx/ v 256) (fx+ k 1))))
+
+  ;; Bytes in the long form of `v`, counting one for 0.
+  (def- long-len-count ((v i64)) -> i64 (long-len-loop v 1))
+
+  ;; Exact size of a TLV with `clen` content bytes, or -1 when an argument is out of
+  ;; range or the total itself would leave the fixnum range.
+  (def asn1-tlv-wire-size ((cls i64) (ctor i64) (num i64) (clen i64)) -> i64
+    (let ((hdr (if (or (fx< cls 0) (fx> cls 3) (fx< ctor 0) (fx> ctor 1) (fx< num 0)
+                     (fx> num 1152921504606846975) (fx< clen 0) (fx> clen 1152921504606846975))
+                 -1
+                 (fx+ (if (fx>= num 31) (fx+ 1 (b128-count num)) 1)
+                   (if (fx< clen 128) 1 (fx+ 1 (long-len-count clen)))))))
+      (if (or (fx< hdr 0) (fx> clen (fx- 1152921504606846975 hdr))) -1 (fx+ hdr clen))))
+
+  ;; Write `v` in base 128 ending at `idx`, working backwards so the continuation bits
+  ;; land on every digit but the last one written.
+  (def- put-tag-bytes ((out !u8-vec) (idx i64) (v i64) (first i64)) -> !u8-vec
+    (decreases v)
+    (let ((b (fxmod v 128))
+          (q (fx/ v 128)))
+      (if (fx<= q 0)
+        (put-u8 out idx (if (fx= first 1) b (fx+ b 128)))
+        (put-tag-bytes (put-u8 out idx (if (fx= first 1) b (fx+ b 128))) (fx- idx 1) q 0))))
+
+  ;; Write the low `k` bytes of `v` big-endian ending at `idx`.
+  (def- put-len-bytes ((out !u8-vec) (idx i64) (v i64) (k i64)) -> !u8-vec
+    (decreases k)
+    (if (fx<= k 0) out (put-len-bytes (put-u8 out idx (fxmod v 256)) (fx- idx 1) (fx/ v 256) (fx- k 1))))
+
+  ;; Write the shortest tag and definite length for a TLV at `wp`. The caller checked the room.
+  (def- put-header ((out !u8-vec) (wp i64) (cls i64) (ctor i64) (num i64) (clen i64)) -> !u8-vec
+    (let* ((hightag (fx>= num 31))
+           (taglen (if hightag (fx+ 1 (b128-count num)) 1))
+           (lenlen (if (fx< clen 128) 1 (fx+ 1 (long-len-count clen))))
+           (lp (fx+ wp taglen))
+           (lpe (fx- (fx+ lp lenlen) 1))
+           (t1 (fx+ (fx* cls 64) (if (fx= ctor 1) 32 0)))
+           ((o1 !u8-vec) (put-u8 out wp (if hightag (fx+ t1 31) (fx+ t1 num))))
+           ((o2 !u8-vec) (if hightag (put-tag-bytes o1 (fx- (fx+ wp taglen) 1) num 1) o1)))
+      (if (fx< clen 128)
+        (put-u8 o2 lp clen)
+        (put-u8 (put-len-bytes o2 lpe clen (fx- lenlen 1)) lp (fx+ 128 (fx- lenlen 1))))))
+
+  ;; Copy `n` bytes from `src[sp..)` to `out[wp..)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (decreases n)
+    (if (fx<= n 0) out (copy-u8-span (put-u8 out wp (get-u8 src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+
+  ;; Write a whole TLV around `src[sp, sp + clen)`, or leave `out` untouched on any refusal.
+  (def asn1-emit-tlv-into ((out !u8-vec) (wp i64) (cls i64) (ctor i64) (num i64) (src &u8-vec) (sp i64)
+                           (clen i64)) -> !u8-vec
+    (let ((size (asn1-tlv-wire-size cls ctor num clen)))
+      (cond
+        ((fx< size 0) out)
+        ((not (span-ok? (u8-vec-len src) sp clen)) out)
+        ((not (span-ok? (u8-vec-len out) wp size)) out)
+        (t
+          (let ((hdr (fx- size clen)))
+            (copy-u8-span (put-header out wp cls ctor num clen) (fx+ wp hdr) src sp clen))))))
+
+  ;; A BOOLEAN is always three bytes.
+  (def asn1-bool-wire-size nil -> i64 3)
+
+  ;; Write a BOOLEAN, 255 for true, or leave `out` untouched when it does not fit.
+  (def asn1-emit-bool-into ((out !u8-vec) (wp i64) (v bool)) -> !u8-vec
+    (cond
+      ((not (span-ok? (u8-vec-len out) wp 3)) out)
+      (t (let* (((o1 !u8-vec) (put-u8 (put-u8 out wp 1) (fx+ wp 1) 1))) (put-u8 o1 (fx+ wp 2) (if v 255 0))))))
+
+  ;; Narrow a value the caller already kept inside 61 bits.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Two's-complement byte `k` (little-endian position) of `n`. The shift and mask run as
+  ;; one unboxed `u64` expression on `n` itself, so no magnitude is ever bound or passed: negating
+  ;; -2^60..-2^63 would leave the 61-bit fixnum range and box a heap integer on every call.
+  (def- pat-byte ((n int) (k i64)) -> i64 (narrow (u64-and (u64-shr n (fx* k 8)) 255)))
+
+  ;; Grow the INTEGER length from `k` bytes. `n` fits in `k` bytes exactly when shifting
+  ;; away its low `8k - 1` bits arithmetically leaves only the sign, 0 or all ones, and each test keeps
+  ;; the shifted word inside the `u64` comparison while `n` passes through unchanged.
+  (def- int-minlen-loop ((n int) (k i64)) -> i64
+    (decreases (fx- 8 k))
+    (cond
+      ((fx>= k 8) 8)
+      ((u64= (u64-sar n (fx- (fx* k 8) 1)) 0) k)
+      ((u64= (u64+ (u64-sar n (fx- (fx* k 8) 1)) 1) 0) k)
+      (t (int-minlen-loop n (fx+ k 1)))))
+
+  ;; Minimal two's complement byte length of `n`, one to eight across the signed 64-bit range.
+  (def- int-minlen ((n int)) -> i64 (int-minlen-loop n 1))
+
+  ;; Write byte `b` at `idx`, then the `k` lower bytes of `n` after it, most significant first.
+  (def- put-int-bytes-loop ((out !u8-vec) (idx i64) (b i64) (n int) (k i64)) -> !u8-vec
+    (decreases k)
+    (if (fx<= k 0)
+      (put-u8 out idx b)
+      (put-int-bytes-loop (put-u8 out idx b) (fx+ idx 1) (pat-byte n (fx- k 1)) n (fx- k 1))))
+
+  ;; Exact INTEGER size for `n` in [-2^63, 2^63 - 1], or -1 outside it. It allocates nothing.
+  (def asn1-int-wire-size ((n int)) -> i64
+    (if (and (>= n -9223372036854775808) (<= n 9223372036854775807)) (fx+ 2 (int-minlen n)) -1))
+
+  ;; Write the `k` content bytes of `n` at `idx`, or nothing when `k` is not positive.
+  (def- put-int-bytes ((out !u8-vec) (idx i64) (n int) (k i64)) -> !u8-vec
+    (decreases k)
+    (if (fx<= k 0) out (put-int-bytes-loop out idx (pat-byte n (fx- k 1)) n (fx- k 1))))
+
+  ;; Write the minimal INTEGER for `n`, or leave `out` untouched when the range or room refuses it.
+  (def asn1-emit-int-into ((out !u8-vec) (wp i64) (n int)) -> !u8-vec
+    (let* ((size (asn1-int-wire-size n))
+           (k (fx- size 2)))
+      (if (not (span-ok? (u8-vec-len out) wp size))
+        out
+        (let* (((o1 !u8-vec) (put-u8 (put-u8 out wp 2) (fx+ wp 1) k))) (put-int-bytes o1 (fx+ wp 2) n k)))))
+
+  ;; A NULL is always two bytes.
+  (def asn1-null-wire-size nil -> i64 2)
+
+  ;; Write a NULL, or leave `out` untouched when it does not fit.
+  (def asn1-emit-null-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (not (span-ok? (u8-vec-len out) wp 2)) out (put-u8 (put-u8 out wp 5) (fx+ wp 1) 0)))
+
+  ;; Exact OCTET STRING size for `n` content bytes, or -1.
+  (def asn1-octet-wire-size ((n i64)) -> i64 (asn1-tlv-wire-size 0 0 4 n))
+
+  ;; Write an OCTET STRING around a source span, or leave `out` untouched on any refusal.
+  (def asn1-emit-octet-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (asn1-emit-tlv-into out wp 0 0 4 src sp n))
+
+  ;; Exact UTF8String size for `n` content bytes, or -1.
+  (def asn1-utf8-wire-size ((n i64)) -> i64 (asn1-tlv-wire-size 0 0 12 n))
+
+  ;; Write a UTF8String only when the span is strict UTF-8, so a refusal never half-writes one.
+  (def asn1-emit-utf8-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (if (and (span-ok? (u8-vec-len src) sp n) (fx= (utf8-loop src sp (fx+ sp n)) 0))
+      (asn1-emit-tlv-into out wp 0 0 12 src sp n)
+      out))
+
+  ;; Exact BIT STRING size for `n` data bytes and `unused` low bits, or -1. The empty
+  ;; string is canonical and needs `unused` to be 0.
+  (def asn1-bitstr-wire-size ((n i64) (unused i64)) -> i64
+    (if (or (fx< n 0) (fx> n 1152921504606846974) (fx< unused 0) (fx> unused 7) (and (fx= n 0) (fx> unused 0)))
+      -1
+      (asn1-tlv-wire-size 0 0 3 (fx+ n 1))))
+
+  ;; Write a BIT STRING only when its unused bits are zero, or leave `out` untouched.
+  (def asn1-emit-bitstr-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64) (unused i64)) -> !u8-vec
+    (let ((size (asn1-bitstr-wire-size n unused)))
+      (cond
+        ((fx< size 0) out)
+        ((not (span-ok? (u8-vec-len src) sp n)) out)
+        ((not (span-ok? (u8-vec-len out) wp size)) out)
+        ((or (fx= n 0) (fx= (fxand (get-u8 src (fx+ sp (fx- n 1))) (mask-loop unused 1)) 0))
+          (let* ((hdr (fx- size (fx+ n 1)))
+                 ((o1 !u8-vec) (put-header out wp 0 0 3 (fx+ n 1)))
+                 ((o2 !u8-vec) (put-u8 o1 (fx+ wp hdr) unused)))
+            (copy-u8-span o2 (fx+ (fx+ wp hdr) 1) src sp n)))
+        (t out))))
+
+  ;; Arc `i`, or -1 when the slot is not a fixnum. The raw `u64` range test runs on the slot
+  ;; itself and the slot is read again only inside the branch, so a forged 2^63 - 1, -2^63 or 2^60
+  ;; never reaches a bound local and never boxes.
+  (def- arc-at ((arcs &i64-vec) (i i64)) -> i64
+    (if (u64< (u64+ (i64-vec-ref arcs i) 1152921504606846976) 2305843009213693952) (i64-vec-ref arcs i) -1))
+
+  ;; Total base-128 digits of the arcs from `i` on, or -1 for an arc outside 0..2^60 - 1.
+  (def- oid-size-loop ((arcs &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (decreases (fx- n i))
+    (cond
+      ((fx>= i n) acc)
+      (t
+        (let ((v (arc-at arcs i)))
+          (if (or (fx< v 0) (fx> v 1152921504606846975))
+            -1
+            (oid-size-loop arcs (fx+ i 1) n (fx+ acc (b128-count v))))))))
+
+  ;; Content bytes of an OBJECT IDENTIFIER, or -1. The first two arcs combine into
+  ;; `40 * arc0 + arc1`, which takes minimal base 128 like every later subidentifier.
+  (def- oid-content-size ((arcs &i64-vec)) -> i64
+    (let* ((n (i64-vec-len arcs))
+           (a0 (if (fx>= n 1) (arc-at arcs 0) -1))
+           (a1 (if (fx>= n 2) (arc-at arcs 1) -1)))
+      (cond
+        ((fx< n 2) -1)
+        ((or (fx< a0 0) (fx> a0 2)) -1)
+        ((fx< a1 0) -1)
+        ((and (fx< a0 2) (fx> a1 39)) -1)
+        ((fx> a1 (fx- 1152921504606846975 (fx* a0 40))) -1)
+        (t
+          (let ((rest (oid-size-loop arcs 2 n 0)))
+            (if (fx< rest 0) -1 (fx+ (b128-count (fx+ (fx* a0 40) a1)) rest)))))))
+
+  ;; Exact OBJECT IDENTIFIER size for `arcs`, or -1 when the arcs are not a valid identifier.
+  (def asn1-oid-wire-size ((arcs &i64-vec)) -> i64
+    (let ((c (oid-content-size arcs))) (if (fx< c 0) -1 (asn1-tlv-wire-size 0 0 6 c))))
+
+  ;; Write the arcs from `i` on, each in minimal base 128.
+  (def- oid-put-loop ((out !u8-vec) (idx i64) (arcs &i64-vec) (i i64) (n i64)) -> !u8-vec
+    (decreases (fx- n i))
+    (if (fx>= i n)
+      out
+      (let* ((v (arc-at arcs i))
+             (end (fx+ idx (fx- (b128-count v) 1))))
+        (oid-put-loop (put-tag-bytes out end v 1) (fx+ end 1) arcs (fx+ i 1) n))))
+
+  ;; Write an OBJECT IDENTIFIER, or leave `out` untouched on any refusal, forged arcs included.
+  (def asn1-emit-oid-into ((out !u8-vec) (wp i64) (arcs &i64-vec)) -> !u8-vec
+    (let* ((c (oid-content-size arcs))
+           (size (if (fx< c 0) -1 (asn1-tlv-wire-size 0 0 6 c))))
+      (if (or (fx< size 0) (not (span-ok? (u8-vec-len out) wp size)))
+        out
+        (let* ((n (i64-vec-len arcs))
+               (hdr (fx- size c))
+               ((o1 !u8-vec) (put-header out wp 0 0 6 c))
+               (first (fx+ (fx* (arc-at arcs 0) 40) (arc-at arcs 1)))
+               (flen (b128-count first))
+               ((o2 !u8-vec) (put-tag-bytes o1 (fx- (fx+ (fx+ wp hdr) flen) 1) first 1)))
+          (oid-put-loop o2 (fx+ (fx+ wp hdr) flen) arcs 2 n)))))
+
+  ;; Short description of a result code.
+  (def asn1-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad bounds, budgets, flags or work buffer")
+      (-2 "longer than max-len")
+      (-3 "input ends inside a TLV")
+      (-4 "bad tag form")
+      (-5 "indefinite or reserved length")
+      (-6 "non-minimal length")
+      (-7 "length overflow or past container")
+      (-8 "constructed bit or universal type wrong")
+      (-9 "bad BOOLEAN")
+      (-10 "bad INTEGER")
+      (-11 "bad BIT STRING")
+      (-12 "bad OBJECT IDENTIFIER")
+      (-13 "bad UTF8String")
+      (-14 "bad string character")
+      (-15 "bad UTCTime")
+      (-16 "bad GeneralizedTime")
+      (-17 "SET elements out of order")
+      (-18 "nested deeper than max-depth")
+      (-19 "more than max-items items")
+      (-20 "bytes after the root item")
+      (-21 "NULL with a value")
+      (else "unknown asn1_der_checked error"))))
