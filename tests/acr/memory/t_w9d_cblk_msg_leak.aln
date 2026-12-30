@@ -47,14 +47,16 @@
   (send parent 'woke)
   0)
 
-;; Idle in 100 ms steps until VmRSS falls at least 2 MiB below drain-kb or tries run out; returns the last VmRSS.
-;; The pool trims only after 250 ms without pool activity (idle hysteresis), so the first steps may see no change.
-(def- await-idle-trim ((drain-kb i64) (tries i64)) -> i64 (!io !fs-ro !actors)
+;; Idle in 100 ms steps until the pool has finished trimming, meaning VmRSS is at least 2 MiB below
+;; drain-kb and under 16 MiB above r0-kb, or tries run out; returns the last VmRSS. The pool trims only
+;; after 250 ms without pool activity (idle hysteresis), and it doesn't always give everything back in
+;; one step, so stopping at the first drop can catch it halfway.
+(def- await-idle-trim ((r0-kb i64) (drain-kb i64) (tries i64)) -> i64 (!io !fs-ro !actors)
   (let* ((_nap (recv-timeout 100))
          (r (read-vmrss-kb)))
-    (if (or (fx<= tries 0) (fx>= (fx- drain-kb r) 2048))
+    (if (or (fx<= tries 0) (and (fx>= (fx- drain-kb r) 2048) (fx< (fx- r r0-kb) 16384)))
       r
-      (await-idle-trim drain-kb (fx- tries 1)))))
+      (await-idle-trim r0-kb drain-kb (fx- tries 1)))))
 
 ;; Phase 1: warm the scheduler, send 40,000 non-immediate messages to self, drain them, wake a worker
 ;; to enter idle reclaim, idle until the hysteresis-gated trim runs (at most 4 s), and verify pool trimming down to
@@ -69,7 +71,7 @@
          (r-drain (read-vmrss-kb))
          (_w (spawn wake-worker (list me)))
          (_a (recv-req 5000 "worker-wake"))
-         (r-idle (await-idle-trim r-drain 40))
+         (r-idle (await-idle-trim r0 r-drain 40))
          (trimmed (fx- r-drain r-idle))
          (retained (fx- r-idle r0)))
     (assert-ok "burst checksum" (fx= sum (fx/ (fx* n (fx- n 1)) 2)))
