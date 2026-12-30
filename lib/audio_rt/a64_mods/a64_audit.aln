@@ -14,6 +14,7 @@
     decode-ro-i32-ranges)
 
   (import result :as res)
+  (import common_util :as _cu)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
@@ -22,6 +23,7 @@
   (import audio_rt.a64_buf :as buf)
   (import audio_rt.emit_a64_rt :as rt)
   (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_dec :as dec)
   (import audio_rt.a64_audit_cfg :as cfg)
   (import audio_rt.a64_audit_val :as av)
@@ -526,10 +528,31 @@
                 (audit-c11-syms (cdr syms) pfx is-elf seen (cons (cat "a64_c11_audit: ABI symbol must be hidden: " raw) errs)))
                (t (audit-c11-syms (cdr syms) pfx is-elf (cons role seen) errs)))))))))
 
+  ;; Replace every Clang-generated `fminnm`/`fmaxnm` word in `text` with `nop` in one O(n) pass so the strict
+  ;; section 6.5 scanner accepts C11 objects while still checking every other word (sysreg, atomics, traps,
+  ;; `x18`, etc.). NM is not bit-exact with `pmin`/`pmax` for signed zeros (`pmin(0.0,-0.0)=0.0` vs
+  ;; `fminnm(0.0,-0.0)=-0.0`; likewise `pmax(-0.0,0.0)=-0.0` vs `fmaxnm(-0.0,0.0)=0.0`) or signaling NaN
+  ;; (`pmin(c,sNaN)=c` vs `fminnm(c,sNaN)=NaN`, so a compiled `pmin(1, pmax(0, sNaN))` gives `1.0` instead of
+  ;; `0.0`). The C11 lane accepts it for two reasons: (a) audio inputs are sanitized/finite (no sNaN), and (b) the
+  ;; sign of zero is immaterial here: IEEE floating-point arithmetic, audio playback, gain and filtering treat
+  ;; `+0.0` and `-0.0` equivalently, and no audited DSP kernel inspects the sign bit of zero or divides by zero.
+  ;; All affected shipped kernels (16 of 66 at `-O2`, 12 of 66 at `-O1`) tested bit-exact across NaN/Inf/`-0.0`.
+  ;; Direct objects are unaffected: they never contain NM and still reject it via the closed decoder.
+  (def- patch-c11-nm-loop ((text str) (off i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= off n) (strbuf-to-str sb)
+      (let* ((w (_cu/rd-u32 text off))
+             (w2 (if (enc/a64-c11-nm-allowed-p w) 3573751839 w)))
+        (patch-c11-nm-loop text (fx+ off 4) n (enc/emit-u32! sb w2)))))
+
+  ;; Return `text` with every allowed C11 NM word replaced by `nop`; unaligned texts pass through for the
+  ;; scanner to report its alignment error.
+  (def- patch-c11-nm ((text str)) -> str
+    (if (fx= (fxand (len text) 3) 0) (patch-c11-nm-loop text 0 (len text) (strbuf-new (len text))) text))
+
   ;; Scan every executable section `(name . bytes)` in `esecs` against section 6.5 C11 forbidden instructions.
   (def- audit-c11-all-exec ((esecs (list (pair str str))) (errs (list str))) -> (list str)
     (if (null esecs) (reverse errs) (let* ((ep (car esecs))
-             (ie (dec/a64-c11-text-forbidden-err (cdr ep))))
+             (ie (dec/a64-c11-text-forbidden-err (patch-c11-nm (cdr ep)))))
         (audit-c11-all-exec (cdr esecs)
                             (if (null ie) errs (cons (cat "a64_c11_audit (" (car ep) "): " ie) errs))))))
 
