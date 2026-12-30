@@ -5,7 +5,7 @@
           build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test
-          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test vec-to-list jstr)
+          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test vec-to-list jstr cov-listing-state cov-path-state cov-resolve-run cov-trusted-path)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -917,21 +917,21 @@
          nil)
         (t (list (cat "perf-guard-coverage: trusted gate failed (exit " (str rc) "): " (s/trim (cat out "\n" err))))))))
   ;; Classify one git path listing result as `"present"`, `"absent"`, or `"error"`.
-  (def- cov-listing-state ((r (vec any))) -> str
+  (def cov-listing-state ((r (vec any))) -> str
     (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent")))
   ;; State of `path` in staged index (`rev == ""`) or commit `rev`: `"present"`, `"absent"`, or `"error"`.
-  (def- cov-path-state ((rev str) (path str)) -> str (!io !fs-ro !exec !try)
+  (def cov-path-state ((rev str) (path str)) -> str (!io !fs-ro !exec !try)
     (cov-listing-state
       (sh/exec-cmd (if (fx> (len rev) 0)
                      (list "git" "-c" "core.hooksPath=/dev/null" "ls-tree" "--" rev path)
                      (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--cached" "--" path)) "")))
   ;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
-  (def- cov-resolve-run ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
+  (def cov-resolve-run ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
     (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" "")))
       (cond ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
             ((sh/exec-p (cat repo-cwd "/build/alien-run")) (cat repo-cwd "/build/alien-run")) (t "alien-run"))))
   ;; Constructs isolated PATH for trusted coverage gate execution.
-  (def- cov-trusted-path ((repo-cwd str) (run-abs str)) -> str (!io !exec !try)
+  (def cov-trusted-path ((repo-cwd str) (run-abs str)) -> str (!io !exec !try)
     (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" "")))
       (if (fx> (len tdir) 0) (cat tdir ":/usr/bin:/bin")
         (cat (sh/dirname run-abs) ":" repo-cwd "/build:" (sh/getenv-or "PATH" "/usr/bin:/bin")))))

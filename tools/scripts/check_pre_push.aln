@@ -855,18 +855,10 @@
 (def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool)
                           (bpairs (list any)) (gls (list str)) (syms (list str))) -> (vec any)
   (parse-raw-commit-loop recs live (cond (need-3 3) (any-c 1) (t 0)) "" bpairs gls syms (make-map) t (make-map) (make-map)))
-;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
-(def- resolve-run-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
-  (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" ""))) (cond ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
-      ((sh/exec-p (cat repo-cwd "/build/alien-run")) (cat repo-cwd "/build/alien-run")) (t "alien-run"))))
 ;; Resolves trusted `alien-fmt` executable path (honoring ALIEN_TRUSTED_FMT installed outside working tree).
 (def- resolve-fmt-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
   (let ((env-f (sh/getenv-or "ALIEN_TRUSTED_FMT" ""))) (cond ((and (fx> (len env-f) 0) (sh/exec-p env-f)) env-f)
       ((sh/exec-p (cat repo-cwd "/build/alien-fmt")) (cat repo-cwd "/build/alien-fmt")) (t "alien-fmt"))))
-;; Constructs isolated PATH for detached validators: strictly `ALIEN_TRUSTED_BIN_DIR:/usr/bin:/bin` when set by `make install-hooks` (never prepending candidate checkout's `build/`).
-(def- resolve-trusted-path ((repo-cwd str) (run-abs str)) -> str (!io !exec !try)
-  (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))) (if (fx> (len tdir) 0) (cat tdir ":/usr/bin:/bin")
-      (cat (sh/dirname run-abs) ":" repo-cwd "/build:" (sh/getenv-or "PATH" "/usr/bin:/bin")))))
 ;; Parses NUL-delimited `git ls-files --stage -z` (`<mode> <sha> <stage>\t<path>`) OR `git ls-tree -z` (`<mode> <type> <sha>\t<path>`) into `#(modes-map shas-map)`.
 (def- parse-entry-records ((recs (list str)) (is-staged bool) (modes any) (shas any)) -> (vec any) (if (null recs) (vec modes shas)
     (let ((ln (car recs))) (if (fx< (len ln) 10) (parse-entry-records (cdr recs) is-staged modes shas)
@@ -1187,7 +1179,7 @@
          (oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")) (rcat (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat trusted-sha ":" cp)) ""))
          (tr-regs (if (fx= (at rcat 0) 0) (pgv/scan-cat-reg-strs (at rcat 1) 0 (len (at rcat 1)) 0 -1 -1 (pgv/empty-cat-bkts)) (pgv/empty-cat-bkts)))
          (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 "."))
-         (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
+         (run-abs (pgv/cov-resolve-run repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
          (td (sh/mktemp-dir "prepush-cat-")) (tf (cat td "/cat.tar"))
          (ra (clean-git-cmd env-pfx (list "archive" "--format=tar" "-o" tf trusted-sha "--" "lib" cp)))
          (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
@@ -1370,6 +1362,11 @@
 ;; True when `mr` matched a `compiler-size-policy:` marker on a metric `k` outside `compiler-self-size-metric-p`.
 (def- csp-nonmember-p ((k str) (mr (vec any))) -> bool
   (and (at mr 0) (not (pgt/compiler-self-size-metric-p k)) (s/contains (at mr 2) "compiler-size-policy:")))
+;; Adds what the marker `compiler-size-policy:` of a raise (`mr`) still needs on commit `sha`, or that it stands on the wrong metric.
+(def- csp-errs ((sha str) (k str) (mr (vec any)) (has-3llm bool) (errs (list str))) -> (list str)
+  (let ((e1 (if (csp-missing-3llm-p k mr has-3llm)
+              (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") errs) errs)))
+    (if (csp-nonmember-p k mr) (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1) e1)))
 ;; Checks one flat integer ceiling map (`sizes`, `abs_limit_bytes`, or a single host profile) for protected Rule 2a/2b/3 raises (comparing live keys strictly against immediate parents `(p1, p2)` so whole-range and incremental pushes match 100%, while using `tight-abs` for absent `abs_limit_bytes` reintroductions!), exact per-commit non-protected `Perf-Budget-Raise:` + shared `pgt/priced-raise-needs-tf-p` governance (enforcing unanimous 3-LLM `Reviewed-By:` whenever `compiler-size-policy:` is used on a `compiler-self-size-metric-p` key!) on ALL actual raises (including merge restorations!), one-sided merge inheritance, and divergent 2-parent merge reconciliations, returning `(vec used-pbr div-idx bud-raised errs)`.
 (def- check-budget-map-one ((sha str) (pol any) (pol-ok bool) (sec str) (fld-pfx str) (host str) (is-abs bool) (is-m bool)
                             (cm (map str i64)) (p1 (map str i64)) (p2 (map str i64)) (lca (map str i64))
@@ -1404,24 +1401,14 @@
                           (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k v1 nv (at mr 2) has-tf ex-idx))
                                 (cons (cat "commit " sha ": raising priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer (with Tradeoff-Rationale: & 3-LLM), qualifying Perf-Exempt:, or compiler-size-policy: marker") e1)
                                 e1))
-                          (e3 (if (csp-missing-3llm-p k mr has-3llm)
-                                (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                e2))
-                          (e4 (if (csp-nonmember-p k mr)
-                                (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
-                                e3))) (vec (at mr 1) di t e4))) ((and (not prot) is-m (or has-p1 has-p2) (fx> nv hi))
+                          (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) ((and (not prot) is-m (or has-p1 has-p2) (fx> nv hi))
                    (let* ((mr (match-budget-raise pbr-map up sec k hi nv)) (e1 (if (at mr 0) cur
                                 (cons (cat "commit " sha ": merge raises budgets.json on " k " above both parents (" (str hi) "->" (str nv)
                                            ") without exact Perf-Budget-Raise: " k " " (str hi) "->" (str nv) " <reason> on THIS commit") cur)))
                           (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k hi nv (at mr 2) has-tf ex-idx))
                                 (cons (cat "commit " sha ": merge raising priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer or qualifying Perf-Exempt:") e1)
                                 e1))
-                          (e3 (if (csp-missing-3llm-p k mr has-3llm)
-                                (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                e2))
-                          (e4 (if (csp-nonmember-p k mr)
-                                (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
-                                e3))) (vec (at mr 1) di t e4))) ((and is-m (not prot) has-p1 has-p2 (not (fx= v1 v2)) (fx> nv lo) (fx<= nv hi))
+                          (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) ((and is-m (not prot) has-p1 has-p2 (not (fx= v1 v2)) (fx> nv lo) (fx<= nv hi))
                    (let* ((has-lca (has lca k)) (vl (if has-lca (get lca k) -1))
                           ;; Clean one-sided inheritance: ONLY one parent changed from LCA and merge keeps that uniquely-changed parent's value!
                           (one-sided-ok (and has-lca (or (and (fx= v1 vl) (fx= nv v2)) (and (fx= v2 vl) (fx= nv v1)))))
@@ -1433,12 +1420,7 @@
                                (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k lo nv (at mr 2) has-tf ex-idx))
                                      (cons (cat "commit " sha ": merge restoring priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer or qualifying Perf-Exempt:") e1)
                                      e1))
-                               (e3 (if (csp-missing-3llm-p k mr has-3llm)
-                                     (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                     e2))
-                               (e4 (if (csp-nonmember-p k mr)
-                                     (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
-                                     e3))) (vec (at mr 1) di t e4))) (t (let ((di1 (record-div-idx di host k lo hi nv)))
+                               (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) (t (let ((di1 (record-div-idx di host k lo hi nv)))
                             (if (and (vecp br-ent) (fx= (at br-ent 0) lo) (fx= (at br-ent 1) hi) (fx= (at br-ent 2) nv)) (vec up di1 br cur)
                               (vec up di1 br (cons (cat "commit " sha ": divergent merge ceiling on " k " (" (str lo) "/" (str hi) "->" (str nv)
                                                         ") requires exact Perf-Budget-Reconcile: " k " " (str lo) "/" (str hi) "->" (str nv) " <reason>") cur))))))))
@@ -1686,8 +1668,8 @@
   (cond ((or (pairp errs) (and (not need-budget) (not need-gpu) (not need-lean-ext))) errs)
     ((and need-budget (or (not (verify-regular-budget-blob-p bud-base-sha)) (not (verify-regular-budget-blob-p head-sha))))
      (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" errs))
-    (t (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd))
-            (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs))
+    (t (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
+            (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs))
             (env-pfx (git-unset-env-prefix)) (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
             (td (sh/mktemp-dir "prepush-wt-")) (tr (cat td "/trusted")) (wt (cat td "/wt"))
             (tok (extract-trusted-validators env-pfx trusted-sha tr need-lean-ext))) (if (not tok) (let ((_rm (sh/rm-rf td)))
@@ -1769,8 +1751,8 @@
 (def- run-staged-lean-extract-check ((tr-sha str) (live-paths (list str)) (del-paths (list str)) (all-paths (list str))
                                      (modes any) (shas any) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (or (pairp errs) (not (any-lean-extract-trigger-p all-paths))) errs
-    (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd))
-           (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs))
+    (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
+           (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs))
            (env-pfx (git-unset-env-prefix)) (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
            (td (sh/mktemp-dir "precommit-lean-")) (tr (cat td "/trusted")) (wt (cat td "/wt")) (tok (extract-trusted-validators env-pfx tr-sha tr t)))
       (if (not tok) (let ((_rm (sh/rm-rf td))) (cons (cat "failed to archive trusted validators from " tr-sha " for staged Lean extraction check") errs))
@@ -1797,8 +1779,8 @@
         ((or (not (verify-regular-budget-blob-p "")) (not (verify-regular-budget-blob-p "HEAD")))
          (cons (cat bud " must be a regular git blob in both index and HEAD (symlinks/missing forbidden)") errs))
         (t (let ((rb (sh/exec-cmd (list "git" "show" (cat ":" bud)) ""))) (if (not (fx= (at rb 0) 0)) (cons (cat "cannot read staged blob for " bud) errs)
-             (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd))
-                    (path-val (resolve-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
+             (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
+                    (path-val (pgv/cov-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
                     (_prn (clean-git-cmd env-pfx (list "worktree" "prune"))) (td (sh/mktemp-dir "precommit-wt-"))
                     (tr (cat td "/trusted")) (wt (cat td "/wt")) (tok (extract-trusted-validators env-pfx tr-sha tr nil))) (if (not tok) (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to archive trusted budget validator from " tr-sha) errs))
@@ -1840,10 +1822,10 @@
            (t (vec nil "[PENDING] trusted proof auditor bootstrap; no Lean changes")))))
       (t
        (let* ((cwd (or (sh/cwd) ".")) (td (or (sh/mktemp-dir "proof-trusted-") "")) (ready (and (fx> (len td) 0) (extract-trusted-provenance env trusted td) (sh/mkdir-p (cat td "/build")) (link-wt-trusted-build td (resolve-trusted-bin-dir cwd) (list "alien-compiler" "alien" "alien-run"))))
-              (runner (resolve-run-bin cwd)) (index (and staged (sh/getenv "GIT_INDEX_FILE")))
+              (runner (pgv/cov-resolve-run cwd)) (index (and staged (sh/getenv "GIT_INDEX_FILE")))
               (args (and ready (append (if index (list (cat "GIT_INDEX_FILE=" index)) nil)
                                  (cons (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) (par/killed-after 1080 (list runner "--lib-dir" (cat td "/lib") (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))))
-              (r (and ready (clean-exec-in-dir env cwd (resolve-trusted-path cwd runner) args))) (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
+              (r (and ready (clean-exec-in-dir env cwd (pgv/cov-trusted-path cwd runner) args))) (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
          (cond
            ((not r) (vec (list "cannot materialize trusted proof auditor") ""))
            ((not (fx= (at r 0) 0)) (vec (list (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) ")" (par/killed-note (at r 0)) ": " (at r 1) (at r 2))) ""))
@@ -1869,13 +1851,6 @@
                            (if (and (fx= (at r 0) 0) (fx> (len out) 0)) (print out) nil) 0) 0)))))) 0))
 ;; Prints every error line prefixed with "[FAIL] " and returns 1.
 (def- print-errs ((errs (list str))) -> i64 !io (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
-;; Classify one Git path listing as `"present"`, `"absent"` or `"error"` (nonzero exit).
-(def- ci-cov-listing-state ((r (vec any))) -> str
-  (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent")))
-;; State of `path` in the staged index (`rev == ""`) or commit `rev`: `"present"`, `"absent"`, or `"error"`, so a failed Git read is never mistaken for a repo without the gate.
-(def- ci-cov-path-state ((rev str) (path str)) -> str (!io !fs-ro !exec !try)
-  (if (fx> (len rev) 0) (git-tree-path-state rev path)
-    (ci-cov-listing-state (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--cached" "--" path) ""))))
 ;; `env -u` prefix for the trusted archive: drops only the pathspec modes that would break its `:(glob)` (`git --literal-pathspecs commit` exports one to hooks) and keeps GIT_DIR so commits with a detached git dir still find the repo.
 (def- ci-cov-archive-env () -> (list str)
   (build-env-unset-args (list "GIT_LITERAL_PATHSPECS" "GIT_GLOB_PATHSPECS" "GIT_NOGLOB_PATHSPECS" "GIT_ICASE_PATHSPECS") nil))
@@ -1883,7 +1858,7 @@
 (def- run-trusted-script ((trusted-sha str) (paths (list str)) (script str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let ((td (sh/mktemp-dir "prepush-trusted-")))
     (if (not (stringp td)) (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
-      (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
+      (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
              (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln") paths)))
              (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
              (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (par/killed-after 1080 (append (list run-abs "--lib-dir" (cat td "/lib")) (append (if (sh/dir-p (cat td "/tools/scripts")) (list "--lib-dir" (cat td "/tools/scripts")) nil) (cons (cat td "/" script) args)))))
@@ -1900,7 +1875,7 @@
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
-  (let* ((r (run-pre-push-helper trusted-sha "check-doc-links.aln" (append (list "--runner" (resolve-run-bin (or (sh/cwd) "."))) args))) (out (s/trim (cat (at r 1) (at r 2)))))
+  (let* ((r (run-pre-push-helper trusted-sha "check-doc-links.aln" (append (list "--runner" (pgv/cov-resolve-run (or (sh/cwd) "."))) args))) (out (s/trim (cat (at r 1) (at r 2)))))
     (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (vec nil (if (or (s/contains out "[WARN] ") (s/contains out "[INFO] ")) out "")) (vec (list (cat "check-doc-links failed" (par/killed-note (at r 0)) ":\n" out)) ""))))
 (def- check-doc-links ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (pairp errs) errs (noted (doc-links-check trusted-sha args))))
@@ -1935,19 +1910,19 @@
 ;; Its path probes are root-relative; `xa-cli-main` already rejects runs outside the repo root.
 (def- run-ci-coverage-check ((trusted-sha str) (rev str) (pr bool) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((e00 (cicov/push-deletion-errs del-paths errs)) (al "tools/ci/ci_test_allowlist.sexp")
-         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (ci-cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (resolve-run-bin (or (sh/cwd) ".")) (ci-cov-archive-env) rev e00) e00)))
+         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (pgv/cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (pgv/cov-resolve-run (or (sh/cwd) ".")) (ci-cov-archive-env) rev e00) e00)))
     (if (not (cicov/any-trigger-p all-paths)) e0
-      (let ((st (ci-cov-path-state rev al)))
+      (let ((st (pgv/cov-path-state rev al)))
         (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
           ((equal st "error") (cons "ci-coverage: git cannot inspect tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
-          ((and (equal (ci-cov-path-state rev ".github/workflows/multi-target.yml") "absent") (equal (ci-cov-path-state trusted-sha al) "absent")) e0)
+          ((and (equal (pgv/cov-path-state rev ".github/workflows/multi-target.yml") "absent") (equal (pgv/cov-path-state trusted-sha al) "absent")) e0)
           (t (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0)))))))
 ;; True when the trusted gate reached a verdict (pass or violations) instead of failing to run, so the self-test never depends on HEAD or the index being violation-free.
 (def- ci-cov-ran-p ((errs (list str))) -> bool
   (cond ((null errs) t) ((s/starts-with (car errs) "ci-coverage: trusted gate failed") nil) (t (ci-cov-ran-p (cdr errs)))))
 ;; Self-test of the real `--staged` entry point on a scratch index without a Makefile: the audit must report it from the repo root even under `git --literal-pathspecs`, and a subdirectory run must be rejected even when `diff.relative=true` hides the change.
 (def- st-chk-ci-coverage-staged ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (sc-abs (cat repo-cwd "/tools/scripts/check_pre_push.aln")))
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd)) (sc-abs (cat repo-cwd "/tools/scripts/check_pre_push.aln")))
     (cond ((equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") fails)
       ((or (not (sh/exec-p run-abs)) (not (sh/file-p sc-abs))) (print "  [SKIP] live --staged ci_coverage run: build/alien-run not found") fails)
       (t (let* ((td (sh/mktemp-dir "prepush-cicov-st-")) (pfx (list "env" (cat "GIT_INDEX_FILE=" td "/idx")))
@@ -1962,24 +1937,24 @@
 ;; Self-test of the CI coverage gate: hook-side policy, the live engine's 46 mutants, trusted-snapshot runs over HEAD and the index, fail-closed trees and revisions, and `git --literal-pathspecs` hooks.
 (def- st-chk-ci-coverage ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((f1 (st-chk (cicov/run-self-test) "ci_coverage hook-side trigger/deletion/output policy passes" fails))
-         (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (head (resolve-commit-sha "HEAD"))
+         (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd)) (head (resolve-commit-sha "HEAD"))
          (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (mk (list "Makefile"))
          (rl (sh/exec-cmd (append (list "env" "GIT_LITERAL_PATHSPECS=1") (append (ci-cov-archive-env) (list "git" "ls-files" "--" ":(glob)lib/*.aln"))) ""))
-         (rs (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
+         (rs (clean-exec-in-dir nil repo-cwd (pgv/cov-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
          (f2 (st-chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "[PASS] ci_coverage self-test: 46/46 ") (s/contains (at rs 1) "[PASS] ML CPU parts self-test: 52/52 cases passed\n")) "fail-closed ci_coverage self-test suite passes (46/46 positive & negative mutants)" f1)))
     (st-chk (and (ci-cov-ran-p (run-trusted-ci-coverage head head)) (ci-cov-ran-p (run-trusted-ci-coverage head "")) (pairp (run-trusted-ci-coverage head mt)) (pairp (run-trusted-ci-coverage z head))
                  (pairp (run-ci-coverage-check z head nil nil mk nil)) (pairp (run-ci-coverage-check head z nil nil mk nil)) (pairp (run-ci-coverage-check z mt nil nil mk nil)) (null (run-ci-coverage-check mt mt nil nil mk nil))
-                 (fx> (len (at rl 1)) 0) (equal (ci-cov-listing-state (vec 128 "" "fatal")) "error") (equal (ci-cov-listing-state (vec 0 "" "")) "absent"))
+                 (fx> (len (at rl 1)) 0) (equal (pgv/cov-listing-state (vec 128 "" "fatal")) "error") (equal (pgv/cov-listing-state (vec 0 "" "")) "absent"))
             "trusted-snapshot ci_coverage run audits HEAD & the index, skips only verified gate-free trees, survives --literal-pathspecs, and fails closed on empty trees & unreadable revisions" f2)))
 ;; Print the lines that start with `pfx`, or when `with` is nil all others.
 (def- print-lines ((ls (list str)) (pfx str) (with bool)) -> bool !io (or (null ls) (progn (if (eq with (s/starts-with (car ls) pfx)) (print (car ls)) nil) (print-lines (cdr ls) pfx with))))
 ;; Self-tests of the tools/scripts/pre_push/ helpers and of this whole gate with them, plus trusted runs over HEAD, a ref without them and an unreadable ref. The minimal-archive child repeats only the trusted runs.
 ;; gate-test.aln runs the helper self-tests beside its own cases. Its last lines tell the two apart, and it runs the helpers alone when it gets `-` for a missing alien-fmt. Its skips are shown, and after a failure everything but the cases that passed.
 (def- st-chk-pre-push-helpers ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (fmt (resolve-fmt-bin repo-cwd)) (head (resolve-commit-sha "HEAD")) (child (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1"))
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd)) (fmt (resolve-fmt-bin repo-cwd)) (head (resolve-commit-sha "HEAD")) (child (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1"))
          (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (hh (list "--main" "--base" head "--head" head)) (bad (list "--main" "--base" z "--head" head))
          (whole (sh/exec-p fmt))
-         (r (if child (vec 0 "" "") (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tools/scripts/pre_push/gate-test.aln" run-abs (if whole fmt "-") (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")))))
+         (r (if child (vec 0 "" "") (clean-exec-in-dir nil repo-cwd (pgv/cov-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tools/scripts/pre_push/gate-test.aln" run-abs (if whole fmt "-") (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")))))
          (passed (lambda ((what str)) -> bool (s/contains (cat "\n" (at r 1)) (cat "\n[PASS] pre-push " what ": ")))) (skips (s/contains (cat "\n" (at r 1)) "\n[PASS-WITH-SKIPS] pre-push helper checks: ")) (_out (print-lines (s/split-lines (cat (at r 1) (at r 2))) (if (fx= (at r 0) 0) "  [SKIP]" "  [PASS] gate: ") (fx= (at r 0) 0)))
          (f1 (if child fails (st-chk (and (or skips (passed "helper checks")) (or whole (fx= (at r 0) 0))) (cat "directory density, pure-move, doc-link and OS D2 helpers pass their self-tests, and the live D2 manifest verifies" (if skips ", all but the skipped checks named above" "")) fails)))
          (f2 (cond (child f1) ((not whole) (print "  [SKIP] whole-gate density and move cases: alien-fmt not found") f1)
@@ -2116,7 +2091,7 @@
 ;; deploy_oss_playground.aln (private mktemp dir removed by the detached child itself on exit, so it outlives hook cleanup),
 ;; with stdio redirected to a private mktemp log (never blocking the push); returns `#(rc log-path)`.
 (def- spawn-playground-deployer ((head-sha str) (trusted-sha str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((cw (sh/cwd)) (run (resolve-run-bin (if (null cw) "." cw))) (tmo (sh/getenv-or "ALIEN_PLAYGROUND_WAIT_TIMEOUT" "120"))
+  (let* ((cw (sh/cwd)) (run (pgv/cov-resolve-run (if (null cw) "." cw))) (tmo (sh/getenv-or "ALIEN_PLAYGROUND_WAIT_TIMEOUT" "120"))
          (script (cat "td=$(mktemp -d \"${TMPDIR:-/tmp}/alien-pg-trusted.XXXXXX\") || exit 1; "
                       "log=$(mktemp \"${TMPDIR:-/tmp}/alien-playground-deploy.XXXXXX\") || { rm -rf \"$td\"; exit 1; }; "
                       "if ! git -c core.hooksPath=/dev/null archive --format=tar -o \"$td/t.tar\" \"$2\" -- lib tools/scripts/deploy_oss_playground.aln "
