@@ -15,10 +15,12 @@
       (vec "module length" "16" "(!= (load-u32 buf 8) (len buf))" "(> (load-u32 buf 8) (len buf))")
       (vec "version and flags" "16" "(!= (load-u32 buf 4) 1)" "(!= (load-u16 buf 4) 1)")
       (vec "string pool cap" "16" "(> bytes 2097152)" "(> bytes 2097153)")
-      (vec "padding bytes" "16" "(if (!= (at buf (+ pool i)) 0) (return -22))" "")
-      (vec "descriptor length" "16" "(if (!= (load-u32 buf (+ fns body)) (- room padded)) (return -22))" "")
+      (vec "padding bytes" "16" "(!= (shr (load-u32 buf (- fns 4)) (- 32 (* (- padded bytes) 8))) 0)" "(!= 0 0)")
+      (vec "descriptor length" "16" "(!= (load-u32 buf (+ fns body)) (- room padded))" "(!= 0 0)")
       (vec "string past the pool" "16" "(if (> stop bytes) (return -22))" "(if (> stop (+ bytes 1)) (return -22))")
-      (vec "overlapping strings" "16" "(if (= mark (at seen (shr b 3))) (return -22))" "")
+      (vec "overlapping strings" "16" "(if (!= (bit-and old bits) 0) (return -22))" "")
+      (vec "strings that share a byte of seen" "1" "(if (< stop next) (- (shl 1 (bit-and stop 7)) 1) 255)" "255")
+      (vec "string bits before its start" "1" "(shl 255 (bit-and b 7))" "255")
       (vec "checks of constants and code" "16" "(return (if (= (bit-or (call-leaf am_vm_s_consts consts ns) (call-leaf am_vm_s_verify hdr code)) 0) fns -22))"
            "(return (if (= (call-leaf am_vm_s_consts consts ns) 0) fns -22))")))
 

@@ -106,7 +106,7 @@
 ;; am_vm_s_verify also hold the count ceilings, which this needs only after the sections fit. Return the offset of the
 ;; function table, from which the caller derives the other sections, or a negative status. `seen` is scratch for one
 ;; bit per string byte, because entries may not overlap. The caller has checked the digest, so -23 (a capability that
-;; the host denies) means an authentic module.
+;; the host denies) means an authentic module. The bytes that pad the strings end the last word before the functions.
 (def am_vm_s_load ((buf (slice u8)) (profile_caps i64) (host_caps i64) (seen (slice u8 mut))) -> i64
   (if (or (slice-null? buf) (< (len buf) 80) (> (len buf) 4194304) (!= (load-u32 buf 0) 0x43424d41)
           (!= (load-u32 buf 4) 1) (!= (load-u32 buf 8) (len buf))) (return -22))
@@ -117,23 +117,23 @@
     (let* ((entries i64 (+ (* nc 12) 52)) (pool i64 (+ entries (* ns 8))) (body i64 (+ (* nf 12) (* words 4)))
            (room i64 (- (- (len buf) 36) (+ pool body))))
       (if (< room 0) (return -22))
-      (let* ((bytes i64 (load-u32 buf (- entries 4))) (padded i64 (bit-and (+ bytes 3) -4)) (i i64 bytes)
-             (fns i64 (+ pool padded)))
+      (let* ((bytes i64 (load-u32 buf (- entries 4))) (padded i64 (bit-and (+ bytes 3) -4)) (fns i64 (+ pool padded)) (i i64 0))
         (if (or (> bytes 2097152) (> padded room) (> (shr (+ bytes 7) 3) (len seen))) (return -22))
-        (while (< i padded)
-          (if (!= (at buf (+ pool i)) 0) (return -22))
+        (if (or (!= (shr (load-u32 buf (- fns 4)) (- 32 (* (- padded bytes) 8))) 0)
+                (!= (load-u32 buf (+ fns body)) (- room padded))) (return -22))
+        (while (< i (shr (+ bytes 7) 3))
+          (put! seen i 0)
           (set! i (+ i 1)))
-        (if (!= (load-u32 buf (+ fns body)) (- room padded)) (return -22))
-        (slice-memset! seen 0 0 (shr (+ bytes 7) 3))
         (set! i entries)
         (while (< i pool)
           (let* ((b i64 (load-u32 buf i)) (stop i64 (+ b (load-u32 buf (+ i 4)))))
             (if (> stop bytes) (return -22))
             (while (< b stop)
-              (let ((mark i64 (bit-or (at seen (shr b 3)) (shl 1 (bit-and b 7)))))
-                (if (= mark (at seen (shr b 3))) (return -22))
-                (put! seen (shr b 3) mark))
-              (set! b (+ b 1))))
+              (let* ((old i64 (at seen (shr b 3))) (next i64 (+ (bit-or b 7) 1))
+                     (bits i64 (bit-and (shl 255 (bit-and b 7)) (if (< stop next) (- (shl 1 (bit-and stop 7)) 1) 255))))
+                (if (!= (bit-and old bits) 0) (return -22))
+                (put! seen (shr b 3) (bit-or old bits))
+                (set! b next))))
           (set! i (+ i 8)))
         (slice-sub consts buf 48 (* nc 12))
         (slice-sub hdr buf 0 48)
@@ -141,9 +141,11 @@
         (return (if (= (bit-or (call-leaf am_vm_s_consts consts ns) (call-leaf am_vm_s_verify hdr code)) 0) fns -22))))))
 
 ;; Write the values of the constants in a pool that am_vm_s_consts accepted: an i59 or an immediate above its tag, or an
-;; entry of the string table strs.
+;; entry of the string table strs. out is checked for one value up front, or the compiler splits the loop on that check.
 (def am_vm_s_fill ((pool (slice u8)) (strs (slice u8)) (out (slice u8 mut))) -> i64
   (if (or (slice-null? out) (slice-null? strs) (slice-null? pool)) (return -1))
+  (if (< (len pool) 12) (return 0))
+  (slice-sub first out 0 8)
   (let ((i i64 0) (o i64 0))
     (while (<= i (- (len pool) 12))
       (let ((kind i64 (at pool i)) (v i64 (shl (load-u64 pool (+ i 4)) 3)))
@@ -156,36 +158,32 @@
 ;; The result is a tagged integer or boolean, whose bit 2 is clear, or a status -4..-1, whose bit 2 is set.
 (def- vm-arith ((op i64) (x i64) (y i64)) -> i64
   (let ((a i64 (sar (shl x 2) 5))
-        (b i64 (sar (shl y 2) 5))
-        (r i64 0))
-    (if (or (!= (shl a 3) x) (!= (shl b 3) y))
-      (return -1))
+        (b i64 (sar (shl y 2) 5)) (r i64 0))
+    (if (or (!= (shl a 3) x) (!= (shl b 3) y)) (return -1))
     (cond
       ((= op 6) (set! r (+ a b)))
       ((= op 18) (return (if (< a b) 17 9)))
       ((= op 7) (set! r (- a b)))
       ((= op 19) (return (if (<= a b) 17 9)))
       ((u<= (- op 8) 2)
-       (let ((prod i64 (* a b)) (num i64 a) (den i64 b))
-         (if (= op 8)
-           (progn (set! num prod) (set! den (if (= a 0) 1 a)))
-           (if (= b 0) (return -3)))
-         (let ((q i64 (/ num den)))
-           (if (= op 8)
-             (progn (if (and (!= a 0) (!= q b)) (return -2)) (set! r prod))
-             (set! r (if (= op 9) q (- a (* q b))))))))
+       (if (= op 8)
+         (progn
+           (if (= a 0) (return 0))
+           (set! r (* a b))
+           (if (!= (/ r a) b) (return -2)))
+         (progn
+           (if (= b 0) (return -3))
+           (set! r (if (= op 9) (/ a b) (mod a b))))))
       ((u<= (- op 11) 2)
        (if (u> b 58) (return -4))
        (let ((k i64 (+ b 5)))
-         (if (= op 11)
-           (progn
-             (if (!= (sar (shl a k) k) a) (return -2))
-             (set! r (shl a b)))
-           (set! r
-             (cond
-               ((= op 12) (sar a b))
-               ((= b 0) a)
-               (t (shr (shl a 5) k)))))))
+         (if (and (= op 11) (!= (sar (shl a k) k) a)) (return -2))
+         (set! r
+           (cond
+             ((= op 11) (shl a b))
+             ((= op 12) (sar a b))
+             ((= b 0) a)
+             (t (shr (shl a 5) k))))))
       ((= op 14) (set! r (bit-and a b)))
       ((= op 15) (set! r (bit-or a b)))
       (t (set! r (bit-xor a b))))
