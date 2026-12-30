@@ -47,7 +47,7 @@
     (let* ((v (lambda ((nm str)) -> ir/Expr (ir/XVar (cat pfx nm)))) (bits (log2-cap cap 0)) (vdi (cat pfx "_di"))
            (d (v "_d")) (fr (v "_fr")) (t0 (v "_t0")) (y (v "_y")) (x (v "_x")))
       (onto after
-        (let-f (cat pfx "_x") (safe (ir/XIn port)))
+        (let-f (cat pfx "_x") (safe (fc/rail-t (ir/TF32) (ir/XIn port))))
         (let-f (cat pfx "_d") (fc/clamp-f (f-x (* (ma fused "depth_ms" (ir/XVar lfo-var) "delay_ms") "ms2s"))
                                           1.0 (f64 (fx- cap 1)) 1.0))
         (let-i vdi (f->i d)) (let-f (cat pfx "_fr") (- d (i->f (ir/XVar vdi)))) (let-f (cat pfx "_omf") (- 1.0 fr))
@@ -155,10 +155,11 @@
 
   ;; Emit exact stereo Split 1 (250 Hz LR4) -> Split 2 (2500 Hz LR4 on H1) + AP2(2500 Hz) on L1 as 5 `TF32x4` biquads.
   ;; Lanes: `s1 s2` = `[low L, low R, high L, high R]`, `s3 s4` = `[mid L, mid R, high L, high R]`, and `ap` =
-  ;; `[low L, low R, 0, 0]`.
+  ;; `[low L, low R, 0, 0]`. The 2^16 input rail keeps TDF-II states bounded after a hostile burst.
   (def- emit-xover-stereo ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
     (onto after
-      (let-v "x" (safe (ins 3 (ins 1 (splat (ir/XIn 0)) (ir/XIn 1)) (ir/XIn 1)))) (emit-tdf2-bq-v4 fused 0 0 "x" "s1")
+      (let-v "x" (safe (fc/rail-t (ir/TF32x4) (v-x (ins 3 (ins 1 (splat (ir/XIn 0)) (ir/XIn 1)) (ir/XIn 1))))))
+      (emit-tdf2-bq-v4 fused 0 0 "x" "s1")
       (emit-tdf2-bq-v4 fused 0 1 "s1" "s2") (let-v "h1" (ins 1 (ins 0 "s2" (lane 2 "s2")) (lane 3 "s2")))
       (emit-tdf2-bq-v4 fused 1 2 "h1" "s3") (emit-tdf2-bq-v4 fused 1 3 "s3" "s4")
       (emit-tdf2-bq-v4 fused 2 4 "s2" "ap")))

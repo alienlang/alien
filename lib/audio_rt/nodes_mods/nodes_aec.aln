@@ -23,7 +23,7 @@
     w9-aec-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_macros :only (ir-builders ix-x m-x stmts onto b-let let-f let-v let-i let-m set-f set-v set-i
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x m-x stmts onto b-let let-f let-v let-i let-m set-f set-v set-i
     st-f st-v st-i out for when-m if-m splice))
   (import audio_rt.nodes_fft :only (zero-each block-program))
   (import audio_rt.fft_common :as fc)
@@ -319,12 +319,14 @@
                                                "aec_zr" "aec_zm"))
                        (zero-each "i" 64 (list "aec_err_t" "aec_serr_t" "aec_pk_r" "aec_pk_m"))
                        (let-i "cap_ok" 1)
+                       ;; Ingress is the only rail site: it guards non-finite input first, so Inf stays
+                       ;; silent, and later loads read the railed, flushed values stored here.
                        (for "i" 128
                          (b-let ((hi (ix-x (+ "i" 128))))
                            (st-f "aec_far" "i" (safe (ld "aec_far" hi)))
                            (st-f "aec_mic" "i" (safe (ld "aec_mic" hi)))
-                           (let-f "mc" (safe (in 0 "i")))
-                           (let-f "fr" (safe (in 1 "i")))
+                           (let-f "mc" (safe (fc/rail-t (ir/TF32) (f-x (in 0 "i")))))
+                           (let-f "fr" (safe (fc/rail-t (ir/TF32) (f-x (in 1 "i")))))
                            (let-f "cv" (guard (in 2 "i") 0.0))
                            (when-m (f< "cv" 0.5) (set-i "cap_ok" 0))
                            (st-f "aec_mic" hi "mc")

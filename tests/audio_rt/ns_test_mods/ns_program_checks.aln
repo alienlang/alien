@@ -145,21 +145,20 @@
            (nfr (if (null meta) 99 (match (at meta 0) ((ev/VI i) i) (_ 99)))))
       (and (= nfr -1) (f64> m2 0.0) (f64> m3 0.0))))
 
-  ;; 7. Large finite DC impulse (`1e20`, where `re[0]^2` overflows f32) keeps `ns_sig[0]` finite via `abs(re)`
-  ;; and recovers cleanly to finite nonzero output on a subsequent normal noisy block.
+  ;; 7. A huge finite block saturates to FloatS16 at ingestion, exactly like a full-scale block, so the
+  ;; noise estimator cannot keep 1e30-scale state and over-suppress clean audio after silence.
   (def t-ns-dc-nyquist-overflow-recovery () -> bool
     (let* ((p (nns/w8-ns-program 16000 2 t))
            (st0 (start p 16000))
-           (o1 (mono p st0 (rep-f 160 1.0e20 nil) 160))
-           (sl1 (sc/schedstate-slab (sc/schedout-state o1)))
-           (sig1 (ev/slab-get sl1 "ns_sig"))
-           (s0 (if (null sig1) -1.0 (match (at sig1 0) ((ev/VF x) x) (_ -1.0))))
-           (o2 (mono p (sc/schedout-state o1) (car (noise-blk 0 160 4242 nil)) 160))
-           (o3 (mono p (sc/schedout-state o2) (car (noise-blk 0 160 4243 nil)) 160))
-           (e2 (sample-energy (channel o2 0) 0.0))
-           (e3 (sample-energy (channel o3 0) 0.0))
-           (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
-      (and (finite-p s0) (f64> s0 1.0e20)
-           (not (f64< e2 0.0)) (f64> e3 0.0)
+           (run (lambda ((amp f64)) -> sc/SchedOut
+                  (let* ((o1 (mono p st0 (rep-f 160 amp nil) 160))
+                         (st1 (repeat-block p (sc/schedout-state o1) (list (rep-f 160 0.0 nil)) 160 20))
+                         (o2 (mono p st1 (car (noise-blk 0 160 4242 nil)) 160)))
+                    (mono p (sc/schedout-state o2) (car (noise-blk 0 160 4243 nil)) 160))))
+           (bad (funcall run 1.0e30))
+           (full (funcall run 1.0))
+           (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state bad)) "ns_wfilt"))
+           (e (sample-energy (channel bad 0) 0.0)))
+      (and (equal (channel bad 0) (channel full 0)) (f64> e 0.0) (finite-p e)
            (not (null wf)) (wfilt-bounded-p wf 0 0.089))))
 )

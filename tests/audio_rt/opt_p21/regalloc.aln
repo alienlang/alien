@@ -250,6 +250,6 @@
                      "gowners-bind must ignore spill slots even with indices 8..12"))
            ;; 8. Eviction fast path preserves production x86-64 code size (catches suppressed evictions).
            (vad-bs (fx/emitted-bytes (ex/emit-x64-elf (nvad/w7-rnn-vad-program 16000 t)) ""))
-           (_10 (fx/need (fx<= (len vad-bs) 86888)
+           (_10 (fx/need (fx<= (len vad-bs) 87120)
                       "w7-rnn-vad x86-64 ELF size must not regress from suppressed GPR evictions")))
       0)))

@@ -454,7 +454,7 @@
                                  (list (ir/make-region "agc_fr" (ir/EF32) blk 16 (ir/KState) "agc")
                                        (ir/make-region "agc_out" (ir/EF32) blk 16 (ir/KState) "agc")))))
            (blk-body (stmts
-                       (for "i" blk (st-f "agc_fr" "i" (safe (* (guard (in 0 "i") 0.0) 32768.0))))
+                       (for "i" blk (st-f "agc_fr" "i" (fc/scale-clamp-s16 (f-x (in 0 "i")))))
                        (splice (emit-agc2-frame fused sr blk "agc_fr" (f-x (in 1 0))))
                        (for "i" blk (st-f "agc_out" "i" (safe (* (ld "agc_fr" "i") (con (f64/ 1.0 32768.0))))))
                        (st-i "agc_i" 10 0))))

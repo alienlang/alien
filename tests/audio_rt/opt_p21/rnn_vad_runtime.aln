@@ -67,17 +67,24 @@
     (sample-list 0 160 (lambda ((i i64)) -> f64
       (if (fx= (fxand i 1) 0) amp (f64- 0.0 amp)))))
 
-  ;; Overdrive across 10.0, 1e16 and 1e35 must leave the audio and probabilities finite.
+  ;; Hostile overdrive must behave exactly like full scale, then recover to exact silence. The old
+  ;; timing pinned 1e35 collapsing to silence inside the multiply; with the pre-rail that block is
+  ;; real full-scale audio, so the recurrent state needs one more silent block to reach 0.0.
   (def t-overdrive () -> bool
     (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
            (p10 (nrv/w10b-full-program 16000 t))
            (z (list (rep-f 160 0.0 nil)))
            (blocks (list (list (overdrive-160 10.0)) (list (overdrive-160 1.0e16))
-                         (list (overdrive-160 1.0e35)) z))
-           (a (process-trace p7 (start p7 16000) (append blocks (list z z)) 160 nil))
-           (b (cdr (process-trace p10 (start p10 16000) blocks 160 nil))))
-      (and (probability-p (trace-sample a 1 0)) (probability-p (trace-sample a 2 0))
-           (probability-p (trace-sample a 3 0)) (f64= (trace-sample a 5 0) 0.0)
+                         (list (overdrive-160 1.0e35)) z z z z))
+           (full (list (list (overdrive-160 1.0)) (list (overdrive-160 1.0))
+                       (list (overdrive-160 1.0)) z z z z))
+           (a (process-trace p7 (start p7 16000) blocks 160 nil))
+           (bb (process-trace p10 (start p10 16000) blocks 160 nil)) (b (cdr bb)))
+      (and (equal a (process-trace p7 (start p7 16000) full 160 nil))
+           (equal bb (process-trace p10 (start p10 16000) full 160 nil))
+           (probability-p (trace-sample a 1 0)) (probability-p (trace-sample a 2 0))
+           (probability-p (trace-sample a 3 0)) (f64> (trace-sample a 5 0) 0.0)
+           (f64= (trace-sample a 6 0) 0.0)
            (all-finite (car (nth 0 b))) (all-finite (car (nth 1 b))) (all-finite (car (nth 2 b)))
            (probability-p (trace-sample b 0 1)) (probability-p (trace-sample b 1 1))
            (probability-p (trace-sample b 2 1)))))

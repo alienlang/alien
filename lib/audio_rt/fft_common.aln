@@ -2,9 +2,9 @@
 ;;; for `audio_rt.nodes_*` and `audio_rt.opus_dsp_kernels`. Pure (`--caps none --strict-types`).
 (module audio_rt.fft_common
   (export
-    kf32 kf32x4 ki32 safe-f safe-v4 safe-t denan clamp-f clamp-guard-f ld-param fmac-f32 fmac-v4 hsum4
+    kf32 kf32x4 ki32 safe-f safe-v4 safe-t rail-t denan clamp-f clamp-guard-f ld-param fmac-f32 fmac-v4 hsum4
     vf-list vi-list
-    make-regions fmac tw-vec-loop tw-radix-loop emit-cmul-v4 emit-r4-finish scale-clamp-s16 emit-log10
+    make-regions fmac tw-vec-loop tw-radix-loop emit-cmul-v4 emit-r4-finish scale-clamp-s16 scale-clamp-s16-v4 emit-log10
     concat-stmts build-slide4-body pack4 emit-store6)
 
   (import audio_rt.ir :as ir)
@@ -37,29 +37,35 @@
   ;; Constant `TI32` expression.
   (def ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
 
-  ;; Guarded + denormal-flushed scalar f32 expression (`safe32`).
-  (def safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
-
-  ;; Guarded + denormal-flushed `TF32x4` expression (`safe32`).
-  (def safe-v4 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
+  ;; Typed f32 constant for scalar or `TF32x4` expressions.
+  (def- k-t ((ty ir/Ty) (x f64)) -> ir/Expr (if (equal ty (ir/TF32x4)) (kf32x4 x) (kf32 x)))
 
   ;; Guarded + denormal-flushed scalar f32 or `TF32x4` expression.
-  (def safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kf32x4 0.0) (kf32 0.0)))))
+  (def safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (k-t ty 0.0))))
+
+  ;; Guarded + denormal-flushed scalar f32 expression (`safe32`).
+  (def safe-f ((u ir/Expr)) -> ir/Expr (safe-t (ir/TF32) u))
+
+  ;; Guarded + denormal-flushed `TF32x4` expression (`safe32`).
+  (def safe-v4 ((u ir/Expr)) -> ir/Expr (safe-t (ir/TF32x4) u))
+
+  ;; Clamp `u` to `[lo, hi]` with the typed constants.
+  (def- clamp-t ((ty ir/Ty) (u ir/Expr) (lo f64) (hi f64)) -> ir/Expr
+    (ir/XFBin (ir/FPmin) ty (ir/XFBin (ir/FPmax) ty u (k-t ty lo)) (k-t ty hi)))
+
+  ;; Guard non-finite `u` to silence, then saturate it at the 2^16 safety rail.
+  (def rail-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr (clamp-t ty (ir/XGuard ty u (k-t ty 0.0)) -65536.0 65536.0))
 
   ;; Replace NaN with `fb` while preserving finite and infinite values for clamping.
   (def denan ((x ir/Expr) (fb ir/Expr)) -> ir/Expr
     (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FEq) (ir/TF32) x x) x fb))
 
   ;; Clamp scalar f32 `x` (with NaN fallback `fb` via `denan`) to `[lo, hi]`.
-  (def clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+  (def clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr (clamp-t (ir/TF32) (denan x (kf32 fb)) lo hi))
 
   ;; Clamp scalar f32 `x` (with non-finite fallback `fb` via `XGuard`) to `[lo, hi]`.
   (def clamp-guard-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x (kf32 fb)) (kf32 lo)) (kf32 hi))))
+    (clamp-t (ir/TF32) (ir/XGuard (ir/TF32) x (kf32 fb)) lo hi))
 
   ;; Load parameter `pid` from `"g_params"`.
   (def ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
@@ -157,16 +163,16 @@
       (ir/SStore ty re-rn i3 (ir/XFBin (ir/FSub) ty (ir/XVar "a1r") (ir/XVar "a3m")))
       (ir/SStore ty im-rn i3 (ir/XFBin (ir/FAdd) ty (ir/XVar "a1m") (ir/XVar "a3r")))))
 
-  ;; Scale normalized `[-1, 1]` input `u` to clamped FloatS16 `[-32768.0f, 32767.0f]`.
-  (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr
-    (let* ((f32 (ir/TF32))
-           (sf (lambda ((x ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 x (kf32 0.0))))))
-      (funcall sf
-        (ir/XFBin (ir/FPmin) f32
-                  (ir/XFBin (ir/FPmax) f32
-                            (funcall sf (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 u (kf32 0.0)) (kf32 32768.0)))
-                            (kf32 -32768.0))
-                  (kf32 32767.0)))))
+  ;; Scale `u` to clamped FloatS16 `[-32768.0f, 32767.0f]`. The pre-rail keeps the 32768 product finite
+  ;; (and free of FP overflow traps), so huge finite inputs reach full scale while non-finite stay silent.
+  (def- scale-clamp ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
+    (safe-t ty (clamp-t ty (safe-t ty (ir/XFBin (ir/FMul) ty (rail-t ty u) (k-t ty 32768.0))) -32768.0 32767.0)))
+
+  ;; Scalar `scale-clamp`.
+  (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr (scale-clamp (ir/TF32) u))
+
+  ;; Lane-wise `scale-clamp` for a `TF32x4` block load.
+  (def scale-clamp-s16-v4 ((u ir/Expr)) -> ir/Expr (scale-clamp (ir/TF32x4) u))
 
   ;; Emit pure IEEE-754 `log10(x-e)` (`x >= 0.01f`, `< 2 ULP`, zero libm) binding `out-var`.
   (def emit-log10 ((fused bool) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)

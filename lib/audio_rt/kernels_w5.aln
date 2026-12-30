@@ -64,25 +64,15 @@
                (else (append (vr/emit-float-blk-to-pcm16 480 "vad_in")
                              (vr/emit-resamp-48-to-8 "vad_in" "vad_nb" "vad_r48" "vad_r48_tmp")))))
            (ns-in
-             (let* ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))) (z4 (ir/XSplat v4 (fc/kf32 0.0)))
+             (let* ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q")))
                     (i0 q4) (i1 (ir/IAdd q4 (ir/IConst 1)))
                     (i2 (ir/IAdd q4 (ir/IConst 2))) (i3 (ir/IAdd q4 (ir/IConst 3)))
                     (load4 (lambda ((dst-rn str) (n4 i64)) -> ir/Stmt
                              (ir/SFor "q" n4
                                (list
-                                 (ir/SLet "xv" v4
-                                          (ir/XInsert v4 3
-                                            (ir/XInsert v4 2
-                                              (ir/XInsert v4 1
-                                                (ir/XInsert v4 0 z4 (ir/XBlockIn 0 i0))
-                                                (ir/XBlockIn 0 i1))
-                                              (ir/XBlockIn 0 i2))
-                                            (ir/XBlockIn 0 i3)))
-                                 (ir/SStore v4 dst-rn q4
-                                            (ir/XFUn (ir/FFlush) v4
-                                              (ir/XGuard v4
-                                                (ir/XFBin (ir/FMul) v4 (ir/XVar "xv") (ir/XSplat v4 (fc/kf32 32768.0)))
-                                                z4))))))))
+                                 (ir/SLet "xv" v4 (fc/pack4 (ir/XBlockIn 0 i0) (ir/XBlockIn 0 i1)
+                                                            (ir/XBlockIn 0 i2) (ir/XBlockIn 0 i3)))
+                                 (ir/SStore v4 dst-rn q4 (fc/scale-clamp-s16-v4 (ir/XVar "xv"))))))))
                (if (fx= nb 1)
                  (list (load4 "ns_b0" 40))
                  (cons (load4 "vc_full" (fxshr blk 2))
@@ -107,10 +97,8 @@
                (ir/SFor "q" (fxshr blk 2)
                  (let ((q4 (ir/IMulc 4 (ir/IVar "q"))) (v4 (ir/TF32x4)))
                    (list (ir/SStore v4 "vc_out" q4
-                                    (ir/XFUn (ir/FFlush) v4
-                                      (ir/XGuard v4
-                                        (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 agc-rn q4) (ir/XSplat v4 (fc/kf32 (f64/ 1.0 32768.0))))
-                                        (ir/XSplat v4 (fc/kf32 0.0))))))))
+                                    (fc/safe-v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 agc-rn q4)
+                                                          (ir/XSplat v4 (fc/kf32 (f64/ 1.0 32768.0)))))))))
                (ir/SStore i32 "agc_i" (ir/IConst 10) (fc/ki32 0))))
            (fr-body (list
                       (ir/SLet "vout" f32 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XLoad i32 "vad_meta" (ir/IConst 3)))

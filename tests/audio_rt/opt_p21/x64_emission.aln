@@ -55,11 +55,11 @@
            (ix-m (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 16))))
            (_4 (fx/need (equal (xops/simplify-iexpr ib-wp ix-m) (ir/IVar "wp"))
                      "IMask 4 (wp + 16) with wp in [0, 15] must simplify to wp"))
-           ;; Verify compacted x86-64 ELF sizes from `vroundss` + proven-finite + AVX2 8-wide LUT gather.
+           ;; Verify compacted x86-64 ELF sizes; the W6 budget includes its input saturation clamps.
            (w6-bs (fx/emitted-bytes (ex/emit-x64-elf pw6) ""))
            (fm-bs (fx/emitted-bytes (ex/emit-x64-elf (nsp3/fm4-synth-program t)) ""))
            (wt-bs (fx/emitted-bytes (ex/emit-x64-elf (nsp3/wt-synth-program t)) ""))
-           (_5 (fx/need (and (fx<= (len w6-bs) 19000) (fx<= (len fm-bs) 42500) (fx<= (len wt-bs) 22000))
+           (_5 (fx/need (and (fx<= (len w6-bs) 19300) (fx<= (len fm-bs) 42500) (fx<= (len wt-bs) 22000))
                      "W6/fm4/wt x86-64 ELF sizes must stay within optimized SoC budgets")))
       0))
 

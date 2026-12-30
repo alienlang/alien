@@ -22,8 +22,8 @@
 (import bridges.os_media_a64_entry :as entry)
 (import audio_pcm :as pcm)
 (import wav :as wav)
-(import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
-(import audio_rt_test_helpers :only (fabs hex32))
+(import audio_rt_ref_helpers :only (noise-list f64v start near-abs played region))
+(import audio_rt_test_helpers :only (fabs hex32 rep-f))
 (import audio_rt_host_helpers :only (repo-root find-qemu))
 (import bridges.leaf_suite_helpers :only (need! unwrap first-tool alien-s-cmd driver-cmd map-l fold-l first-p all-p each range-l))
 
@@ -315,6 +315,25 @@
             "permit rejects expiry overrun, zero block, changed seqlock, and exhausted retries")))
   0)
 
+;; Largest absolute sample in a region, or -1.0 when any sample isn't finite.
+(def- region-peak ((v f64-vec) (i i64) (best f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) best
+    (let ((x (f64-vec-ref v i)))
+      (if (not (f64= (f64- x x) 0.0)) -1.0 (region-peak v (fx+ i 1) (larger best (fabs x)))))))
+
+;; Hostile capture through the full voice kernel. The AEC rail alone leaves its send near 65536, so
+;; the suppressor still has to clip to FloatS16 before its FFT state, and its state peaks prove it did.
+(def- hostile-capture-ok ((p sc/Program) (st sc/SchedState) (n i64)) -> bool
+  (if (fx<= n 0)
+    (and (f64< (region-peak (region st "ns_sig") 0 0.0) 10000000.0)
+         (f64> (region-peak (region st "ns_sig") 0 0.0) 1000000.0)
+         (f64< (region-peak (region st "vc_full") 0 0.0) 65536.0)
+         (f64< (region-peak (region st "vc_out") 0 0.0) 2.0))
+    (hostile-capture-ok p (sc/schedout-state
+                            (sc/sched-process p st (list (rep-f 480 1.0e10 nil) (rep-f 480 0.0 nil)
+                                                         (rep-f 480 1.0 nil)) 480))
+                        (fx- n 1))))
+
 ;; Test 3: the opaque broker lifecycle, permit checks, and AArch64/Wasm audits on both kernels.
 (def- test-os-media-bridge-pure () -> i64 !io
   (test-snapshot-boundaries)
@@ -370,7 +389,10 @@
          (_17 (need (and (null (aa/audit-a64-elf pm-f am)) (null (aa/audit-a64-elf pv-f av)))
                     "a64_audit failed on os_media kernels"))
          (_18 (need (and (null (wa/audit-wasm pm-u nil wm)) (null (wa/audit-wasm pv-u nil wv)))
-                    "wasm_audit failed on os_media kernels")))
+                    "wasm_audit failed on os_media kernels"))
+         (_19 (need (and (hostile-capture-ok pv-f (start pv-f 48000) 8)
+                          (hostile-capture-ok pv-u (start pv-u 48000) 8))
+                     "hostile 1e10 capture must clip before suppressor state")))
     (progn
       (print (cat "[PASS] Test 3: os_media_bridge opaque broker + permit-check + AArch64 NEON("
                   (str (len am)) "/" (str (len av)) " B) + Wasm32(" (str (len wm)) "/" (str (len wv)) " B) audits"))

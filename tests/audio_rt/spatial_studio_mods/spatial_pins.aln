@@ -96,9 +96,13 @@
              (make-pin "pitch_shift anti-phase" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 2 f)) -2 0 pitch 17 "3706a01b0e6bc1a3" "f69984c88a3df5cb")
              (make-pin "pitch_shift mono" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 1 f)) 1 0 pitch 13 "76266407e2057b70" "371959d39e9a750f")
              (make-pin "binaural_hrtf" (lambda ((f bool)) -> sc/Program (nsp/binaural-hrtf-program 48000 4 2 f)) 1 4224 hrtf 1 "3e901050bf9a129c" "dfd1604804a71180")
-             (make-pin "chorus" (lambda ((f bool)) -> sc/Program (nst/chorus-program 48000 f)) 2 0 md 2 "241ad57ab4859262" "fcf509d9075d427b")
-             (make-pin "flanger" (lambda ((f bool)) -> sc/Program (nst/flanger-program 48000 f)) 2 0 md 2 "e9c65966b28a605e" "23d09d595fdbe678")
-             (make-pin "multiband_comp3" (lambda ((f bool)) -> sc/Program (nst/multiband-comp3-program 48000 f)) 2 0 mb 2 "66c8ca6102a9bf16" "812c40fdbb0b3e09"))))
+             (make-pin "chorus" (lambda ((f bool)) -> sc/Program (nst/chorus-program 48000 f)) 2 0 md 2
+                        "c89d0e1d3422d47b" "c2a727d4fc387105")
+             (make-pin "flanger" (lambda ((f bool)) -> sc/Program (nst/flanger-program 48000 f)) 2 0 md 2
+                        "c542cd0168c4155f" "421c061aaa1d282d")
+             (make-pin "multiband_comp3"
+                        (lambda ((f bool)) -> sc/Program (nst/multiband-comp3-program 48000 f)) 2 0 mb 2
+                        "20c63fc0c9856dfb" "2858d552723c1c09"))))
       (check-pins pins (oracle/run-tasks width (pin-tasks pins)))
       (need (and (equal (sn t) "6b248977a6453635") (equal (sn nil) "50df241250792e3b")) (cat "eval-sincos-approx output bits changed: " (sn t) " " (sn nil)))
       (print "  [OK] pinned output bits: pitch shift (mono, stereo), binaural HRTF, chorus, flanger, multiband comp3, sincos (fused + unfused)")

@@ -24,17 +24,19 @@
   ;; Guarded + denormal-flushed scalar f64 expression.
   (def- safe-f64 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF64) (ir/XGuard (ir/TF64) u (ir/XF64 0.0))))
 
-  ;; Read delayed samples `d<c> ..` at `la-frames` and write guarded inputs into the delay lines `dls` of channels `c ..`.
+  ;; Read delayed samples `d<c> ..` and bind each input `x<c>` at the 2^16 safety rail, far above loud audio,
+  ;; so envelopes recover at their configured time constant instead of muting clean audio after a hostile block.
   (def- read-write-la ((after (list ir/Stmt)) (dls (list str)) (c i64) (la-frames i64)) -> (list ir/Stmt)
     (if (null dls) after
       (cons (ir/SLet (cat "d" (str c)) (ir/TF32) (ir/XDelayRead (car dls) (fc/ki32 la-frames)))
-            (cons (ir/SDelayWrite (car dls) (fc/safe-f (ir/XIn c)))
-                  (read-write-la after (cdr dls) (fx+ c 1) la-frames)))))
+            (cons (ir/SLet (cat "x" (str c)) (ir/TF32) (fc/rail-t (ir/TF32) (ir/XIn c)))
+                  (cons (ir/SDelayWrite (car dls) (fc/safe-f (ir/XVar (cat "x" (str c)))))
+                        (read-write-la after (cdr dls) (fx+ c 1) la-frames))))))
 
-  ;; Compute linked peak `max_{c=0..chans-1} max(|guard(in_c,0)|, |guard(d_c,0)|)` covering both incoming and exiting frames.
+  ;; Compute the linked peak over the railed incoming frames `x<c>` and guarded delayed frames `d<c>`.
   (def- linked-la-peak ((c i64) (chans i64) (acc ir/Expr)) -> ir/Expr
     (if (fx>= c chans) acc
-      (let ((am (f-x (max (abs (guard (ir/XIn c) 0.0)) (abs (guard (ir/XVar (cat "d" (str c))) 0.0))))))
+      (let ((am (f-x (max (abs (ir/XVar (cat "x" (str c)))) (abs (guard (ir/XVar (cat "d" (str c))) 0.0))))))
         (linked-la-peak (fx+ c 1) chans (if (fx= c 0) am (f-x (max acc am)))))))
 
   ;; Emit final outputs of delayed channels `d<c> .. d<chans-1>` scaled by `gain`, clamped to `clamp-ceil` when given.
@@ -166,9 +168,11 @@
 
   ;; Lookahead for one side of three bands: bind guarded input `x` and delayed `d`, then store the flushed input. Like
   ;; `lower-comp`, the peak sees the guarded input before the denormal flush. Lane 3 is cleared here and stays silent up to
-  ;; the sum, so it can neither reach the output nor raise a floating-point exception.
+  ;; the sum, so it can neither reach the output nor raise a floating-point exception. The input takes
+  ;; the same 2^16 safety rail, which bounds the crossover and band envelopes.
   (def- la-side ((after (list ir/Stmt)) (x str) (d str) (dl str) (slot ir/IExpr) (in-e ir/Expr)) -> (list ir/Stmt)
-    (onto after (let-v x (guard (ins 3 in-e 0.0) 0.0)) (let-v d (ld dl slot)) (st-v dl slot (safe (ir/XVar x)))))
+    (onto after (let-v x (fc/rail-t (ir/TF32x4) (v-x (ins 3 in-e 0.0))))
+      (let-v d (ld dl slot)) (st-v dl slot (safe (ir/XVar x)))))
 
   ;; Output `c`: guarded sum of the gain-scaled bands of `d`, as `(lo + mid) + (hi + 0)`. Every lane is `safe32`, so the
   ;; silent lane 3 cannot change the guarded sum.

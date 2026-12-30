@@ -240,6 +240,133 @@
 (def- t-mod-boundaries () -> bool
   (and (mod-boundaries (nst/chorus-program 48000 t) 0)
        (mod-boundaries (nst/chorus-program 48000 nil) 0)))
+;; ---- 9. Estimator and feedback saturation ----
+;; One channel of a hostile burst, 100 blocks of silence, and then 4096 frames of clean audio (or
+;; silence, for the control). The clean window runs far past the chorus delay, whose taps sit more
+;; than 512 frames back at full wet, so the measured tail really carries the clean input.
+(def- burst-signal ((bad bool) (clean bool) (c i64)) -> f64-vec
+  (sample-vector 17408 (lambda ((i i64)) -> f64
+                        (cond ((fx< i 512)
+                               (let ((a (if bad 1.0e30 65536.0)))
+                                 (if (fx= (fxmod (fx+ i c) 2) 0) a (f64- 0.0 a))))
+                              ((or (fx< i 13312) (not clean)) 0.0)
+                              (t (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* c 19)) 101) 50)) 125.0))))))
+;; Largest absolute sample in a vector, or -1.0 when any sample is non-finite.
+(def- vec-max-abs ((v f64-vec) (i i64) (best f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) best
+    (let ((x (f64-vec-ref v i)))
+      (if (not (f64= (f64- x x) 0.0)) -1.0
+        (vec-max-abs v (fx+ i 1) (if (f64< best (fabs x)) (fabs x) best))))))
+;; Power and max-abs over a half-open index range `[i, end)`, for the actual clean tail.
+(def- range-power ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
+  (if (fx>= i end) acc
+    (let ((x (f64-vec-ref v i)))
+      (range-power v (fx+ i 1) end (f64+ acc (f64* x x))))))
+(def- range-max-abs ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+  (if (fx>= i end) best
+    (let ((x (f64-vec-ref v i)))
+      (if (not (f64= (f64- x x) 0.0)) -1.0
+        (range-max-abs v (fx+ i 1) end (if (f64< best (fabs x)) (fabs x) best))))))
+;; Summed absolute difference between the left and right clean tails, offset by one channel.
+(def- tail-gap ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i 17408) acc
+    (tail-gap v (fx+ i 1) (f64+ acc (fabs (f64- (f64-vec-ref v i) (f64-vec-ref v (fx+ i 17408))))))))
+;; Power of the difference between two outputs over `[i, end)`.
+(def- range-diff-power ((a f64-vec) (b f64-vec) (i i64) (end i64) (acc f64)) -> f64
+  (if (fx>= i end) acc
+    (let ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i))))
+      (range-diff-power a b (fx+ i 1) end (f64+ acc (f64* d d))))))
+;; One channel's clean tail carries real audio, stays far below hostile scale, and differs from the
+;; silence control by real power, so feedback ringing alone can't satisfy the check.
+(def- tail-ok ((v f64-vec) (z f64-vec) (i i64)) -> bool
+  (let ((peak (range-max-abs v i (fx+ i 512) 0.0)))
+    (and (f64> (range-power v i (fx+ i 512) 0.0) 1.0) (f64> peak 0.0) (f64< peak 1.0e9)
+         (f64> (range-diff-power v z i (fx+ i 512) 0.0) 1.0))))
+;; A finished dynamics or feedback program must give the same clean tail for both bursts, that tail
+;; must carry audio, and the whole output must stay bounded far below the hostile 1e30 scale. The
+;; clean tail is the last 512 frames of each channel, and the checks below run per channel
+;; against a control whose clean window stayed silent.
+;; A summed power would pass from one healthy channel alone, so a silent or copied right tail
+;; has to fail here too. Equal 1e30 versus 65536 outputs alone would also
+;; hold if both rails were 4.0, so bounded recovery is asserted explicitly. Equal outputs are
+;; necessary but the max-absolute bound proves finite-state recovery: without the rail the tail would
+;; ring at 1e20 or above.
+;; Recovery follows the configured time constant, so under extreme in-range settings (chorus
+;; feedback=0.9 with mix=1.0, compressor release 0.9999, limiter release 0.9999) the 2^16 rail still
+;; takes hundreds of blocks to decay naturally. The bound below is 1e9, far above the railed tail yet
+;; far below any unrailed hostile scale.
+(def- saturates ((p sc/Program) (ps Params)) -> bool
+  (let* ((run (lambda ((bad bool) (clean bool)) -> f64-vec
+                (outputs p 48000 2 (constant-params ps)
+                         (list (burst-signal bad clean 0) (burst-signal bad clean 1)) 17408)))
+         (a (funcall run t t)) (b (funcall run nil t)) (z (funcall run t nil))
+         (peak (vec-max-abs a 0 0.0)))
+    (and (f64= (gap a b 0 0.0) 0.0)
+         (f64> peak 0.0) (f64< peak 1.0e9)
+         ;; Planar output: each channel's last 512 frames must pass on its own, and the two
+         ;; tails can't be the same signal because their clean inputs differ.
+         (tail-ok a z 16896) (tail-ok a z 34304)
+         (f64> (tail-gap a 16896 0.0) 1.0))))
+(def- t-saturation ((fused bool)) -> bool
+  (and (saturates (kw2/w6-comp-lim fused) nil)
+       (saturates (nst/multiband-comp3-program 48000 fused) nil)
+       (saturates (nst/chorus-program 48000 fused) (list (cons 3 0.9) (cons 4 1.0)))
+       (saturates (nst/flanger-program 48000 fused) (list (cons 3 0.9) (cons 4 1.0)))))
+;; Loud in-range audio must pass through unclipped. With mix 0.0 the chorus is dry, so a 10.0 peak
+;; sine must stay near 10.0. If the safety rail were reverted to 4.0 this direct peak assertion fails
+;; immediately, not only through a downstream hash. 6.0 and 10.0 are both above 4.0 and far below the
+;; 2^16 rail, so they must be preserved bit-identically. The same pin is applied to each rail site:
+;; the dynamics input rail (standalone NComp, no limiter), la-side and crossover (multiband with unity bands and
+;; makeup 0.1, where 10.0 unity gives 1.0 limited peak versus 0.4 from a 4.0 clip).
+(def- loud-signal ((n i64) (amp f64)) -> f64-vec
+  (sample-vector n (lambda ((i i64)) -> f64
+                     (f64* amp (mp/sin (f64* (f64* 6.283185307179586 440.0) (f64/ (f64 i) 48000.0)))))))
+(def- loud-peak-ok ((p sc/Program) (amp f64)) -> bool
+  (let* ((n 512)
+         (sig (loud-signal n amp))
+         (out (outputs p 48000 2 (constant-params (list (cons 4 0.0))) (list sig sig) n))
+         (peak (vec-max-abs out 0 0.0)))
+    (and (f64> peak (f64- amp 1.0)) (f64< peak (f64+ amp 1.0)))))
+;; Dynamics rail: standalone NComp (no limiter) unity (thr 1.0, ratio 1.0, makeup 1.0) must preserve 10.0.
+(def- loud-dyn-ok ((fused bool) (amp f64)) -> bool
+  (let* ((n 512)
+         (sig (loud-signal n amp))
+         (p (node fused 2 2 (ranges) nil (gr/NComp 2 32 16 0 1 2 3 4)))
+         (out (outputs p 48000 2
+                       (constant-params (list (cons 0 1.0) (cons 1 1.0) (cons 2 0.0) (cons 3 0.0) (cons 4 1.0)))
+                       (list sig sig) n))
+         (peak (vec-max-abs out 0 0.0)))
+    (and (f64> peak (f64- amp 1.0)) (f64< peak (f64+ amp 1.0)))))
+;; la-side and crossover: multiband unity bands (thr 1.0, ratio 1.0, makeup 0.1) with limiter ceil
+;; 1.0. Expected peak is min(amp * 0.1, 1.0): 10.0 gives 1.0 (limited) versus 0.4 from a 4.0 clip,
+;; 6.0 gives 0.6 versus 0.4 from a 4.0 clip. Both pin the rail.
+(def- loud-multiband-ok ((fused bool) (amp f64)) -> bool
+  (let* ((n 512)
+         (sig (loud-signal n amp))
+         (p (nst/multiband-comp3-program 48000 fused))
+         (unity (lambda ((b i64)) -> Params
+                  (list (cons b 1.0) (cons (fx+ b 1) 1.0) (cons (fx+ b 2) 0.0) (cons (fx+ b 3) 0.0)
+                        (cons (fx+ b 4) 0.1))))
+         (ps (append (funcall unity 0) (append (funcall unity 5)
+                                               (append (funcall unity 10)
+                                                       (list (cons 15 1.0) (cons 16 0.995))))))
+         (out (outputs p 48000 2 (constant-params ps) (list sig sig) n))
+         (peak (vec-max-abs out 0 0.0))
+         (raw (f64* amp 0.1))
+         (want (if (f64< raw 1.0) raw 1.0)))
+    (and (f64> peak (f64- want 0.12)) (f64< peak (f64+ want 0.12)))))
+(def- t-loud-preserved ((fused bool)) -> bool
+  (and (loud-peak-ok (nst/chorus-program 48000 fused) 6.0)
+       (loud-peak-ok (nst/chorus-program 48000 fused) 10.0)
+       (loud-dyn-ok fused 6.0) (loud-dyn-ok fused 10.0)
+       (loud-multiband-ok fused 6.0) (loud-multiband-ok fused 10.0)))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-mod-boundaries) (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain) (and (t-modulated-settings t) (t-modulated-settings nil))) 1))
+  (first-fail (list (t-mod-boundaries)
+                    (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil))
+                    (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil))
+                    (t-modulated) (and (t-multiband t) (t-multiband nil))
+                    (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain)
+                    (and (t-modulated-settings t) (t-modulated-settings nil))
+                    (and (t-saturation t) (t-saturation nil))
+                    (and (t-loud-preserved t) (t-loud-preserved nil))) 1))

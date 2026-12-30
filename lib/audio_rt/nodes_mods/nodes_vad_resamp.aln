@@ -19,7 +19,7 @@
     emit-resamp-48-to-8)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_macros :only (ir-builders ix-x i-x stmts onto let-f let-i set-i st-i for))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x i-x stmts onto let-f let-i set-i st-i for))
   (import audio_rt.fft_common :as fc)
 
   (ir-builders)
@@ -28,14 +28,13 @@
   (def s16-wrap ((x ir/Expr)) -> ir/Expr
     (i-x (sar (shl x 16) 16)))
 
-  ;; Convert `n` float samples from `XBlockIn 0 i` into PCM16 `i32` elements in `dst-rn[0..n-1]` using
-  ;; section 10.3 exact rule `round-half-even(clamp(x * 32768.0f, -32768.0f, 32767.0f))` via branchless
-  ;; IEEE-754 `1.5 * 2^23 = 12582912.0f` magic-number RNE (ULP = 1.0 across `[-32768, 32767]`, auto-vectorizable!).
+  ;; Convert `n` float samples into PCM16 `i32` elements with section 10.3's exact half-even rule. The
+  ;; guard and 2^16 pre-rail run before the 32768 multiply, so no input can overflow it (or trap) and
+  ;; the clamped product only then meets the `12582912.0f` magic-number rounding and float-to-int step.
   (def emit-float-blk-to-pcm16 ((n i64) (dst-rn str)) -> (list ir/Stmt)
     (stmts
       (for "i" n
-        (let-f "xf" (guard (in 0 "i") 0.0))
-        (let-f "sc" (min (max (* "xf" 32768.0) -32768.0) 32767.0))
+        (let-f "sc" (min (max (* (fc/rail-t (ir/TF32) (f-x (in 0 "i"))) 32768.0) -32768.0) 32767.0))
         (let-f "rr" (- (+ "sc" 12582912.0) 12582912.0))
         (st-i dst-rn "i" (f->i "rr")))))
 

@@ -396,9 +396,7 @@
              (append
                (list (ir/SFor "i" 480
                        (list (ir/SStore f32 "vc_full" (ir/IVar "i")
-                                        (fc/safe-f (ir/XFBin (ir/FMul) f32
-                                                          (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (fc/kf32 0.0))
-                                                          (fc/kf32 32768.0)))))))
+                                        (fc/scale-clamp-s16 (ir/XBlockIn 0 (ir/IVar "i")))))))
                (append
                  (nsb/emit-split-analysis-48k fused "vc_full" "ns_b0" "ns_b1" "ns_b2" "nsb")
                  (append

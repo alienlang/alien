@@ -284,7 +284,7 @@
   (if (fx>= i (len v)) best
     (let ((x (match (at v i) ((ev/VF f) f) (_ -1.0))))
       (max-vf v (fx+ i 1) (if (f64> x best) x best)))))
-;; Extreme finite impulses must pin the wfilt upper clamp at 1.0.
+;; Extreme finite impulses saturate to FloatS16 first, so wfilt approaches but never passes 1.0.
 (def- check-wfilt-extreme () -> i64 !io
   (let* ((p (nns/w8-ns-program 16000 1 t))
          (st0 (start p 16000))
@@ -294,8 +294,8 @@
          (o3 (mono p (sc/schedout-state o2) (rep-f 160 1.0e33 nil) 160))
          (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt"))
          (mx (if-some (w wf) (max-vf w 0 -1.0) -2.0)))
-    (if (f64= mx 1.0) 0
-      (progn (print-err (cat "[FAIL] ns_parity_test: wfilt max is " (str mx) ", want 1.0")) 1))))
+    (if (and (f64> mx 0.999) (not (f64> mx 1.0))) 0
+      (progn (print-err (cat "[FAIL] ns_parity_test: wfilt max is " (str mx) ", want (0.999, 1.0]")) 1))))
 ;; Leading digital silence never pollutes winit.
 (def- all-zero-vf ((v (vec ev/Val)) (i i64)) -> bool
   (if (fx>= i (len v)) t

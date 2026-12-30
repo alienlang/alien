@@ -73,10 +73,37 @@
 ;; Wrap float fixture samples in the evaluator's typed value list.
 (def- pcm-inputs ((xs (list f64))) -> (list ev/Val)
   (if (null xs) nil (cons (ev/VF (fe/f32-round (car xs))) (pcm-inputs (cdr xs)))))
-;; Direct conversion checks both saturation endpoints, half-even rounding, and non-finite zeroing before clamp.
+;; Exact f32 constant expression for the PCM IR pin below.
+(def- pcm-k ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+;; The 32768 multiply must see only guarded, 2^16-railed input. PCM values alone cannot prove this,
+;; because an overflowed Inf clamps to the same endpoint wherever FP traps are masked; a trapping
+;; C11 host would take SIGFPE instead, and every backend lowers this one shared IR.
+(def- pcm-pre-railed-p () -> bool
+  (let ((f32 (ir/TF32)))
+    (match (car (vr/emit-float-blk-to-pcm16 4 "pcm"))
+      ((ir/SFor _ _ body)
+       (match (car body)
+         ((ir/SLet _ _ e)
+          (equal e (ir/XFBin (ir/FPmin) f32
+                             (ir/XFBin (ir/FPmax) f32
+                                       (ir/XFBin (ir/FMul) f32
+                                                 (ir/XFBin (ir/FPmin) f32
+                                                           (ir/XFBin (ir/FPmax) f32
+                                                                     (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i"))
+                                                                                (pcm-k 0.0))
+                                                                     (pcm-k -65536.0))
+                                                           (pcm-k 65536.0))
+                                                 (pcm-k 32768.0))
+                                       (pcm-k -32768.0))
+                             (pcm-k 32767.0))))
+         (_ nil)))
+      (_ nil))))
+;; Direct conversion checks both saturation endpoints, half-even rounding, non-finite zeroing, and
+;; huge finite inputs (1e9 through near FLT_MAX) reaching full scale instead of overflowing.
 (def- t-vad-pcm-boundaries () -> bool
   (let* ((xs (append (list 1.0 -1.0 2.0 -2.0 0.0 0.0000152587890625 0.0000457763671875 -0.0000457763671875)
-                     (hostile-samples)))
+                     (append (hostile-samples)
+                             (list 1.0e9 -1.0e9 1.0e18 -1.0e18 1.0e35 -1.0e35 1.0e38 -1.0e38 65536.0 -65536.0))))
          (st (ir/make-step "pcm" (ir/SKBlock (len xs)) 1 0 (vr/emit-float-blk-to-pcm16 (len xs) "pcm")))
          (rs (list (ir/make-region "pcm" (ir/EI32) (len xs) 16 (ir/KState) "pcm")))
          (k (ir/make-kernel "vad_pcm_probe" 1 1 0 (list 8000) 4 4 4 nil 1048576 rs (list st)))
@@ -90,7 +117,11 @@
               (= (pcm-at sl 4) 0) (= (pcm-at sl 5) 0)
               (= (pcm-at sl 6) 2) (= (pcm-at sl 7) -2)
               (= (pcm-at sl 8) 0) (= (pcm-at sl 9) 0)
-              (= (pcm-at sl 10) 0) (= (pcm-at sl 11) 0)))))))
+              (= (pcm-at sl 10) 0) (= (pcm-at sl 11) 0)
+              (pcm-pairs-full sl 12 22) (pcm-pre-railed-p)))))))
+;; Every hostile pair in `[i, end)` reaches 32767 then -32768.
+(def- pcm-pairs-full ((sl ev/Slab) (i i64) (end i64)) -> bool
+  (or (fx>= i end) (and (= (pcm-at sl i) 32767) (= (pcm-at sl (fx+ i 1)) -32768) (pcm-pairs-full sl (fx+ i 2) end))))
 ;; Integer division rounded toward negative infinity, as in the signed Q13 arithmetic shifts.
 (def- floor-quotient ((x i64) (d i64)) -> i64
   (if (fx< x 0) (fx- 0 (fx/ (fx- (fx- d 1) x) d)) (fx/ x d)))

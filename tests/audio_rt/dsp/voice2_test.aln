@@ -193,9 +193,147 @@
 (def- t-agc-confidence () -> bool
   (and (confidence-profile 16000 t) (confidence-profile 16000 nil)
        (confidence-profile 32000 t) (confidence-profile 48000 nil)))
+;; A hostile block, silence, and then clean audio, for a two-input 160-frame voice program whose second
+;; input stays at a valid speech probability. The result is the last clean block.
+(def- voice-recovery ((p sc/Program) (amp f64)) -> sc/SchedOut
+  (let* ((prob (rep-f 160 0.95 nil))
+         (bad (repeat-block p (start p 16000) (list (rep-f 160 amp nil) prob) 160 4))
+         (quiet (repeat-block p bad (list (rep-f 160 0.0 nil) prob) 160 100))
+         (clean (sample-list 0 160 (lambda ((i i64)) -> f64
+                                     (f64/ (f64 (fx- (fxmod (fx* i 37) 101) 50)) 125.0)))))
+    (sc/sched-process p (repeat-block p quiet (list clean prob) 160 3) (list clean prob) 160)))
+;; AGC2 and the voice chain saturate their audio before any state update, so they treat 1e30 and 1e35
+;; exactly like full scale; before this check, four such blocks left AGC2 returning exact zeros on clean
+;; audio after 100 blocks of silence. The 1e35 case specifically proves the scale-clamp rails before
+;; multiplying by 32768: without the pre-rail, 1e35 * 32768 overflows to Inf and the outer guard
+;; collapses it to 0.0 silence. W9 AEC also rails mic and far-end input at the same 2^16 safety rail:
+;; mid-range huge finite inputs (1e10, 1e15, 1e18) poisoned the smoothed energies without the rail
+;; because aec_sm only updates while far-end is active, survives silence, and blocks adaptation plus
+;; shadow-to-main copy, while 1e30 overflowed to zero and hid the failure.
+(def- t-estimator-saturation () -> bool
+  (let* ((agc (kw5/agc2-standalone 16000 t))
+         (chain (kw5/w10b-voice-chain 16000 t))
+         (a-bad (voice-recovery agc 1.0e30)) (a-full (voice-recovery agc 1.0))
+         (c-bad (voice-recovery chain 1.0e30)) (c-full (voice-recovery chain 1.0))
+         (a-huge (voice-recovery agc 1.0e35)) (c-huge (voice-recovery chain 1.0e35)))
+    (and (equal (channel a-bad 0) (channel a-full 0))
+         (f64> (sample-energy (channel a-bad 0) 0.0) 0.1)
+         (equal (channel c-bad 0) (channel c-full 0))
+         ;; 1e35 must rail to full-scale like 1.0, not collapse to 0.0 silence.
+         (equal (channel a-huge 0) (channel a-full 0))
+         (f64> (sample-energy (channel a-huge 0) 0.0) 0.1)
+         (equal (channel c-huge 0) (channel c-full 0)))))
+;; One pure echo block starting at sample offset `off`.
+(def- aec-echo-step ((p sc/Program) (st sc/SchedState) (off i64)) -> sc/SchedState
+  (let* ((mic (sample-list (fx- off 16) (fx+ off 112) echo-sample))
+         (far (sample-list off (fx+ off 128) far-sample))
+         (val (rep-f 128 1.0 nil))
+         (o (sc/sched-process p st (list mic far val) 128)))
+    (sc/schedout-state o)))
+;; Converge on pure far-end echo for blocks `b` up to `nb`.
+(def- aec-echo-repeat ((p sc/Program) (st sc/SchedState) (b i64) (nb i64)) -> sc/SchedState
+  (if (fx>= b nb) st
+    (aec-echo-repeat p (aec-echo-step p st (fx* b 128)) (fx+ b 1) nb)))
+;; One hostile mic block with far-end still active, so aec_sm keeps updating.
+(def- aec-hostile-step ((p sc/Program) (st sc/SchedState) (off i64) (amp f64)) -> sc/SchedState
+  (let* ((mic (rep-f 128 amp nil))
+         (far (sample-list off (fx+ off 128) far-sample))
+         (val (rep-f 128 1.0 nil))
+         (o (sc/sched-process p st (list mic far val) 128)))
+    (sc/schedout-state o)))
+;; `n` hostile blocks starting at offset `off`.
+(def- aec-hostile-repeat ((p sc/Program) (st sc/SchedState) (off i64) (n i64) (amp f64)) -> sc/SchedState
+  (if (fx<= n 0) st
+    (aec-hostile-repeat p (aec-hostile-step p st off amp) (fx+ off 128) (fx- n 1) amp)))
+;; `n` silent blocks (mic and far-end zero, capture valid).
+(def- aec-silent-repeat ((p sc/Program) (st sc/SchedState) (n i64)) -> sc/SchedState
+  (if (fx<= n 0) st
+    (let ((o (sc/sched-process p st (list (rep-f 128 0.0 nil) (rep-f 128 0.0 nil) (rep-f 128 1.0 nil)) 128)))
+      (aec-silent-repeat p (sc/schedout-state o) (fx- n 1)))))
+;; One echo block returning the scheduler output (not just the state), for latency-honest measurement.
+(def- aec-echo-out ((p sc/Program) (st sc/SchedState) (off i64)) -> sc/SchedOut
+  (let* ((mic (sample-list (fx- off 16) (fx+ off 112) echo-sample))
+         (far (sample-list off (fx+ off 128) far-sample))
+         (val (rep-f 128 1.0 nil)))
+    (sc/sched-process p st (list mic far val) 128)))
+;; Run echo blocks `b` up to `nb`, returning the LAST block's output. W9 AEC has 128-frame (one block)
+;; latency, so block `k`'s output carries block `k-1`'s input. Measuring the first resumed echo block
+;; would compare the previous silent block's output and hide poisoning.
+(def- aec-echo-repeat-last ((p sc/Program) (st sc/SchedState) (b i64) (nb i64)) -> sc/SchedOut
+  (if (fx>= (fx+ b 1) nb)
+    (aec-echo-out p st (fx* b 128))
+    (aec-echo-repeat-last p (sc/schedout-state (aec-echo-out p st (fx* b 128))) (fx+ b 1) nb)))
+;; Converge (40 blocks), hostile mic with far active (4 blocks), silence (100 blocks), then 120 echo
+;; blocks. The last output carries echo block 262, one before the final input, so its mic energy has
+;; to come from that block rather than block 263. Measured on both profiles, the send first beats
+;; 10 dB of suppression on the output that carries the 82nd resumed echo input, for every burst size
+;; from 1e10 through 1e30, which leaves this final measurement comfortably past recovery.
+(def- aec-hostile-recovery ((amp f64)) -> bool
+  (let* ((p (kw5/w9-aec 16000 t))
+         (st0 (start p 16000))
+         (conv (aec-echo-repeat p st0 0 40))
+         (hostile (aec-hostile-repeat p conv (fx* 40 128) 4 amp))
+         (silent (aec-silent-repeat p hostile 100))
+         (o (aec-echo-repeat-last p silent 144 264))
+         (off (fx* 262 128))
+         (mic (sample-list (fx- off 16) (fx+ off 112) echo-sample))
+         (mic-en (sample-energy mic 0.0))
+         (send-en (sample-energy (channel o 1) 0.0)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         (finite-p mic-en) (finite-p send-en)
+         (f64> mic-en 0.1)
+         (f64< send-en (f64* 0.1 mic-en)))))
+;; Mid-range huge finite inputs must not poison AEC; 1e30 is included so overflow cannot hide it.
+(def- t-aec-hostile-recovery () -> bool
+  (and (aec-hostile-recovery 1.0e10)
+       (aec-hostile-recovery 1.0e15)
+       (aec-hostile-recovery 1.0e18)
+       (aec-hostile-recovery 1.0e30)))
+;; Non-finite guard must run BEFORE clamping: +Inf and -Inf become 0.0 silence (as in base), not
+;; 65536.0 full-scale. One Inf block, then one silence flush block whose speaker/send outputs are the
+;; Inf block's stored values (one-block latency): both must be exactly 0.0 silence. Speaker then
+;; recovers to far-end pass-through within 4 echo blocks with finite outputs.
+(def- aec-inf-one ((inf f64)) -> bool
+  (let* ((p (kw5/w9-aec 16000 t))
+         (st0 (start p 16000))
+         (val (rep-f 128 1.0 nil))
+         (o-inf (sc/sched-process p st0 (list (rep-f 128 inf nil) (rep-f 128 inf nil) val) 128))
+         (o-flush (sc/sched-process p (sc/schedout-state o-inf)
+                                    (list (rep-f 128 0.0 nil) (rep-f 128 0.0 nil) val) 128))
+         (spk-en (sample-energy (channel o-flush 0) 0.0))
+         (snd-en (sample-energy (channel o-flush 1) 0.0))
+         ;; 4 echo blocks after the flush: speaker must be far pass-through, send finite.
+         (conv4 (aec-echo-repeat p (sc/schedout-state o-flush) 1 4))
+         (o4 (aec-echo-out p conv4 (fx* 4 128)))
+         (spk4-en (sample-energy (channel o4 0) 0.0))
+         (snd4-en (sample-energy (channel o4 1) 0.0)))
+    (and (fx= (sc/schedout-status o-flush) (sc/ADSP-OK))
+         (fx= (sc/schedout-status o4) (sc/ADSP-OK))
+         ;; Inf block's delayed outputs are exactly 0.0 silence.
+         (f64= spk-en 0.0) (f64= snd-en 0.0)
+         (finite-p spk4-en) (finite-p snd4-en)
+         ;; Speaker recovers (far pass-through carries energy) within 4 blocks.
+         (f64> spk4-en 0.1))))
+(def- t-aec-inf-silence () -> bool
+  (and (aec-inf-one (f64/ 1.0 0.0))
+       (aec-inf-one (f64/ -1.0 0.0))))
+;; The far-end rail has its own witness, since the recovery checks above keep the far end ordinary.
+;; One 1e10 render block and then silence must render exactly 65536.0 on the delayed speaker block,
+;; with the sign preserved, rather than passing the hostile sample through.
+(def- aec-far-rail-one ((amp f64) (want f64)) -> bool
+  (let* ((p (kw5/w9-aec 16000 t))
+         (val (rep-f 128 1.0 nil))
+         (o0 (sc/sched-process p (start p 16000) (list (rep-f 128 0.0 nil) (rep-f 128 amp nil) val) 128))
+         (o1 (sc/sched-process p (sc/schedout-state o0) (list (rep-f 128 0.0 nil) (rep-f 128 0.0 nil) val) 128)))
+    (and (fx= (sc/schedout-status o1) (sc/ADSP-OK))
+         (equal (channel o0 0) (rep-f 128 0.0 nil))
+         (equal (channel o1 0) (rep-f 128 want nil)))))
+(def- t-aec-far-rail () -> bool
+  (and (aec-far-rail-one 1.0e10 65536.0) (aec-far-rail-one -1.0e10 -65536.0)))
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-agc-confidence) (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)
-                    (t-agc2-overflow-recovery) (t-agc-slew)
+                    (t-agc2-overflow-recovery) (t-agc-slew) (t-estimator-saturation) (t-aec-hostile-recovery)
+                    (t-aec-inf-silence) (t-aec-far-rail)
                     (and (t-agc-downsample t) (t-agc-downsample nil))
                     (and (t-agc-ramp t) (t-agc-ramp nil))) 1))

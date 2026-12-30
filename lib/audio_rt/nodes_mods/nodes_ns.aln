@@ -300,7 +300,7 @@
                                                  (ins 3
                                                       (ins 2 (ins 1 (ins 0 0.0 (in 0 i0)) (in 0 i1)) (in 0 i2))
                                                       (in 0 i3)))
-                                               (st-v dst-rn q4 (safe (* "xv" 32768.0))))))))
+                                               (st-v dst-rn q4 (fc/scale-clamp-s16-v4 (ir/XVar "xv"))))))))
                       (if (fx= nb 1)
                         (list (load4 "ns_b0" 40))
                         (cons (load4 "ns_full" (fxshr blk 2))
