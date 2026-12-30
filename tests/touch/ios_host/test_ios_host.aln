@@ -662,9 +662,11 @@
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
   (if (or (null fs) (parts-ready tmp)) 0 (all-parts tmp))
   (let* ((r (again bin tmp (list "fault" tmp cc) fs))
-         (got (at r 1)) (caught (count-of got "[CAUGHT]")) (missed (- (len fs) caught)))
-    (if (= missed 0) nil (print (cat (s/replace-all got "[CAUGHT]\n" "") (at r 2))))
+         (missed (short (at r 0) (not-ok tmp (tagged "fault" fs)))))
+    (if (= missed 0) nil (print (cat (s/replace-all (at r 1) "[CAUGHT]\n" "") (at r 2))))
     missed))
+;; How many of the runs are missing, and at least one if xargs says that a run failed.
+(def- short ((rc i64) (missing i64)) -> i64 (if (and (= missing 0) (not (= rc 0))) 1 missing))
 ;; Runs the prebuilt binary again for each line, fanout-jobs at a time, with the words of the line behind args. xargs without a line would run it once.
 (def- again ((bin str) (tmp str) (args (list str)) (xs (list str))) -> (tuple i64 str str) !exec
   (if (null xs) (vec 0 "" "")
@@ -672,7 +674,6 @@
     (line-each xs))))
 (def- line-each ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (line-each (cdr xs)))))
 (def- numbers ((i i64) (n i64) (acc (list str))) -> str (if (= i n) (bytes-concat acc) (numbers (+ i 1) n (cons (cat (str i) "\n") acc))))
-(def- count-of ((x str) (y str)) -> i64 (let ((i (s/index-of x y))) (if (or (null i) (< i 0)) 0 (+ 1 (count-of (sub x (+ i (len y)) (len x)) y)))))
 (def- lines-of ((x str)) -> (list str)
   (let ((i (s/index-of x "\n"))) (if (or (null i) (< i 0)) nil (cons (sub x 0 i) (lines-of (sub x (+ i 1) (len x)))))))
 (def- number-of ((x str) (i i64) (acc i64)) -> i64 (if (= i (len x)) acc (number-of x (+ i 1) (+ (* 10 acc) (- (byte x i) 48)))))
@@ -684,6 +685,7 @@
     (let ((why (caught cc dir (lines-of (read-file (cat tmp "/objects.txt"))) f (cat dir "/host"))))
       (command (list "rm" "-rf" dir))
       (print (if (equal why "") "[CAUGHT]" (cat "[FAIL] fault not caught by " (at f 0) ", " why ": " (at f 1) ": " (at f 2) " -> " (at f 3))))
+      (sh/write-atomic (verdict-file tmp (cat "fault " (str i))) (if (equal why "") "ok" "missed") 420)
       0)))
 (def- all-faults () -> (list (vec str)) (append (faults) (append (tree-faults) (append (part-b/faults) (append (part-c/faults) (append (pf/all) (append (joint/all) (kept/all))))))))
 
@@ -931,7 +933,7 @@
   (map-each (lambda ((level str)) -> str
               (cat (host-object (host-dir) level (cat tmp "/host" level ".o") nil) (host-object (host-dir) level (cat tmp "/part-b" level ".o") t))) (list "-O2" "-Os"))
   (all-parts tmp) (parts-host cc tmp nil) (parts-host cc tmp t)
-  (let* ((runs (append (tagged "-O2" ps) (append (tagged "-Os" ps) (tagged "-parts" ps)))) (r (again bin tmp (list "probe" tmp cc) runs)) (short (not-ok tmp runs)) (bad (if (and (= short 0) (not (= (at r 0) 0))) 1 short)))
+  (let* ((runs (append (tagged "-O2" ps) (append (tagged "-Os" ps) (tagged "-parts" ps)))) (r (again bin tmp (list "probe" tmp cc) runs)) (bad (short (at r 0) (not-ok tmp runs))))
     (print (cat (at r 1) (if (= bad 0) "" (at r 2))))
     bad))
 (def- map-each ((f (fn (str) str (!exec !fs !fs-ro !try))) (xs (list str))) -> i64 (!exec !fs !fs-ro !try) (if (null xs) 0 (progn (f (car xs)) (map-each f (cdr xs)))))
@@ -949,7 +951,7 @@
 (def- whole-number ((x str)) -> i64 (if (and (> (len x) 0) (<= (len x) 3) (s/digits-p x)) (number-of x 0 0) 0))
 (def- in-part ((n i64)) -> (list str) !exec
   (let ((p (part)) (all (lines-of (numbers 0 n nil))))
-    (cond ((equal p "probes") nil) ((equal p "") all) (t (let ((x (share p))) (chosen all (- (at x 0) 1) (at x 1) 0))))))
+    (cond ((equal p "probes") nil) ((equal p "") all) (t (let ((x (share p))) (or (chosen all (- (at x 0) 1) (at x 1) 0) (error (cat "no planted fault is in HOST_PART=" p))))))))
 (def- chosen ((xs (list str)) (k i64) (n i64) (i i64)) -> (list str)
   (cond ((null xs) nil) ((= (mod i n) k) (cons (car xs) (chosen (cdr xs) k n (+ i 1)))) (t (chosen (cdr xs) k n (+ i 1)))))
 (def- run-all ((cc str) (ld (? str)) (tmp str)) -> i64 (!io !exec !fs !fs-ro !try)
