@@ -4,7 +4,8 @@
 ;;; numbered them, and those of the CUPTI table k_tab in ext/ml/diffusion/ad_cupti_gate.cpp come back offset by ten,
 ;;; so one integer names either side without colliding. A CUDA name may carry its ABI version, as in cuMemAlloc_v2.
 ;;; The table below holds the 37 CUDA names of k_tab, copied symbol for symbol, plus the 7 libc names from
-;;; ext/ml/diffusion/ad_malloc_interpose.als. Works under --caps none.
+;;; ext/ml/diffusion/ad_malloc_interpose.als, whose hooks ext/ml/diffusion/build_interpose.aln:12 names in code.
+;;; Works under --caps none.
 
 (module core.alloc_family
   (import str :as s)
