@@ -320,17 +320,21 @@
 
   ;; Rounds non-negative r to n decimal places (n >= 1): Clinger's exact IEEE-754 fast path (fmt-fixed always adds its
   ;; 3e-16 * x here) away from a band of 3e-16 * s around the rounding boundary, and round-wide for other ranges.
-  (def round-fixed-f64 ((r f64) (n i64)) -> f64
-    (if (and (fx>= n 1) (fx<= n 6) (f64< r 1.0e7))
-      (let* ((sc (pow10-f64 n))
-             (s (f64* r sc))
-             (k (f64 (f64->int s)))
-             (d (f64- (f64- s k) 0.5)))
-        (cond
-          ((f64> d (f64* s -1.5e-16)) (f64/ (f64+ k 1.0) sc))
-          ((f64< d (f64* s -4.5e-16)) (f64/ k sc))
-          (t (f64 (fmt-fixed r n)))))
-      (round-wide r n 0 1.0)))
+  (def round-fixed-f64 ((r f64) (n0 i64)) -> f64
+    ;; More places than an exact binary expansion holds (1074) clamp to 1074, bit-exact with n = 1074. Past that the
+    ;; exact text only grows zeros, which would hit the string limit.
+    (let ((n (if (fx> n0 1074) 1074 n0)))
+      (cond
+        ((and (fx>= n 1) (fx<= n 6) (f64< r 1.0e7))
+         (let* ((sc (pow10-f64 n))
+                (s (f64* r sc))
+                (k (f64 (f64->int s)))
+                (d (f64- (f64- s k) 0.5)))
+           (cond
+             ((f64> d (f64* s -1.5e-16)) (f64/ (f64+ k 1.0) sc))
+             ((f64< d (f64* s -4.5e-16)) (f64/ k sc))
+             (t (f64 (fmt-fixed r n))))))
+        (t (round-wide r n 0 1.0)))))
 
   ;; Box of a 64-bit two's complement pattern.
   (def- bits-box ((u int)) -> Box64

@@ -492,6 +492,23 @@
            (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 r n)) (f64->bits (f64 (at v 2)))) (cat "round-fixed-f64 " (at v 0) " " (at v 1)))))
       (check-fixed (cdr xs) (fx+ cnt 1)))))
 
+;; Checks every hostile value at 1075 and 100000000 places against its 1074-place rounding, bit-exactly.
+(def- check-hostile-vals ((vs (vec f64)) (i i64) (cnt i64)) -> i64
+  (if (fx>= i (len vs)) cnt
+    (let* ((v (at vs i))
+           (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 v 1075)) (f64->bits (sn/round-fixed-f64 v 1074))) "round-fixed-f64 1075 vs 1074"))
+           (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 v 100000000)) (f64->bits (sn/round-fixed-f64 v 1074))) "round-fixed-f64 1e8 vs 1074")))
+      (check-hostile-vals vs (fx+ i 1) (fx+ cnt 2)))))
+
+;; Hostile places: more places than an exact binary expansion holds (1074) clamp to 1074, bit-exact with n = 1074.
+(def- check-hostile () -> i64
+  (let* ((_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 2.675 100000000)) (f64->bits 2.674999999999999)) "round-fixed-f64 1e8 places 2.675"))
+         (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 2.675 100000000)) (f64->bits (sn/round-fixed-f64 2.675 1074))) "round-fixed-f64 1e8 vs 1074 2.675"))
+         (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 1.2345678901234567 1075)) (f64->bits 1.234567890123456)) "round-fixed-f64 1075 places 1.2345678901234567"))
+         (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 1.2345678901234567 1075)) (f64->bits (sn/round-fixed-f64 1.2345678901234567 1074))) "round-fixed-f64 1075 vs 1074"))
+         (vs (vec (f64+ 1.0 (f64/ 1.0 4503599627370496.0)) 1.7976931348623157e308 2.2250738585072014e-308 (f64 "-0.0") (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64* -1.0 (f64/ 1.0 0.0)) -1.5)))
+    (check-hostile-vals vs 0 4)))
+
 ;; (text, return code, value) of text-to-int around the 18 and 19 digit limits, 2^63, signs, spaces and trailing text.
 (def- int-cases () -> (list (vec str))
   (list
@@ -601,7 +618,7 @@
 
 ;; Runs the sql_num vectors and sweeps; returns the number of cases.
 (def- check-num () -> i64
-  (let* ((c1 (check-reals (real-cases) 0)) (c2 (check-ints (int-cases) c1)) (c3 (check-fixes (fix-cases) c2)) (c4 (check-fixed (fixed-cases) (fx+ c3 (check-hex))))
+  (let* ((c1 (check-reals (real-cases) 0)) (c2 (check-ints (int-cases) c1)) (c3 (check-fixes (fix-cases) c2)) (c4 (check-fixed (fixed-cases) (fx+ c3 (fx+ (check-hex) (check-hostile)))))
          ((o1 !strbuf) (sweep-reals 0 1800 20261227 (strbuf-new 65536)))
          ((o2 !strbuf) (sweep-strs 0 1200 777 o1))
          ((o3 !strbuf) (sweep-boxes 0 900 4242 (box-operands) o2))
@@ -622,7 +639,7 @@
           (bind (s5 c5) (check-ops-matrix (strbuf-new 1024) c4)
             (bind (s6 c6) (check-wasm-stack (strbuf-new 256) c5)
               (let* ((num-cases (check-num))
-                     (_ (assert-eq (fx= num-cases 4022) (cat "sql_num case count " (str num-cases))))
+                     (_ (assert-eq (fx= num-cases 4042) (cat "sql_num case count " (str num-cases))))
                      (_ (assert-eq (fx= c6 2623) (cat "case count mismatch got=" (str c6))))
                      ((all !strbuf) (strbuf-new 131072))
                      ((all1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! all s1) s2) s3) s4) s5) s6))
