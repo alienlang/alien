@@ -250,7 +250,30 @@
          (_dc (write-file dupc-p (s/replace-all (read-file dup-p) "(export-c \"bb\" bb" "(export-c \"bb\" aa")))
          (o1 (sh/path-join sout "w32_mod.wasm")) (o2 (sh/path-join sout "w32_mod_rebind.wasm"))
          (o3 (sh/path-join sout "w32_alias_rebind.wasm")) (o4 (sh/path-join sout "w32_only.wasm"))
-         (o5 (sh/path-join sout "w32_part_rebind.wasm")) (o6 (sh/path-join sout "w32_sym_dup.wasm")))
+         (o5 (sh/path-join sout "w32_part_rebind.wasm")) (o6 (sh/path-join sout "w32_sym_dup.wasm"))
+         (priv-p (sh/path-join tdir "pb_priv.aln")) (privc-p (sh/path-join tdir "pb_priv_cand.aln"))
+         (ord-p (sh/path-join tdir "pb_ord.aln")) (ordc-p (sh/path-join tdir "pb_ord_cand.aln"))
+         ;; Module `a` keeps `f` private, and the snapshot lists `a/f` anyway. Only `b` exports an `f`.
+         (_pv (write-file priv-p
+                (cat "(module a (export g) (def f ((x i64)) -> i64 (fx+ x 100)) (def g ((x i64)) -> i64 (fx+ x 5))\n"
+                     "  (export-c \"af\" f ((x i64)) -> i64))\n"
+                     "(module b (export f) (def f ((x i64)) -> i64 (fx+ x 1)) (export-c \"bf\" f ((x i64)) -> i64))\n"
+                     "(import b)\n(import a)\n(export-c \"g\" g ((x i64)) -> i64)\n"
+                     "(export-c \"x\" f ((x i64)) -> i64)\n")))
+         (_pvc (write-file privc-p
+                 (s/replace-all (s/replace-all (read-file priv-p) "(export-c \"x\" f ((x i64)) -> i64)\n" "")
+                   "(export-c \"af\" f" "(export-c \"x\" f ((x i64)) -> i64) (export-c \"af\" f")))
+         ;; The export in `m` is written before the import, so the compiler hasn't seen `a` yet and `f` is top-level.
+         (_ord (write-file ord-p
+                 (cat "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"af\" f ((x i64)) -> i64))\n"
+                      "(module m (def h ((x i64)) -> i64 (fx+ x 5)) (export-c \"x\" f ((x i64)) -> i64) (import a)\n"
+                      "  (export-c \"h\" h ((x i64)) -> i64))\n"
+                      "(def f ((x i64)) -> i64 (fx+ x 1))\n(export-c \"tf\" f ((x i64)) -> i64)\n")))
+         (_ordc (write-file ordc-p
+                  (s/replace-all (read-file ord-p) "(export-c \"x\" f ((x i64)) -> i64) (import a)"
+                    "(import a) (export-c \"x\" f ((x i64)) -> i64)")))
+         (o7 (sh/path-join sout "w32_priv.wasm")) (o8 (sh/path-join sout "w32_priv_rebind.wasm"))
+         (o9 (sh/path-join sout "w32_ord.wasm")) (o10 (sh/path-join sout "w32_ord_rebind.wasm")))
     (and
       ;; The honest shape leaf matching used to refuse: `f` means three different functions here.
       (expect-rc "LIVE module exports: honest a/f, b/f and top-level f certified -> exit 0" 0
@@ -285,7 +308,24 @@
         "malformed export-c record in compiler Wasm metadata"
         (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" dup-p
               "--target" "wasm32" "--out-obj" o6))
-      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o5)) (not (sh/exists-p o6))) t
+      (expect-rc "LIVE private module fn: honest unaliased imports certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" priv-p
+              "--target" "wasm32" "--out-obj" o7))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p priv-p privc-p "")
+      (expect-rc-sub "LIVE private module fn: x rebound to unexported a/f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> a/f, source declares b/f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" priv-p
+              "--target" "wasm32" "--out-obj" o8))
+      (expect-rc "LIVE import order: honest export before its import certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" ord-p
+              "--target" "wasm32" "--out-obj" o9))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p ord-p ordc-p "")
+      (expect-rc-sub "LIVE import order: x rebound through a later import rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> a/f, source declares f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" ord-p
+              "--target" "wasm32" "--out-obj" o10))
+      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o5)) (not (sh/exists-p o6))
+               (not (sh/exists-p o8)) (not (sh/exists-p o10))) t
         (progn (print-err "  [FAIL] module export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!

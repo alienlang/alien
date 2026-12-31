@@ -608,47 +608,119 @@
             ((equal k ":only") (src-import-opts (cdr (cdr opts)) alias (src-only-names (nth 1 opts) nil) t))
             (t (src-import-opts (cdr (cdr opts)) alias only has-only))))))
 
-;; Imports declared directly in one source context, each as `(module alias only-names has-only)`. Imports don't
-;; cross a module boundary, so the top level and every module keep their own list.
+;; One import as `(module alias only-names has-only)`, or nil when the form isn't a well-formed import.
+(def- src-import-record ((f any)) -> any
+  (if (and (equal (src-head f) "import") (pairp (cdr f)) (symbolp (nth 1 f)))
+    (let ((o (src-import-opts (cdr (cdr f)) "" nil nil)))
+      (list (string-downcase (drv-sym-name (nth 1 f))) (nth 0 o) (nth 1 o) (nth 2 o)))
+    nil))
+
+;; Imports declared directly in one source context. Imports don't cross a module boundary, so the top level and
+;; every module keep their own list.
 (def- src-imports ((forms any) (acc (list any))) -> (list any)
   (if (not (pairp forms)) acc
+    (let ((r (src-import-record (car forms))))
+      (src-imports (cdr forms) (if (null r) acc (cons r acc))))))
+
+;; Names one module body exports, from every `(export ...)` form in it. Compiler-generated trait exports aren't
+;; read here, and no trait method makes a C-ABI target.
+(def- mod-export-names ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (mod-export-names (cdr forms)
+      (if (equal (src-head (car forms)) "export") (src-only-names (cdr (car forms)) acc) acc))))
+
+;; Export lists of the modules the entry file itself defines, by module name.
+(def- local-mod-exports ((forms any) (m (map str (list str)))) -> (map str (list str))
+  (if (not (pairp forms)) m
     (let ((f (car forms)))
-      (src-imports (cdr forms)
-        (if (and (equal (src-head f) "import") (pairp (cdr f)) (symbolp (nth 1 f)))
-          (let ((o (src-import-opts (cdr (cdr f)) "" nil nil)))
-            (cons (list (string-downcase (drv-sym-name (nth 1 f))) (nth 0 o) (nth 1 o) (nth 2 o)) acc))
-          acc)))))
+      (local-mod-exports (cdr forms)
+        (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
+          (put m (string-downcase (drv-sym-name (nth 1 f))) (mod-export-names (cdr (cdr f)) nil)) m)))))
+
+;; Module names a list of imports names.
+(def- import-mod-names ((imps (list any)) (acc (list str))) -> (list str)
+  (if (null imps) acc (import-mod-names (cdr imps) (cons (nth 0 (car imps)) acc))))
+
+;; Every module imported anywhere in the entry file, at the top level or inside a module.
+(def- all-imported-mods ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let* ((f (car forms)) (r (src-import-record f)))
+      (all-imported-mods (cdr forms)
+        (cond ((not (null r)) (cons (nth 0 r) acc))
+              ((and (equal (src-head f) "module") (pairp (cdr f)))
+               (import-mod-names (src-imports (cdr (cdr f)) nil) acc))
+              (t acc))))))
+
+;; Export list of the named module in one parsed file, or nil when the file hasn't got it.
+(def- file-mod-exports ((forms any) (mname str)) -> (list str)
+  (if (not (pairp forms)) nil
+    (let ((f (car forms)))
+      (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f))
+               (equal (string-downcase (drv-sym-name (nth 1 f))) mname))
+        (mod-export-names (cdr (cdr f)) nil)
+        (file-mod-exports (cdr forms) mname)))))
+
+;; Fill in export lists for imported modules the entry file doesn't define, using the same lookup every tool
+;; shares over the entry directory and the caller's `--lib-dir` roots. A module this can't read exports nothing
+;; here, which fails closed exactly where a declared target needed it.
+(def- external-mod-exports ((srch mp/Search) (names (list str)) (m (map str (list str)))) -> (map str (list str))
+  (!fs-ro !try)
+  (if (null names) m
+    (let ((n (car names)))
+      (if (has m n) (external-mod-exports srch (cdr names) m)
+        (let ((f (mp/find-module srch n)))
+          (match (cdr f)
+            ((mp/Found p)
+             (let ((pr (xa-try (lambda () (parse-lisp (read-file p))))))
+               (external-mod-exports (car f) (cdr names)
+                 (put m n (if (eq (at pr 0) 'ok) (file-mod-exports (at pr 1) n) nil)))))
+            (_ (external-mod-exports (car f) (cdr names) (put m n nil)))))))))
+
+;; Library roots the caller passed, in order.
+(def- lib-dirs-of ((args (list str)) (acc (list str))) -> (list str)
+  (cond ((null args) (reverse acc))
+        ((and (equal (car args) "--lib-dir") (pairp (cdr args)))
+         (lib-dirs-of (cdr (cdr args)) (cons (nth 1 args) acc)))
+        (t (lib-dirs-of (cdr args) acc))))
 
 ;; Index just past the last `/` in `nm`, scanning from `i` with `acc` as the best seen so far.
 (def- fn-leaf-from ((nm str) (i i64) (acc i64)) -> i64
   (if (fx>= i (len nm)) acc (fn-leaf-from nm (fx+ i 1) (if (fx= (byte nm i) 47) (fx+ i 1) acc))))
 
-;; Module an import prefix names, where the prefix is an `:as` alias or the module name itself when the import
-;; wrote no alias. "" means this context imports nothing under that prefix.
-(def- src-alias-module ((imps (list any)) (pfx str)) -> str
+;; True when one import makes `mem` of its module visible the way the compiler allows. The module must export
+;; the name, since the snapshot also lists private functions. An aliased import with `:only` narrows qualified
+;; access to that list, while an unaliased one leaves every export reachable by module name.
+(def- import-allows-p ((i any) (mem str) (mexps (map str (list str))) (qualified bool)) -> bool
+  (and (has mexps (nth 0 i)) (not (null (member mem (get mexps (nth 0 i)))))
+       (or (not (nth 3 i)) (and qualified (equal (nth 1 i) "")) (not (null (member mem (nth 2 i)))))))
+
+;; The module-qualified name the imports so far bind a qualified spelling to, where the prefix is an `:as` alias
+;; or the module name itself when the import wrote none. "" means nothing imported yet allows it.
+(def- src-qualified-import ((imps (list any)) (pfx str) (mem str) (mexps (map str (list str)))) -> str
   (if (null imps) ""
     (let* ((i (car imps)) (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
-      (if (equal apfx pfx) (nth 0 i) (src-alias-module (cdr imps) pfx)))))
+      (if (and (equal apfx pfx) (import-allows-p i mem mexps t)) (cat (nth 0 i) "/" mem)
+        (src-qualified-import (cdr imps) pfx mem mexps)))))
 
-;; The module-qualified name an unaliased import binds `nm` to, honoring `:only`, or "" when none does. An import
-;; written with `:as` binds nothing unqualified, even beside a `:only` list. The source snapshot settles which
-;; module really defines the name, which is what an import without `:only` leaves open.
-(def- src-unqual-import ((imps (list any)) (nm str) (hset (map str bool))) -> str
+;; The module-qualified name an unaliased import binds `nm` to, or "" when none does. An import written with
+;; `:as` binds nothing unqualified, even beside a `:only` list, and only an exported name can be bound at all.
+(def- src-unqual-import ((imps (list any)) (nm str) (hset (map str bool)) (mexps (map str (list str)))) -> str
   (if (null imps) ""
     (let* ((i (car imps)) (q (cat (nth 0 i) "/" nm)))
-      (if (and (equal (nth 1 i) "") (or (not (nth 3 i)) (not (null (member nm (nth 2 i))))) (has hset q)) q
-        (src-unqual-import (cdr imps) nm hset)))))
+      (if (and (equal (nth 1 i) "") (import-allows-p i nm mexps nil) (has hset q)) q
+        (src-unqual-import (cdr imps) nm hset mexps)))))
 
 ;; The AIR function a declared export target names, following the compiler's own module rewriting. A qualified
-;; name goes through this context's imports, and an unqualified one goes to a definition in the enclosing module
-;; first, then to an unaliased import, then to the name as written.
-(def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (hset (map str bool))) -> str
+;; name goes through the imports written before it in this context. An unqualified one goes to a definition in
+;; the enclosing module first, then to an unaliased import, then to the name as written.
+(def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (hset (map str bool))
+                          (mexps (map str (list str)))) -> str
   (let* ((nm (string-downcase want)) (sl (fn-leaf-from nm 0 0)))
     (if (fx> sl 0)
-      (let ((m (src-alias-module imps (sub nm 0 (fx- sl 1)))))
-        (if (equal m "") nm (cat m (sub nm (fx- sl 1) (len nm)))))
+      (let ((q (src-qualified-import imps (sub nm 0 (fx- sl 1)) (sub nm sl (len nm)) mexps)))
+        (if (equal q "") nm q))
       (let* ((local (if (equal curmod "") nm (cat curmod "/" nm)))
-             (u (src-unqual-import imps nm hset)))
+             (u (src-unqual-import imps nm hset mexps)))
         (cond ((has hset local) local) ((not (equal u "")) u) (t nm))))))
 
 ;; Parameter types of a source `(export-c ...)` declaration.
@@ -668,27 +740,30 @@
     0))
 
 ;; One declared export as `(c-sym resolved-air-fn param-tys ret-ty on-err)`.
-(def- src-exp-record ((f any) (curmod str) (imps (list any)) (hset (map str bool))) -> any
+(def- src-exp-record ((f any) (curmod str) (imps (list any)) (hset (map str bool)) (mexps (map str (list str)))) -> any
   (let* ((r4 (if (pairp (cdr (cdr (cdr (cdr f))))) (cdr (cdr (cdr (cdr f)))) nil))
          (arr (and (pairp r4) (equal (drv-sym-name (car r4)) "->") (pairp (cdr r4))))
          (ret (cond (arr (drv-sym-name (nth 1 r4))) ((pairp r4) (drv-sym-name (car r4))) (t ""))))
-    (list (nth 1 f) (resolve-exp-target (drv-sym-name (nth 2 f)) curmod imps hset)
+    (list (nth 1 f) (resolve-exp-target (drv-sym-name (nth 2 f)) curmod imps hset mexps)
       (src-exp-param-tys (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) nil) ret
       (src-exp-on-error (if (and arr (pairp (cdr (cdr r4)))) (cdr (cdr r4)) nil) ret))))
 
-;; Declared exports in one source context, entering each top-level module with that module's own imports. Only a
-;; form written directly at the top level or directly inside a module declares an export, so nothing else is read.
-(def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (hset (map str bool)) (acc (list any))) -> (list any)
+;; Declared exports in one source context, entering each top-level module with an empty import list of its own.
+;; Imports take effect as the scan reaches them, the way the compiler applies them, so an export written before
+;; an import can't see it. Only a form written directly at the top level or directly inside a module declares an
+;; export, so nothing else is read.
+(def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (hset (map str bool))
+                     (mexps (map str (list str))) (acc (list any))) -> (list any)
   (if (not (pairp forms)) acc
-    (let ((f (car forms)))
+    (let* ((f (car forms)) (imp (src-import-record f)))
       (cond
+        ((not (null imp)) (scan-src-exps (cdr forms) curmod (cons imp imps) hset mexps acc))
         ((and (equal (src-head f) "export-c") (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)))
-         (scan-src-exps (cdr forms) curmod imps hset (cons (src-exp-record f curmod imps hset) acc)))
+         (scan-src-exps (cdr forms) curmod imps hset mexps (cons (src-exp-record f curmod imps hset mexps) acc)))
         ((and (equal curmod "") (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
-         (let ((body (cdr (cdr f))))
-           (scan-src-exps (cdr forms) curmod imps hset
-             (scan-src-exps body (string-downcase (drv-sym-name (nth 1 f))) (src-imports body nil) hset acc))))
-        (t (scan-src-exps (cdr forms) curmod imps hset acc))))))
+         (scan-src-exps (cdr forms) curmod imps hset mexps
+           (scan-src-exps (cdr (cdr f)) (string-downcase (drv-sym-name (nth 1 f))) nil hset mexps acc)))
+        (t (scan-src-exps (cdr forms) curmod imps hset mexps acc))))))
 
 ;; One declared export at a time: it must be in the compiler metadata bound to exactly the function the source
 ;; names, with the source signature, among the binary exports (Stage 3 binds that list to the decoded module),
@@ -716,7 +791,7 @@
 ;; `--verify-compile-fn` picks a scope, so a scope chosen through untrusted metadata can't hide the declared
 ;; function. The check runs one way only, because a macro can declare an export that no literal `(export-c ...)`
 ;; in the entry file names, and Stage 3 certifies those as before.
-(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any)) -> any (!fs !try)
+(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any) (pass (list str))) -> any (!fs !try)
   (if (or (equal file-p "") (not (sh/file-p file-p)))
     (cons nil (cat "source file not readable for export-c verification: " file-p))
     (let* ((pr (xa-try (lambda () (parse-lisp (read-file file-p)))))
@@ -726,8 +801,10 @@
       (cond
         ((not (eq (at pr 0) 'ok)) (cons nil (cat "failed parsing source file for export-c declarations: " file-p)))
         ((not (car ix)) ix)
-        (t (let ((hset (air-fn-name-set hmod-sx)))
-             (check-src-exps-loop (scan-src-exps (at pr 1) "" (src-imports (at pr 1) nil) hset nil)
+        (t (let* ((forms (at pr 1))
+                  (mexps (external-mod-exports (mp/open-search (sh/dirname file-p) (lib-dirs-of pass nil))
+                           (all-imported-mods forms nil) (local-mod-exports forms (map)))))
+             (check-src-exps-loop (scan-src-exps forms "" nil (air-fn-name-set hmod-sx) mexps nil)
                (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))
 
 ;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
@@ -1023,7 +1100,7 @@
                                  (if (equal arch "wasm32")
                                    (let* ((wp (xa-try (lambda () (parse-lisp (nth 1 t-snap)))))
                                           (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil)))
-                                     (check-wasm-src-exports file-p wsx hmod-full lmod-full))
+                                     (check-wasm-src-exports file-p wsx hmod-full lmod-full pass))
                                    (cons t "ok")))
                                ;; Resolve renamed C exports (`(export-c "pub" impl ...)`) AND internal AIR names on Wasm32 & native `.o`!
                                (fn-res
