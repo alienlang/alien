@@ -362,11 +362,9 @@
          (mac-p (sh/path-join tdir "pb_macro.aln")) (macc-p (sh/path-join tdir "pb_macro_cand.aln"))
          ;; A macro defines top-level `f`, and the top level has no local map, so the import still wins for `x`.
          (mac-defs (cat "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"af\" f ((x i64)) -> i64))\n"
-                        "(defmacro mk () '(def f ((x i64)) -> i64 (fx+ x 1)))\n"
-                        "(defmacro ex-tf () '(export-c \"tf\" f ((x i64)) -> i64))\n"
-                        "(defmacro ex-x () '(export-c \"x\" f ((x i64)) -> i64))\n"))
-         (_mac (write-file mac-p (cat mac-defs "(mk) (ex-tf) (import a) (export-c \"x\" f ((x i64)) -> i64)\n")))
-         (_macc (write-file macc-p (cat mac-defs "(mk) (ex-tf) (ex-x) (import a)\n")))
+                        "(defmacro mk () '(def f ((x i64)) -> i64 (fx+ x 1)))\n"))
+         (_mac (write-file mac-p (cat mac-defs "(mk) (export-c \"tf\" f ((x i64)) -> i64) (import a) (export-c \"x\" f ((x i64)) -> i64)\n")))
+         (_macc (write-file macc-p (cat mac-defs "(mk) (export-c \"tf\" f ((x i64)) -> i64) (export-c \"x\" f ((x i64)) -> i64) (import a)\n")))
          (o5 (sh/path-join sout "w32_macro.wasm")) (o6 (sh/path-join sout "w32_macro_rebind.wasm"))
          (shk-p (sh/path-join tdir "pb_shaken.aln")) (shkc-p (sh/path-join tdir "pb_shaken_cand.aln"))
          (shk2-p (sh/path-join tdir "pb_shaken2.aln")) (shk2c-p (sh/path-join tdir "pb_shaken2_cand.aln"))
@@ -390,7 +388,12 @@
          (_pg (write-file pg-p (cat pg-defs
                                  "(progn (id (def h ((x i64)) -> i64 (fx+ x 2))) (export-c \"g\" g ((x i64)) -> i64))\n")))
          (_pgc (write-file pgc-p pg-defs))
-         (o9x (sh/path-join sout "w32_progn.wasm")) (o10x (sh/path-join sout "w32_progn_drop.wasm")))
+         (o9x (sh/path-join sout "w32_progn.wasm")) (o10x (sh/path-join sout "w32_progn_drop.wasm"))
+         (pgr-p (sh/path-join tdir "pb_progn_rebind_cand.aln"))
+         (_pgr (write-file pgr-p (cat pg-defs "(export-c \"g\" f ((x i64)) -> i64)\n")))
+         (mc-p (sh/path-join tdir "pb_macall.aln"))
+         (_mcx (write-file mc-p (cat pg-defs "(id (export-c \"g\" g ((x i64)) -> i64))\n")))
+         (o11x (sh/path-join sout "w32_progn_rebind.wasm")) (o12x (sh/path-join sout "w32_macall.wasm")))
     (and
       (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
@@ -435,8 +438,20 @@
         "declared export-c missing from compiler Wasm metadata: g"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
               "--target" "wasm32" "--out-obj" o10x))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p pg-p pgr-p "")
+      (expect-rc-sub "LIVE progn export: g rebound to f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: g -> f, source declares g"
+        (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
+              "--target" "wasm32" "--out-obj" o11x))
+      ;; A literal export inside a macro call fails closed, dropped candidate or not.
+      (arm-export-wrap wrap-p wrap0 good-p bad-p mc-p pgc-p "")
+      (expect-rc-sub "LIVE macro-call export: unsupported position rejected -> exit 1" 1
+        "unsupported literal export-c in macro expansion position"
+        (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mc-p
+              "--target" "wasm32" "--out-obj" o12x))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
-               (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))) t
+               (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))
+               (not (sh/exists-p o11x)) (not (sh/exists-p o12x))) t
         (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!

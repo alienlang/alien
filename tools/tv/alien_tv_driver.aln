@@ -650,21 +650,11 @@
     (let ((m (car ms)))
       (cond ((and (symbolp m) (equal (string-downcase (drv-sym-name m)) ":super"))
              (trait-method-names (if (pairp (cdr ms)) (cdr (cdr ms)) nil) acc))
-            (t (let ((n (if (and (pairp m) (member (src-head m) (list "def" "defun" ":type"))
+            ((equal (src-head m) ":type") (trait-method-names (cdr ms) acc))
+            (t (let ((n (if (and (pairp m) (member (src-head m) (list "def" "defun"))
                                  (pairp (cdr m)))
                           (hdr-name (nth 1 m)) (hdr-name m))))
                  (trait-method-names (cdr ms) (if (equal n "") acc (cons n acc)))))))))
-
-;; Field specs of a struct in flat, grouped or old untyped syntax.
-(def- struct-fields ((f any)) -> any
-  (let ((r2 (cdr (cdr f))))
-    (if (and (pairp r2) (null (cdr r2)) (pairp (car r2)))
-      (let ((f0 (car r2)))
-        (if (or (pairp (car f0)) (and (pairp (cdr f0)) (null (cdr (cdr f0)))
-                                      (not (member (hdr-name (nth 1 f0))
-                                             (list "i64" "int" "f64" "bool" "str" "any" "sym" "void")))))
-          f0 r2))
-      r2)))
 
 ;; Aliases a body binds the `macros` module to.
 (def- macros-aliases ((forms any) (acc (list str))) -> (list str)
@@ -681,6 +671,63 @@
       (and (fx> (len h) 8) (equal (sub h (fx- (len h) 8) (len h)) "/newtype")
            (not (null (member (sub h 0 (fx- (len h) 8)) als))))))
 
+;; True for a struct whose fields arrive as one list, where old, grouped and typed syntax need the compiler's
+;; type scope to tell apart. Its accessors are unsupported here rather than guessed.
+(def- single-list-struct-p ((f any)) -> bool
+  (let ((r2 (cdr (cdr f)))) (and (pairp r2) (null (cdr r2)) (pairp (car r2)))))
+
+;; Every symbol in a form, downcased.
+(def- form-symbols ((x any) (acc (list str))) -> (list str)
+  (cond ((symbolp x) (cons (string-downcase (drv-sym-name x)) acc))
+        ((pairp x) (form-symbols (cdr x) (form-symbols (car x) acc))) (t acc)))
+
+;; Accessor-shaped names for candidate fields.
+(def- accessor-names ((pfx str) (syms (list str)) (acc (list str))) -> (list str)
+  (if (null syms) acc
+    (accessor-names pfx (cdr syms) (cons (cat pfx "-" (car syms)) (cons (cat pfx "-with-" (car syms)) acc)))))
+
+;; Associated type names of one trait.
+(def- trait-assoc-names ((ms any) (acc (list str))) -> (list str)
+  (if (not (pairp ms)) acc
+    (let ((m (car ms)))
+      (trait-assoc-names (cdr ms)
+        (if (and (equal (src-head m) ":type") (pairp (cdr m))) (cons (hdr-name (nth 1 m)) acc) acc)))))
+
+;; Generated names this check won't resolve by cloning more of the front end: newtype carriers, accessors of a
+;; single-list struct, and trait associated types. A declared target naming one rejects as unsupported.
+(def- mod-unsupported-names ((forms any) (als (list str)) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let* ((f (car forms)) (h (src-head f)) (n (if (pairp (cdr f)) (hdr-name (nth 1 f)) "")))
+      (mod-unsupported-names (cdr forms) als
+        (cond ((equal n "") acc)
+              ((newtype-head-p h als)
+               (let ((fld (if (and (pairp (cdr (cdr (cdr f)))) (symbolp (nth 3 f)))
+                            (string-downcase (drv-sym-name (nth 3 f))) "val")))
+                 (append (list n (cat "make-" n) (cat n "-p") (cat n "-" fld) (cat n "-with-" fld)) acc)))
+              ((and (or (equal h "struct") (equal h "defstruct")) (single-list-struct-p f))
+               (accessor-names n (form-symbols (car (cdr (cdr f))) nil) acc))
+              ((equal h "trait") (trait-assoc-names (cdr (cdr f)) acc))
+              (t acc))))))
+
+;; True when a form contains a literal export declaration anywhere inside it.
+(def- contains-export-c-p ((x any)) -> bool
+  (and (pairp x) (or (equal (src-head x) "export-c")
+                     (contains-export-c-p (car x)) (contains-export-c-p (cdr x)))))
+
+;; True when a declaration-position form may turn a nested literal export into a declaration through macro
+;; expansion. Known declarations can't, apart from macro definitions, whose templates can.
+(def- unsupported-decl-form-p ((f any)) -> bool
+  (let ((h (src-head f)))
+    (cond ((or (equal h "progn") (equal h "module")) (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f))))
+          ((equal h "impl") (unsupported-decl-forms-p (cdr (cdr f))))
+          ((member h (list "export-c" "import" "export" "def" "def-" "defun" "defun-local" "struct" "defstruct"
+                           "data" "type" "trait" "extern-c" "law" "bidi-law" "verify-theorem" "newtype")) nil)
+          (t (contains-export-c-p f)))))
+
+;; Any unsupported literal export in declaration positions.
+(def- unsupported-decl-forms-p ((forms any)) -> bool
+  (and (pairp forms) (or (unsupported-decl-form-p (car forms)) (unsupported-decl-forms-p (cdr forms)))))
+
 ;; Names one module body defines, following the compiler's definition map: literal functions and macros, plus
 ;; the constructors, predicates, accessors and trait methods declarations generate. A macro-generated definition
 ;; isn't here, because the compiler collects this map before expanding macros.
@@ -691,14 +738,10 @@
         (cond ((or (equal n "") (not (pairp f))) acc)
               ((member h (list "def" "def-" "defun" "defun-local" "defmacro" "type")) (cons n acc))
               ((or (equal h "struct") (equal h "defstruct"))
-               (field-def-names n (struct-fields f) t (cons n (cons (cat "make-" n) (cons (cat n "-p") acc)))))
+               (let ((base (cons n (cons (cat "make-" n) (cons (cat n "-p") acc)))))
+                 (if (single-list-struct-p f) base (field-def-names n (cdr (cdr f)) t base))))
               ((equal h "data") (data-def-names (cdr (cdr f)) (cons n (cons (cat n "-p") acc))))
               ((equal h "trait") (trait-method-names (cdr (cdr f)) (cons n acc)))
-              ((newtype-head-p h als)
-               (let ((fld (if (and (pairp (cdr (cdr (cdr f)))) (symbolp (nth 3 f)))
-                            (string-downcase (drv-sym-name (nth 3 f))) "val")))
-                 (cons n (cons (cat "make-" n) (cons (cat n "-p")
-                           (cons (cat n "-" fld) (cons (cat n "-with-" fld) acc)))))))
               (t acc))))))
 
 ;; Definition names of one module body.
@@ -718,12 +761,14 @@
   (let ((exps (mod-export-names forms nil))) (exported-trait-methods forms exps exps)))
 
 ;; Definition sets of the modules these forms define, by module name.
-(def- local-mod-defs ((forms any) (m (map str (list str)))) -> (map str (list str))
+(def- local-mod-defs ((forms any) (m (map str any))) -> (map str any)
   (if (not (pairp forms)) m
     (let ((f (car forms)))
       (local-mod-defs (cdr forms)
         (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
-          (put m (string-downcase (drv-sym-name (nth 1 f))) (mod-def-names (cdr (cdr f)) nil)) m)))))
+          (put m (string-downcase (drv-sym-name (nth 1 f)))
+               (cons (mod-def-names (cdr (cdr f)) nil)
+                     (mod-unsupported-names (cdr (cdr f)) (macros-aliases (cdr (cdr f)) nil) nil))) m)))))
 
 ;; Export lists of the modules these forms define, by module name.
 (def- local-mod-exports ((forms any) (m (map str (list str)))) -> (map str (list str))
@@ -805,35 +850,48 @@
   (and (has mexps (nth 0 i)) (not (null (member mem (get mexps (nth 0 i)))))
        (or (not (nth 3 i)) (and qualified (equal (nth 1 i) "")) (not (null (member mem (nth 2 i)))))))
 
+;; True when a module generates `nm` through a shape this check rejects rather than resolves.
+(def- unsupported-name-p ((mdefs (map str any)) (mod str) (nm str)) -> bool
+  (and (has mdefs mod) (not (null (member nm (cdr (get mdefs mod)))))))
+
 ;; The module-qualified name the imports so far bind a qualified spelling to, where the prefix is an `:as` alias
 ;; or the module name itself when the import wrote none. "" means nothing imported yet allows it.
-(def- src-qualified-import ((imps (list any)) (pfx str) (mem str) (mexps (map str (list str)))) -> str
-  (if (null imps) ""
-    (let* ((i (car imps)) (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
-      (if (and (equal apfx pfx) (import-allows-p i mem mexps t)) (cat (nth 0 i) "/" mem)
-        (src-qualified-import (cdr imps) pfx mem mexps)))))
+(def- src-qualified-import ((imps (list any)) (pfx str) (mem str) (mdefs (map str any)) (mexps (map str (list str)))) -> str
+  (if (null imps)
+    ""
+    (let* ((i (car imps))
+           (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
+      (cond
+        ((and (equal apfx pfx) (unsupported-name-p mdefs (nth 0 i) mem))
+         (cat "unsupported:" mem))
+        ((and (equal apfx pfx) (import-allows-p i mem mexps t))
+         (cat (nth 0 i) "/" mem))
+        (t (src-qualified-import (cdr imps) pfx mem mdefs mexps))))))
 
 ;; The module-qualified name an unaliased import binds `nm` to, or "" when none does. An import written with
 ;; `:as` binds nothing unqualified, even beside a `:only` list, and only an exported name can be bound at all.
-(def- src-unqual-import ((imps (list any)) (nm str) (mexps (map str (list str)))) -> str
+(def- src-unqual-import ((imps (list any)) (nm str) (mdefs (map str any)) (mexps (map str (list str)))) -> str
   (if (null imps) ""
     (let* ((i (car imps)) (q (cat (nth 0 i) "/" nm)))
-      (if (and (equal (nth 1 i) "") (import-allows-p i nm mexps nil) ) q
-        (src-unqual-import (cdr imps) nm mexps)))))
+      (cond ((and (equal (nth 1 i) "") (unsupported-name-p mdefs (nth 0 i) nm)
+                    (has mexps (nth 0 i)) (member nm (get mexps (nth 0 i)))) (cat "unsupported:" nm))
+              ((and (equal (nth 1 i) "") (import-allows-p i nm mexps nil)) q)
+              (t (src-unqual-import (cdr imps) nm mdefs mexps))))))
 
 ;; The AIR function a declared export target names, following the compiler's own module rewriting. A qualified
 ;; name goes through the imports written before it in this context. Inside a module an unqualified one goes to
 ;; a definition there first, while the top level has no local map and an unaliased import wins over the bare
 ;; name, which is how the compiler rewrites a macro-defined top-level function beside an import.
-(def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (mdefs (map str (list str)))
+(def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (mdefs (map str any))
                           (mexps (map str (list str)))) -> str
   (let* ((nm (string-downcase want)) (sl (fn-leaf-from nm 0 0)))
     (if (fx> sl 0)
-      (let ((q (src-qualified-import imps (sub nm 0 (fx- sl 1)) (sub nm sl (len nm)) mexps)))
+      (let ((q (src-qualified-import imps (sub nm 0 (fx- sl 1)) (sub nm sl (len nm)) mdefs mexps)))
         (if (equal q "") nm q))
       (let* ((local (if (equal curmod "") "" (cat curmod "/" nm)))
-             (u (src-unqual-import imps nm mexps)))
-        (cond ((and (not (equal curmod "")) (has mdefs curmod) (member nm (get mdefs curmod))) local)
+             (u (src-unqual-import imps nm mdefs mexps)))
+        (cond ((and (not (equal curmod "")) (unsupported-name-p mdefs curmod nm)) (cat "unsupported:" nm))
+              ((and (not (equal curmod "")) (has mdefs curmod) (member nm (car (get mdefs curmod)))) local)
               ((not (equal u "")) u) (t nm))))))
 
 ;; Parameter types of a source `(export-c ...)` declaration.
@@ -853,7 +911,7 @@
     0))
 
 ;; One declared export as `(c-sym resolved-air-fn param-tys ret-ty on-err)`.
-(def- src-exp-record ((f any) (curmod str) (imps (list any)) (mdefs (map str (list str))) (mexps (map str (list str)))) -> any
+(def- src-exp-record ((f any) (curmod str) (imps (list any)) (mdefs (map str any)) (mexps (map str (list str)))) -> any
   (let* ((r4 (if (pairp (cdr (cdr (cdr (cdr f))))) (cdr (cdr (cdr (cdr f)))) nil))
          (arr (and (pairp r4) (equal (drv-sym-name (car r4)) "->") (pairp (cdr r4))))
          (ret (cond (arr (drv-sym-name (nth 1 r4))) ((pairp r4) (drv-sym-name (car r4))) (t ""))))
@@ -865,7 +923,7 @@
 ;; Imports take effect as the scan reaches them, the way the compiler applies them, so an export written before
 ;; an import can't see it. A `progn` that reaches macro expansion splices into its context, so literal exports
 ;; inside one count too, while imports and definitions there never entered the compiler's maps.
-(def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str (list str)))
+(def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str any))
                      (mexps (map str (list str))) (acc (list any))) -> (list any)
   (if (not (pairp forms)) acc
     (let* ((f (car forms)) (imp (src-import-record f)))
@@ -882,7 +940,7 @@
         (t (scan-src-exps (cdr forms) curmod imps mdefs mexps acc))))))
 
 ;; Literal exports inside a spliced `progn`, nested ones included, under the imports already in effect.
-(def- scan-progn-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str (list str)))
+(def- scan-progn-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str any))
                        (mexps (map str (list str))) (acc (list any))) -> (list any)
   (if (not (pairp forms)) acc
     (let ((f (car forms)))
@@ -903,6 +961,8 @@
            (afn (if (pairp e) (nth 2 e) ""))
            (oe (if (and (pairp e) (fx= (proper-len e 0) 6)) (nth 5 e) 0)))
       (cond
+        ((and (fx>= (len (nth 1 d)) 12) (equal (sub (nth 1 d) 0 12) "unsupported:"))
+         (cons nil (cat "unsupported export-c target for Wasm32 verification: " cs " -> " (sub (nth 1 d) 12 (len (nth 1 d))))))
         ((null e) (cons nil (cat "declared export-c missing from compiler Wasm metadata: " cs)))
         ((not (has bin cs)) (cons nil (cat "declared export-c missing from Wasm binary exports: " cs)))
         ((not (equal afn (nth 1 d)))
@@ -933,9 +993,12 @@
         (t (let* ((prog (concatenated-program file-p (at pr 1) lib-dirs))
                   (forms (if (car prog) (cdr prog) nil))
                   (mexps (local-mod-exports forms (map))))
-             (if (not (car prog)) prog
+             (cond ((not (car prog)) prog)
+                   ((unsupported-decl-forms-p forms)
+                    (cons nil "unsupported literal export-c in macro expansion position for Wasm32 verification"))
+                   (t
              (check-src-exps-loop (scan-src-exps forms "" nil (local-mod-defs forms (map)) mexps nil)
-               (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx)))))))))
+               (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))))
 
 ;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
 ;; BOTH renamed export names (`(export-c "public_name" implementation ...)`) AND internal AIR function names
