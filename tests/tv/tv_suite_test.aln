@@ -481,8 +481,47 @@
               "--target" "wasm32" "--out-obj" o15x))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
                (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))
-               (not (sh/exists-p o11x)) (not (sh/exists-p o12x))) t
+               (not (sh/exists-p o11x)) (not (sh/exists-p o12x)) (not (sh/exists-p o13x)) (not (sh/exists-p o15x))) t
         (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
+
+
+;; Finite declaration matrix for the Wasm32 export check: context, macro origin, name shape and position, with
+;; every earlier bypass and false rejection kept as a named control. Rejections must never publish.
+(def- test-decl-matrix ((tdir str) (lean-bin str) (cases (list any))) -> bool (!io !fs !exec !try)
+  (if (null cases) t
+    (let* ((c (car cases)) (src (sh/path-join tdir (cat "mx_" (nth 0 c) ".aln")))
+           (out (sh/path-join tdir (cat "mx_" (nth 0 c) ".wasm"))))
+      (write-file src (nth 2 c))
+      (and (expect-rc (cat "LIVE declaration matrix: " (nth 0 c)) (nth 1 c)
+             (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib-dir" "lib" "--lib" "--file" src
+                   "--target" "wasm32" "--out-obj" out))
+           (if (and (fx= (nth 1 c) 1) (sh/exists-p out))
+             (progn (print-err (cat "  [FAIL] matrix case published: " (nth 0 c))) nil) t)
+           (test-decl-matrix tdir lean-bin (cdr cases))))))
+
+;; The matrix rows themselves.
+(def- decl-matrix-cases () -> (list any)
+  (list
+        (list "shadow-def-progn" 1 "(module m (export def) (defmacro def (&rest xs) '(export-c \"s\" f ((x i64)) -> i64)))\n(import m)\n(def f ((x i64)) -> i64 x)\n(export-c \"g\" f ((x i64)) -> i64)\n(progn (def ignored))\n")
+        (list "shadow-slash-newtype" 1 "(defmacro foo/newtype () '(export-c \"s\" f ((x i64)) -> i64))\n(def f ((x i64)) -> i64 x)\n(export-c \"g\" f ((x i64)) -> i64)\n(foo/newtype)\n")
+        (list "macro-call-decl" 1 "(defmacro mk () '(export-c \"s\" f ((x i64)) -> i64))\n(def f ((x i64)) -> i64 x)\n(export-c \"g\" f ((x i64)) -> i64)\n(mk)\n")
+        (list "macro-helper" 1 "(def h () '(export-c \"s\" f ((x i64)) -> i64))\n(defmacro mk () (h))\n(def f ((x i64)) -> i64 x)\n(export-c \"g\" f ((x i64)) -> i64)\n(mk)\n")
+        (list "macro-synthesized" 1 "(defmacro mk () (list (sym (cat \"export\" \"-c\")) \"s\" 'f '((x i64)) '-> 'i64))\n(def f ((x i64)) -> i64 x)\n(export-c \"g\" f ((x i64)) -> i64)\n(mk)\n")
+        (list "progn-macro" 1 "(defmacro id (x) x)\n(def f ((x i64)) -> i64 x)\n(progn (id (def h ((x i64)) -> i64 x)) (export-c \"g\" f ((x i64)) -> i64))\n")
+        (list "impl-local-macro" 1 "(trait (Tr a) (m ((x a)) -> i64))\n(defmacro mk-m () '(def m ((x i64)) -> i64 1))\n(impl (Tr i64) (mk-m))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-slash-macro" 1 "(defmacro a/m (x) `(def meth ((v i64)) -> i64 ,x))\n(trait (Tr a) (meth ((v a)) -> i64))\n(impl (Tr i64) (a/m 7))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-empty-macro" 1 "(trait (Tr a) (m ((x a)) -> i64))\n(defmacro || () '(def m ((x i64)) -> i64 1))\n(impl (Tr i64) (||))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-top-macro-in-module" 1 "(defmacro m (x) `(def meth ((v i64)) -> i64 ,x))\n(trait (Tr a) (meth ((v a)) -> i64))\n(module b (export run) (impl (Tr i64) (m 7)) (def run ((x i64)) -> i64 x))\n(import b)\n(def g ((x i64)) -> i64 (b/run x))\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-progn" 1 "(trait (Tr a) (m ((x a)) -> i64) (m2 ((x a)) -> i64))\n(defmacro mk () '(def m2 ((x i64)) -> i64 2))\n(impl (Tr i64) (progn (def m ((x i64)) -> i64 1) (mk)))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-imported-macro" 1 "(module a (export mk) (defmacro mk () '(def m ((x i64)) -> i64 1)))\n(import a)\n(trait (Tr a) (m ((x a)) -> i64))\n(impl (Tr i64) (a/mk))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "impl-aliased-macro" 1 "(module a (export mk) (defmacro mk () '(def m ((x i64)) -> i64 1)))\n(import a :as x)\n(trait (Tr a) (m ((x a)) -> i64))\n(impl (Tr i64) (x/mk))\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "private-sibling-trait" 0 "(module a (export helper) (defmacro tag () '1) (def helper ((x i64)) -> i64 (fx+ x (tag))))\n(module b (export run) (trait (Tag a) (m ((x a)) -> i64)) (impl (a) (Tag (list a)) (def m ((x (list a))) -> i64 7)) (def run ((x i64)) -> i64 x))\n(import a)\n(import b)\n(def g ((x i64)) -> i64 x)\n(export-c \"g\" g ((x i64)) -> i64)\n")
+        (list "only-excluded-trait" 0 "(module a (export s-x g) (struct s ((x i64))) (def g ((x i64)) -> i64 x))\n(module b (export s-x) (def s-x ((x i64)) -> i64 (fx+ x 1)))\n(import b)\n(import a :only (g))\n(export-c \"sx\" s-x ((x i64)) -> i64)\n")
+        (list "impl-param-def" 0 "(trait (Tag a) (tag ((x a)) -> i64))\n(impl (def) (Tag (list def)) (def tag ((x (list def))) -> i64 7))\n(def f ((x i64)) -> i64 x)\n(export-c \"f\" f ((x i64)) -> i64)\n")
+        (list "impl-assoc" 0 "(trait (Wrap a) (:type Out) (unwrap ((x a)) -> Out))\n(impl (Wrap i64) (:type Out i64) (def unwrap ((x i64)) -> i64 (fx+ x 1)))\n(def f ((x i64)) -> i64 (unwrap x))\n(export-c \"f\" f ((x i64)) -> i64)\n")
+        (list "quoted-data" 0 "(def f ((x i64)) -> i64 x)\n(export-c \"f\" f ((x i64)) -> i64)\n(def q () '(export-c \"z\" z))\n")
+        (list "newtype-target" 1 "(module m (newtype nid i64) (export-c \"y\" nid-p ((x i64)) -> bool))\n")
+        (list "modules-honest" 0 "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 1)) (export-c \"f_a\" f ((x i64)) -> i64))\n(module b (export f) (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"f_b\" f ((x i64)) -> i64))\n(def f ((x i64)) -> i64 (fx+ x 10))\n(export-c \"f_top\" f ((x i64)) -> i64)\n")))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
 (def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)
@@ -675,6 +714,7 @@
 
       ;; 4. LIVE Panel B scratch-root miscompile exploit on ALL 3 targets + Round 3 security/scaling regressions
       (test-live-miscompile-exploit tdir lean-bin)
+      (test-decl-matrix tdir lean-bin (decl-matrix-cases))
       (test-round3-regressions tdir lean-bin p-aln no-out)
 
       ;; 5. CLI allowlist & path collision checks (exit 2, zero output)

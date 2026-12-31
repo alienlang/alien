@@ -709,26 +709,55 @@
               ((equal h "trait") (trait-assoc-names (cdr (cdr f)) acc))
               (t acc))))))
 
-;; Leaf names of every macro the program defines, wherever it lives.
-(def- program-macro-names ((forms any) (acc (list str))) -> (list str)
+;; Macro names one context defines directly.
+(def- context-macro-names ((forms any) (acc (list str))) -> (list str)
   (if (not (pairp forms)) acc
     (let ((f (car forms)))
-      (program-macro-names (cdr forms)
-        (cond ((and (equal (src-head f) "defmacro") (pairp (cdr f)))
-               (let ((n (hdr-name (nth 1 f))))
-                 (cons (sub n (fn-leaf-from n 0 0) (len n)) acc)))
-              ((equal (src-head f) "module") (program-macro-names (cdr (cdr f)) acc))
-              ((equal (src-head f) "progn") (program-macro-names (cdr f) acc))
+      (context-macro-names (cdr forms)
+        (cond ((and (equal (src-head f) "defmacro") (pairp (cdr f))) (cons (hdr-name (nth 1 f)) acc))
+              ((equal (src-head f) "progn") (context-macro-names (cdr f) acc))
               (t acc))))))
+
+;; Macros by context, with the top level under the empty name.
+(def- program-macros ((forms any) (m (map str (list str)))) -> (map str (list str))
+  (if (not (pairp forms)) m
+    (let ((f (car forms)))
+      (program-macros (cdr forms)
+        (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
+          (put m (string-downcase (drv-sym-name (nth 1 f))) (context-macro-names (cdr (cdr f)) nil)) m)))))
+
+;; True when an imported module makes a macro visible under this import.
+(def- imported-macro-p ((imps (list any)) (nm str) (qualified bool) (pfx str)
+                        (macs (map str (list str))) (mexps (map str (list str))) (mdefs (map str any))) -> bool
+  (and (pairp imps)
+       (let* ((i (car imps)) (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
+         (or (and (if qualified (equal apfx pfx) (equal (nth 1 i) ""))
+                  (has macs (nth 0 i)) (member nm (get macs (nth 0 i)))
+                  (import-allows-p i nm mexps qualified))
+             (imported-macro-p (cdr imps) nm qualified pfx macs mexps mdefs)))))
+
+;; True when a head can resolve to a macro in this context, respecting module boundaries and imports.
+(def- visible-macro-p ((h str) (curmod str) (imps (list any))
+                       (macs (map str (list str))) (mexps (map str (list str))) (mdefs (map str any))) -> bool
+  (let ((sl (fn-leaf-from h 0 0)))
+    (if (fx> sl 0)
+      (or (and (equal curmod "") (has macs "") (not (null (member h (get macs "")))))
+          (imported-macro-p imps (sub h sl (len h)) t (sub h 0 (fx- sl 1)) macs mexps mdefs))
+      (or (and (has macs curmod) (not (null (member h (get macs curmod)))))
+          (imported-macro-p imps h nil "" macs mexps mdefs)
+          (and (not (equal curmod "")) (has macs "") (member h (get macs ""))
+               (not (and (has mdefs curmod) (member h (car (get mdefs curmod)))))
+               (equal (src-unqual-import imps h mdefs mexps) ""))))))
 
 ;; True when a declaration-position form isn't one this check knows exactly. Any other head may be a macro call,
 ;; and a macro can build an export name no literal form spells, call ordinary helpers, or emit nothing at all.
 ;; The driver won't clone the expander to tell those apart, so certification rejects it as unsupported.
-(def- unsupported-decl-form-p ((f any) (macs (list str))) -> bool
+(def- unsupported-decl-form-p ((f any) (curmod str) (imps (list any)) (macs (map str (list str))) (mexps (map str (list str))) (mdefs (map str any))) -> bool
   (let ((h (src-head f)))
-    (cond ((or (equal h "progn") (equal h "module"))
-           (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f)) macs))
-          ((equal h "impl") (unsupported-impl-p f macs))
+    (cond ((equal h "progn") (unsupported-decl-forms-p (cdr f) curmod imps macs mexps mdefs))
+          ((and (equal h "module") (pairp (cdr f)) (symbolp (nth 1 f)))
+           (unsupported-decl-forms-p (cdr (cdr f)) (string-downcase (drv-sym-name (nth 1 f))) nil macs mexps mdefs))
+          ((equal h "impl") (unsupported-impl-p f curmod imps macs mexps mdefs))
           ((and (equal h "defmacro") (pairp (cdr f))
                 (member (hdr-name (nth 1 f))
                         (list "export-c" "extern-c" "law" "bidi-law" "verify-theorem" "newtype" "export" "progn" "def" "def-" "defun" "defun-local" "defmacro" "struct" "defstruct" "data" "type" "trait" "impl" "module" "import" ":type"))) t)
@@ -758,17 +787,22 @@
 
 ;; An impl's members, after one header or two depending on its shape. The compiler predicate runs after expansion,
 ;; so before it a macro call or progn in second position would look like a trait header and rejects here instead.
-(def- unsupported-impl-p ((f any) (macs (list str))) -> bool
+(def- unsupported-impl-p ((f any) (curmod str) (imps (list any)) (macs (map str (list str))) (mexps (map str (list str))) (mdefs (map str any))) -> bool
   (let ((h2 (if (and (pairp (cdr f)) (pairp (cdr (cdr f)))) (src-head (nth 2 f)) "")))
     (or (equal h2 "progn")
         (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (nth 2 f))
              (not (member h2 (list "def" "def-" "defun" "defun-local" ":type")))
-             (or (equal h2 "") (not (null (member (sub h2 (fn-leaf-from h2 0 0) (len h2)) macs)))))
+             (or (equal h2 "") (visible-macro-p h2 curmod imps macs mexps mdefs)))
         (unsupported-impl-members-p (if (parameterized-impl-p f) (cdr (cdr (cdr f))) (cdr (cdr f)))))))
 
-;; Any unsupported declaration in declaration positions.
-(def- unsupported-decl-forms-p ((forms any) (macs (list str))) -> bool
-  (and (pairp forms) (or (unsupported-decl-form-p (car forms) macs) (unsupported-decl-forms-p (cdr forms) macs))))
+;; Any unsupported declaration in one context, with imports taking effect in written order.
+(def- unsupported-decl-forms-p ((forms any) (curmod str) (imps (list any))
+                                (macs (map str (list str))) (mexps (map str (list str))) (mdefs (map str any))) -> bool
+  (and (pairp forms)
+       (let ((imp (src-import-record (car forms))))
+         (or (unsupported-decl-form-p (car forms) curmod imps macs mexps mdefs)
+             (unsupported-decl-forms-p (cdr forms) curmod
+               (if (null imp) imps (cons imp imps)) macs mexps mdefs)))))
 
 ;; Names one module body defines, following the compiler's definition map: literal functions and macros, plus
 ;; the constructors, predicates, accessors and trait methods declarations generate. A macro-generated definition
@@ -1035,7 +1069,7 @@
                   (forms (if (car prog) (cdr prog) nil))
                   (mexps (local-mod-exports forms (map))))
              (cond ((not (car prog)) prog)
-                   ((unsupported-decl-forms-p forms (program-macro-names forms nil))
+                   ((unsupported-decl-forms-p forms "" nil (put (program-macros forms (map)) "" (context-macro-names forms nil)) mexps (local-mod-defs forms (map)))
                     (cons nil "unsupported declaration form in macro expansion position for Wasm32 verification"))
                    (t
              (check-src-exps-loop (scan-src-exps forms "" nil (local-mod-defs forms (map)) mexps nil)
