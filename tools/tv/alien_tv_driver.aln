@@ -637,44 +637,65 @@
         (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
           (put m (string-downcase (drv-sym-name (nth 1 f))) (mod-export-names (cdr (cdr f)) nil)) m)))))
 
-;; Module names a list of imports names.
-(def- import-mod-names ((imps (list any)) (acc (list str))) -> (list str)
-  (if (null imps) acc (import-mod-names (cdr imps) (cons (nth 0 (car imps)) acc))))
+;; Import names written directly in one context, in order, skipping repeats and modules the file defines.
+(def- ordered-import-names ((forms any) (inlines (map str (list str))) (seen (map str bool))
+                            (acc (list str))) -> any
+  (if (not (pairp forms)) (cons seen acc)
+    (let ((r (src-import-record (car forms))))
+      (if (or (null r) (has inlines (nth 0 r)) (has seen (nth 0 r)))
+        (ordered-import-names (cdr forms) inlines seen acc)
+        (ordered-import-names (cdr forms) inlines (put seen (nth 0 r) t) (cons (nth 0 r) acc))))))
 
-;; Every module imported anywhere in the entry file, at the top level or inside a module.
-(def- all-imported-mods ((forms any) (acc (list str))) -> (list str)
-  (if (not (pairp forms)) acc
-    (let* ((f (car forms)) (r (src-import-record f)))
-      (all-imported-mods (cdr forms)
-        (cond ((not (null r)) (cons (nth 0 r) acc))
-              ((and (equal (src-head f) "module") (pairp (cdr f)))
-               (import-mod-names (src-imports (cdr (cdr f)) nil) acc))
-              (t acc))))))
+;; External imports of one file in source order, the way the CLI scanner collects them: top-level imports and the
+;; imports inside each module, deduplicated, with modules the file defines left out.
+(def- file-external-imports ((forms any) (inlines (map str (list str))) (seen (map str bool))
+                             (acc (list str))) -> (list str)
+  (if (not (pairp forms)) (reverse acc)
+    (let* ((f (car forms))
+           (r (if (and (equal (src-head f) "module") (pairp (cdr f)))
+                (ordered-import-names (cdr (cdr f)) inlines seen acc)
+                (ordered-import-names (list f) inlines seen acc))))
+      (file-external-imports (cdr forms) inlines (car r) (cdr r)))))
 
-;; Export list of the named module in one parsed file, or nil when the file hasn't got it.
-(def- file-mod-exports ((forms any) (mname str)) -> (list str)
-  (if (not (pairp forms)) nil
-    (let ((f (car forms)))
-      (if (and (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f))
-               (equal (string-downcase (drv-sym-name (nth 1 f))) mname))
-        (mod-export-names (cdr (cdr f)) nil)
-        (file-mod-exports (cdr forms) mname)))))
+;; Push visit frames for `names`, given reversed, so the stack visits them in source order.
+(def- push-dep-visits ((names (list str)) (stack (list any))) -> (list any)
+  (if (null names) stack (push-dep-visits (cdr names) (cons (list 'visit (car names)) stack))))
 
-;; Fill in export lists for imported modules the entry file doesn't define, using the same lookup every tool
-;; shares over the entry directory and the caller's `--lib-dir` roots. A module this can't read exports nothing
-;; here, which fails closed exactly where a declared target needed it.
-(def- external-mod-exports ((srch mp/Search) (names (list str)) (m (map str (list str)))) -> (map str (list str))
-  (!fs-ro !try)
-  (if (null names) m
-    (let ((n (car names)))
-      (if (has m n) (external-mod-exports srch (cdr names) m)
-        (let ((f (mp/find-module srch n)))
-          (match (cdr f)
-            ((mp/Found p)
-             (let ((pr (xa-try (lambda () (parse-lisp (read-file p))))))
-               (external-mod-exports (car f) (cdr names)
-                 (put m n (if (eq (at pr 0) 'ok) (file-mod-exports (at pr 1) n) nil)))))
-            (_ (external-mod-exports (car f) (cdr names) (put m n nil)))))))))
+;; Dependency files in the CLI's postorder, each after its own dependencies, using the shared module lookup over
+;; the entry directory and the caller's `--lib-dir` roots. The compiler refuses cycles and missing modules, so a
+;; file this can't read simply contributes nothing and fails closed where a declared target needed it.
+(def- dep-files-dfs ((stack (list any)) (visited (map str bool)) (srch mp/Search)
+                     (acc (list any))) -> (list any) (!fs-ro !try)
+  (if (null stack) (reverse acc)
+    (let* ((fr (car stack)) (rem (cdr stack)) (mname (nth 1 fr)))
+      (cond
+        ((eq (car fr) 'finish) (dep-files-dfs rem (put visited mname t) srch (cons (nth 2 fr) acc)))
+        ((has visited mname) (dep-files-dfs rem visited srch acc))
+        (t (let ((f (mp/find-module srch mname)))
+             (match (cdr f)
+               ((mp/Found p)
+                (let ((pr (xa-try (lambda () (parse-lisp (read-file p))))))
+                  (if (not (eq (at pr 0) 'ok))
+                    (dep-files-dfs rem (put visited mname t) (car f) acc)
+                    (let* ((forms (at pr 1))
+                           (ext (file-external-imports forms (local-mod-exports forms (map)) (map) nil)))
+                      (dep-files-dfs
+                        (push-dep-visits (reverse ext) (cons (list 'finish mname forms) rem))
+                        (put visited mname t) (car f) acc)))))
+               (_ (dep-files-dfs rem (put visited mname t) (car f) acc)))))))))
+
+;; The program the compiler saw: dependency files in postorder, then the entry file. Top-level imports in a
+;; dependency carry into the entry's top-level context, and an export declared in a dependency is as much a
+;; declared export as one in the entry, so neither can be read from the entry alone.
+(def- concatenated-program ((file-p str) (forms any) (pass (list str))) -> any (!fs-ro !try)
+  (let* ((ext (file-external-imports forms (local-mod-exports forms (map)) (map) nil))
+         (deps (dep-files-dfs (push-dep-visits (reverse ext) nil) (map)
+                 (mp/open-search (sh/dirname file-p) (lib-dirs-of pass nil)) nil)))
+    (append-program-files (append deps (list forms)) nil)))
+
+;; Forms of each file in order, as one list.
+(def- append-program-files ((files (list any)) (acc any)) -> any
+  (if (null files) acc (append-program-files (cdr files) (append acc (car files)))))
 
 ;; Library roots the caller passed, in order.
 (def- lib-dirs-of ((args (list str)) (acc (list str))) -> (list str)
@@ -801,9 +822,8 @@
       (cond
         ((not (eq (at pr 0) 'ok)) (cons nil (cat "failed parsing source file for export-c declarations: " file-p)))
         ((not (car ix)) ix)
-        (t (let* ((forms (at pr 1))
-                  (mexps (external-mod-exports (mp/open-search (sh/dirname file-p) (lib-dirs-of pass nil))
-                           (all-imported-mods forms nil) (local-mod-exports forms (map)))))
+        (t (let* ((forms (concatenated-program file-p (at pr 1) pass))
+                  (mexps (local-mod-exports forms (map))))
              (check-src-exps-loop (scan-src-exps forms "" nil (air-fn-name-set hmod-sx) mexps nil)
                (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))
 

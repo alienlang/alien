@@ -203,7 +203,8 @@
                           "--target" "wasm32" "--out-obj" o8))
                   (if (and (not (sh/exists-p o6)) (not (sh/exists-p o7)) (not (sh/exists-p o8))) t
                     (progn (print-err "  [FAIL] export exploit published an output!") nil))
-                  (test-module-export-exploits tdir lean-bin wrap-p wrap0 good-p bad-p tv-p sout))))))))))
+                  (test-module-export-exploits tdir lean-bin wrap-p wrap0 good-p bad-p tv-p sout)
+                  (test-dependency-export-exploits tdir lean-bin wrap-p wrap0 good-p bad-p tv-p sout))))))))))
 
 
 ;; Point the scratch compiler wrapper at one source and one candidate, with `extra` shell run over the metadata.
@@ -327,6 +328,56 @@
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o5)) (not (sh/exists-p o6))
                (not (sh/exists-p o8)) (not (sh/exists-p o10))) t
         (progn (print-err "  [FAIL] module export exploit published an output!") nil)))))
+
+
+;; Dependency files for the declared-export check. The compiler reads the whole concatenated program, so an
+;; export declared in a dependency, and a top-level import written in one, both have to count.
+(def- test-dependency-export-exploits ((tdir str) (lean-bin str) (wrap-p str) (wrap0 str) (good-p str) (bad-p str)
+                                       (tv-p str) (sout str)) -> bool (!io !fs !exec !try)
+  (let* ((d1 (sh/path-join tdir "pb_dep1")) (d1c (sh/path-join tdir "pb_dep1_cand"))
+         (d2 (sh/path-join tdir "pb_dep2")) (d2c (sh/path-join tdir "pb_dep2_cand"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" "--" d1 d1c d2 d2c) ""))
+         (dmod "(module d (export k) (def bb ((x i64)) -> i64 (fx+ x 1)) (def k ((x i64)) -> i64 (fx+ (bb x) 1))")
+         (_d1 (write-file (sh/path-join d1 "d.aln") (cat dmod " (export-c \"bb\" bb ((x i64)) -> i64))\n")))
+         (_d1c (write-file (sh/path-join d1c "d.aln") (cat dmod ")\n")))
+         (e1 "(import d)\n(export-c \"k\" k ((x i64)) -> i64)\n")
+         (_e1 (write-file (sh/path-join d1 "entry.aln") e1))
+         (_e1c (write-file (sh/path-join d1c "entry.aln") e1))
+         (b2 "(module b2 (export f) (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"b2f\" f ((x i64)) -> i64))\n")
+         (_b2 (write-file (sh/path-join d2 "b2.aln") b2))
+         (_b2c (write-file (sh/path-join d2c "b2.aln") b2))
+         ;; The dependency's top-level alias reaches the entry, so `q/f` there is `b2/f`, not the entry's own `q`.
+         (_dp (write-file (sh/path-join d2 "dep.aln")
+                "(import b2 :as q)\n(module dep (export k) (def k ((x i64)) -> i64 (fx+ x 9)))\n"))
+         (_dpc (write-file (sh/path-join d2c "dep.aln")
+                 "(import b2)\n(module dep (export k) (def k ((x i64)) -> i64 (fx+ x 9)))\n"))
+         (e2 (cat "(import dep)\n"
+                  "(module q (export f) (def f ((x i64)) -> i64 (fx+ x 1)) (export-c \"qf\" f ((x i64)) -> i64))\n"
+                  "(export-c \"k\" k ((x i64)) -> i64)\n(export-c \"x\" q/f ((x i64)) -> i64)\n"))
+         (_e2 (write-file (sh/path-join d2 "entry.aln") e2))
+         (_e2c (write-file (sh/path-join d2c "entry.aln")
+                 (s/replace-all e2 "(export-c \"k\"" "(import q :as q)\n(export-c \"k\"")))
+         (o1 (sh/path-join sout "w32_dep.wasm")) (o2 (sh/path-join sout "w32_dep_drop.wasm"))
+         (o3 (sh/path-join sout "w32_leak.wasm")) (o4 (sh/path-join sout "w32_leak_rebind.wasm")))
+    (and
+      (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
+              "--target" "wasm32" "--out-obj" o1))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p (sh/path-join d1 "entry.aln") (sh/path-join d1c "entry.aln") "")
+      (expect-rc-sub "LIVE dependency export: dropped bb rejected -> exit 1" 1
+        "declared export-c missing from compiler Wasm metadata: bb"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
+              "--target" "wasm32" "--out-obj" o2))
+      (expect-rc "LIVE dependency import: honest leaked alias certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d2 "entry.aln")
+              "--target" "wasm32" "--out-obj" o3))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p (sh/path-join d2 "entry.aln") (sh/path-join d2c "entry.aln") "")
+      (expect-rc-sub "LIVE dependency import: x rebound to the entry's q/f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> q/f, source declares b2/f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d2 "entry.aln")
+              "--target" "wasm32" "--out-obj" o4))
+      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4))) t
+        (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
 (def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)
