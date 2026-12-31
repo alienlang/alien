@@ -2,8 +2,8 @@
 ;;; tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
 ;;; Regression suite for the deferred L0 result handoff (workers keep leaves from 16 KiB up to the caller's
 ;;; zero-copy floor of 64 KiB..1 MiB in their own heaps until the caller copies them out, through a kind-5 job from
-;;; 32 KiB in total). Batches request 8 lanes and 4, and the modes that read the caller's own counters shrink to the
-;;; lanes the host actually has (see `pool-lanes`), while adoption keeps the requested count:
+;;; 32 KiB in total). Batches request 8 lanes and 4. Modes that read the caller's own counters shrink to the lanes
+;;; the host actually has (see `pool-lanes`), while adoption always gets more items than those lanes:
 ;;;   (a) str / u8-vec / i64-vec / f64-vec results from 4 KiB to 1 MiB through pmap-vec, pmap and par-let,
 ;;;       on both sides of the 16 KiB handoff floor.
 ;;;   (b) Traps beside deferred results release every worker, 50 times in a row.
@@ -330,10 +330,38 @@
       (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB, charged=" (str charged) " KiB"))
       0)))
 
-;; CPUs this process may use, or nil when `nproc` prints no number. The OMP_* caps come off first, because GNU
-;; `nproc` honors them in either direction, and a raised cap would hide the CPUs the runtime really clamps to.
-(def- host-cpus () -> any !exec
-  (s/parse-uint (s/trim (run-ok (list "/usr/bin/env" "-u" "OMP_NUM_THREADS" "-u" "OMP_THREAD_LIMIT" "nproc") "nproc"))))
+;; One CPU id from a `Cpus_allowed_list` token, or nil when it is not a short decimal within the kernel's range.
+(def- cpu-id ((s str)) -> any
+  (let ((v (if (fx<= (len s) 5) (s/parse-uint s) nil)))
+    (if (and (not (null v)) (fx<= v 65536)) v nil)))
+
+;; CPUs covered by strictly ascending `Cpus_allowed_list` tokens such as `0-3`, `6` and `8-9`, or nil when a token
+;; is malformed, reversed or overlaps an earlier one. The kernel writes this list in exactly that canonical form.
+(def- cpu-list-count ((parts (list str)) (prev-hi i64) (acc i64)) -> any
+  (if (null parts)
+    (if (fx> acc 0) acc nil)
+    (let* ((seg (car parts)) (dash (s/index-of seg "-"))
+           (lo (cpu-id (if (fx< dash 0) seg (sub seg 0 dash))))
+           (hi (if (fx< dash 0) lo (cpu-id (sub seg (fx+ dash 1) (len seg))))))
+      (if (or (null lo) (null hi) (fx<= lo prev-hi) (fx< hi lo))
+        nil
+        (cpu-list-count (cdr parts) hi (fx+ acc (fx+ (fx- hi lo) 1)))))))
+
+;; CPUs this process may use, or nil when /proc has no usable affinity list. This reads the same mask that the runtime
+;; counts through `sched_getaffinity`, as the cold-boot test does, because `nproc` would also apply OMP caps and cgroup
+;; quotas that the runtime ignores. A small quota over many allowed CPUs must not skip work the runtime can run.
+(def- host-cpus () -> any !fs-ro
+  (if (null (sys-stat "/proc/self/status"))
+    nil
+    (let* ((txt (read-file "/proc/self/status")) (key "Cpus_allowed_list:")
+           (p (if (s/starts-with txt key)
+                0
+                (let ((q (string-find txt (cat "\n" key) 0))) (if (fx< q 0) -1 (fx+ q 1))))))
+      (if (fx< p 0)
+        nil
+        (let* ((lo (fx+ p (len key))) (hi (string-find txt "\n" lo))
+               (v (s/trim (sub txt lo (if (fx< hi 0) (len txt) hi)))))
+          (cpu-list-count (s/split-char v ",") -1 0))))))
 
 ;; Actual lanes for `pool` requested on `nc` CPUs, caller included: workers clamp to min(pool-1, nc-1), so 8 on 4 CPUs leaves 4.
 ;; No more items than this dispatches statically (negative claim word, caller owns task 0); more lets workers claim every task.
@@ -371,10 +399,11 @@
 
 ;; Requires one dead batch at most and no copied nursery string with `w` lanes; `held` and `young` are the wanted sums.
 ;; Collecting mid-batch gave `held` 330 MiB and `young` 154 MiB.
-(def- check-bounds ((run (list str)) (tag str) (w i64) (held str) (young str)) -> i64 (!io !exec)
-  (if (equal (host-cpus) 1)
-    (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " batch bounds: need 2 or more CPUs")) 0)
-    (progn (check-los run tag w "held" held 224) (check-los run tag w "young" young 80))))
+(def- check-bounds ((run (list str)) (tag str) (w i64) (held str) (young str)) -> i64 (!io !exec !fs-ro)
+  (let ((nc (host-cpus)))
+    (if (or (null nc) (fx< nc 2))
+      (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " batch bounds: need 2 or more CPUs")) 0)
+      (progn (check-los run tag w "held" held 224) (check-los run tag w "young" young 80)))))
 
 ;; Requires a medium-leaf mode with `items` items on a pool of `w` requested lanes to return correct values and to
 ;; peak at exactly `want` large-object bytes on the main thread.
@@ -395,16 +424,17 @@
     (print (cat "PASS " tag " lanes=" (str w) " " mode " MAJOR " (str base) " -> " (str n)))
     0))
 
-;; Medium results: cold and adoption keep `w` items, because returned leaves set the caller peak even under dynamic dispatch.
-;; Cap modes return numbers only, so one item per actual lane guarantees the caller task that its exact peak is read from.
-(def- check-medium ((run (list str)) (tag str) (w i64)) -> i64 (!io !exec)
+;; Medium results: adoption gets `w` items when the host clamps the pool, and one more than the actual lanes otherwise.
+;; That keeps claim-word dispatch dynamic on every host, while one item per lane keeps the number-only cap modes static.
+(def- check-medium ((run (list str)) (tag str) (w i64)) -> i64 (!io !exec !fs-ro)
   (let ((nc (host-cpus)))
     (if (or (null nc) (fx< nc 2))
       (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium results: need 2 or more CPUs")) 0)
-      (let ((lanes (pool-lanes w nc)))
+      (let* ((lanes (pool-lanes w nc)) (adopt-items (if (fx> w lanes) w (fx+ lanes 1))))
         (progn
           (check-peak run tag w w "medium-cold" 0)
-          (check-peak run tag w w "medium-adopt" (fx* w 1048576))
+          ;; Returned leaves set the caller peak at one MiB per item, whoever claimed each task.
+          (check-peak run tag w adopt-items "medium-adopt" (fx* adopt-items 1048576))
           (if (fx< lanes 4)
             (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium cap modes pool=" (str w) ": " (str lanes)
                                " actual lanes, and pmap-vec only enters the pool at 4 items")) 0)
@@ -427,9 +457,8 @@
 
 ;; Requires the caller scratch minor+major GC from one item per actual lane on a `pool` pool, proven by
 ;; TRUE_PEAK_LIVE >= 32768 while caller MINOR, MAJOR, and cold-adopt PEAK_LOS stay 0; dynamic dispatch stays in adoption.
-(def- check-steal-iso ((run (list str)) (tag str) (pool i64)) -> i64 (!io !exec)
-  (let ((nc (host-cpus)))
-    (if (or (null nc) (fx< (pool-lanes pool nc) 4))
+(def- check-steal-iso ((run (list str)) (tag str) (pool i64) (nc any)) -> i64 (!io !exec)
+  (if (or (null nc) (fx< (pool-lanes pool nc) 4))
       (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " steal-gc-iso pool=" (str pool)
                          ": need 4 actual lanes, and pmap-vec only enters the pool at 4 items")) 0)
       (let* ((items (pool-lanes pool nc))
@@ -447,10 +476,17 @@
                       " MAJOR=" (str mj) " PEAK_LOS=" (str pk) ": " out)))
         (print (cat "PASS " tag " pool=" (str pool) " items=" (str items)
                     " medium-steal-iso TRUE_PEAK_LIVE=" (str tpk) " MINOR=0 MAJOR=0 PEAK_LOS=0"))
-        0))))
+        0)))
+
+;; Runs the static scratch check at each pool width the host can tell apart. Four allowed CPUs clamp pools 4 and 8
+;; to the same lanes, so that host gets one run instead of the same run twice under different requests.
+(def- check-steal-isos ((run (list str)) (tag str)) -> i64 (!io !exec !fs-ro)
+  (let ((nc (host-cpus)))
+    (progn (check-steal-iso run tag 4 nc)
+           (if (or (null nc) (fx= (pool-lanes 8 nc) (pool-lanes 4 nc))) 0 (check-steal-iso run tag 8 nc)))))
 
 ;; Large-result batches: correct values with live young inputs, then the large-object bounds.
-(def- check-batches ((bin str) (tag str) (gc64 (list str))) -> i64 (!io !exec)
+(def- check-batches ((bin str) (tag str) (gc64 (list str))) -> i64 (!io !exec !fs-ro)
   (progn
     (expect bin tag 8 "cross" 0 nil "CROSS bad=0")
     (expect bin tag 4 "cross" 0 nil "CROSS bad=0")
@@ -459,8 +495,7 @@
     (check-bounds (list bin) tag 4 "HELD 21" "YOUNG 16")
     (check-medium (list bin) tag 8)
     (check-medium (list bin) tag 4)
-    (check-steal-iso (list bin) tag 4)
-    (check-steal-iso (list bin) tag 8)
+    (check-steal-isos (list bin) tag)
     (check-wide bin tag 8)
     (check-msgs (list bin) tag)))
 
@@ -546,7 +581,7 @@
                    (check-a64 qemu ba64 "dives" "DIVES 50") (check-a64 qemu ba64 "cross" "CROSS bad=0")
                    (check-bounds (list qemu ba64) "aarch64" 4 "HELD 21" "YOUNG 16")
                    (check-medium (list qemu ba64) "aarch64" 4)
-                   (check-steal-iso (list qemu ba64) "aarch64" 4)
+                   (check-steal-iso (list qemu ba64) "aarch64" 4 (host-cpus))
                    (check-msgs (list qemu ba64) "aarch64")))
           (print "PASS par_pool_handoff_unwind_test: all checks verified")
           0)))))
