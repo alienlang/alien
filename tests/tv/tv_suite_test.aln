@@ -142,7 +142,7 @@
                      "  else set -- \"$@\" \"$a\"; fi\n"
                      "done\n"
                      "\"$REAL\" \"$@\" >/dev/null\n"
-                     "cp \"$GD/tv_hmod_src.sexp\" \"$TVDIR/tv_hmod_src.sexp\"\n"
+                     "if [ \"${CAND_HMOD:-0}\" = 0 ]; then cp \"$GD/tv_hmod_src.sexp\" \"$TVDIR/tv_hmod_src.sexp\"; fi\n"
                      "if [ \"${KEEP_LMOD:-0}\" = 1 ]; then cp \"$GD/tv_lmod.sexp\" \"$TVDIR/tv_lmod.sexp\"; fi\n"
                      "rm -rf \"$GD\"\n"))
               (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "")
@@ -367,7 +367,23 @@
                         "(defmacro ex-x () '(export-c \"x\" f ((x i64)) -> i64))\n"))
          (_mac (write-file mac-p (cat mac-defs "(mk) (ex-tf) (import a) (export-c \"x\" f ((x i64)) -> i64)\n")))
          (_macc (write-file macc-p (cat mac-defs "(mk) (ex-tf) (ex-x) (import a)\n")))
-         (o5 (sh/path-join sout "w32_macro.wasm")) (o6 (sh/path-join sout "w32_macro_rebind.wasm")))
+         (o5 (sh/path-join sout "w32_macro.wasm")) (o6 (sh/path-join sout "w32_macro_rebind.wasm"))
+         (shk-p (sh/path-join tdir "pb_shaken.aln")) (shkc-p (sh/path-join tdir "pb_shaken_cand.aln"))
+         (shk2-p (sh/path-join tdir "pb_shaken2.aln")) (shk2c-p (sh/path-join tdir "pb_shaken2_cand.aln"))
+         ;; Nothing else roots the true target, so a compiler that rebinds `x` shakes it out of its own snapshot.
+         (_shk (write-file shk-p
+                 (cat "(module m (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"x\" f ((x i64)) -> i64))\n"
+                      "(def f ((x i64)) -> i64 (fx+ x 1))\n(export-c \"tf\" f ((x i64)) -> i64)\n")))
+         (_shkc (write-file shkc-p
+                  (cat "(module m (def f ((x i64)) -> i64 (fx+ x 100)))\n"
+                       "(def f ((x i64)) -> i64 (fx+ x 1))\n(export-c \"tf\" f ((x i64)) -> i64)\n"
+                       "(export-c \"x\" f ((x i64)) -> i64)\n")))
+         (shk-defs (cat "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 100)))\n"
+                        "(defmacro mk () '(def f ((x i64)) -> i64 (fx+ x 1)))\n(mk)\n"
+                        "(export-c \"tf\" f ((x i64)) -> i64)\n"))
+         (_shk2 (write-file shk2-p (cat shk-defs "(import a)\n(export-c \"x\" f ((x i64)) -> i64)\n")))
+         (_shk2c (write-file shk2c-p (cat shk-defs "(export-c \"x\" f ((x i64)) -> i64)\n(import a)\n")))
+         (o7x (sh/path-join sout "w32_shaken.wasm")) (o8x (sh/path-join sout "w32_shaken2.wasm")))
     (and
       (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
@@ -393,7 +409,19 @@
         "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
         (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mac-p
               "--target" "wasm32" "--out-obj" o6))
-      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))) t
+      ;; Resolution reads source alone, so the shaken snapshot can't talk it out of the declared target.
+      (arm-export-wrap wrap-p wrap0 good-p bad-p shk-p shkc-p "")
+      (expect-rc-sub "LIVE shaken module fn: x rebound from m/f to f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> f, source declares m/f"
+        (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" shk-p
+              "--target" "wasm32" "--out-obj" o7x))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p shk2-p shk2c-p "")
+      (expect-rc-sub "LIVE shaken import: x rebound from a/f to f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
+        (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" shk2-p
+              "--target" "wasm32" "--out-obj" o8x))
+      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
+               (not (sh/exists-p o7x)) (not (sh/exists-p o8x))) t
         (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
