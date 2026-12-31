@@ -498,13 +498,18 @@
                                     "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
                          (run (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29" (layout-build/opt-flag "ext/touch/core/am_reload_s.als")
                                     "--verify-ir" "--file" "ext/touch/core/am_reload_s.als" "--out-obj" reload-o)))))))
+         (core-srcs (pack-core-sources))
+         ;; A release build compiles the embedded AOT module in this same call. A debug build links objects only,
+         ;; so compile-only flags there are unused arguments, and clang refuses -fno-ident under -Werror.
+         (compiles-c (or release (not (null core-srcs))))
          (args
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
-                         "-Wl,--no-undefined" "-ffunction-sections" "-fdata-sections"
-                         "-fvisibility=hidden" "-fno-ident" "-Wl,--gc-sections" "-Wl,--as-needed"
-                         "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "-Wl,-soname,libalien_touch_jni.so"
-                         (cat "-Wl,--version-script=" jni-map) (cat "-I" dir))
-                   (cflags release) (pack-core-sources) (if (null bobjs) nil bobjs)
+                         "-Wl,--no-undefined")
+                   (if compiles-c (list "-ffunction-sections" "-fdata-sections" "-fvisibility=hidden" "-fno-ident") nil)
+                   (list "-Wl,--gc-sections" "-Wl,--as-needed" "-Wl,--build-id=sha1" "-Wl,-z,nodelete"
+                         "-Wl,-soname,libalien_touch_jni.so" (cat "-Wl,--version-script=" jni-map))
+                   (if compiles-c (append (list (cat "-I" dir)) (cflags release)) (list "-Werror"))
+                   core-srcs (if (null bobjs) nil bobjs)
                    (list (cat dir "/am_runtime.o") bridge
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o rt-o runtime-o vm-o
                          (cat dir "/am_ambp_stream.o") "-o" lib))))

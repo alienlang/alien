@@ -69,18 +69,29 @@
     (t (expose-loop (cdr lines) n (cons (car lines) out)))))
 (def- expose ((source str)) -> str (expose-loop (s/split-lines source) 0 nil))
 
-;; Compile the observation program and the leaves that do its memory work, joined to the shared layouts. Its header has
-;; their view of the C structs.
-(def- probe-objs ((dir str)) -> (list str) !exec
+;; The symbol leaf of one era. Each runtime's slab tiers live under the names that runtime defines, so the driver
+;; itself stays shared and only this object differs between the two links.
+(def- probe-symbol ((dir str) (host str) (era str) (symbols str)) -> str !exec
+  (let ((obj (cat dir "/probe_symbol_" era ".o")))
+    (run-ok (cat "compile the " era " probe symbols")
+      (list "build/alien" "--alien-s" "--hidden" "--target" host "-O2" "--verify-ir"
+            "--file" (cat (drivers) "/runtime_probe_" era ".als") "--out-obj" obj
+            "--allow-extern-object" symbols))
+    obj))
+
+;; Compile the observation program and the leaves that do its memory work, joined to the shared layouts, with one
+;; symbol object per era. Its header has their view of the C structs.
+(def- probe-objs ((dir str)) -> (tuple (list str) str str) !exec
   (let ((support (cat dir "/probe_support.o")) (host (native/dbm-host-alien-target)))
     (run-ok "compile verified leaves of runtime_probe.als"
       (layout-build/with-layouts "."
         (list "build/alien" "--alien-s" "--hidden" "--target" host "-O2" "--verify-ir"
               "--file" (cat (drivers) "/runtime_probe.als") "--out-obj" support
-              "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
-              "am_slab_widget:1:1:linker,am_slab_compact:1:1:linker,am_app_ack_effects:1:1:linker")))
-    (append (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)
-            (tag-handlers dir host))))
+              "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut")))
+    (vec (append (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)
+                 (tag-handlers dir host))
+         (probe-symbol dir host "current" "am_slab_widget:1:1:linker,am_slab_compact:1:1:linker,am_app_ack_effects:1:1:linker")
+         (probe-symbol dir host "historical" "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker"))))
 
 ;; The signal handlers that let x86-64 Linux ignore the top byte of an address. AArch64 does it alone. Other hosts skip it.
 (def- tag-handlers ((dir str) (host str)) -> (list str) !exec
@@ -143,8 +154,8 @@
 ;; the old runtime must keep the exact set it shipped with, whatever the current tree still holds. The
 ;; runtime header must be there, and the compiler still fails closed on any declaration they don't carry.
 (def- old-header-names ((base str)) -> (list str) !exec
-  (let* ((listed (run-ok "list historical headers"
-                   (list "git" "ls-tree" "--name-only" base "ext/touch/core/")))
+  (let* ((listed (git-ok "list historical headers"
+                   (list "ls-tree" "--name-only" base "ext/touch/core/")))
          (names (old-header-names-loop (s/split-lines listed) nil)))
     (if (null (member "am_runtime.h" names))
       (error (cat "no core runtime header at " base))
@@ -154,7 +165,7 @@
 (def- copy-old-headers ((base str) (dir str) (names (list str))) -> str (!fs !exec)
   (if (null names) dir
     (progn
-      (write-file (cat dir "/" (car names)) (run-ok "read historical headers" (list "git" "show" (cat base ":ext/touch/core/" (car names)))))
+      (write-file (cat dir "/" (car names)) (git-ok "read historical headers" (list "show" (cat base ":ext/touch/core/" (car names)))))
       (copy-old-headers base dir (cdr names)))))
 
 ;; The headers of a revision, copied to a directory under the names that revision gave them.
@@ -172,9 +183,9 @@
   (let ((src (cat headers "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
         (leaf-src (cat dir "/original_reconcile_leaf.aln")) (leaf (cat dir "/original_reconcile_leaf.o"))
         (current (cat dir "/am_reconcile_leaf_s.o")))
-    (write-file src (run-ok "read historical reconciler" (list "git" "show" (cat base ":ext/touch/core/am_reconcile.c"))))
+    (write-file src (git-ok "read historical reconciler" (list "show" (cat base ":ext/touch/core/am_reconcile.c"))))
     (write-file leaf-src
-      (run-ok "read historical reconcile leaf" (list "git" "show" (cat base ":ext/touch/core/am_reconcile_leaf_s.aln"))))
+      (git-ok "read historical reconcile leaf" (list "show" (cat base ":ext/touch/core/am_reconcile_leaf_s.aln"))))
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (run-ok "compile the historical reconciler"
       (append (list cc "-O2" "-std=c11" "-Werror=implicit-function-declaration" "-I" headers) defs (list "-c" src "-o" obj)))
@@ -192,49 +203,280 @@
         ((or (s/ends-with (car objs) "/am_vm_leaf_s.o") (s/ends-with (car objs) "/am_rt_leaf_s.o")) (without-values (cdr objs)))
         (t (cons (car objs) (without-values (cdr objs))))))
 
+;; The last revision with am_vm.c, pinned apart from the C runtime the baseline picks.
+(def- vm-revision () -> str "c020cb95447bf2410b1e41dffcda356b5c994178")
+
+;; One Git probe of what this clone already holds, with Git itself hermetic. Global and system config can't change
+;; output or classification, which covers Trace2 targets set there, while repository config still supplies the
+;; partial-clone settings. Environment redirects and tracing are unset too, lazy fetch stays off, and the locale is
+;; C. The Trace2 target overrides close the same door in repository config, and the hard timeout means a dead or
+;; hanging promisor remote can never stall the test.
+(def- git-probe ((secs i64) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-timeout secs
+                   (list (cons "GIT_NO_LAZY_FETCH" "1") (cons "LC_ALL" "C") (cons "LANGUAGE" "C")
+                         (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+                         (cons "GIT_CONFIG_SYSTEM" "/dev/null") (cons "GIT_CONFIG" nil) (cons "GIT_CONFIG_COUNT" nil)
+                         (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil)
+                         (cons "GIT_COMMON_DIR" nil) (cons "GIT_NAMESPACE" nil) (cons "GIT_INDEX_FILE" nil)
+                         (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+                         (cons "GIT_CEILING_DIRECTORIES" nil) (cons "GIT_DISCOVERY_ACROSS_FILESYSTEM" nil)
+                         (cons "GIT_TRACE" nil) (cons "GIT_TRACE_PACKET" nil) (cons "GIT_TRACE_PACK_ACCESS" nil)
+                         (cons "GIT_TRACE_PERFORMANCE" nil) (cons "GIT_TRACE_SETUP" nil) (cons "GIT_TRACE_SHALLOW" nil)
+                         (cons "GIT_TRACE_CURL" nil) (cons "GIT_TRACE_FSMONITOR" nil) (cons "GIT_TRACE_REFS" nil)
+                         (cons "GIT_TRACE_WORKTREE" nil) (cons "GIT_TRACE2" nil) (cons "GIT_TRACE2_EVENT" nil)
+                         (cons "GIT_TRACE2_PERF" nil) (cons "GIT_TRACE2_CONFIG_PARAMS" nil)
+                         (cons "GIT_TRACE2_ENV_VARS" nil) (cons "GIT_CURL_VERBOSE" nil))
+                   (append (list "git" "-c" "trace2.normalTarget=" "-c" "trace2.eventTarget=" "-c" "trace2.perfTarget=")
+                           args)
+                   ""))
+
+;; One historical Git read through the same hermetic helper as every probe, treating a failure as an invalid run.
+(def- git-ok ((label str) (args (list str))) -> str !exec
+  (let ((r (git-probe 90 args)))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat label " failed (" (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+
+;; What a failed Git probe has to say for itself: the command, the exit code, and Git's own words.
+(def- git-failure ((what str) (r (tuple i64 str str))) -> str
+  (cat what " exited " (str (at r 0)) ", stderr: " (if (equal (s/trim (at r 2)) "") "(none)" (s/trim (at r 2)))))
+
+;; True when one filter or extension config line carries a value, saying the clone left objects behind on purpose.
+(def- partial-config-line? ((line str)) -> bool
+  (let ((sp (s/index-of line " ")))
+    (and (> sp 0) (not (equal (s/trim (sub line (+ sp 1) (len line))) "")))))
+
+;; True when any filter or extension line marks a partial clone.
+(def- partial-config? ((lines (list str))) -> bool
+  (and (not (null lines)) (or (partial-config-line? (car lines)) (partial-config? (cdr lines)))))
+
+;; True when any promisor line Git normalized with --bool is true. Git owns that spelling, including a valueless key
+;; and any nonzero number, so this test doesn't keep its own list of true values.
+(def- promisor-config? ((lines (list str))) -> bool
+  (and (not (null lines)) (or (s/ends-with (car lines) " true") (promisor-config? (cdr lines)))))
+
+;; The config lines one partial-clone pattern matches, or nil when none do. A corrupt config, a bad boolean, or a
+;; timeout errors, because the test can't tell a thin clone from a broken one without that answer.
+(def- partial-config-lines ((args (list str))) -> (list str) !exec
+  (let ((r (git-probe 10 args)))
+    (cond ((= (at r 0) 0) (s/split-lines (at r 1)))
+          ((= (at r 0) 1) nil)
+          (t (error (git-failure "partial-clone check git config --get-regexp for partial-clone keys" r))))))
+
+;; True when this clone is partial, so a referenced tree or blob it doesn't hold is expected. Promisor keys go
+;; through --bool on their own, because filter values such as blob:none aren't booleans Git can normalize.
+(def- partial-clone? () -> bool !exec
+  (or (promisor-config? (partial-config-lines (list "config" "--bool" "--get-regexp" "^remote\\..*\\.promisor$")))
+      (partial-config? (partial-config-lines
+                         (list "config" "--get-regexp"
+                               "^(remote\\..*\\.partialclonefilter|extensions\\.partialclone|core\\.partialclonefilter)$")))))
+
+;; The repository this test runs in, settled once from the filesystem. No .git entry means a clean source archive,
+;; even inside a parent repository, whose history an archive mustn't borrow. Any .git entry at all, a dangling
+;; symlink included, claims a checkout here, so Git failing to open it is fatal, and discovery landing on an
+;; ancestor instead of this test root is fatal too. A worktree's valid .git file still resolves to its own root.
+;; The top level is the command's whole output, so root identity removes only its one final newline and compares
+;; the pathname bytes that remain. An embedded newline, a trailing carriage return, or a trailing space is part
+;; of the name, never formatting.
+(def- historical-repo () -> str (!fs-ro !exec)
+  (if (not (or (sh/exists-p ".git") (sh/symlink-p ".git"))) "absent"
+    (let ((r (git-probe 10 (list "rev-parse" "--show-toplevel"))))
+      (if (not (= (at r 0) 0))
+        (error (git-failure "historical repository check git rev-parse --show-toplevel" r))
+        (let* ((out (at r 1))
+               (top (if (s/ends-with out "\n") (sub out 0 (- (len out) 1)) out))
+               (here (sh/realpath ".")))
+          (if (and (stringp here) (equal (sh/realpath top) here))
+            (if (partial-clone?) "partial" "full")
+            (error (cat "historical repository check: the local .git resolved to " top
+                        ", not this test root " (if (stringp here) here ".")))))))))
+
+;; The one absent-versus-broken rule the whole walk uses. An object is cleanly absent only when cat-file -e exits 1
+;; and says nothing at all. A truncated pack index exits 1 and complains, and a corrupt object or a timeout says
+;; something else again, so every result that isn't present or quietly absent errors here. When Git itself reports
+;; exact absence for a store it can't really read, that's checkout corruption outside this test, and the counted
+;; historical skip is what keeps it visible.
+(def- object-present? ((spec str) (oid str)) -> bool !exec
+  (let ((r (git-probe 15 (list "cat-file" "-e" oid))))
+    (cond ((= (at r 0) 0) t)
+          ((and (= (at r 0) 1) (equal (s/trim (at r 1)) "") (equal (s/trim (at r 2)) "")) nil)
+          (t (error (git-failure (cat "historical object probe " spec ": git cat-file -e " oid) r))))))
+
+;; True when an object a present parent references is here. A partial clone may have left it behind, while a full
+;; clone without it has lost an object and fails rather than taking the recorded trace.
+(def- referenced-object? ((state str) (spec str) (oid str)) -> bool !exec
+  (cond ((object-present? spec oid) t)
+        ((equal state "partial") nil)
+        (t (error (cat "historical object " spec " (" oid ") is referenced by a present parent"
+                       " but is absent in this non-partial clone")))))
+
+;; One ls-tree line as its name, kind, and object ID.
+(def- tree-entry ((line str)) -> (tuple str str str)
+  (let* ((tab (s/index-of line "\t")) (words (s/split-str (sub line 0 tab) " ")))
+    (vec (sub line (+ tab 1) (len line)) (nth 1 words) (nth 2 words))))
+
+;; The entries of the non-empty ls-tree lines.
+(def- tree-entries-loop ((lines (list str)) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+  (cond ((null lines) (reverse acc))
+        ((equal (car lines) "") (tree-entries-loop (cdr lines) acc))
+        (t (tree-entries-loop (cdr lines) (cons (tree-entry (car lines)) acc)))))
+
+;; The entries of a tree this clone has already proved present. A failure now means the tree is corrupt or the probe
+;; timed out, so it errors in every clone type instead of counting as missing history.
+(def- present-tree-entries ((spec str) (oid str)) -> (list (tuple str str str)) !exec
+  (let ((r (git-probe 15 (list "ls-tree" oid))))
+    (if (= (at r 0) 0) (tree-entries-loop (s/split-lines (at r 1)) nil)
+      (error (git-failure (cat "present historical tree " spec " (" oid "): git ls-tree " oid) r)))))
+
+;; The entry of one name, or nil when the present parent doesn't list it.
+(def- entry-named ((entries (list (tuple str str str))) (name str)) -> (? (tuple str str str))
+  (cond ((null entries) nil)
+        ((equal (at (car entries) 0) name) (car entries))
+        (t (entry-named (cdr entries) name))))
+
+;; An entry a present parent has to list. One it doesn't is a bad pin even in a partial clone, because the parent
+;; itself is here and simply doesn't contain the path the build needs.
+(def- require-entry ((where str) (entries (list (tuple str str str))) (name str)) -> (tuple str str str)
+  (let ((entry (entry-named entries name)))
+    (if (null entry) (error (cat "historical tree at " where " is present but has no " name)) entry)))
+
+;; Whether a directory is here at all, with its entries when it is. A readable empty tree is present and incomplete,
+;; which a bare entry list couldn't tell apart from an absent one.
+(def- historical-root ((state str) (base str)) -> (tuple bool (list (tuple str str str))) !exec
+  (if (not (object-present? (cat "commit " base) base)) (vec nil nil)
+    (let ((r (git-probe 15 (list "cat-file" "-p" base))))
+      (if (not (= (at r 0) 0))
+        (error (git-failure (cat "present historical commit " base ": git cat-file -p " base) r))
+        (let ((first (car (s/split-lines (at r 1)))))
+          (if (not (s/starts-with first "tree "))
+            (error (cat "historical pin " base " is present but isn't a commit: " first))
+            (let ((oid (s/trim (sub first 5 (len first)))) (spec (cat base ":")))
+              (if (referenced-object? state spec oid) (vec t (present-tree-entries spec oid)) (vec nil nil)))))))))
+
+;; Walk directory names from entries this clone has proved present, following only the object IDs those parents list.
+(def- historical-walk ((state str) (where str) (entries (list (tuple str str str))) (parts (list str))) -> (tuple bool (list (tuple str str str))) !exec
+  (if (null parts)
+    (vec t entries)
+    (let* ((entry (require-entry where entries (car parts)))
+           (spec (cat where (car parts) "/")))
+      (cond
+        ((not (equal (at entry 1) "tree"))
+         (error (cat "historical path " spec " is a " (at entry 1) ", not a tree")))
+        ((referenced-object? state spec (at entry 2))
+         (historical-walk state spec (present-tree-entries spec (at entry 2)) (cdr parts)))
+        (t (vec nil nil))))))
+
+;; One directory of a revision. It's absent only when the pinned commit or, in a partial clone, a referenced tree is
+;; cleanly absent.
+(def- historical-dir ((state str) (base str) (parts (list str))) -> (tuple bool (list (tuple str str str))) !exec
+  (let ((root (historical-root state base)))
+    (if (at root 0) (historical-walk state (cat base ":") (at root 1) parts) root)))
+
+;; The complete required blob set of a readable tree, in order. Completeness comes from the listing alone, so an
+;; omitted path hard-fails here even when an earlier listed blob isn't in a partial clone.
+(def- require-blobs ((where str) (entries (list (tuple str str str))) (names (list str))) -> (list (tuple str str str))
+  (if (null names) nil
+    (let ((entry (require-entry where entries (car names))))
+      (if (not (equal (at entry 1) "blob"))
+        (error (cat "historical path " where (car names) " is a " (at entry 1) ", not a blob"))
+        (cons entry (require-blobs where entries (cdr names)))))))
+
+;; True when every required blob is here. Only a cleanly absent listed child can fall back, and only in a partial clone.
+(def- referenced-blobs? ((state str) (where str) (entries (list (tuple str str str)))) -> bool !exec
+  (or (null entries)
+      (and (referenced-object? state (cat where (at (car entries) 0)) (at (car entries) 2))
+           (referenced-blobs? state where (cdr entries)))))
+
+;; The names a tree lists.
+(def- entry-names ((entries (list (tuple str str str)))) -> (list str)
+  (if (null entries) nil (cons (at (car entries) 0) (entry-names (cdr entries)))))
+
+;; The complete required core blob set of a readable tree: the named sources, the runtime header, and every other
+;; header that revision shipped, which is exactly what old-headers copies out of it.
+(def- required-core-blobs ((base str) (dir (tuple bool (list (tuple str str str)))) (names (list str)))
+  -> (list (tuple str str str))
+  (if (not (at dir 0)) nil
+    ;; The header list repeats the runtime header the required list already carries.
+    (require-blobs (cat base ":ext/touch/core/") (at dir 1)
+                   (append (cons "am_runtime.h" names)
+                           (without (old-header-names-loop (entry-names (at dir 1)) nil) "am_runtime.h")))))
+
+;; The required blob set outside the core, from its readable tree.
+(def- required-lib-blobs ((base str) (dir (tuple bool (list (tuple str str str))))) -> (list (tuple str str str))
+  (if (not (at dir 0)) nil (require-blobs (cat base ":lib/touch/") (at dir 1) '("am_core_leaf_s.aln"))))
+
 ;; Use the last VM's source, its leaf, and its own headers, unchanged from Git.
 (def- old-values ((cc str) (dir str) (defs (list str)) (common (list str))) -> (list str) (!fs !exec)
-  (let* ((base "c020cb95447bf2410b1e41dffcda356b5c994178") (core (cat base ":ext/touch/core/"))
+  (let* ((base (vm-revision)) (core (cat base ":ext/touch/core/"))
          (hdr (cat dir "/original_vm_headers")) (obj (cat dir "/original_vm.o"))
          (leaf-src (cat dir "/original_vm_leaf.als")) (leaf (cat dir "/original_vm_leaf.o"))
          (_ (sh/mkdir-p hdr))
          (_hdr (old-headers base hdr))
          (vm (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-I" hdr) (append defs (list "-x" "c" "-c" "-" "-o" obj)))
-                          (run-ok "read the last am_vm.c" (list "git" "show" (cat core "am_vm.c"))))))
+                          (git-ok "read the last am_vm.c" (list "show" (cat core "am_vm.c"))))))
     (if (not (= (at vm 0) 0)) (error (cat "compile the last am_vm.c:\n" (at vm 2))))
-    (write-file leaf-src (run-ok "read its leaf" (list "git" "show" (cat core "am_vm_leaf_s.als"))))
+    (write-file leaf-src (git-ok "read its leaf" (list "show" (cat core "am_vm_leaf_s.als"))))
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (cons obj (cons leaf (without-values common)))))
 
-;; Pick the original revision or a newer pinned snapshot of the C baseline for shallow Git clones.
-(def- baseline-source ((refs (list str))) -> (tuple str str) !exec
+;; Pick the original revision or a newer pinned snapshot of the C baseline for shallow Git clones. A candidate counts
+;; only when this clone holds everything the build will read from it, and the build also needs the separately pinned VM
+;; revision, so a clone that holds the runtime but not the VM takes the recorded trace instead of failing partway.
+(def- baseline-source-in ((state str) (refs (list str))) -> (tuple str str) !exec
   (if (null refs) (vec "" "")
-    (let* ((base (car refs))
-           (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_layout.c") (cat base ":ext/touch/core/am_runtime.c")) "")))
-      (if (= (at r 0) 0) (vec base (at r 1)) (baseline-source (cdr refs))))))
+    ;; Selection runs in two phases. Every readable tree of the candidate and the VM pin first proves it lists its
+    ;; complete required set, and only then may a cleanly absent listed blob fall back in a partial clone.
+    (let* ((base (car refs)) (vm (vm-revision))
+           (core-dir (historical-dir state base '("ext" "touch" "core")))
+           (lib-dir (historical-dir state base '("lib" "touch")))
+           (vm-dir (historical-dir state vm '("ext" "touch" "core")))
+           (core-blobs (required-core-blobs base core-dir (list "am_layout.c" "am_runtime.c" "am_layout_leaf_s.aln"
+                                                                "am_reconcile.c" "am_reconcile_leaf_s.aln")))
+           (lib-blobs (required-lib-blobs base lib-dir))
+           (vm-blobs (required-core-blobs vm vm-dir (list "am_vm.c" "am_vm_leaf_s.als"))))
+      (cond
+        ((not (and (at core-dir 0) (at lib-dir 0))) (baseline-source-in state (cdr refs)))
+        ((not (and (referenced-blobs? state (cat base ":ext/touch/core/") core-blobs)
+                   (referenced-blobs? state (cat base ":lib/touch/") lib-blobs)))
+         (baseline-source-in state (cdr refs)))
+        ((not (at vm-dir 0)) (vec "" ""))
+        ((not (referenced-blobs? state (cat vm ":ext/touch/core/") vm-blobs)) (vec "" ""))
+        (t (vec base (git-ok "read the historical C runtime"
+                       (list "show" (cat base ":ext/touch/core/am_layout.c")
+                             (cat base ":ext/touch/core/am_runtime.c")))))))))
 
-;; Recompile the historical runtime, layout and reconciler with their own headers. Source archives use the pinned trace.
-(def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> str (!fs !exec !io)
+;; Settle the repository once, then pick a baseline in it. A source archive has no pins to look for.
+(def- baseline-source ((refs (list str))) -> (tuple str str) (!fs-ro !exec)
+  (let ((state (historical-repo)))
+    (if (equal state "absent") (vec "" "") (baseline-source-in state refs))))
+
+;; Recompile the historical runtime, layout and reconciler with their own headers, with the skip count the final result
+;; carries. A clone that doesn't hold every pin compares against the recorded trace and reports the historical
+;; compilation as skipped, because that comparison isn't the differential the full path runs.
+(def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> (tuple str i64) (!fs !exec !io)
   (let* ((input (baseline-source '("8c59a84a9d9b3515caf22b60b5965a098975d680" "2347294b65f5fc476c261a988cfe68e318334bd0")))
          (base (at input 0)) (host (native/dbm-host-alien-target)))
     (if (not (equal base ""))
       (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o"))
             (layout-src (cat dir "/original_layout.aln")) (layout (cat dir "/original_layout.o"))
             (headers (cat dir "/original")))
-        (write-file src (run-ok "read historical core leaves" (list "git" "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
+        (write-file src (git-ok "read historical core leaves" (list "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
         (write-file layout-src
-          (run-ok "read historical layout leaves" (list "git" "show" (cat base ":ext/touch/core/am_layout_leaf_s.aln"))))
+          (git-ok "read historical layout leaves" (list "show" (cat base ":ext/touch/core/am_layout_leaf_s.aln"))))
         (build-leaf host "-O2" src obj nil)
         (build-leaf host "-O2" layout-src layout nil)
         (sh/mkdir-p headers)
         (old-headers base headers)
         (print (cat "[INFO] Building the historical C runtime and reconciler from " base))
-        (run-ok "historical C runtime"
-          (build-probe cc "-O2" dir (cons (cat "-I" headers) defs)
-            (without-layout (historical-reconciler cc dir defs base headers (old-values cc dir defs common)))
-            (at input 1) (list obj layout) nil)))
-      (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
-             (expected-trace (not (null defs)))))))
+        (vec (run-ok "historical C runtime"
+               (build-probe cc "-O2" dir (cons (cat "-I" headers) defs)
+                 (without-layout (historical-reconciler cc dir defs base headers (old-values cc dir defs common)))
+                 (at input 1) (list obj layout) nil))
+             0))
+      (progn
+        (print (cat "[SKIP] " (if (null defs) "VM" "AOT-only")
+                    " historical C runtime and am_vm.c differential inputs weren't compiled: pinned runtime or VM history"
+                    " isn't reachable in this clone, so the current runtime is compared with the recorded trace"))
+        (vec (expected-trace (not (null defs))) 1)))))
 
 ;; Faults in the C adapter: label, AOT-only build, the trace line that must change, and one exact source fragment with
 ;; its replacement. A crash or an invalid build does not count as detection.
@@ -463,19 +705,23 @@
         0))))
 
 ;; Compare the original and current C entry points on the same inputs in one build, then plant its adapter faults.
-(def- check-build ((cc str) (dir str) (aot bool) (isolated bool) (probe (list str))) -> i64 (!fs !fs-ro !exec !io)
+(def- check-build ((cc str) (dir str) (aot bool) (isolated bool) (probe (tuple (list str) str str))) -> i64 (!fs !fs-ro !exec !io)
   (let* ((source (cat (read-file "ext/touch/core/am_runtime_impl_s.als") "\n;;;THREAD\n" (read-file "ext/touch/core/am_thread_host_s.als"))) (core (cat dir "/am_core_leaf_s.o"))
          (leaves (list core (cat dir "/am_runtime_leaf_s.o")))
          (defs (if aot (list "-DALIEN_TOUCH_AOT_ONLY") nil))
          (deps (native/core-link dir))
-         (common (append probe (common-objs cc dir defs (if aot (native/aot-only-srcs deps) deps))))
-         (old (baseline cc dir defs common))
+         (deps-objs (common-objs cc dir defs (if aot (native/aot-only-srcs deps) deps)))
+         (common (append (append (at probe 0) (list (at probe 1))) deps-objs))
+         (baseline-result (baseline cc dir defs (append (append (at probe 0) (list (at probe 2))) deps-objs)))
+         (old (at baseline-result 0))
+         (historical-skips (at baseline-result 1))
          (now (run-ok "current runtime" (build-probe cc "-O2" dir defs common source leaves t)))
          (name (if aot "AOT-only" "VM")))
     (if (or (not (equal old (expected-trace aot))) (not (equal now (cat old (current-trace)))))
       (error (cat name " runtime trace mismatch\nOriginal C:\n" old "Current runtime:\n" now))
       (progn
-        (print (cat "[PASS] " name " runtime ABI matched the original C across 24,576 deterministic cases and 6,000 turns"))
+        (print (cat "[PASS] " name " runtime ABI matched " (if (> historical-skips 0) "the recorded trace of " "")
+                    "the original C across 24,576 deterministic cases and 6,000 turns"))
         ;; A text change the widget frame arena refuses, with an in-place scroll behind it. The
         ;; probe itself refuses any answer but AM_ERR_OOM with nothing emitted or committed.
         (let ((oom (run-ok "oom text edit with a trailing in-place scroll" (list (cat dir "/probe") "oom"))))
@@ -483,11 +729,12 @@
             (error (cat name " runtime swallowed an out-of-memory text edit\n" oom))
             (print (cat "[PASS] " name " runtime returned AM_ERR_OOM for a 40,000-byte text edit with a trailing in-place scroll, committing nothing"))))
         (check-tagged dir name aot)
-        (if isolated
-          (let ((n (check-adapter-faults cc dir defs common leaves source (s/split-lines now) (adapter-faults))))
-            (print (cat "[PASS] " name " runtime ABI detected " (str n) " planted C adapter faults"))
-            0)
-          (progn (print (cat "[SKIP] " name " runtime mutation execution: PID namespace unavailable")) 1))))))
+        (+ historical-skips
+           (if isolated
+             (let ((n (check-adapter-faults cc dir defs common leaves source (s/split-lines now) (adapter-faults))))
+               (print (cat "[PASS] " name " runtime ABI detected " (str n) " planted C adapter faults"))
+               0)
+             (progn (print (cat "[SKIP] " name " runtime mutation execution: PID namespace unavailable")) 1)))))))
 
 ;; "struct offset name" for every field in clang's record layouts, and "struct" and "struct sizeof N" for every struct, in
 ;; lower case. Fields of nested structs are indented deeper and left out.
