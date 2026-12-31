@@ -121,7 +121,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-24-docs),
-    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-35-docs),
+    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-38-docs),
     [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-13-docs),
     [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
     [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-11-docs),
@@ -136,6 +136,9 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
   Measured 4 KiB dictionary gains, caller boundaries, and the proposed opt-in compressor API.
 - **[Lean Proof Coupling (draft)](designs/compiler/lean-coupling-remediation-design.md)**:
   File decisions, production mutation gates, replacement tests and reporting rules.
+- **[Timing Tests](designs/compiler/timing-test-conversion-design.md)**:
+  A reproducible census of timing and footprint bounds, with work counts, deadline polling and
+  variance-derived bounds as the conversion paths.
 - **[Freestanding Windows x64 Typed Alien-S to COFF (draft)](designs/compiler/alien-s-windows-coff.md)**:
   Win64 MS-ABI freestanding `.als` compilation to PE/COFF `.obj`, `.pdata`/`.xdata` SEH unwind, `.rdata` pointer tables,
   MSVC/`clang-cl` headers, independent COFF verifier, and native `windows-latest` `link.exe` + `lld-link` CI gates.

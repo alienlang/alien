@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- **Timing tests get a census and a conversion design:** the new [design](designs/compiler/timing-test-conversion-design.md) explains why single-sample timing can't gate a release, and it sequences work counts, deadline polling and variance-derived bounds. A Pure-Alien census script recomputes every count from the reviewed sites and requires each exact bound inside its anchored lines, so no threshold changes on trust.
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.
