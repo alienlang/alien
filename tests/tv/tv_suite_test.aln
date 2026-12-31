@@ -411,12 +411,13 @@
         "declared export-c bound to wrong AIR fn: x -> q/f, source declares b2/f"
         (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d2 "entry.aln")
               "--target" "wasm32" "--out-obj" o4))
-      (expect-rc "LIVE macro top-level fn: honest library certified -> exit 0" 0
+      (expect-rc-sub "LIVE macro top-level fn: declaration macro call unsupported -> exit 1" 1
+        "unsupported declaration form in macro expansion position"
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mac-p
               "--target" "wasm32" "--out-obj" o5))
       (arm-export-wrap wrap-p wrap0 good-p bad-p mac-p macc-p "")
       (expect-rc-sub "LIVE macro top-level fn: x rebound from a/f to f rejected -> exit 1" 1
-        "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
+        "unsupported declaration form in macro expansion position"
         (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mac-p
               "--target" "wasm32" "--out-obj" o6))
       ;; Resolution reads source alone, so the shaken snapshot can't talk it out of the declared target.
@@ -427,26 +428,27 @@
               "--target" "wasm32" "--out-obj" o7x))
       (arm-export-wrap wrap-p wrap0 good-p bad-p shk2-p shk2c-p "")
       (expect-rc-sub "LIVE shaken import: x rebound from a/f to f rejected -> exit 1" 1
-        "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
+        "unsupported declaration form in macro expansion position"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" shk2-p
               "--target" "wasm32" "--out-obj" o8x))
-      (expect-rc "LIVE progn export: honest spliced export certified -> exit 0" 0
+      (expect-rc-sub "LIVE progn export: declaration macro call unsupported -> exit 1" 1
+        "unsupported declaration form in macro expansion position"
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
               "--target" "wasm32" "--out-obj" o9x))
       (arm-export-wrap wrap-p wrap0 good-p bad-p pg-p pgc-p "")
       (expect-rc-sub "LIVE progn export: dropped g rejected -> exit 1" 1
-        "declared export-c missing from compiler Wasm metadata: g"
+        "unsupported declaration form in macro expansion position"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
               "--target" "wasm32" "--out-obj" o10x))
       (arm-export-wrap wrap-p wrap0 good-p bad-p pg-p pgr-p "")
       (expect-rc-sub "LIVE progn export: g rebound to f rejected -> exit 1" 1
-        "declared export-c bound to wrong AIR fn: g -> f, source declares g"
+        "unsupported declaration form in macro expansion position"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
               "--target" "wasm32" "--out-obj" o11x))
       ;; A literal export inside a macro call fails closed, dropped candidate or not.
       (arm-export-wrap wrap-p wrap0 good-p bad-p mc-p pgc-p "")
       (expect-rc-sub "LIVE macro-call export: unsupported position rejected -> exit 1" 1
-        "unsupported literal export-c in macro expansion position"
+        "unsupported declaration form in macro expansion position"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mc-p
               "--target" "wasm32" "--out-obj" o12x))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))

@@ -709,20 +709,19 @@
               ((equal h "trait") (trait-assoc-names (cdr (cdr f)) acc))
               (t acc))))))
 
-;; True when a form contains a literal export declaration anywhere inside it.
-(def- contains-export-c-p ((x any)) -> bool
-  (and (pairp x) (or (equal (src-head x) "export-c")
-                     (contains-export-c-p (car x)) (contains-export-c-p (cdr x)))))
-
-;; True when a declaration-position form may turn a nested literal export into a declaration through macro
-;; expansion. Known declarations can't, apart from macro definitions, whose templates can.
+;; True when a declaration-position form isn't one this check knows exactly. Any other head may be a macro call,
+;; and a macro can build an export name no literal form spells, call ordinary helpers, or emit nothing at all.
+;; The driver won't clone the expander to tell those apart, so certification rejects it as unsupported.
 (def- unsupported-decl-form-p ((f any)) -> bool
   (let ((h (src-head f)))
-    (cond ((or (equal h "progn") (equal h "module")) (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f))))
+    (cond ((or (equal h "progn") (equal h "module"))
+           (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f))))
           ((equal h "impl") (unsupported-decl-forms-p (cdr (cdr f))))
-          ((member h (list "export-c" "import" "export" "def" "def-" "defun" "defun-local" "struct" "defstruct"
-                           "data" "type" "trait" "extern-c" "law" "bidi-law" "verify-theorem" "newtype")) nil)
-          (t (contains-export-c-p f)))))
+          ((member h (list "export-c" "import" "export" "def" "def-" "defun" "defun-local" "defmacro" "struct"
+                           "defstruct" "data" "type" "trait" "extern-c" "law" "bidi-law" "verify-theorem")) nil)
+          ((newtype-head-p h (list "macros")) nil)
+          ((and (fx> (len h) 8) (equal (sub h (fx- (len h) 8) (len h)) "/newtype")) nil)
+          (t t))))
 
 ;; Any unsupported literal export in declaration positions.
 (def- unsupported-decl-forms-p ((forms any)) -> bool
@@ -976,10 +975,9 @@
 
 ;; Refuse a Wasm32 candidate that dropped or rebound an export the source declares. The subset Stage 1 checker
 ;; can't see either loss, since a function dropped from AIR-L, metadata and binary alike is never claimed, and
-;; this is the leg native `--lib` already has. Resolution reads only source, never the compiler snapshot, and the caller runs this before
-;; `--verify-compile-fn` picks a scope, so a scope chosen through untrusted metadata can't hide the declared
-;; function. The check runs one way only, because a macro can declare an export that no literal `(export-c ...)`
-;; in the entry file names, and Stage 3 certifies those as before.
+;; this is the leg native `--lib` already has. Resolution reads the whole concatenated program and only source,
+;; never the compiler snapshot, and the caller runs this before `--verify-compile-fn` picks a scope through
+;; untrusted metadata. A declaration this check can't resolve exactly rejects as unsupported.
 (def- check-wasm-src-exports ((file-p str) (wsx any) (lmod-sx any) (lib-dirs (list str))) -> any (!fs !try)
   (if (or (equal file-p "") (not (sh/file-p file-p)))
     (cons nil (cat "source file not readable for export-c verification: " file-p))
@@ -995,7 +993,7 @@
                   (mexps (local-mod-exports forms (map))))
              (cond ((not (car prog)) prog)
                    ((unsupported-decl-forms-p forms)
-                    (cons nil "unsupported literal export-c in macro expansion position for Wasm32 verification"))
+                    (cons nil "unsupported declaration form in macro expansion position for Wasm32 verification"))
                    (t
              (check-src-exps-loop (scan-src-exps forms "" nil (local-mod-defs forms (map)) mexps nil)
                (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))))
