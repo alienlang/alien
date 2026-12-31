@@ -3,7 +3,8 @@
 ;;; direct rt_call_clo dispatch (0..2 inline args, 3-arg wire, variadic, heap-capture, arity error),
 ;;; monitor runnext fast hit + (down pid normal/error), arena+sbin page-17 cleanup, and timers.
 ;;; Fast-exiting actors never race their observer: gated children start only after monitor is
-;;; installed, and the arity child (which dies before its body could wait) uses atomic spawn-link.
+;;; installed, and the arity child (which dies before its body could wait) uses atomic spawn-link
+;;; plus a witness actor that would record any entry into that child's body.
 
 (import acr_supervisor :as sup)
 
@@ -211,20 +212,52 @@
 (def- spawn-link-dynamic (f) (!actors !dyn)
   (sup/spawn-link f))
 
-;; Check that wrong-arity dispatch reports exact error, using trapped atomic spawn-link because the
-;; child dies before its body could wait for 'go and a later monitor could honestly report noproc.
-(def- check-arity-error () (!actors !dyn)
+;; Record whether the wrong-arity child's body ran, acknowledging only after that state is held here.
+;; The child can't continue past its first statements until this actor has consumed the notice, so a
+;; query sent after the child's exit can't overtake the notice on any mailbox lane. A captured mutable
+;; cell couldn't do this job, because spawn gives the child a private copy of its capture graph.
+(def- arity-witness ((entered bool)) !actors
+  (let ((m (recv)))
+    (cond
+      ((and (pairp m) (eq (car m) 'arity-body-entered))
+       (send (cdr m) 'arity-ack)
+       (arity-witness t))
+      ((and (pairp m) (eq (car m) 'arity-query))
+       (send (cdr m) entered))
+      (t (error "t_r14 FAIL: unexpected arity-witness message")))))
+
+;; Check that wrong-arity dispatch reports exact error without entering the body, using trapped atomic
+;; spawn-link because the child dies before its body could wait for 'go and a later monitor could
+;; honestly report noproc.
+(def- check-arity-error () (!io !actors !dyn)
   ;; rt_acr_spawn_link forwards the same closure and nil args to rt_acr_spawn_impl, installs both
   ;; link halves before publishing the child, and reaping propagates the dispatch failure as
-  ;; (exit pid error). An actor that somehow ran and returned would report normal here instead.
-  (let* ((prev-trap (sup/trap-exit t))
-         (pe (spawn-link-dynamic one-arg-actor))
-         (de (recv-req 10000 "arity-err-exit")))
+  ;; (exit pid error). Exact error alone wouldn't prove rejection though: a body entered with a
+  ;; missing argument as nil would produce the same notice when it used that argument as a pid.
+  ;; The dedicated child below therefore reports to the witness and waits for its acknowledgement
+  ;; before touching its argument at all, and it closes over the witness pid rather than taking it
+  ;; as an argument. Its parameter stays any, too, since a pid annotation could let an entry type
+  ;; guard throw before the witness report and look exactly like dispatch rejection. The 10-second
+  ;; deadline covers the exit and the witness answer together.
+  (let* ((me (self))
+         (witness (spawn arity-witness (list nil)))
+         (arity-actor (lambda ((parent any))
+                         (send witness (cons 'arity-body-entered (self)))
+                         (if (eq (recv) 'arity-ack) nil (error "t_r14 FAIL: bad arity ack"))
+                         (send parent 'one-ok)))
+         (deadline-ns (+ (sys-time-ns) 10000000000))
+         (prev-trap (sup/trap-exit t))
+         (pe (spawn-link-dynamic arity-actor))
+         (de (recv-req-by deadline-ns "arity-err-exit")))
     (sup/trap-exit prev-trap)
-    (assert-ok "arity error exit" (and (notice-for-p 'exit pe de) (eq (nth 2 de) 'error)))))
+    (assert-ok "arity error exit" (and (notice-for-p 'exit pe de) (eq (nth 2 de) 'error)))
+    (send witness (cons 'arity-query me))
+    ;; An actor that somehow ran and returned would have reported normal above, while one that ran
+    ;; and then crashed on nil has already had its entry acknowledged here, so this can't pass.
+    (assert-ok "arity body never entered" (null (recv-req-by deadline-ns "arity-witness")))))
 
 ;; Test all rt_acr_actor_run dispatch paths: 0/1/2/3 args, wire string, heap-capture, arity error, arena+fut.
-(def- test-dispatch-and-cleanup () (!actors !dyn)
+(def- test-dispatch-and-cleanup () (!io !actors !dyn)
   (let* ((me (self))
          ;; 0-arg static closure + monitor; 'go follows monitor, so exact normal is deterministic
          (p0 (spawn zero-arg-actor nil))
