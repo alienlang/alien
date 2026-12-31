@@ -3,9 +3,11 @@
 ;;; out-parameter is wrong, and each response reports which states were restored and which Startup/Shutdown codes arrived.
 ;;; The build links each leaf below under its libtpms name, which a leaf cannot spell because the reader folds case.
 
-(extern-leaf c-malloc "malloc" ((n i64)) -> i64)
-(extern-leaf c-calloc "calloc" ((count i64) (n i64)) -> i64)
-(extern-leaf c-free "free" ((p i64)) -> void)
+;;; The allocator is libc, not an Alien-S leaf, so declare it with extern-c. An extern-leaf declaration would
+;;; refer to xa_leafsig_* signature marks that libc can't define, and a stub archive would only link position-dependent.
+(extern-c c-malloc ((n i64)) -> i64 "malloc")
+(extern-c c-calloc ((count i64) (n i64)) -> i64 "calloc")
+(extern-c c-free ((p i64)) -> void "free")
 
 (static-i64 version 0)
 (static-i64 running 0)
@@ -39,7 +41,7 @@
 ;; uint32_t TPMLIB_GetState(int, unsigned char **, uint32_t *). The caller frees the four bytes, which name the state.
 (def tpmlib_getstate ((st i32) (out (ptr u64 mut)) (n (ptr u32 mut))) -> u32
   (if (or (= (static-get running) 0) (and (!= st 1) (!= st 4))) (return 1))
-  (let-mv ((b (ptr u8 mut)) (z i64)) (call-leaf bytes-at (call-leaf c-malloc 4))
+  (let-mv ((b (ptr u8 mut)) (z i64)) (call-leaf bytes-at (c-malloc 4))
     (ptr-put-u8! b z st)
     (ptr-put-u8! b 1 0xaa)
     (ptr-put-u8! b 2 0xbb)
@@ -58,7 +60,7 @@
 
 ;; void TPM_Free(unsigned char *)
 (def tpm_free ((p i64)) -> void
-  (call-leaf c-free p))
+  (c-free p))
 
 ;; The big-endian halfword at byte i of p.
 (def- be16 ((p (ptr u8)) (i i64)) -> i64
@@ -72,7 +74,7 @@
   (let ((code i64 (bit-or (shl (call-leaf be16 cmd 6) 16) (call-leaf be16 cmd 8))))
     (if (and (= code 0x144) (= n 12)) (static-set! startup-code (call-leaf be16 cmd 10)))
     (if (and (= code 0x145) (= n 12)) (static-set! shutdown-code (call-leaf be16 cmd 10))))
-  (let-mv ((r (ptr u8 mut)) (z i64)) (call-leaf bytes-at (call-leaf c-calloc 1 14))
+  (let-mv ((r (ptr u8 mut)) (z i64)) (call-leaf bytes-at (c-calloc 1 14))
     (ptr-put-u8! r z 0x80)
     (ptr-put-u8! r 1 1)
     (ptr-put-u8! r 5 14)
