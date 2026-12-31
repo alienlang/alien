@@ -837,11 +837,31 @@
                  ((res/Err _) (equal got-flat want))
                  ((res/Ok s) (equal got-flat (res/Ok (cat pfx s))))))))))))
 
+;; Check split BOM protection and count only appended bytes against the output limit.
+(def- flat-prefix-bom-tests ((o csv/CsvOpts)) -> bool
+  (let* ((lf (csv/csvopts-with-crlf o nil)) (ef (bytes-byte 239)) (bb (bytes-byte 187)) (bf (bytes-byte 191))
+         (efbb (cat ef bb)) (bbbf (cat bb bf)))
+    (match (csv/csv-parse-flat (cat bbbf "x\n"))
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (match (csv/csv-parse-flat (cat bf "x\n"))
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (and
+            (ok-is (csv/csv-flat-format-finish a (csv/csvopts-with-max-bytes lf 6) (strbuf-push-str! (strbuf-new 16) ef))
+                   (cat ef "\"" bbbf "x\"\n"))
+            (err-has (csv/csv-flat-format-finish a (csv/csvopts-with-max-bytes lf 5) (strbuf-push-str! (strbuf-new 16) ef)) "max-bytes")
+            (ok-is (csv/csv-flat-format-finish b lf (strbuf-push-str! (strbuf-new 16) efbb)) (cat efbb "\"" bf "x\"\n"))
+            (ok-is (csv/csv-flat-format-finish a (csv/csvopts-with-strip-bom lf nil) (strbuf-push-str! (strbuf-new 16) ef))
+                   (cat ef bbbf "x\n"))
+            (ok-is (csv/csv-flat-format-finish b lf (strbuf-push-str! (strbuf-new 16) ef)) (cat ef bf "x\n")))))))))
+
 ;; Verifies empty first cells, strict/non-strict row widths, quote-heavy max-bytes, and error-ordering parity.
 (def- flat-format-edge-parity-tests ((o csv/CsvOpts)) -> bool
   (let* ((lf (csv/csvopts-with-crlf o nil))
          (q10 (cat (repeat-csv-fixture "\"\"\"\"," 9) "\"\"\"\"\n")))
     (and
+      (flat-prefix-bom-tests o)
       ;; Empty first cell on row 0 must not abort field-bytes or later row max-cols checks.
       (flat-parity-is o ",abcde\n" (csv/csvopts-with-max-field-bytes lf 4) "" (res/Err "csv: field exceeds max-field-bytes"))
       (flat-parity-is o ",abcde\n" (csv/csvopts-with-max-field-bytes lf 5) "" (res/Ok ",abcde\n"))
