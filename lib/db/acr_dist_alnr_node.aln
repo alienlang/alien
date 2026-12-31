@@ -1103,7 +1103,8 @@
          ((PlanTxn ms nm payload docs) (stage-txn g op b ms nm payload docs repl ep))))))
 
   ;; Stage a follower REPL frame (epoch, seq, u8 opcode, body): reject stale epochs (< own-epoch); op 0 with seq 0
-  ;; durably advances own-epoch to fence deposed primaries; otherwise seq must be the next one of the virtual snapshot.
+  ;; durably advances own-epoch to fence deposed primaries; otherwise seq must be the next one of the virtual snapshot, and the opcode that of a write:
+  ;; a log holds nothing else, and the local wipe of a snapshot install (61) must not come from outside.
   (def- group-repl ((s NodeSt) (g Group) (b str)) -> Group !try
     (if (or (nodest-primary s) (fx< (len b) 17)) (group-rep g 2 "")
       (match (dbt/dec-i61 b 0)
@@ -1117,7 +1118,7 @@
                     ((and (fx= (byte b 16) 0) (fx= seq 0))
                      (if (fx<= ep (own-epoch m)) (group-rep g 0 "")
                        (stage-txn g 0 "" nil (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) (own-seq m) ep) "" nil t ep)))
-                    ((fx= seq (fx+ 1 (own-seq m))) (group-add s g (byte b 16) (sub b 17 (len b)) t ep))
+                    ((and (fx= seq (fx+ 1 (own-seq m))) (write-op-p (byte b 16))) (group-add s g (byte b 16) (sub b 17 (len b)) t ep))
                     (t (group-rep g 4 ""))))))))))
 
   ;; Replies of a failed group: staged members get the storage status, dependent immediate replies become 4.

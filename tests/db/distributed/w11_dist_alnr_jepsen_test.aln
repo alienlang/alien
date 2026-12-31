@@ -7,6 +7,9 @@
 (import result :as res)
 (import acr_net :as net)
 (import db.acr_alnr_srv :as rpc)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_alnr_node :as dn)
 
@@ -772,6 +775,23 @@
                    (and (refused-p r) (primary-at valid) (not (primary-at (port-of cl3 0)))))))
         (cons (check "restore-valid cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 3)) nil)))))
 
+;; A follower takes from a frame of the primary only what a log entry can be. One with the local wipe of a snapshot install (61), with the number that
+;; the follower expects and a later epoch, is refused: it keeps its rows and takes the next write. Its HEALTH counts don't show a wipe, so the rows are
+;; read from its directory once it has stopped.
+(def- kv-rows ((dir str)) -> i64 (!fs !fs-ro !try)
+  (match (disk/disk-db-open-mode dir 0 0 (disk/DurableTier2Sync))
+    ((res/Err e) (error (dbt/db-err-msg e)))
+    ((res/Ok d) (let* ((n (len (st/db-pk-range (disk/diskdb-snap d) 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1))) (_ (disk/disk-db-close d))) n))))
+(def- wipe-phase ((exe str) (base str)) -> bool (!io !actors !try !exec !fs !fs-ro)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/wp") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 939) 0 10))
+         (q (port-of cl 1)) (n (seq-at q))
+         (r (raw-status q 57 (cat (dn/dan-i61 100) (dn/dan-i61 (fx+ n 1)) (bytes-byte 61) (bytes-byte 0) (dn/dan-i61 100))))
+         (w (da/dist-alnr-put s 1000 7)) (_ (da/dist-alnr-close (car w)))
+         (after (seq-at q)) (down (da/dist-alnr-shutdown cl)) (got (list n r (cdr w) after (kv-rows (cat base "/wp/g0r1")) down)))
+    (check (cat "a frame that wipes is refused, and the follower keeps its rows and takes the next write: " (str got))
+      (equal got (list 10 4 0 11 11 3)))))
+
 ;; The extended fence refuses an ahead follower in the same reply that proves its epoch didn't move, legacy
 ;; requests keep their five-byte reply, and promotion converges both survivors above their drifted epochs.
 (def- demote-wire-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
@@ -1517,10 +1537,11 @@
          (sp (stale-primary-phase exe base))
          (rv (restore-valid-phase exe base))
          (dw (demote-wire-phase exe base))
+        (wp (wipe-phase exe base))
          (fr (fence-reply-phase exe base))
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
-    (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw fr (car fp) (car fd))
+    (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw wp fr (car fp) (car fd))
           (or (cdr np) (cdr ig) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
