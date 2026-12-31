@@ -716,14 +716,27 @@
   (let ((h (src-head f)))
     (cond ((or (equal h "progn") (equal h "module"))
            (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f))))
-          ((equal h "impl") (unsupported-decl-forms-p (cdr (cdr f))))
+          ((equal h "impl") (unsupported-impl-p (cdr f) 2))
+          ((and (equal h "defmacro") (pairp (cdr f))
+                (member (hdr-name (nth 1 f))
+                        (list "export-c" "extern-c" "law" "bidi-law" "verify-theorem" "newtype" "export" "progn"))) t)
           ((member h (list "export-c" "import" "export" "def" "def-" "defun" "defun-local" "defmacro" "struct"
                            "defstruct" "data" "type" "trait" "extern-c" "law" "bidi-law" "verify-theorem")) nil)
           ((newtype-head-p h (list "macros")) nil)
           ((and (fx> (len h) 8) (equal (sub h (fx- (len h) 8) (len h)) "/newtype")) nil)
           (t t))))
 
-;; Any unsupported literal export in declaration positions.
+;; An impl's members, after its optional parameter list and trait header. Associated-type bindings belong there,
+;; and anything beyond known members may expand a macro.
+(def- unsupported-impl-p ((forms any) (headers i64)) -> bool
+  (and (pairp forms)
+       (let ((h (src-head (car forms))))
+         (cond ((member h (list "def" "def-" "defun" "defun-local" ":type"))
+                (unsupported-impl-p (cdr forms) 0))
+               ((fx> headers 0) (unsupported-impl-p (cdr forms) (fx- headers 1)))
+               (t t)))))
+
+;; Any unsupported declaration in declaration positions.
 (def- unsupported-decl-forms-p ((forms any)) -> bool
   (and (pairp forms) (or (unsupported-decl-form-p (car forms)) (unsupported-decl-forms-p (cdr forms)))))
 
@@ -873,7 +886,7 @@
   (if (null imps) ""
     (let* ((i (car imps)) (q (cat (nth 0 i) "/" nm)))
       (cond ((and (equal (nth 1 i) "") (unsupported-name-p mdefs (nth 0 i) nm)
-                    (has mexps (nth 0 i)) (member nm (get mexps (nth 0 i)))) (cat "unsupported:" nm))
+                    (import-allows-p i nm mexps nil)) (cat "unsupported:" nm))
               ((and (equal (nth 1 i) "") (import-allows-p i nm mexps nil)) q)
               (t (src-unqual-import (cdr imps) nm mdefs mexps))))))
 
