@@ -337,8 +337,8 @@
     (and full-hit mid-freed dup-before dup-recent dup-edge retry-ok
          (fx= (kd/outbox-acked-count ob-e1) 1024))))
 
-;; Test 6: O(1) scaling across n = 100 / 1000 / 5000 with a permanently live unacked anchor-0.
-(def- test-o1-scale-one ((n i64)) -> bool
+;; Test 6: Churn correctness across n = 100 / 1000 / 5000 with a permanently live unacked anchor-0.
+(def- test-churn-one ((n i64)) -> bool
   (match (kd/outbox-enqueue (kd/outbox-init) "anchor-0" 1 0 "put" "keep")
     ((kd/OutboxOk ob0 _)
      (let* ((ob1 (churn-enq-ack-loop ob0 (cat "s" (str n) "-") 0 n))
@@ -350,7 +350,7 @@
             (fx= (kd/outbox-acked-count ob1) want-ack))))
     (_ nil)))
 
-;; Run full self-test suite exercising all durability, fencing, out-of-order ack, eviction, and O(1) scaling invariants.
+;; Run full self-test suite exercising all durability, fencing, out-of-order ack, eviction, and churn correctness invariants.
 (def- run-self-test () -> i64 (!fs !fs-ro !try)
   (let* ((dir (make-temp-dir))
          (dir-ooo (make-temp-dir))
@@ -359,7 +359,7 @@
          (ok3 (test-fenced-handle dir))
          (ok3b (test-ooo-ack-reopen dir-ooo))
          (ok4 (test-cap-and-1024-eviction))
-         (ok5 (and (test-o1-scale-one 100) (test-o1-scale-one 1000) (test-o1-scale-one 5000)))
+         (ok5 (and (test-churn-one 100) (test-churn-one 1000) (test-churn-one 5000)))
          (_ (cleanup-dir dir))
          (_o (cleanup-dir dir-ooo))
          (_l (log-line (cat "[data_demo] query=" (if ok1 "PASS" "FAIL")
@@ -367,7 +367,7 @@
                             " post_append_fdatasync_fence=" (if ok3 "PASS" "FAIL")
                             " ooo_ack_reopen=" (if ok3b "PASS" "FAIL")
                             " cap+evict1024=" (if ok4 "PASS" "FAIL")
-                            " scale_100_1000_5000=" (if ok5 "PASS" "FAIL")))))
+                            " churn_100_1000_5000=" (if ok5 "PASS" "FAIL")))))
     (if (and ok1 ok2 ok3 ok3b ok4 ok5) 0 1)))
 
 ;; Run concise interactive dogfood demo when invoked without --self-test.

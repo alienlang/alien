@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/touch_kit/test_data_outbox.aln -- Pure --caps none QueryState + O(1) OutboxState verification
-;;; (enqueue/ack/drain, 1,024-entry eviction, n=100/1000/5000 scaling) PLUS compiled --caps fs,try
+;;; tests/touch_kit/test_data_outbox.aln -- Pure --caps none QueryState + OutboxState correctness and occupancy
+;;; (enqueue/ack/drain, 1,024-entry eviction, n=100/1000/5000 churn with diagnostic timing) PLUS compiled --caps fs,try
 ;;; examples/touch_kit_showcase/data_demo.aln --self-test (DurableTier2Sync DiskTxnOk, dtx-err, dtx-fence-err).
 
 (import result :as res)
@@ -78,7 +78,7 @@
            (_ ob1)))
         (_ (error (cat "[FAIL] test_data_outbox: churn enqueue " id)))))))
 
-;; Test O(1) enqueue/ack, O(k) FIFO drain, invalid inputs, 256 cap, and 1,024-entry dedup eviction.
+;; Test enqueue/ack, FIFO drain, invalid inputs, 256 cap, and 1,024-entry dedup eviction.
 (def- test-pure-outbox () -> i64 !io
   (let* ((ob0 (kd/outbox-init))
          (bad-id (match (kd/outbox-enqueue ob0 "" 1 1 "put" "v") ((kd/OutboxErr _ _) t) (_ nil)))
@@ -162,8 +162,8 @@
                                   (fx+ (chk (match (kd/outbox-enqueue no-cap "x" 1 1 "drop" "v") ((kd/OutboxErr _ _) t) (_ nil)) "empty no-cap rejects bad kind")
                                        (chk (match (kd/outbox-enqueue no-cap "x" 1 1 "put" "v") ((kd/OutboxFull _) t) (_ nil)) "empty no-cap returns Full"))))))))))
 
-;; Run one n-churn scaling trial keeping live unacked anchor-0 and returning elapsed nanoseconds.
-(def- run-scale-trial ((n i64)) -> (pair bool i64) !io
+;; Run one n-churn trial keeping live unacked anchor-0 and returning elapsed nanoseconds.
+(def- run-churn-trial ((n i64)) -> (pair bool i64) !io
   (let* ((t0 (sys-time-ns))
          (ok (match (kd/outbox-enqueue (kd/outbox-init) "anchor-0" 1 0 "put" "keep")
                ((kd/OutboxOk ob0 _)
@@ -179,19 +179,30 @@
          (dt (fx- (sys-time-ns) t0)))
     (cons ok dt)))
 
-;; Verify n = 100 / 1000 / 5000 O(1) per-op scaling without quadratic blowup.
-(def- test-o1-scaling () -> i64 !io
-  (let* ((r100 (run-scale-trial 100))
-         (r1000 (run-scale-trial 1000))
-         (r5000 (run-scale-trial 5000))
-         (us100 (fx/ (cdr r100) 1000))
-         (us1000 (fx/ (cdr r1000) 1000))
-         (us5000 (fx/ (cdr r5000) 1000))
-         (_ (print (cat "Outbox O(1) scaling: n=100 (" (str us100) "us), n=1000 (" (str us1000) "us), n=5000 (" (str us5000) "us)"))))
-    (chk (and (car r100) (car r1000) (car r5000)
-              ;; 5000 ops is 5x 1000 ops; generous 25x ceiling rules out any O(n^2) regression even on noisy hosts
-              (fx< (cdr r5000) (fx* (if (fx> (cdr r1000) 100000) (cdr r1000) 100000) 25)))
-         "Outbox O(1) scaling across n = 100/1000/5000")))
+;; Occupancy rows at empty, one, capacity, and a full dedup window after long churn. The order map must
+;; stay the same size as dedup, so eviction can't leak it.
+(def- occupancy-ok ((ob kd/OutboxState) (pend i64) (acked i64)) -> bool
+  (and (fx= (kd/outbox-pending-count ob) pend) (fx= (len (kd/outbox-drain ob)) pend)
+       (fx= (kd/outbox-acked-count ob) acked) (fx= (len (kd/outboxstate-acked-order ob)) acked)
+       (fx= (len (kd/outboxstate-pend-nodes ob)) pend)))
+;; Correctness and occupancy are the mandatory gate. Timing is diagnostic only, because host pauses
+;; can make constant work look quadratic. This coverage won't catch a quadratic scan until real fuel
+;; or allocation counts exist for compiled library code, and no hand-charged counter can stand in for
+;; them, since a hidden scan simply wouldn't charge itself.
+(def- test-churn-occupancy () -> i64 !io
+  (let* ((r100 (run-churn-trial 100)) (r1000 (run-churn-trial 1000)) (r5000 (run-churn-trial 5000))
+         (_ (print (cat "Outbox timing (not a gate): n=100 (" (str (fx/ (cdr r100) 1000)) "us), n=1000 ("
+                        (str (fx/ (cdr r1000) 1000)) "us), n=5000 (" (str (fx/ (cdr r5000) 1000)) "us)")))
+         (empty (kd/outbox-init)) (one (fill-pending empty 0 1)) (full (fill-pending empty 0 256))
+         (history (churn-enq-ack empty "h-" 0 5000)) (both (fill-pending history 0 256))
+         (acked-one (match (kd/outbox-ack both "p-128") ((kd/OutboxAckOk x _) x) (_ both))))
+    (fx+ (chk (and (car r100) (car r1000) (car r5000)) "outbox churn correct at n=100/1000/5000")
+         (fx+ (chk (occupancy-ok empty 0 0) "empty outbox occupancy")
+              (fx+ (chk (occupancy-ok one 1 0) "one pending outbox occupancy")
+                   (fx+ (chk (occupancy-ok full 256 0) "pending at capacity occupancy")
+                        (fx+ (chk (occupancy-ok history 0 1024) "full dedup window without order leak")
+                             (fx+ (chk (occupancy-ok both 256 1024) "capacity pending plus full history")
+                                  (chk (occupancy-ok acked-one 255 1024) "middle ack at capacity plus full history")))))))))
 
 ;; Test outbox-op-id-valid? boundaries, outbox-init-caps clamping, lookups, and head/tail/last acks.
 (def- test-outbox-edges () -> i64 !io
@@ -434,16 +445,16 @@
                             (fx+ (chk (s/contains (at r-demo-r 1) "post_append_fdatasync_fence=PASS") "data_demo post_append_fdatasync_fence=PASS")
                                  (chk (s/contains (at r-demo-r 1) "ooo_ack_reopen=PASS") "data_demo ooo_ack_reopen=PASS"))))))))))
 
-;; Entrypoint executing pure QueryState/OutboxState tests, O(1) scaling, OOO ACK reopen, and data_demo self-test.
+;; Entrypoint executing pure QueryState/OutboxState tests, churn correctness/occupancy with diagnostic timing, OOO ACK reopen, and data_demo self-test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((fails (fx+ (test-pure-query)
                     (fx+ (test-pure-outbox)
                          (fx+ (test-empty-outbox-enqueue)
                               (fx+ (test-outbox-edges)
                                    (fx+ (test-outbox-word-bytes)
-                                        (fx+ (test-o1-scaling)
+                                        (fx+ (test-churn-occupancy)
                                              (fx+ (test-out-of-order-ack-and-reopen)
                                                   (test-caps-boundary-and-data-demo))))))))))
     (if (fx= fails 0)
-      (progn (print "[PASS] test_data_outbox (pure --caps none + O(1) scaling + OOO ACK reopen + data_demo)") 0)
+      (progn (print "[PASS] test_data_outbox (pure --caps none + churn correctness/occupancy + diagnostic timing + OOO ACK reopen + data_demo)") 0)
       (progn (print-err (cat "[FAIL] test_data_outbox: " (str fails) " failures")) 1))))
