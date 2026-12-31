@@ -716,25 +716,37 @@
   (let ((h (src-head f)))
     (cond ((or (equal h "progn") (equal h "module"))
            (unsupported-decl-forms-p (if (equal h "module") (cdr (cdr f)) (cdr f))))
-          ((equal h "impl") (unsupported-impl-p (cdr f) 2))
+          ((equal h "impl") (unsupported-impl-p f))
           ((and (equal h "defmacro") (pairp (cdr f))
                 (member (hdr-name (nth 1 f))
-                        (list "export-c" "extern-c" "law" "bidi-law" "verify-theorem" "newtype" "export" "progn"))) t)
+                        (list "export-c" "extern-c" "law" "bidi-law" "verify-theorem" "newtype" "export" "progn" "def" "def-" "defun" "defun-local" "defmacro" "struct" "defstruct" "data" "type" "trait" "impl" "module" "import" ":type"))) t)
+          ((and (equal h "defmacro") (pairp (cdr f))
+                (let ((n (hdr-name (nth 1 f))))
+                  (and (fx> (len n) 8) (equal (sub n (fx- (len n) 8) (len n)) "/newtype")))) t)
           ((member h (list "export-c" "import" "export" "def" "def-" "defun" "defun-local" "defmacro" "struct"
                            "defstruct" "data" "type" "trait" "extern-c" "law" "bidi-law" "verify-theorem")) nil)
           ((newtype-head-p h (list "macros")) nil)
           ((and (fx> (len h) 8) (equal (sub h (fx- (len h) 8) (len h)) "/newtype")) nil)
           (t t))))
 
-;; An impl's members, after its optional parameter list and trait header. Associated-type bindings belong there,
-;; and anything beyond known members may expand a macro.
-(def- unsupported-impl-p ((forms any) (headers i64)) -> bool
+;; True for a parameterized impl, by the compiler's shared predicate: the second form is a trait header rather
+;; than a definition or a keyword binding.
+(def- parameterized-impl-p ((f any)) -> bool
+  (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (nth 1 f)) (pairp (nth 2 f))
+       (fx>= (proper-len (nth 2 f) 0) 0) (symbolp (car (nth 2 f)))
+       (not (fx= (byte (src-head (nth 2 f)) 0) 58))
+       (not (member (sub (src-head (nth 2 f)) (fn-leaf-from (src-head (nth 2 f)) 0 0) (len (src-head (nth 2 f))))
+                    (list "def" "defun" "def-" "defun-local")))))
+
+;; Impl members beyond definitions and associated-type bindings may expand a macro.
+(def- unsupported-impl-members-p ((forms any)) -> bool
   (and (pairp forms)
-       (let ((h (src-head (car forms))))
-         (cond ((member h (list "def" "def-" "defun" "defun-local" ":type"))
-                (unsupported-impl-p (cdr forms) 0))
-               ((fx> headers 0) (unsupported-impl-p (cdr forms) (fx- headers 1)))
-               (t t)))))
+       (or (not (member (src-head (car forms)) (list "def" "def-" "defun" "defun-local" ":type")))
+           (unsupported-impl-members-p (cdr forms)))))
+
+;; An impl's members, after one header or two depending on its shape.
+(def- unsupported-impl-p ((f any)) -> bool
+  (unsupported-impl-members-p (if (parameterized-impl-p f) (cdr (cdr (cdr f))) (cdr (cdr f)))))
 
 ;; Any unsupported declaration in declaration positions.
 (def- unsupported-decl-forms-p ((forms any)) -> bool
@@ -874,7 +886,7 @@
     (let* ((i (car imps))
            (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
       (cond
-        ((and (equal apfx pfx) (unsupported-name-p mdefs (nth 0 i) mem))
+        ((and (equal apfx pfx) (unsupported-name-p mdefs (nth 0 i) mem) (import-allows-p i mem mexps t))
          (cat "unsupported:" mem))
         ((and (equal apfx pfx) (import-allows-p i mem mexps t))
          (cat (nth 0 i) "/" mem))
