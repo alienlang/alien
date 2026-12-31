@@ -2,6 +2,10 @@
 ;;; Covers lazy slab materialization, local-first batch stealing, lock-free MPSC FIFO ordering,
 ;;; direct rt_call_clo dispatch (0..2 inline args, 3-arg wire, variadic, heap-capture, arity error),
 ;;; monitor runnext fast hit + (down pid normal/error), arena+sbin page-17 cleanup, and timers.
+;;; Fast-exiting actors never race their observer: gated children start only after monitor is
+;;; installed, and the arity child (which dies before its body could wait) uses atomic spawn-link.
+
+(import acr_supervisor :as sup)
 
 ;; Abort with a clear diagnostic when cond-ok is false.
 (def- assert-ok ((label str) cond-ok)
@@ -11,6 +15,22 @@
 (def- recv-req ((ms i64) (ctx str)) !actors
   (let ((r (recv-timeout ms)))
     (if (pairp r) (cdr r) (error (cat "t_r14 FAIL: timeout in " ctx)))))
+
+;; Receive a required message by deadline-ns, so a second message shares the original deadline
+;; instead of getting a fresh timeout of its own.
+(def- recv-req-by ((deadline-ns i64) (ctx str)) (!io !actors)
+  (let ((left-ns (- deadline-ns (sys-time-ns))))
+    (recv-req (if (> left-ns 0) (/ left-ns 1000000) 0) ctx)))
+
+;; Wait for the 'go start signal the observer sends only after installing its monitor, which keeps
+;; a fast actor from exiting and being reaped before monitor can see it alive (a documented noproc).
+(def- await-go ((ctx str)) !actors
+  (if (eq (recv) 'go) nil (error (cat "t_r14 FAIL: bad start signal in " ctx))))
+
+;; Return t iff m is exactly (tag p reason), pinning lifecycle notices to the actor under test.
+(def- notice-for-p ((tag sym) (p pid) m) -> bool
+  (and (pairp m) (eq (car m) tag) (pairp (cdr m)) (pairp (cdr (cdr m)))
+       (null (cdr (cdr (cdr m)))) (equal (nth 1 m) p)))
 
 ;; Fanout worker: announces readiness, awaits 'go, replies with id, and exits.
 (def- fanout-worker ((parent pid) (id i64)) !actors
@@ -163,8 +183,8 @@
       (assert-ok "mpsc all senders drained"
         (and (= (at fin 0) k) (= (at fin 3) k) (= (at fin 7) k))))))
 
-;; Zero-arg actor for testing direct 0-arg rt_call_clo dispatch.
-(def- zero-arg-actor () !actors nil)
+;; Zero-arg actor for testing direct 0-arg rt_call_clo dispatch, gated so it cannot exit unmonitored.
+(def- zero-arg-actor () !actors (await-go "zero-arg"))
 
 ;; Single-arg actor returning via the supplied parent PID.
 (def- one-arg-actor ((parent pid)) !actors (send parent 'one-ok))
@@ -177,19 +197,39 @@
 (def- wire-str-actor ((parent pid) (tag str)) !actors
   (send parent (cons 'wstr (len tag))))
 
-;; Arena+future actor verifying TC+63424 guards page-17 weak-future cleanup when arena rewinds hp.
+;; Arena+future actor verifying TC+63424 guards page-17 weak-future cleanup when arena rewinds hp,
+;; gated so its cleanup and exit both happen after the driver has installed its monitor.
 (def- arena-fut-actor ((parent pid)) !actors
+  (await-go "arena-fut")
   (let ((v (with-arena
              (let ((f (future (+ 19 23))))
                (force f)))))
     (send parent (cons 'afut v))))
 
+;; Spawn-link a dynamically typed entry, because typed spawn-link rightly refuses a one-arg actor
+;; as a nullary thunk and only the runtime can reject that entry during actor dispatch.
+(def- spawn-link-dynamic (f) (!actors !dyn)
+  (sup/spawn-link f))
+
+;; Check that wrong-arity dispatch reports exact error, using trapped atomic spawn-link because the
+;; child dies before its body could wait for 'go and a later monitor could honestly report noproc.
+(def- check-arity-error () (!actors !dyn)
+  ;; rt_acr_spawn_link forwards the same closure and nil args to rt_acr_spawn_impl, installs both
+  ;; link halves before publishing the child, and reaping propagates the dispatch failure as
+  ;; (exit pid error). An actor that somehow ran and returned would report normal here instead.
+  (let* ((prev-trap (sup/trap-exit t))
+         (pe (spawn-link-dynamic one-arg-actor))
+         (de (recv-req 10000 "arity-err-exit")))
+    (sup/trap-exit prev-trap)
+    (assert-ok "arity error exit" (and (notice-for-p 'exit pe de) (eq (nth 2 de) 'error)))))
+
 ;; Test all rt_acr_actor_run dispatch paths: 0/1/2/3 args, wire string, heap-capture, arity error, arena+fut.
 (def- test-dispatch-and-cleanup () (!actors !dyn)
   (let* ((me (self))
-         ;; 0-arg static closure + monitor
+         ;; 0-arg static closure + monitor; 'go follows monitor, so exact normal is deterministic
          (p0 (spawn zero-arg-actor nil))
          (_m0 (monitor p0))
+         (_g0 (send p0 'go))
          (d0 (recv-req 10000 "zero-arg-down"))
          ;; 1-arg static closure
          (_p1 (spawn one-arg-actor (list me)))
@@ -205,25 +245,23 @@
          (cap-fn (lambda ((dst pid)) (send dst (cons 'cap secret))))
          (_pc (spawn cap-fn (list me)))
          (rc (recv-req 10000 "heap-capture"))
-         ;; Wrong arity must trigger uncaught catch hook and deliver (down pid error)
-         (pe (spawn one-arg-actor nil))
-         (_me (monitor pe))
-         (de (recv-req 10000 "arity-err-down"))
-         ;; Arena + future cleanup
+         ;; Wrong arity must trigger the uncaught catch hook; trapped spawn-link sees exact error
+         (_arity (check-arity-error))
+         ;; Arena + future cleanup; 'go follows monitor for the same exact normal result
          (ps (spawn arena-fut-actor (list me)))
          (_ms (monitor ps))
+         (_gs (send ps 'go))
          (rs1 (recv-req 10000 "arena-fut-1"))
          (rs2 (recv-req 10000 "arena-fut-2")))
-    (assert-ok "0-arg down" (and (pairp d0) (eq (car d0) 'down) (eq (nth 2 d0) 'normal)))
+    (assert-ok "0-arg down" (and (notice-for-p 'down p0 d0) (eq (nth 2 d0) 'normal)))
     (assert-ok "1-arg reply" (eq r1 'one-ok))
     (assert-ok "3-arg reply" (and (pairp r3) (eq (car r3) 'three) (= (cdr r3) 42)))
     (assert-ok "wire str reply" (and (pairp rw) (eq (car rw) 'wstr) (= (cdr rw) 8)))
     (assert-ok "heap capture reply" (and (pairp rc) (eq (car rc) 'cap) (= (cdr rc) 1337)))
-    (assert-ok "arity error down" (and (pairp de) (eq (car de) 'down) (eq (nth 2 de) 'error)))
     (let ((val-m (if (and (pairp rs1) (eq (car rs1) 'afut)) rs1 rs2))
           (dwn-m (if (and (pairp rs1) (eq (car rs1) 'down)) rs1 rs2)))
       (assert-ok "arena fut val" (and (pairp val-m) (eq (car val-m) 'afut) (= (cdr val-m) 42)))
-      (assert-ok "arena fut down" (and (pairp dwn-m) (eq (car dwn-m) 'down) (eq (nth 2 dwn-m) 'normal))))))
+      (assert-ok "arena fut down" (and (notice-for-p 'down ps dwn-m) (eq (nth 2 dwn-m) 'normal))))))
 
 ;; Pong actor echoing integers until negative sentinel.
 (def- pong-loop ((peer pid)) !actors
@@ -273,8 +311,10 @@
     (assert-ok "recv-timeout 0 empty" (null t0))
     (assert-ok "recv-timeout 20 empty" (null t20))))
 
-;; Run all R14 regression subtests inside a green driver actor and notify main.
+;; Run all R14 regression subtests inside a green driver actor and notify main, starting only
+;; after main has monitored this driver so no assert can kill it unobserved.
 (def- r14-driver ((main-pid pid)) (!io !actors !dyn)
+  (await-go "r14-driver")
   (test-fanout 1500)
   (test-churn 1200 64)
   (test-mpsc-fifo)
@@ -282,11 +322,32 @@
   (test-handoff-and-timers)
   (send main-pid 'r14-ok))
 
+;; Classify one driver message as 'ok or 'down, failing right away with the exit reason when the
+;; driver died abnormally instead of letting main sit out the rest of the deadline.
+(def- driver-msg-kind ((drv pid) m) -> sym
+  (cond
+    ((eq m 'r14-ok) 'ok)
+    ((notice-for-p 'down drv m)
+     (if (eq (nth 2 m) 'normal)
+       'down
+       (error (cat "t_r14 FAIL: r14-driver exited with " (str (nth 2 m)) ": " (format-sexp m)))))
+    (t (error (cat "t_r14 FAIL: unexpected r14-driver message " (format-sexp m))))))
+
+;; Collect the driver's 'r14-ok and exact normal down notice in either order within the original
+;; 60-second deadline, because mailbox lanes need not hand the pair back in sending order.
+(def- await-driver ((drv pid)) (!io !actors)
+  (let* ((deadline-ns (+ (sys-time-ns) 60000000000))
+         (k1 (driver-msg-kind drv (recv-req 60000 "r14-driver")))
+         (k2 (driver-msg-kind drv (recv-req-by deadline-ns "r14-driver"))))
+    (assert-ok "driver ok and down"
+      (or (and (eq k1 'ok) (eq k2 'down)) (and (eq k1 'down) (eq k2 'ok))))))
+
 ;; Entrypoint for t_r14_acr_fanout_churn.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (let* ((me (self))
-         (_d (spawn r14-driver (list me)))
-         (ans (recv-req 60000 "r14-driver")))
-    (assert-ok "driver ok" (eq ans 'r14-ok))
+         (drv (spawn r14-driver (list me)))
+         (_md (monitor drv))
+         (_gd (send drv 'go)))
+    (await-driver drv)
     (print "PASS t_r14_acr_fanout_churn: fanout=1500 churn=1200 mpsc=ok dispatch=ok timers=ok")
     0))
