@@ -2,7 +2,8 @@
 ;;; tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
 ;;; Regression suite for the deferred L0 result handoff (workers keep leaves from 16 KiB up to the caller's
 ;;; zero-copy floor of 64 KiB..1 MiB in their own heaps until the caller copies them out, through a kind-5 job from
-;;; 32 KiB in total). Every batch has one item per lane, so it defers at 8 lanes and at 4:
+;;; 32 KiB in total). Batches request 8 lanes and 4, and the modes that read the caller's own counters shrink to the
+;;; lanes the host actually has (see `pool-lanes`), while adoption keeps the requested count:
 ;;;   (a) str / u8-vec / i64-vec / f64-vec results from 4 KiB to 1 MiB through pmap-vec, pmap and par-let,
 ;;;       on both sides of the 16 KiB handoff floor.
 ;;;   (b) Traps beside deferred results release every worker, 50 times in a row.
@@ -249,9 +250,9 @@
     "(def- beside-live ((w i64) (k i64) (arena bool)) -> i64 !actors\n"
     "  (let* ((xs (cells 1500000 nil)) (bad (waves w k arena 0))) (if (fx= (len xs) 1500000) bad -1)))\n"
     ;; Each task holds a live 32 KiB witness across a genuine scratch-heap minor GC (144 x 32 KiB = 4.5 MiB > 4 MiB
-    ;; scratch nursery, zero slabs) plus a scratch-heap major GC (gc-trim!) before returning 8271. When the caller
-    ;; steals any task on L0 scratch, TRUE_PEAK_LIVE records >= 32768 as a positive caller-only witness while
-    ;; caller MINOR/MAJOR/PEAK_LOS stay 0.
+    ;; scratch nursery, zero slabs) plus a scratch-heap major GC (gc-trim!) before returning 8271. `check-steal-iso`
+    ;; passes one item per actual lane, so static dispatch leaves the caller owning task 0 on L0 scratch and
+    ;; TRUE_PEAK_LIVE records >= 32768 as a positive caller-only witness while caller MINOR/MAJOR/PEAK_LOS stay 0.
     "(def- steal-gc-loop ((k i64) (acc i64)) -> i64\n"
     "  (if (fx= k 0) (progn (gc-trim!) acc)\n"
     "    (steal-gc-loop (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-make 32768 (fxand k 127)) 32767)))))\n"
@@ -262,7 +263,7 @@
     "(def- medium ((w i64) (cmd str)) -> i64 !actors\n"
     "  (cond ((equal cmd \"medium-cold\") (adopt w 65536))\n"
     "        ((equal cmd \"medium-steal-iso\")\n"
-    "         (let ((bad0 (steal-gc-ok (pmap-vec steal-gc (ids 0 (fx* w 4))) 0 0)))\n"
+    "         (let ((bad0 (steal-gc-ok (pmap-vec steal-gc (ids 0 w)) 0 0)))\n"
     "           (fx+ bad0 (adopt w 65536))))\n"
     ;; 8 MiB of dead vectors in the caller's nursery opens the zero-copy path.
     "        ((and (fx>= (string-find \"medium-adopt medium-churn medium-major medium-promote-cap medium-held\" cmd 0) 0) (fx< (churn 128 0) 0)) -1)\n"
@@ -329,10 +330,22 @@
       (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB, charged=" (str charged) " KiB"))
       0)))
 
-;; Runs a mode of the program `run` (argv prefix) under `--gc-stats`, requires it to print `want`, and returns all output.
-(def- run-stats ((run (list str)) (tag str) (w i64) (mode str) (want str)) -> str !exec
-  (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)) (cat "ALIEN_PAR_WORKERS=" (str w)))
-                              (append run (list "--gc-stats" "--call" "main" "--" mode (str w)))) ""))
+;; CPUs this process may use, or nil when `nproc` prints no number. The OMP_* caps come off first, because GNU
+;; `nproc` honors them in either direction, and a raised cap would hide the CPUs the runtime really clamps to.
+(def- host-cpus () -> any !exec
+  (s/parse-uint (s/trim (run-ok (list "/usr/bin/env" "-u" "OMP_NUM_THREADS" "-u" "OMP_THREAD_LIMIT" "nproc") "nproc"))))
+
+;; Actual lanes for `pool` requested on `nc` CPUs, caller included: workers clamp to min(pool-1, nc-1), so 8 on 4 CPUs leaves 4.
+;; No more items than this dispatches statically (negative claim word, caller owns task 0); more lets workers claim every task.
+(def- pool-lanes ((pool i64) (nc i64)) -> i64
+  (if (fx< nc pool) nc pool))
+
+;; Runs a mode of the program `run` (argv prefix) under `--gc-stats` with `pool` requested lanes and `items` items
+;; per batch, requires it to print `want`, and returns all output.
+(def- run-stats ((run (list str)) (tag str) (pool i64) (items i64) (mode str) (want str)) -> str !exec
+  (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str pool))
+                                    (cat "ALIEN_PAR_WORKERS=" (str pool)))
+                              (append run (list "--gc-stats" "--call" "main" "--" mode (str items)))) ""))
          (out (cat (nth 1 r) (nth 2 r))))
     (if (or (not (fx= (nth 0 r) 0)) (not (equal (first-line out) want)))
       (error (cat tag " " mode ": rc=" (str (nth 0 r)) " got " out ", want " want)))
@@ -345,7 +358,7 @@
 
 ;; Requires a mode to print `want` and to keep the main thread's large-object peak at or below `max-mib`.
 (def- check-los ((run (list str)) (tag str) (w i64) (mode str) (want str) (max-mib i64)) -> i64 (!io !exec)
-  (let* ((out (run-stats run tag w mode want)) (peak (gc-stat out " PEAK_LOS=")))
+  (let* ((out (run-stats run tag w w mode want)) (peak (gc-stat out " PEAK_LOS=")))
     (if (or (null peak) (fx> peak (fx* max-mib 1048576)))
       (error (cat tag " " mode " lanes=" (str w) ": large-object peak over " (str max-mib) " MiB: " out)))
     (print (cat "PASS " tag " lanes=" (str w) " " want " PEAK_LOS=" (str (fxshr peak 20)) " MiB"))
@@ -359,41 +372,49 @@
 ;; Requires one dead batch at most and no copied nursery string with `w` lanes; `held` and `young` are the wanted sums.
 ;; Collecting mid-batch gave `held` 330 MiB and `young` 154 MiB.
 (def- check-bounds ((run (list str)) (tag str) (w i64) (held str) (young str)) -> i64 (!io !exec)
-  (if (equal (s/trim (run-ok (list "nproc") "nproc")) "1")
+  (if (equal (host-cpus) 1)
     (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " batch bounds: need 2 or more CPUs")) 0)
     (progn (check-los run tag w "held" held 224) (check-los run tag w "young" young 80))))
 
-;; Requires a medium-leaf mode to return correct values and to peak at exactly `want` large-object bytes on the main thread.
-(def- check-peak ((run (list str)) (tag str) (w i64) (mode str) (want i64)) -> i64 (!io !exec)
-  (let ((peak (gc-stat (run-stats run tag w mode "MEDIUM bad=0") " PEAK_LOS=")))
-    (if (not (equal peak want)) (error (cat tag " " mode " lanes=" (str w) ": PEAK_LOS=" (str peak) ", want " (str want))))
-    (print (cat "PASS " tag " lanes=" (str w) " " mode " PEAK_LOS=" (str peak)))
+;; Requires a medium-leaf mode with `items` items on a pool of `w` requested lanes to return correct values and to
+;; peak at exactly `want` large-object bytes on the main thread.
+(def- check-peak ((run (list str)) (tag str) (w i64) (items i64) (mode str) (want i64)) -> i64 (!io !exec)
+  (let ((peak (gc-stat (run-stats run tag w items mode "MEDIUM bad=0") " PEAK_LOS=")))
+    (if (not (equal peak want))
+      (error (cat tag " " mode " pool=" (str w) " items=" (str items) ": PEAK_LOS=" (str peak) ", want " (str want))))
+    (print (cat "PASS " tag " pool=" (str w) " items=" (str items) " " mode " PEAK_LOS=" (str peak)))
     0))
 
 ;; Requires 400 waves beside a 36 MiB live heap to hold no slab and to run at most `extra` more major collections than the
 ;; heap build alone. Copied results may promote once; adopting them collected every 192 slabs (16 times).
 (def- check-majors ((run (list str)) (tag str) (w i64) (mode str) (extra i64)) -> i64 (!io !exec)
-  (let* ((base (gc-stat (run-stats run tag w "medium-live-0" "MEDIUM bad=0") " MAJOR="))
-         (out (run-stats run tag w mode "MEDIUM bad=0")) (n (gc-stat out " MAJOR=")))
+  (let* ((base (gc-stat (run-stats run tag w w "medium-live-0" "MEDIUM bad=0") " MAJOR="))
+         (out (run-stats run tag w w mode "MEDIUM bad=0")) (n (gc-stat out " MAJOR=")))
     (if (or (null base) (null n) (fx> (fx- n base) extra) (not (equal (gc-stat out " PEAK_LOS=") 0)))
       (error (cat tag " " mode " lanes=" (str w) ": MAJOR " (str base) " -> " (str n) ", want +" (str extra) " and no slab: " out)))
     (print (cat "PASS " tag " lanes=" (str w) " " mode " MAJOR " (str base) " -> " (str n)))
     0))
 
-;; Medium results: none adopted by a caller that has allocated under 4 MiB, then slabs of 80, 144, 272 and 528 KiB per lane, the
-;; 16-slab worker cap, and callers that must keep copies.
+;; Medium results: cold and adoption keep `w` items, because returned leaves set the caller peak even under dynamic dispatch.
+;; Cap modes return numbers only, so one item per actual lane guarantees the caller task that its exact peak is read from.
 (def- check-medium ((run (list str)) (tag str) (w i64)) -> i64 (!io !exec)
-  (if (equal (s/trim (run-ok (list "nproc") "nproc")) "1")
-    (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium results: need 2 or more CPUs")) 0)
-    (progn
-      (check-peak run tag w "medium-cold" 0)
-      (check-peak run tag w "medium-adopt" (fx* w 1048576))
-      (check-peak run tag w "medium-churn" (fx* 16 81920))
-      (check-peak run tag w "medium-major" (fx* 16 81920))
-      (check-peak run tag w "medium-promote-cap" (fx* 16 81920))
-      (check-peak run tag w "medium-held" (fx* (fx* w 17) 81920))
-      (check-majors run tag w "medium-live" 1)
-      (check-majors run tag w "medium-arena" 0))))
+  (let ((nc (host-cpus)))
+    (if (or (null nc) (fx< nc 2))
+      (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium results: need 2 or more CPUs")) 0)
+      (let ((lanes (pool-lanes w nc)))
+        (progn
+          (check-peak run tag w w "medium-cold" 0)
+          (check-peak run tag w w "medium-adopt" (fx* w 1048576))
+          (if (fx< lanes 4)
+            (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium cap modes pool=" (str w) ": " (str lanes)
+                               " actual lanes, and pmap-vec only enters the pool at 4 items")) 0)
+            (progn
+              (check-peak run tag w lanes "medium-churn" (fx* 16 81920))
+              (check-peak run tag w lanes "medium-major" (fx* 16 81920))
+              (check-peak run tag w lanes "medium-promote-cap" (fx* 16 81920))))
+          (check-peak run tag w w "medium-held" (fx* (fx* w 17) 81920))
+          (check-majors run tag w "medium-live" 1)
+          (check-majors run tag w "medium-arena" 0))))))
 
 ;; Requires 20 warm batches of 500 x 64 KiB results to reuse their slabs. A fresh slab costs 17 page faults, so a pool that
 ;; cannot hold a whole batch takes over 80,000; reuse takes a few hundred.
@@ -404,25 +425,27 @@
     (print (cat "PASS " tag " lanes=" (str w) " medium-wide page faults=" (str n)))
     0))
 
-;; Requires a stolen-task scratch minor+major GC under `items > pool workers` (`pool` lanes, `4*w` stolen items)
-;; to prove caller execution via TRUE_PEAK_LIVE >= 32768 while leaving caller MINOR, MAJOR, and cold-adopt PEAK_LOS at 0.
-(def- check-steal-iso ((run (list str)) (tag str) (pool i64) (w i64)) -> i64 (!io !exec)
-  (let ((nc (s/parse-uint (s/trim (run-ok (list "nproc") "nproc")))))
-    (if (or (null nc) (fx< nc 3))
-      (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " steal-gc-iso: need 3 or more CPUs")) 0)
-      (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str pool))
+;; Requires the caller scratch minor+major GC from one item per actual lane on a `pool` pool, proven by
+;; TRUE_PEAK_LIVE >= 32768 while caller MINOR, MAJOR, and cold-adopt PEAK_LOS stay 0; dynamic dispatch stays in adoption.
+(def- check-steal-iso ((run (list str)) (tag str) (pool i64)) -> i64 (!io !exec)
+  (let ((nc (host-cpus)))
+    (if (or (null nc) (fx< (pool-lanes pool nc) 4))
+      (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " steal-gc-iso pool=" (str pool)
+                         ": need 4 actual lanes, and pmap-vec only enters the pool at 4 items")) 0)
+      (let* ((items (pool-lanes pool nc))
+             (r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str pool))
                                         (cat "ALIEN_PAR_WORKERS=" (str pool)))
-                                  (append run (list "--gc-stats" "--call" "main" "--" "medium-steal-iso" (str w)))) ""))
+                                  (append run (list "--gc-stats" "--call" "main" "--" "medium-steal-iso" (str items)))) ""))
              (out (cat (nth 1 r) (nth 2 r)))
              (mn (gc-stat out " MINOR=")) (mj (gc-stat out " MAJOR="))
              (pk (gc-stat out " PEAK_LOS=")) (tpk (gc-stat out " TRUE_PEAK_LIVE=")))
         (if (or (not (fx= (nth 0 r) 0)) (not (equal (first-line out) "MEDIUM bad=0"))
                 (null tpk) (fx< tpk 32768)
                 (not (equal mn 0)) (not (equal mj 0)) (not (equal pk 0)))
-          (error (cat tag " medium-steal-iso pool=" (str pool) " w=" (str w) ": rc=" (str (nth 0 r))
+          (error (cat tag " medium-steal-iso pool=" (str pool) " items=" (str items) ": rc=" (str (nth 0 r))
                       " TRUE_PEAK_LIVE=" (str tpk) " MINOR=" (str mn)
                       " MAJOR=" (str mj) " PEAK_LOS=" (str pk) ": " out)))
-        (print (cat "PASS " tag " pool=" (str pool) " w=" (str w)
+        (print (cat "PASS " tag " pool=" (str pool) " items=" (str items)
                     " medium-steal-iso TRUE_PEAK_LIVE=" (str tpk) " MINOR=0 MAJOR=0 PEAK_LOS=0"))
         0))))
 
@@ -436,8 +459,8 @@
     (check-bounds (list bin) tag 4 "HELD 21" "YOUNG 16")
     (check-medium (list bin) tag 8)
     (check-medium (list bin) tag 4)
-    (check-steal-iso (list bin) tag 4 4)
-    (check-steal-iso (list bin) tag 4 8)
+    (check-steal-iso (list bin) tag 4)
+    (check-steal-iso (list bin) tag 8)
     (check-wide bin tag 8)
     (check-msgs (list bin) tag)))
 
@@ -523,7 +546,7 @@
                    (check-a64 qemu ba64 "dives" "DIVES 50") (check-a64 qemu ba64 "cross" "CROSS bad=0")
                    (check-bounds (list qemu ba64) "aarch64" 4 "HELD 21" "YOUNG 16")
                    (check-medium (list qemu ba64) "aarch64" 4)
-                   (check-steal-iso (list qemu ba64) "aarch64" 4 4)
+                   (check-steal-iso (list qemu ba64) "aarch64" 4)
                    (check-msgs (list qemu ba64) "aarch64")))
           (print "PASS par_pool_handoff_unwind_test: all checks verified")
           0)))))
