@@ -1423,26 +1423,21 @@
     "  while(true){sd=(Math.imul(sd,1664525)+1013904223)>>>0;\n"
     "    if((ex.alien_wasm_alloc(1+(sd%ms))>>>0)===0)break;c++;}\n"
     "  if(c<fl){console.error('MIX_FLOOR',{ms,c,fl});process.exit(1);}}\n"
-    "// 4. Non-quadratic alternating even-odd free scaling + full coalescing\n"
-    "for(const sz of [16,1024,2000,4096]){\n"
-    "  const per=[];for(const N of [500,4000]){\n"
+    "// 4. Alternating even-odd frees coalesce fully at every size. Scaling is\n"
+    "// gated in ffi_splay_work, which counts the work instead of timing it.\n"
+    "for(const sz of [16,1024,2000,4096]){for(const N of [500,4000]){\n"
     "    const{mem,ex}=mk(6,1024);mem.grow(700);ex.alloc_some(10n);\n"
-    "    const p0=mem.buffer.byteLength>>16,ps=new Uint32Array(N);let best=1e18;\n"
+    "    const p0=mem.buffer.byteLength>>16,ps=new Uint32Array(N);\n"
     "    for(let r=0;r<5;r++){\n"
     "      for(let i=0;i<N;i++){const q=ex.alien_wasm_alloc(sz)>>>0;\n"
     "        if(!q)process.exit(1);ps[i]=q;}\n"
-    "      const t0=process.hrtime.bigint();\n"
     "      for(let i=0;i<N;i+=2)ex.alien_wasm_free(ps[i],sz);\n"
-    "      for(let i=1;i<N;i+=2)ex.alien_wasm_free(ps[i],sz);\n"
-    "      const ns=Number(process.hrtime.bigint()-t0)/N;if(ns<best)best=ns;}\n"
+    "      for(let i=1;i<N;i+=2)ex.alien_wasm_free(ps[i],sz);}\n"
     "    const big=ex.alien_wasm_alloc(262144)>>>0;\n"
     "    if(!big||(mem.buffer.byteLength>>16)!==p0){\n"
     "      console.error('COALESCE_FAIL',{sz,N,p0,p1:mem.buffer.byteLength>>16});\n"
     "      process.exit(1);}\n"
-    "    ex.alien_wasm_free(big,262144);per.push(best);}\n"
-    "  const rat=per[1]/Math.max(1,per[0]);\n"
-    "  if(rat>3.5){console.error('QUADRATIC_REGR',{sz,ns500:per[0],ns4000:per[1],rat});\n"
-    "    process.exit(1);}}\n"
+    "    ex.alien_wasm_free(big,262144);}}\n"
     "// 5. Boundary ping-pong, cached empty-page flush, brk lowering, pool reclaim\n"
     "{const pp=[];for(const F of [250,3800]){\n"
     "    const{mem,ex}=mk(6,1024);mem.grow(1018);const hs=[];\n"
@@ -1504,20 +1499,262 @@
     "  ex.alien_wasm_free(big,131072);}\n"
     "console.log('FFI_SPLAY_AUDIT_OK');\n"))
 
+;; Embedded library the splay audits compile, so the work counters measure the
+;; same allocator the provenance, packing, and coalescing checks exercise.
+(def- ffi-splay-src () -> str
+  (cat "(def- churn ((n i64) (a i64)) -> i64\n"
+       "  (if (fx<= n 0) a (let ((v (u8-vec-make 1024 7)))\n"
+       "    (churn (fx- n 1) (fx+ a (u8-vec-ref v 0))))))\n"
+       "(def alloc-some ((n i64)) -> i64\n"
+       "  (progn (churn 20 0) (len (vec-make n 1))))\n"
+       "(export-c \"alloc_some\" alloc-some ((n i64)) -> i64)\n"))
+
+;; Part 1 JS for the splay work gate: section parsing, the stripped-versus-named
+;; byte check, and a fail-closed instruction decoder.
+(def- ffi-splay-work-js-1 () -> str
+  (cat
+    "const fs=require('fs');\n"
+    "const strip=fs.readFileSync(process.argv[2]),named=fs.readFileSync(process.argv[3]);\n"
+    "function ru(b,o){let v=0,s=0,x;do{x=b[o++];v+=(x&127)*2**s;s+=7;}while(x&128);return[v,o];}\n"
+    "function wu(v){const a=[];do{let x=v&127;v=Math.floor(v/128);if(v)x|=128;a.push(x);}while(v);return Buffer.from(a);}\n"
+    "function secs(b){let o=8,r=[];if(b.length<8)throw Error('short wasm');\n"
+    "  while(o<b.length){const id=b[o],[sz,s0]=ru(b,o+1),s1=s0+sz;\n"
+    "    if(s1>b.length)throw Error('section overrun');r.push({id,o,s0,s1});o=s1;}return r;}\n"
+    "function sec(id,p){return Buffer.concat([Buffer.from([id]),wu(p.length),p]);}\n"
+    "function fail(m,x){console.error(m,x===undefined?'':JSON.stringify(x));process.exit(1);}\n"
+    "// The unstripped build has to be the production build plus a name section,\n"
+    "// byte for byte, or the counters would measure a different program.\n"
+    "{const a=secs(strip),b=secs(named).filter(s=>s.id!==0);\n"
+    " if(!strip.subarray(0,8).equals(named.subarray(0,8))||a.length!==b.length||\n"
+    "    a.some((s,i)=>s.id!==b[i].id||!strip.subarray(s.o,s.s1).equals(named.subarray(b[i].o,b[i].s1))))\n"
+    "   fail('NAMED_STRIP_MISMATCH');}\n"
+    "function nameMap(b,ss){const m=new Map();\n"
+    "  for(const s of ss){if(s.id)continue;let [n,p]=ru(b,s.s0);\n"
+    "    const nm=b.toString('utf8',p,p+n);p+=n;if(nm!=='name')continue;\n"
+    "    while(p<s.s1){const sid=b[p],[sz,q]=ru(b,p+1);\n"
+    "      if(sid===1){let [c,r]=ru(b,q);\n"
+    "        for(let i=0;i<c;i++){let [idx,r1]=ru(b,r),[ln,r2]=ru(b,r1);\n"
+    "          m.set(idx,b.toString('utf8',r2,r2+ln));r=r2+ln;}}\n"
+    "      p=q+sz;}}\n"
+    "  return m;}\n"
+    "function impCounts(b,ss){const s=ss.find(x=>x.id===2),r={fn:0,gl:0};if(!s)return r;\n"
+    "  let [c,p]=ru(b,s.s0);\n"
+    "  for(let i=0;i<c;i++){for(let j=0;j<2;j++){const [n,q]=ru(b,p);p=q+n;}\n"
+    "    const k=b[p++];\n"
+    "    if(k===0){r.fn++;[,p]=ru(b,p);}\n"
+    "    else if(k===1){p++;const f=b[p++];[,p]=ru(b,p);if(f&1)[,p]=ru(b,p);}\n"
+    "    else if(k===2){const f=b[p++];[,p]=ru(b,p);if(f&1)[,p]=ru(b,p);}\n"
+    "    else if(k===3){r.gl++;p+=2;}\n"
+    "    else if(k===4){p++;[,p]=ru(b,p);}\n"
+    "    else throw Error('import kind '+k);}\n"
+    "  return r;}\n"
+    "// Decode one instruction for the feature set --wasm-embedded can emit.\n"
+    "// An opcode this decoder does not know fails the test, because a counter\n"
+    "// that quietly skips new code would turn the gate into a permanent pass.\n"
+    "function dec(b,p){const op=b[p];let q=p+1,imm=null;const u=()=>{let v;[v,q]=ru(b,q);return v;};\n"
+    "  const sl=()=>{let x;do{x=b[q++];}while(x&128);};\n"
+    "  if(op<=1||op===5||op===11||op===15||op===26||op===27||op===209||(op>=69&&op<=196)){}\n"
+    "  else if(op>=2&&op<=4){const bt=b[q];if(bt===64||(bt>=123&&bt<=127))q++;else sl();}\n"
+    "  else if(op===12||op===13||op===16||(op>=32&&op<=38)||op===210)imm=u();\n"
+    "  else if(op===14){const c=u();for(let i=0;i<=c;i++)u();}\n"
+    "  else if(op===17)imm=[u(),u()];\n"
+    "  else if(op===28){const c=u();q+=c;}\n"
+    "  else if(op>=40&&op<=62)imm=[u(),u()];\n"
+    "  else if(op===63||op===64)q++;\n"
+    "  else if(op===65||op===66||op===208)sl();\n"
+    "  else if(op===67)q+=4;\n"
+    "  else if(op===68)q+=8;\n"
+    "  else if(op===252){imm=u();\n"
+    "    if(imm===8){u();q++;}\n"
+    "    else if(imm===9||imm===13||(imm>=15&&imm<=17))u();\n"
+    "    else if(imm===10)q+=2;\n"
+    "    else if(imm===11)q++;\n"
+    "    else if(imm===12||imm===14){u();u();}\n"
+    "    else if(imm>17)throw Error('fc subop '+imm);}\n"
+    "  else throw Error('opcode '+op);\n"
+    "  return {op,q,imm};}\n"))
+
+;; Part 2 JS for the splay work gate: test-only counter globals woven into a copy
+;; of the named module, leaving every production byte where the compiler put it.
+(def- ffi-splay-work-js-2 () -> str
+  (cat
+    "const CN=['loops','entries','main','asm','rot','upd','sp','bulk'];\n"
+    "// Add one mutable i64 global per counter and increment them in place. Every\n"
+    "// defined function counts its entries and its loop-body entries, so work\n"
+    "// that moves out of rt_wasm_sp still shows up in the total. The named splay\n"
+    "// counters sit on top of that: a rotation is a rt_wasm_sp_u call from the\n"
+    "// descent loop, and rt_wasm_sp_u entries are the augmented-max updates.\n"
+    "function instrument(b){\n"
+    "  const ss=secs(b),nm=nameMap(b,ss),imp=impCounts(b,ss),byName=new Map();\n"
+    "  for(const [i,n] of nm)byName.set(n,i);\n"
+    "  for(const n of ['rt_wasm_sp','rt_wasm_sp_u'])\n"
+    "    if(!byName.has(n))fail('WORK_COUNTER_MISSING_FN',n);\n"
+    "  const spI=byName.get('rt_wasm_sp'),updI=byName.get('rt_wasm_sp_u');\n"
+    "  const gs=ss.find(s=>s.id===6),es=ss.find(s=>s.id===7);\n"
+    "  if(!gs||!es||!ss.find(s=>s.id===10))fail('WORK_COUNTER_SECTIONS');\n"
+    "  const g0=imp.gl+ru(b,gs.s0)[0],G={};CN.forEach((n,i)=>G[n]=g0+i);\n"
+    "  const inc=g=>Buffer.concat([Buffer.from([35]),wu(g),Buffer.from([66,1,124,36]),wu(g)]);\n"
+    "  let rotSites=0,mainLoops=0,asmLoops=0;\n"
+    "  function body(s0,s1,idx){\n"
+    "    let [lc,p]=ru(b,s0);\n"
+    "    for(let j=0;j<lc;j++){const [,q]=ru(b,p);p=q+1;}\n"
+    "    const first=p,ins=[],loops=[],stack=[];\n"
+    "    while(p<s1){const d=dec(b,p);\n"
+    "      const it={p,q:d.q,op:d.op,imm:d.imm,loop:null,inner:null};\n"
+    "      const inner=[...stack].reverse().find(f=>f.op===3);\n"
+    "      it.inner=inner?inner.loop:null;\n"
+    "      if(d.op===3){const lp={desc:false,anc:stack.filter(f=>f.op===3).length,kind:''};\n"
+    "        for(const f of stack)if(f.op===3)f.loop.desc=true;\n"
+    "        it.loop=lp;loops.push(lp);stack.push({op:3,loop:lp});}\n"
+    "      else if(d.op===2||d.op===4)stack.push({op:d.op});\n"
+    "      else if(d.op===11&&stack.length)stack.pop();\n"
+    "      ins.push(it);p=d.q;}\n"
+    "    if(p!==s1||stack.length)fail('WORK_COUNTER_BODY',{idx});\n"
+    "    // rt_wasm_sp descends in one free-standing loop, then walks the linked\n"
+    "    // spines in a loop nested inside the two-direction assembly loop. That\n"
+    "    // nesting shape, not bytecode order, tells descent from assembly nodes.\n"
+    "    // The direction loop itself counts only in the module total, where any\n"
+    "    // loop the function grows later also shows up.\n"
+    "    if(idx===spI)for(const lp of loops){\n"
+    "      lp.kind=lp.anc>0?'asm':lp.desc?'':'main';\n"
+    "      if(lp.kind==='main')mainLoops++;else if(lp.kind)asmLoops++;}\n"
+    "    const at=new Map();\n"
+    "    const add=(pos,g)=>{if(!at.has(pos))at.set(pos,[]);at.get(pos).push(inc(G[g]));};\n"
+    "    add(first,'entries');\n"
+    "    if(idx===updI)add(first,'upd');\n"
+    "    if(idx===spI)add(first,'sp');\n"
+    "    for(const it of ins){\n"
+    "      if(it.loop){add(it.q,'loops');if(it.loop.kind)add(it.q,it.loop.kind);}\n"
+    "      if(idx===spI&&it.op===16&&it.imm===updI&&it.inner&&it.inner.kind==='main'){\n"
+    "        rotSites++;add(it.p,'rot');}\n"
+    "      if(it.op===252&&(it.imm===8||it.imm===10||it.imm===11))add(it.p,'bulk');}\n"
+    "    const ps=[];let cur=s0;\n"
+    "    for(const pos of [...at.keys()].sort((x,y)=>x-y)){\n"
+    "      ps.push(b.subarray(cur,pos),...at.get(pos));cur=pos;}\n"
+    "    ps.push(b.subarray(cur,s1));return Buffer.concat(ps);}\n"
+    "  const out=[b.subarray(0,8)];\n"
+    "  for(const s of ss){\n"
+    "    if(s.id===6){const [c,p]=ru(b,s.s0);\n"
+    "      out.push(sec(6,Buffer.concat([wu(c+CN.length),b.subarray(p,s.s1),\n"
+    "        ...CN.map(()=>Buffer.from([126,1,66,0,11]))])));}\n"
+    "    else if(s.id===7){const [c,p]=ru(b,s.s0);\n"
+    "      out.push(sec(7,Buffer.concat([wu(c+CN.length),b.subarray(p,s.s1),\n"
+    "        ...CN.map(n=>{const t=Buffer.from('__spw_'+n);\n"
+    "          return Buffer.concat([wu(t.length),t,Buffer.from([3]),wu(G[n])]);})])));}\n"
+    "    else if(s.id===10){let [c,p]=ru(b,s.s0);const bs=[];\n"
+    "      for(let i=0;i<c;i++){const [sz,q]=ru(b,p),nb=body(q,q+sz,i+imp.fn);\n"
+    "        bs.push(wu(nb.length),nb);p=q+sz;}\n"
+    "      out.push(sec(10,Buffer.concat([wu(c),...bs])));}\n"
+    "    else out.push(b.subarray(s.o,s.s1));}\n"))
+
+;; Part 3 JS for the splay work gate: work per free at 500, 4,000, and 8,000 blocks,
+;; run beside the untouched production module so the counters cannot hide a change.
+(def- ffi-splay-work-js-3 () -> str
+  (cat
+    "  return {bytes:Buffer.concat(out),rotSites,mainLoops,asmLoops};}\n"
+    "const iw=instrument(named);\n"
+    "const mod=new WebAssembly.Module(iw.bytes),pmod=new WebAssembly.Module(strip);\n"
+    "const mk=(m,ini,mx)=>{const mem=new WebAssembly.Memory({initial:ini,maximum:mx}),\n"
+    "  ex=new WebAssembly.Instance(m,{env:{memory:mem}}).exports;\n"
+    "  ex.alien_lib_init();return{mem,ex};};\n"
+    "const read=ex=>Object.fromEntries(CN.map(n=>[n,Number(ex['__spw_'+n].value)]));\n"
+    "const work=d=>({splay:d.main+d.asm+d.rot+d.upd,total:d.loops+d.entries+d.rot});\n"
+    "const notes=[];\n"
+    "// Ceilings sit about 1.3x above the measured work per free for each size\n"
+    "// (splay 39.7/49.5/52.3/33.4, total at most 63.7/75.8/79.8/54.9 over the\n"
+    "// two optimization levels). The ratio catches a curve that steepens, and\n"
+    "// the ceiling catches a constant factor that lifts every N together.\n"
+    "for(const [sz,sCeil,tCeil] of [[16,52,83],[1024,65,99],[2000,68,104],[4096,44,72]]){\n"
+    "  const rows=[];\n"
+    "  for(const N of [500,4000,8000]){\n"
+    "    const A=mk(mod,6,2048),B=mk(pmod,6,2048);\n"
+    "    A.mem.grow(1500);B.mem.grow(1500);A.ex.alloc_some(10n);B.ex.alloc_some(10n);\n"
+    "    const p0=A.mem.buffer.byteLength>>16,rounds=[];\n"
+    "    for(let r=0;r<3;r++){\n"
+    "      const ps=new Uint32Array(N);\n"
+    "      for(let i=0;i<N;i++){const q=A.ex.alien_wasm_alloc(sz)>>>0,w=B.ex.alien_wasm_alloc(sz)>>>0;\n"
+    "        if(!q)fail('SPLAY_WORK_OOM',{sz,N,r,i});\n"
+    "        if(q!==w)fail('WORK_COUNTER_SEMANTICS',{sz,N,r,i,q,w});\n"
+    "        ps[i]=q;}\n"
+    "      const a=read(A.ex);\n"
+    "      for(let i=0;i<N;i+=2)A.ex.alien_wasm_free(ps[i],sz);\n"
+    "      for(let i=1;i<N;i+=2)A.ex.alien_wasm_free(ps[i],sz);\n"
+    "      const c=read(A.ex),d=Object.fromEntries(CN.map(n=>[n,c[n]-a[n]]));\n"
+    "      for(let i=0;i<N;i+=2)B.ex.alien_wasm_free(ps[i],sz);\n"
+    "      for(let i=1;i<N;i+=2)B.ex.alien_wasm_free(ps[i],sz);\n"
+    "      rounds.push({...d,...work(d)});}\n"
+    "    const big=A.ex.alien_wasm_alloc(262144)>>>0,bigB=B.ex.alien_wasm_alloc(262144)>>>0;\n"
+    "    if(!big||big!==bigB||(A.mem.buffer.byteLength>>16)!==p0||\n"
+    "       (B.mem.buffer.byteLength>>16)!==p0)\n"
+    "      fail('SPLAY_WORK_COALESCE',{sz,N,p0,big,bigB,\n"
+    "        pa:A.mem.buffer.byteLength>>16,pb:B.mem.buffer.byteLength>>16});\n"
+    "    A.ex.alien_wasm_free(big,262144);B.ex.alien_wasm_free(bigB,262144);\n"
+    "    rows.push({N,rounds});}\n"
+    "  const per=(row,k,f)=>f(...row.rounds.map(d=>d[k]/row.N));\n"
+    "  const bS=per(rows[0],'splay',Math.min),bT=per(rows[0],'total',Math.min),rat=[];\n"
+    "  for(const row of rows){\n"
+    "    // A bulk memory operation does work no loop counter can see, so the\n"
+    "    // free path has to stay free of them for these numbers to mean anything.\n"
+    "    if(row.rounds.some(d=>d.bulk!==0))fail('SPLAY_WORK_BULK',{sz,rows});}\n"
+    "  for(const row of rows.slice(1)){\n"
+    "    const rs=per(row,'splay',Math.max)/bS,rt=per(row,'total',Math.max)/bT;\n"
+    "    rat.push(rs,rt);\n"
+    "    if(!(bS>0)||!(bT>0)||rs>1.25||rt>1.25)\n"
+    "      fail('SPLAY_WORK_REGR',{sz,N:row.N,rs,rt,rows});}\n"
+    "  for(const row of rows)\n"
+    "    if(per(row,'splay',Math.max)>sCeil||per(row,'total',Math.max)>tCeil)\n"
+    "      fail('SPLAY_WORK_CEILING',{sz,sCeil,tCeil,rows});\n"
+    "  for(const row of rows)for(const d of row.rounds)\n"
+    "    if(!(d.rot>0&&d.main>d.rot&&d.upd>d.rot&&d.sp>0&&d.asm>d.sp&&\n"
+    "         d.entries>d.upd&&d.loops>=d.main+d.asm))\n"
+    "      fail('WORK_COUNTER_SANITY',{sz,N:row.N,d});\n"
+    "  notes.push(sz+':'+rat.map(x=>x.toFixed(3)).join('/'));}\n"
+    "// Small known tree, pinned at both optimization levels. This is the check\n"
+    "// that notices a counter which has stopped counting, or one that has been\n"
+    "// wired to the wrong loop, even when every ratio above still looks flat.\n"
+    "{const {ex}=mk(mod,6,64);ex.alloc_some(10n);const ps=[];\n"
+    " for(let i=0;i<8;i++)ps.push(ex.alien_wasm_alloc(4096)>>>0);\n"
+    " const a=read(ex);\n"
+    " for(let i=0;i<8;i+=2)ex.alien_wasm_free(ps[i],4096);\n"
+    " for(let i=1;i<8;i+=2)ex.alien_wasm_free(ps[i],4096);\n"
+    " const c=read(ex),d=Object.fromEntries(CN.map(n=>[n,c[n]-a[n]]));\n"
+    " const want={loops:152,main:34,asm:55,rot:8,upd:56,sp:21,bulk:0};\n"
+    " if(Object.keys(want).some(k=>d[k]!==want[k])||!(d.entries>d.upd)||!iw.rotSites)\n"
+    "   fail('WORK_COUNTER_KNOWN',{d,want,rotSites:iw.rotSites,\n"
+    "     mainLoops:iw.mainLoops,asmLoops:iw.asmLoops});}\n"
+    "console.log('FFI_SPLAY_WORK_OK ratios4000s/4000t/8000s/8000t '+notes.join(' '));\n"))
+
+;; Compile the splay library stripped and again with the exact unstripped embedded
+;; preset, then gate the counted work of the named copy against the production one.
+(def- run-ffi-splay-work-case ((name str) (opt str) (has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "alien-wasm-emb-work."
+    (lambda (td)
+      (let* ((aln (cat td "/" name ".aln")) (stripped (cat td "/stripped.wasm"))
+             (named (cat td "/named.wasm")) (js (cat td "/run.js"))
+             (base (list "build/alien" opt "--target" "wasm32-unknown-unknown" "--lib"))
+             (tail (list "--wasm-import-memory" "--verify-ir" "--file" aln "--out-obj"))
+             (cmd-s (append base (append (list "--wasm-embedded") (append tail (list stripped)))))
+             (cmd-n (append base (append (list "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call"
+                                               "--wasm-compact" "--wasm-min-pages" "1")
+                                   (append tail (list named))))))
+        (write-file aln (ffi-splay-src))
+        (write-file js (cat (ffi-splay-work-js-1) (ffi-splay-work-js-2) (ffi-splay-work-js-3)))
+        (let* ((cs (sh/exec-cmd cmd-s ""))
+               (cn (if (fx= (at cs 0) 0) (sh/exec-cmd cmd-n "") cs)))
+          (if (or (not (fx= (at cs 0) 0)) (not (fx= (at cn 0) 0)))
+            (progn (print-err (cat "[FAIL] compile " name ":\n" (at cs 1) (at cs 2) (at cn 1) (at cn 2))) 1)
+            (run-js-engines name (list js stripped named) has-node (find-bun-bin) "")))))))
+
 ;; Verify embedded FFI splay-tree allocator: provenance, packing, capacity, scaling, cache.
 (def- run-ffi-splay-audit ((has-node any)) -> i64 (!io !fs-ro !fs-rw !exec !try)
-  (let* ((src
-           (cat "(def- churn ((n i64) (a i64)) -> i64\n"
-                "  (if (fx<= n 0) a (let ((v (u8-vec-make 1024 7)))\n"
-                "    (churn (fx- n 1) (fx+ a (u8-vec-ref v 0))))))\n"
-                "(def alloc-some ((n i64)) -> i64\n"
-                "  (progn (churn 20 0) (len (vec-make n 1))))\n"
-                "(export-c \"alloc_some\" alloc-some ((n i64)) -> i64)\n"))
+  (let* ((src (ffi-splay-src))
          (js (cat (ffi-splay-audit-js-1) (ffi-splay-audit-js-2)))
          (fl (list "--lib" "--wasm-embedded" "--wasm-import-memory"))
          (e1 (run-audit-case "ffi_splay_audit_o2" "-O2" src fl js has-node))
-         (e2 (run-audit-case "ffi_splay_audit_o1" "-O1" src fl js has-node)))
-    (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
+         (e2 (run-audit-case "ffi_splay_audit_o1" "-O1" src fl js has-node))
+         (e3 (run-ffi-splay-work-case "ffi_splay_work_o2" "-O2" has-node))
+         (e4 (run-ffi-splay-work-case "ffi_splay_work_o1" "-O1" has-node)))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0)) 0 1)))
 
 ;; JS payload for splay hardening audit: predecessor lookup, pool forgery, scaling, max.
 (def- ffi-splay-hardening-js () -> str
