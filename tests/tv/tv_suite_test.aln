@@ -146,8 +146,19 @@
                      "if [ \"${KEEP_LMOD:-0}\" = 1 ]; then cp \"$GD/tv_lmod.sexp\" \"$TVDIR/tv_lmod.sexp\"; fi\n"
                      "rm -rf \"$GD\"\n"))
               (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "")
-              (let ((o1 (sh/path-join sout "x64_s1")) (o2 (sh/path-join sout "x64_s2"))
-                    (o3 (sh/path-join sout "a64_s2")) (o4 (sh/path-join sout "w32_s3.wasm")))
+              (let* ((o1 (sh/path-join sout "x64_s1")) (o2 (sh/path-join sout "x64_s2"))
+                     (o3 (sh/path-join sout "a64_s2")) (o4 (sh/path-join sout "w32_s3.wasm"))
+                     (exp-p (sh/path-join tdir "pb_exp.aln")) (drop-p (sh/path-join tdir "pb_drop.aln"))
+                     (o5 (sh/path-join sout "w32_exp_ok.wasm")) (o6 (sh/path-join sout "w32_drop.wasm"))
+                     ;; `aa` calls `bb`, so inlining explains `bb` leaving AIR-L. Only the source-export
+                     ;; check can tell that the candidate also dropped the declared `bb` export.
+                     (_we (write-file exp-p (cat "(def bb ((x i64)) -> i64 (fx+ x 1))\n"
+                                                 "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
+                                                 "(export-c \"aa\" aa ((x i64)) -> i64)\n"
+                                                 "(export-c \"bb\" bb ((x i64)) -> i64)\n")))
+                     (_wd (write-file drop-p (cat "(def- bb ((x i64)) -> i64 (fx+ x 1))\n"
+                                                  "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
+                                                  "(export-c \"aa\" aa ((x i64)) -> i64)\n"))))
                 (and
                   (expect-rc-sub "LIVE Panel B exploit: Stage 1 x86-64 miscompile 37->-5 rejected -> exit 1" 1 "checkStage1Mod"
                     (list tv-p "--verify-compile" "--tv-lean" lean-bin "--file" good-p "--out-elf" o1))
@@ -159,7 +170,20 @@
                     (list "/usr/bin/env" "KEEP_LMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--file" good-p "--out-obj" o4))
                   (if (and (not (sh/exists-p o1)) (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o4)))
                     (progn (print "  [OK] LIVE Panel B miscompile exploits published ZERO artifacts across all 3 targets") t)
-                    (progn (print-err "  [FAIL] LIVE Panel B exploit leaked a miscompiled output!") nil)))))))))))
+                    (progn (print-err "  [FAIL] LIVE Panel B exploit leaked a miscompiled output!") nil))
+                  (expect-rc "LIVE dropped export: honest two-export Wasm32 library certified -> exit 0" 0
+                    (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
+                          "--target" "wasm32" "--out-obj" o5))
+                  ;; Repoint the same wrapper: it keeps the honest source snapshot, then takes AIR-L, the Wasm
+                  ;; metadata and the binary from a compile where `bb` was never exported.
+                  (progn (write-file wrap-p (s/replace-all (s/replace-all (read-file wrap-p) good-p exp-p) bad-p drop-p))
+                         (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "") t)
+                  (expect-rc-sub "LIVE dropped export: Wasm32 library missing declared bb rejected -> exit 1" 1
+                    "declared export-c missing from compiler Wasm metadata: bb"
+                    (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
+                          "--target" "wasm32" "--out-obj" o6))
+                  (if (not (sh/exists-p o6)) t
+                    (progn (print-err "  [FAIL] dropped-export candidate published an output!") nil)))))))))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
 (def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)

@@ -2799,7 +2799,7 @@
   (def- build-wasm-transcript ((items any) (am (map str i64)) (cur-addr i64)) -> any
     (build-wasm-transcript-run items am cur-addr nil 0 cur-addr 0 nil nil (map) nil))
 
-  ;; Emit unconditional Wasm32 `TvCert.lean` (`validateWasmModuleFull`, `checkStage1Mod`, `checkWasmMod` via `by decide +kernel`).
+  ;; Emit unconditional Wasm32 `TvCert.lean` (validator, strict-or-subset Stage 1, `checkWasmMod`, by `decide +kernel`).
   (def emit-wasm-lean-cert ((hmod-sx any) (lmod-sx any) (wasm-bytes str) (wm-sx any)
                             (hmod-sha str) (lmod-sha str) (art-sha str)
                             (fn-filters (list str)) (keep-m (map str bool))) -> any
