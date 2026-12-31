@@ -1050,12 +1050,20 @@
          (cons nil (cat "declared export-c target missing from optimized AIR-L: " cs " -> " afn)))
         (t (check-src-exps-loop (cdr decls) exps bin lset))))))
 
+;; Literal top-level function names in one context.
+(def- context-def-names ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (context-def-names (cdr forms)
+        (if (and (member (src-head f) (list "def" "def-" "defun" "defun-local")) (pairp (cdr f)))
+          (cons (hdr-name (nth 1 f)) acc) acc)))))
+
 ;; Refuse a Wasm32 candidate that dropped or rebound an export the source declares. The subset Stage 1 checker
 ;; can't see either loss, since a function dropped from AIR-L, metadata and binary alike is never claimed, and
 ;; this is the leg native `--lib` already has. Resolution reads the whole concatenated program and only source,
 ;; never the compiler snapshot, and the caller runs this before `--verify-compile-fn` picks a scope through
 ;; untrusted metadata. A declaration this check can't resolve exactly rejects as unsupported.
-(def- check-wasm-src-exports ((file-p str) (wsx any) (lmod-sx any) (lib-dirs (list str))) -> any (!fs !try)
+(def- check-wasm-src-exports ((file-p str) (wsx any) (lmod-sx any) (lib-dirs (list str)) (lib-p bool)) -> any (!fs !try)
   (if (or (equal file-p "") (not (sh/file-p file-p)))
     (cons nil (cat "source file not readable for export-c verification: " file-p))
     (let* ((pr (xa-try (lambda () (parse-lisp (read-file file-p)))))
@@ -1071,6 +1079,10 @@
              (cond ((not (car prog)) prog)
                    ((unsupported-decl-forms-p forms "" nil (put (program-macros forms (map)) "" (context-macro-names forms nil)) mexps (local-mod-defs forms (map)))
                     (cons nil "unsupported declaration form in macro expansion position for Wasm32 verification"))
+                   ((and (not lib-p) (member "main" (context-def-names forms nil))
+                         (or (not (has (wasm-export-name-set wsx) "main"))
+                             (not (has (air-fn-name-set lmod-sx) "main"))))
+                    (cons nil "standalone main missing from Wasm binary exports or optimized AIR-L"))
                    (t
              (check-src-exps-loop (scan-src-exps forms "" nil (local-mod-defs forms (map)) mexps nil)
                (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))))
@@ -1304,7 +1316,7 @@
 ;; read-once private snapshotting, verification, cert emission (pre-publish), and atomic commit!
 (def- run-tv-staged ((root str) (lean-bin str) (lean-ver str) (lean-sha str) (arch str) (file-p str)
                      (out-p str) (out-kind str) (cert-dir str) (fn-filters (list str)) (cli-lib-pfx str) (stage-opt str)
-                     (timeout-sec i64) (no-cache bool) (pass (list str)) (lib-dirs (list str)) (stage-dir str) (snap-dir str)) -> i64 (!io !fs !exec !try)
+                     (timeout-sec i64) (no-cache bool) (pass (list str)) (lib-dirs (list str)) (lib-p bool) (stage-dir str) (snap-dir str)) -> i64 (!io !fs !exec !try)
   (let ((pin-r (nb/prepare-pinned-oleans root snap-dir lean-bin lean-ver lean-sha no-cache timeout-sec)))
     (if (not (eq (car pin-r) 'ok))
       (progn (print-err (cat "ERROR: " (cdr pin-r))) 3)
@@ -1368,7 +1380,7 @@
                                  (if (equal arch "wasm32")
                                    (let* ((wp (xa-try (lambda () (parse-lisp (nth 1 t-snap)))))
                                           (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil)))
-                                     (check-wasm-src-exports file-p wsx lmod-full lib-dirs))
+                                     (check-wasm-src-exports file-p wsx lmod-full lib-dirs lib-p))
                                    (cons t "ok")))
                                ;; Resolve renamed C exports (`(export-c "pub" impl ...)`) AND internal AIR names on Wasm32 & native `.o`!
                                (fn-res
@@ -1616,7 +1628,7 @@
                                      (print-err (cat "ERROR: failed to create private 0700 stage/snap dir in " parent)) 3)
                               (let* ((tr (xa-try (lambda ()
                                            (run-tv-staged root lean-bin (car (cdr lv)) (cdr (cdr lv)) arch file-p out-p out-kind
-                                             cert-dir fn-fs cli-lib-pfx st-opt t-sec no-cache pass (if (has opts "lib-dirs") (reverse (get opts "lib-dirs")) nil) stage-dir snap-dir))))
+                                             cert-dir fn-fs cli-lib-pfx st-opt t-sec no-cache pass (if (has opts "lib-dirs") (reverse (get opts "lib-dirs")) nil) lib-p stage-dir snap-dir))))
                                      (rc (if (eq (at tr 0) 'ok) (at tr 1)
                                            (progn (print-err (cat "ERROR: TV driver I/O/runtime failure: " (str (at tr 1)))) 3))))
                                 (sh/rm-rf stage-dir)
