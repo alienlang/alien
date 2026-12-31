@@ -260,8 +260,13 @@
     "  (let* ((keep (u8-vec-make 32768 7)) (s (steal-gc-loop 144 0))) (fx+ s (u8-vec-ref keep 32767))))\n"
     "(def- steal-gc-ok ((v vec) (i i64) (bad i64)) -> i64\n"
     "  (if (fx= i (len v)) bad (steal-gc-ok v (fx+ i 1) (if (equal (vec-ref v i) 8271) bad (fx+ bad 1)))))\n"
+    "(def- cold-one ((w i64) (n i64)) -> i64 !actors (if (vec-ok n 4 (mk w n 4) 0) 0 1))\n"
     "(def- medium ((w i64) (cmd str)) -> i64 !actors\n"
     "  (cond ((equal cmd \"medium-cold\") (adopt w 65536))\n"
+    "        ((equal cmd \"medium-cold-65536\") (cold-one w 65536))\n"
+    "        ((equal cmd \"medium-cold-131072\") (cold-one w 131072))\n"
+    "        ((equal cmd \"medium-cold-262144\") (cold-one w 262144))\n"
+    "        ((equal cmd \"medium-cold-524288\") (cold-one w 524288))\n"
     "        ((equal cmd \"medium-steal-iso\")\n"
     "         (let ((bad0 (steal-gc-ok (pmap-vec steal-gc (ids 0 w)) 0 0)))\n"
     "           (fx+ bad0 (adopt w 65536))))\n"
@@ -424,6 +429,20 @@
     (print (cat "PASS " tag " lanes=" (str w) " " mode " MAJOR " (str base) " -> " (str n)))
     0))
 
+;; Cold results hold no slab. One worker can take neither shortcut that keeps the four-size sequence cold: its batches
+;; have more items than lanes, so no leaf is deferred, and parallel decode needs two workers. Decoding the packed images
+;; one by one therefore collects the caller partway through, which can rightly open the adoption floor mid-sequence,
+;; so that host gets a fresh process per size instead. Wider hosts lift the soft nursery in the deferred or parallel
+;; copy and collect nothing, and they keep the original sequence.
+(def- check-medium-cold ((run (list str)) (tag str) (w i64) (lanes i64)) -> i64 (!io !exec)
+  (if (fx>= lanes 3)
+    (check-peak run tag w w "medium-cold" 0)
+    (progn
+      (check-peak run tag w w "medium-cold-65536" 0)
+      (check-peak run tag w w "medium-cold-131072" 0)
+      (check-peak run tag w w "medium-cold-262144" 0)
+      (check-peak run tag w w "medium-cold-524288" 0))))
+
 ;; Medium results: adoption gets `w` items when the host clamps the pool, and one more than the actual lanes otherwise.
 ;; That keeps claim-word dispatch dynamic on every host, while one item per lane keeps the number-only cap modes static.
 (def- check-medium ((run (list str)) (tag str) (w i64)) -> i64 (!io !exec !fs-ro)
@@ -432,7 +451,7 @@
       (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium results: need 2 or more CPUs")) 0)
       (let* ((lanes (pool-lanes w nc)) (adopt-items (if (fx> w lanes) w (fx+ lanes 1))))
         (progn
-          (check-peak run tag w w "medium-cold" 0)
+          (check-medium-cold run tag w lanes)
           ;; Returned leaves set the caller peak at one MiB per item, whoever claimed each task.
           (check-peak run tag w adopt-items "medium-adopt" (fx* adopt-items 1048576))
           (if (fx< lanes 4)
