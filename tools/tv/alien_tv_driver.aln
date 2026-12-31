@@ -650,25 +650,60 @@
     (let ((m (car ms)))
       (cond ((and (symbolp m) (equal (string-downcase (drv-sym-name m)) ":super"))
              (trait-method-names (if (pairp (cdr ms)) (cdr (cdr ms)) nil) acc))
-            (t (let ((n (if (and (pairp m) (or (equal (src-head m) "def") (equal (src-head m) "defun"))
+            (t (let ((n (if (and (pairp m) (member (src-head m) (list "def" "defun" ":type"))
                                  (pairp (cdr m)))
                           (hdr-name (nth 1 m)) (hdr-name m))))
                  (trait-method-names (cdr ms) (if (equal n "") acc (cons n acc)))))))))
 
+;; Field specs of a struct in flat, grouped or old untyped syntax.
+(def- struct-fields ((f any)) -> any
+  (let ((r2 (cdr (cdr f))))
+    (if (and (pairp r2) (null (cdr r2)) (pairp (car r2)))
+      (let ((f0 (car r2)))
+        (if (or (pairp (car f0)) (and (pairp (cdr f0)) (null (cdr (cdr f0)))
+                                      (not (member (hdr-name (nth 1 f0))
+                                             (list "i64" "int" "f64" "bool" "str" "any" "sym" "void")))))
+          f0 r2))
+      r2)))
+
+;; Aliases a body binds the `macros` module to.
+(def- macros-aliases ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let ((r (src-import-record (car forms))))
+      (macros-aliases (cdr forms)
+        (if (and (not (null r)) (equal (nth 0 r) "macros") (not (equal (nth 1 r) "")))
+          (cons (nth 1 r) acc) acc)))))
+
+;; True for a newtype head in a body with these `macros` aliases. The compiler desugars a newtype to a one-field
+;; struct before collecting definitions, so it defines everything a struct does.
+(def- newtype-head-p ((h str) (als (list str))) -> bool
+  (or (equal h "newtype") (equal h "macros/newtype")
+      (and (fx> (len h) 8) (equal (sub h (fx- (len h) 8) (len h)) "/newtype")
+           (not (null (member (sub h 0 (fx- (len h) 8)) als))))))
+
 ;; Names one module body defines, following the compiler's definition map: literal functions and macros, plus
 ;; the constructors, predicates, accessors and trait methods declarations generate. A macro-generated definition
 ;; isn't here, because the compiler collects this map before expanding macros.
-(def- mod-def-names ((forms any) (acc (list str))) -> (list str)
+(def- mod-def-names-loop ((forms any) (als (list str)) (acc (list str))) -> (list str)
   (if (not (pairp forms)) acc
     (let* ((f (car forms)) (h (src-head f)) (n (if (pairp (cdr f)) (hdr-name (nth 1 f)) "")))
-      (mod-def-names (cdr forms)
+      (mod-def-names-loop (cdr forms) als
         (cond ((or (equal n "") (not (pairp f))) acc)
               ((member h (list "def" "def-" "defun" "defun-local" "defmacro" "type")) (cons n acc))
               ((or (equal h "struct") (equal h "defstruct"))
-               (field-def-names n (cdr (cdr f)) t (cons n (cons (cat "make-" n) (cons (cat n "-p") acc)))))
+               (field-def-names n (struct-fields f) t (cons n (cons (cat "make-" n) (cons (cat n "-p") acc)))))
               ((equal h "data") (data-def-names (cdr (cdr f)) (cons n (cons (cat n "-p") acc))))
               ((equal h "trait") (trait-method-names (cdr (cdr f)) (cons n acc)))
+              ((newtype-head-p h als)
+               (let ((fld (if (and (pairp (cdr (cdr (cdr f)))) (symbolp (nth 3 f)))
+                            (string-downcase (drv-sym-name (nth 3 f))) "val")))
+                 (cons n (cons (cat "make-" n) (cons (cat n "-p")
+                           (cons (cat n "-" fld) (cons (cat n "-with-" fld) acc)))))))
               (t acc))))))
+
+;; Definition names of one module body.
+(def- mod-def-names ((forms any) (acc (list str))) -> (list str)
+  (mod-def-names-loop forms (macros-aliases forms nil) acc))
 
 ;; Methods of every trait in `forms` whose name is exported, since exporting a trait exports its interface.
 (def- exported-trait-methods ((forms any) (exps (list str)) (acc (list str))) -> (list str)
@@ -828,8 +863,8 @@
 
 ;; Declared exports in one source context, entering each top-level module with an empty import list of its own.
 ;; Imports take effect as the scan reaches them, the way the compiler applies them, so an export written before
-;; an import can't see it. Only a form written directly at the top level or directly inside a module declares an
-;; export, so nothing else is read.
+;; an import can't see it. A `progn` that reaches macro expansion splices into its context, so literal exports
+;; inside one count too, while imports and definitions there never entered the compiler's maps.
 (def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str (list str)))
                      (mexps (map str (list str))) (acc (list any))) -> (list any)
   (if (not (pairp forms)) acc
@@ -838,10 +873,26 @@
         ((not (null imp)) (scan-src-exps (cdr forms) curmod (cons imp imps) mdefs mexps acc))
         ((and (equal (src-head f) "export-c") (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)))
          (scan-src-exps (cdr forms) curmod imps mdefs mexps (cons (src-exp-record f curmod imps mdefs mexps) acc)))
+        ((equal (src-head f) "progn")
+         (scan-src-exps (cdr forms) curmod imps mdefs mexps
+           (scan-progn-exps (cdr f) curmod imps mdefs mexps acc)))
         ((and (equal curmod "") (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
          (scan-src-exps (cdr forms) curmod imps mdefs mexps
            (scan-src-exps (cdr (cdr f)) (string-downcase (drv-sym-name (nth 1 f))) nil mdefs mexps acc)))
         (t (scan-src-exps (cdr forms) curmod imps mdefs mexps acc))))))
+
+;; Literal exports inside a spliced `progn`, nested ones included, under the imports already in effect.
+(def- scan-progn-exps ((forms any) (curmod str) (imps (list any)) (mdefs (map str (list str)))
+                       (mexps (map str (list str))) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (cond
+        ((and (equal (src-head f) "export-c") (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)))
+         (scan-progn-exps (cdr forms) curmod imps mdefs mexps (cons (src-exp-record f curmod imps mdefs mexps) acc)))
+        ((equal (src-head f) "progn")
+         (scan-progn-exps (cdr forms) curmod imps mdefs mexps
+           (scan-progn-exps (cdr f) curmod imps mdefs mexps acc)))
+        (t (scan-progn-exps (cdr forms) curmod imps mdefs mexps acc))))))
 
 ;; One declared export at a time: it must be in the compiler metadata bound to exactly the function the source
 ;; names, with the source signature, among the binary exports (Stage 3 binds that list to the decoded module),

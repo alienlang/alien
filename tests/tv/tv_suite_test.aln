@@ -383,7 +383,14 @@
                         "(export-c \"tf\" f ((x i64)) -> i64)\n"))
          (_shk2 (write-file shk2-p (cat shk-defs "(import a)\n(export-c \"x\" f ((x i64)) -> i64)\n")))
          (_shk2c (write-file shk2c-p (cat shk-defs "(export-c \"x\" f ((x i64)) -> i64)\n(import a)\n")))
-         (o7x (sh/path-join sout "w32_shaken.wasm")) (o8x (sh/path-join sout "w32_shaken2.wasm")))
+         (o7x (sh/path-join sout "w32_shaken.wasm")) (o8x (sh/path-join sout "w32_shaken2.wasm"))
+         (pg-p (sh/path-join tdir "pb_progn.aln")) (pgc-p (sh/path-join tdir "pb_progn_cand.aln"))
+         (pg-defs (cat "(defmacro id (x) x)\n(def f ((x i64)) -> i64 (fx+ x 1))\n"
+                       "(def g ((x i64)) -> i64 (fx+ x 100))\n(export-c \"f\" f ((x i64)) -> i64)\n"))
+         (_pg (write-file pg-p (cat pg-defs
+                                 "(progn (id (def h ((x i64)) -> i64 (fx+ x 2))) (export-c \"g\" g ((x i64)) -> i64))\n")))
+         (_pgc (write-file pgc-p pg-defs))
+         (o9x (sh/path-join sout "w32_progn.wasm")) (o10x (sh/path-join sout "w32_progn_drop.wasm")))
     (and
       (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
@@ -420,8 +427,16 @@
         "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" shk2-p
               "--target" "wasm32" "--out-obj" o8x))
+      (expect-rc "LIVE progn export: honest spliced export certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
+              "--target" "wasm32" "--out-obj" o9x))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p pg-p pgc-p "")
+      (expect-rc-sub "LIVE progn export: dropped g rejected -> exit 1" 1
+        "declared export-c missing from compiler Wasm metadata: g"
+        (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" pg-p
+              "--target" "wasm32" "--out-obj" o10x))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
-               (not (sh/exists-p o7x)) (not (sh/exists-p o8x))) t
+               (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))) t
         (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
