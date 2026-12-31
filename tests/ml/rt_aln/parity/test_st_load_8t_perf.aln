@@ -529,8 +529,12 @@
   (let* ((txt (read-file "/proc/self/status")) (i (s/index-of txt "Threads:")))
     (if (fx< i 0) -1 (int (car (s/split-ws (sub txt (fx+ i 8) (len txt))))))))
 
-(def- check-threads1! ((what str)) -> i64 !fs-ro
-  (check-eq! (threads-status) 1 what))
+(def- check-threads1! ((what str)) -> i64 (!fs-ro !ffi)
+  (check-eq! (threads-settled 100) 1 what))
+;; pthread_join can return while the kernel is still reaping the task, so poll briefly.
+;; A leaked thread stays counted and still fails.
+(def- threads-settled ((n i64)) -> i64 (!fs-ro !ffi)
+  (let ((t (threads-status))) (if (or (fx= t 1) (fx<= n 0)) t (progn (c-usleep 10000) (threads-settled (fx- n 1))))))
 
 ;; Per-load threads join before return: after every large load the process is back
 ;; to the baseline thread count, small and single-thread loads never spawn, and a
