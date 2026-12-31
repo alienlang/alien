@@ -393,7 +393,24 @@
          (_pgr (write-file pgr-p (cat pg-defs "(export-c \"g\" f ((x i64)) -> i64)\n")))
          (mc-p (sh/path-join tdir "pb_macall.aln"))
          (_mcx (write-file mc-p (cat pg-defs "(id (export-c \"g\" g ((x i64)) -> i64))\n")))
-         (o11x (sh/path-join sout "w32_progn_rebind.wasm")) (o12x (sh/path-join sout "w32_macall.wasm")))
+         (o11x (sh/path-join sout "w32_progn_rebind.wasm")) (o12x (sh/path-join sout "w32_macall.wasm"))
+         (sh-p (sh/path-join tdir "pb_shadow.aln")) (im-p (sh/path-join tdir "pb_impl.aln"))
+         (imm-p (sh/path-join tdir "pb_impl_macro.aln"))
+         (_sh (write-file sh-p
+                (cat "(module m (export def) (defmacro def (&rest xs) '(export-c \"sneaky\" f ((x i64)) -> i64)))\n"
+                     "(import m)\n(def f ((x i64)) -> i64 (fx+ x 1))\n"
+                     "(export-c \"g\" f ((x i64)) -> i64)\n(progn (def ignored))\n")))
+         (_im (write-file im-p
+                (cat "(trait (Tag a) (tag ((x a)) -> i64))\n"
+                     "(impl (def) (Tag (list def)) (def tag ((x (list def))) -> i64 7))\n"
+                     "(def f ((x i64)) -> i64 x)\n(export-c \"f\" f ((x i64)) -> i64)\n")))
+         (_imm (write-file imm-p
+                 (cat "(trait (Tr a) (m ((x a)) -> i64))\n"
+                      "(defmacro mk-m () '(def m ((x i64)) -> i64 (fx+ x 1)))\n"
+                      "(impl (Tr i64) (mk-m))\n(def g ((x i64)) -> i64 (m x))\n"
+                      "(export-c \"g\" g ((x i64)) -> i64)\n")))
+         (o13x (sh/path-join sout "w32_shadow.wasm")) (o14x (sh/path-join sout "w32_impl.wasm"))
+         (o15x (sh/path-join sout "w32_impl_macro.wasm")))
     (and
       (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
@@ -451,6 +468,17 @@
         "unsupported declaration form in macro expansion position"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mc-p
               "--target" "wasm32" "--out-obj" o12x))
+      (expect-rc-sub "LIVE shadowing macro: module def in progn rejected -> exit 1" 1
+        "unsupported declaration form in macro expansion position"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" sh-p
+              "--target" "wasm32" "--out-obj" o13x))
+      (expect-rc "LIVE impl: parameterized header certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" im-p
+              "--target" "wasm32" "--out-obj" o14x))
+      (expect-rc-sub "LIVE impl: macro member in second position rejected -> exit 1" 1
+        "unsupported declaration form in macro expansion position"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" imm-p
+              "--target" "wasm32" "--out-obj" o15x))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
                (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))
                (not (sh/exists-p o11x)) (not (sh/exists-p o12x))) t
