@@ -2870,9 +2870,9 @@
                     (lmap (index-air-fns (mod-funcs-loop (cdr (cdr lmod-al)) nil) (map)))
                     (uf-st (scan-fn-names fn-nms 0 lmap (map) nil nil nil))
                     (exp2afn0 (build-exp-target-map exps-meta (map)))
-                    (main-tgt (cond ((and (not (equal top-fn "")) (has lmap top-fn)) top-fn)
+                    (main-tgt (cond ((has lmap "xa-cli-main") "xa-cli-main")
                                     ((has lmap "main") "main")
-                                    ((has lmap "xa-cli-main") "xa-cli-main") (t "")))
+                                    ((and (not (equal top-fn "")) (has lmap top-fn)) top-fn) (t "")))
                     (exp2afn (if (equal main-tgt "") exp2afn0
                                (put (put exp2afn0 "main" main-tgt) "_start" main-tgt)))
                     (partial-p (not (null fn-filters)))

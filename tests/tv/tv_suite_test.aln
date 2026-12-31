@@ -488,9 +488,15 @@
               "--target" "wasm32" "--out-obj" o16x))
       (arm-export-wrap wrap-p wrap0 good-p bad-p mn-p mnc-p "")
       (expect-rc-sub "LIVE standalone main: dropped main rejected -> exit 1" 1
-        "standalone main missing"
+        "standalone main missing or rebound"
         (list "/usr/bin/env" "CAND_HMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--file" mn-p
               "--target" "wasm32" "--out-obj" o17x))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p mn-p mn-p
+        "sed -i 's|(top-fn \"__air_top_init\")|(top-fn \"helper\")|' \"$TVDIR/tv_wasm_meta.sexp\"\n")
+      (expect-rc-sub "LIVE standalone main: retained main with rebound top-fn rejected -> exit 1" 1
+        "standalone main missing or rebound"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--file" mn-p
+              "--target" "wasm32" "--out-obj" (sh/path-join sout "w32_main_rebind.wasm")))
       (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))
                (not (sh/exists-p o7x)) (not (sh/exists-p o8x)) (not (sh/exists-p o10x))
                (not (sh/exists-p o11x)) (not (sh/exists-p o12x)) (not (sh/exists-p o13x)) (not (sh/exists-p o15x))) t
