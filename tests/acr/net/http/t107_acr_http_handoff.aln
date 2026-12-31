@@ -11,6 +11,9 @@
 ;;;         mailbox is full at each step of a request, and a
 ;;;         reply that is lost or late while another caller already uses the socket.
 ;;;   busy: ALIEN_ACR_MAX_MBOX=1 and four workers. The reaper is busy for longer than the acceptor waits for it.
+;;;   drain: ALIEN_ACR_MAX_MBOX=64 and one worker, whatever the caller's environment says. A stop reaches the client
+;;;         pool before a checkin, the socket is still open when the caller signals, and the pool hadn't run, so only
+;;;         the stop's drain can close it afterwards.
 ;;;   live: ALIEN_ACR_MAX_LIVE=64. New connections are refused at the limit, 500 in a row, and open ones go on. As soon as
 ;;;         another actor has ended, the server answers the next client. It stops as usual, also with a stop right behind a
 ;;;         refused socket, and its reaper ends as normal.
@@ -292,13 +295,19 @@
                (cat "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n" body) 3000))))
 
 ;; Answer /full while the pool's only mailbox slot is taken, and keep the worker busy until the client has tried to give
-;; its socket back. After /late the pool gets the worker only when the client no longer waits for its reply. After /lent
-;; an actor fills the mailbox of caller, the client, again and again. /slow takes longer than any wait for the pool.
+;; its socket back. Before answering /full-checkout, ask the pool for its stats: with one mailbox slot that call can't
+;; run until the client's claim has been consumed, and the slot is empty again once the stats call itself is consumed, so
+;; the client's checkin can't lose the slot to its own claim. The seeded request counted a miss, while a pool that doesn't
+;; answer returns zeroes across the board, so only a positive miss count proves the pool really answered. After /late the
+;; pool gets the worker only when the client no longer waits for its reply. After /lent an actor fills the mailbox of
+;; caller, the client, again and again. /slow takes longer than any wait for the pool.
 (def- pool-handler ((pool (pid http/HttpPoolCmd)) (caller (pid sym)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors !try)
   (let ((path (get req ':path)) (done (map ':streamed t ':keep-alive t ':ok t)))
     (cond
       ((equal path "/full")
        (send (target pool) (list 'junk)) (answer-early req "full") (spin-until (in-ms 150)) done)
+      ((equal path "/full-checkout")
+       (http/acr-http-text 200 (if (fx> (get-or (http/acr-http-pool-stats pool) 'misses 0) 0) "ok" "lost")))
       ((equal path "/late") (answer-early req "late") (spin-until (in-ms 2400)) done)
       ((equal path "/lent")
        (answer-early req "lent")
@@ -397,9 +406,13 @@
     (check "full pool: first answer" (equal (pool-get pool port "/") "ok"))
     (fill-pool pool)
     (check "full pool: no counts" (fx= (pool-count pool 'idle) 1))
+    ;; The checkout itself now finds the mailbox full, yet reuse is exact here rather than a race. The handler's stats
+    ;; barrier doesn't let the answer out until the claim is consumed and the slot is empty, so a checkout that waited
+    ;; for the slot shows the seed's one miss plus one hit, while one that gave up and dialed afresh counts a second miss.
     (fill-pool pool)
-    (check "full pool: no answer" (equal (pool-ask pool port "POST" "/") "ok"))
-    (check "full pool: the socket is used again" (fx= (pool-count pool 'hits) 1))
+    (let* ((body (pool-ask pool port "POST" "/full-checkout")) (c (http/acr-http-pool-stats pool)))
+      (check (cat "full pool: /full-checkout body=" body " hits=" (str (get-or c 'hits -1)) " misses=" (str (get-or c 'misses -1)))
+        (and (equal body "ok") (fx= (get-or c 'hits -1) 1) (fx= (get-or c 'misses -1) 1))))
     (full-claims pool port 8)
     (fill-pool pool)
     (check "full pool: stopped" (http/acr-http-pool-stop pool))
@@ -443,6 +456,159 @@
       (cond ((fx= hits 0) t)
             ((fx<= n 1) (check "lent socket: no reply was refused" nil))
             (t (test-lent (fx- n 1)))))))
+
+;; Read fd until a whole request head has arrived, however TCP splits it.
+(def- claim-read-head ((fd i64) (buf str)) -> bool !io
+  (if (fx>= (string-find buf "\r\n\r\n" 0) 0) t
+    (let ((r (net/acr-tcp-read-opt fd 4096 30000)))
+      (and r (fx> (len r) 0) (claim-read-head fd (cat buf r))))))
+
+;; Hold the only worker in 10 ms slices, a new actor for each, and answer a request on fd when a whole head arrives.
+;; The pool gets the worker only between slices, so the claim can still hold its one mailbox slot when the exchange
+;; ends. Five slices after the answer the slicer ends, and it never messages anyone.
+(def- claim-slicer ((fd i64) (end i64) (left i64) (buf str)) -> sym (!io !actors)
+  (spin-until (in-ms 10))
+  (let* ((r (if (fx< left 0) (net/acr-tcp-read-opt fd 4096 0) nil))
+         (b (cat buf (if r r "")))
+         (answer (and (fx< left 0) (fx>= (string-find b "\r\n\r\n" 0) 0))))
+    (if answer (net/acr-tcp-write-opt fd "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok" 3000) nil)
+    (let ((next (cond (answer 5) ((fx< left 0) -1) (t (fx- left 1)))))
+      (if (or (fx= next 0) (fx>= (sys-time-ns) end)) 'done (progn (spawn claim-slicer (list fd end next b)) 'next)))))
+
+;; Accept one connection on lfd and answer its first request. The accepted socket goes to the caller only when the
+;; caller asks, after its checkin, so nothing takes the caller's one mailbox slot during that checkin and this actor
+;; only ever receives the one ask.
+(def- claim-peer ((lfd i64)) -> sym (!io !actors)
+  (if-some (a (net/acr-tcp-accept-opt lfd 30000))
+    (progn (claim-read-head a "")
+           (net/acr-tcp-write-opt a "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok" 3000)
+           (recv-match ((list 'fd to) (send to a) 'done)))
+    'done))
+
+;; Seed pool with one kept socket on a raw peer and return the peer's end of it, or -1.
+(def- claim-seed ((pool (pid http/HttpPoolCmd)) (lp (pair i64 i64))) -> i64 (!io !actors !try)
+  (let* (((me (pid i64)) (self)) (peer (spawn claim-peer (list (car lp)))))
+    (drain-mailbox)
+    (check "claimed: first answer" (equal (pool-get pool (cdr lp) "/") "ok"))
+    (send (target peer) (list 'fd me))
+    (recv-match (n :when (fixnump n) n) ((:after 5000) -1))))
+
+;; One claimed exchange with nothing but the claim in the pool's one mailbox slot. True when the checkin was refused:
+;; the response arrived, yet the pool kept no socket and counted no hit, so the slot was full when the caller checked
+;; in and the caller closed the socket. The seed request counted exactly one miss, while a stats call that doesn't
+;; get an answer returns zeroes across the board, so that miss is also what proves these counts came from the pool.
+;; A checkin that waits for the slot keeps the socket instead, every try.
+(def- claimed-refused ((lp (pair i64 i64))) -> bool (!io !fs-ro !actors !try)
+  (sleep-ms 100)
+  (let* ((fds (fd-count)) (pool (http/acr-http-pool-start 4 60000)) (fd (claim-seed pool lp)))
+    (check "claimed: the peer has the socket" (fx>= fd 0))
+    (spawn claim-slicer (list fd (in-ms 30000) -1 ""))
+    (check "claimed: the response arrives" (equal (pool-ask pool (cdr lp) "POST" "/") "ok"))
+    (let ((c (http/acr-http-pool-stats pool)))
+      (net/acr-tcp-close fd)
+      (check "claimed: stopped" (http/acr-http-pool-stop pool))
+      (check "claimed: descriptors are left open" (fds-settle fds 300))
+      (and (fx= (get-or c 'misses -1) 1) (fx= (get-or c 'idle -1) 0) (fx= (get-or c 'hits -1) 0)))))
+
+;; A refused claimed checkin within n tries, each on a fresh pool with the slicer long gone. The pool could take the
+;; claim first in one try, much as it can run first in refuse-reply.
+(def- claimed-refused-tries ((lp (pair i64 i64)) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (cond ((claimed-refused lp) t)
+        ((fx<= n 1) (check "claimed: no checkin was refused" nil))
+        (t (claimed-refused-tries lp (fx- n 1)))))
+
+;; A claimed checkin that finds the pool's one mailbox slot full closes the socket at once. This case proves the
+;; refusal and the descriptor count; it doesn't schedule a stop or a caller death during the exchange.
+(def- test-claimed () -> bool (!io !fs-ro !actors !try)
+  (if-some (lp (net/acr-tcp-listen-opt 0))
+    (progn (let* ((warm (http/acr-http-pool-start 4 60000)) (wfd (claim-seed warm lp))) (net/acr-tcp-close wfd) (http/acr-http-pool-stop warm)) (claimed-refused-tries lp 8) (net/acr-tcp-close (car lp)) t)
+    (check "claimed: no listener" nil)))
+
+;; Poll sig without recv or a sleeping read until the caller signals, or end passes. The caller's checkin wait runs
+;; for 2 s, so this loop spends its time in a nonblocking read rather than in spin-until, whose tight clock reads
+;; could use up this actor's whole budget and let the worker preempt it before the signal arrives.
+(def- drain-wait-sig ((sig i64) (end i64)) -> bool !io
+  (let ((r (net/acr-tcp-read-opt sig 1 0)))
+    (cond ((and (not (null r)) (not (equal r ""))) t)
+          ((fx>= (sys-time-ns) end) nil)
+          (t (drain-wait-sig sig end)))))
+
+;; Wake the drain peer, then stop pool and tell to when the stop has returned. The wake comes first, so the peer is
+;; ready before the stop can make the pool ready, although the peer still checks for itself that the pool didn't run.
+(def- drain-stopper ((pool (pid http/HttpPoolCmd)) (peer (pid sym)) (to (pid sym))) -> sym (!io !actors)
+  (send peer 'go)
+  (http/acr-http-pool-stop pool)
+  (send to 'stopper-done)
+  'done)
+
+;; Answer one pooled request only after a stop has been queued for pool, and hold the only worker until the caller
+;; signals on sig that its checkin has finished behind that stop. One junk message first makes the pool ready before the
+;; stop joins its mailbox, and the stopper may give up waiting for an answer without taking that stop back. A caller
+;; whose checkin queued waits in vain for a reply and finds the pool alive, so it leaves the socket to the pool, while
+;; a caller whose checkin was refused closes the socket itself before it signals. This peer still holds the only
+;; worker when the signal arrives, so it can tell those apart before the pool gets a run: a nonblocking read of fd,
+;; its own end of that socket, times out only while the caller's end is open and quiet, and returns the end of input
+;; once the caller has closed it. The read comes before the down check, because a receive could let the pool run. A
+;; down notice means the pool ran the stop too early, whatever the scheduler did during a read or a write, so tell to
+;; 'late for that, 'closed when the pool hadn't run and the socket is already gone, and 'held only when it isn't.
+(def- drain-peer ((pool (pid http/HttpPoolCmd)) (fd i64) (sig i64) (to (pid sym))) -> sym (!io !actors)
+  (monitor pool)
+  (claim-read-head fd "")
+  (send (target pool) (list 'junk))
+  (let (((me (pid sym)) (self)))
+    (spawn drain-stopper (list pool me to))
+    (recv-match ('go t))
+    (net/acr-tcp-write-opt fd "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok" 3000)
+    (let* ((signalled (drain-wait-sig sig (in-ms 30000))) (_w (spin-until (in-ms 10)))
+           (open (null (net/acr-tcp-read-opt fd 1 0))) (down (recv-match ((list 'down _ _) t) ((:after 0) nil))))
+      (send to (cond ((or (not signalled) down) 'late) (open 'held) (t 'closed)))
+      'done)))
+
+;; One stop with a checkin behind it. The caller counts this process's descriptors right before it signals, while the
+;; peer still holds the only worker, and the count it took after seeding is the one that has the pooled socket in it,
+;; so a caller that closed that socket itself shows up there even if the peer's end reports the close as an error.
+;; True only when both halves hold: the socket was still open at the signal, which the peer also saw from its own end
+;; with no down notice, and the descriptors fall back to the count from before seeding once this actor has closed the
+;; peer's end and the signal pair. Nothing but the pool can close the pooled socket in between, and it is in neither
+;; the idle nor the pending set then, because the claim came first, so only the stop's mailbox drain can do it. A
+;; socket that's gone at the signal although the pool hadn't run fails here instead of passing on the caller's close.
+;; A pause that breaks the rendezvous can only make the try late, never leak a socket on a correct pool.
+(def- stop-drained ((lp (pair i64 i64))) -> bool (!io !fs-ro !actors !try)
+  (sleep-ms 100)
+  (let* ((fds (fd-count)) (pool (http/acr-http-pool-start 4 60000)) (fd (claim-seed pool lp)) (sp (sock-pair))
+         (open-fds (fd-count)) ((me (pid sym)) (self)))
+    ;; Without /proc/self/fd the counts are -1, and -1 would settle against itself even if nothing drained at all.
+    (check "stop drain: descriptors can't be counted" (and (fx>= fds 0) (fx>= open-fds 0)))
+    (check "stop drain: the peer has the socket" (fx>= fd 0))
+    (spawn drain-peer (list pool fd (cdr sp) me))
+    (let* ((body (pool-ask pool (cdr lp) "POST" "/")) (still-open (fx= (fd-count) open-fds)))
+      (net/acr-tcp-write-opt (car sp) "x" 3000)
+      (check "stop drain: the response arrives" (equal body "ok"))
+      (let ((verdict (recv-match ('held 'held) ('late 'late) ('closed 'closed)
+                       ((:after 15000) (progn (check "stop drain: the peer didn't report" nil) 'late)))))
+        (check "stop drain: the caller closed the socket before the stop drained" (not (eq verdict 'closed)))
+        (check "stop drain: descriptors dropped before the signal" (or (not (eq verdict 'held)) still-open))
+        (check "stop drain: the stop didn't return" (recv-match ('stopper-done t) ((:after 15000) nil)))
+        (net/acr-tcp-close fd)
+        (net/acr-tcp-close (car sp))
+        (net/acr-tcp-close (cdr sp))
+        (check "stop drain: descriptors are left open" (fds-settle fds 300))
+        (eq verdict 'held)))))
+
+;; A held stop drain within n tries, each on a fresh pool. A try in which the pool ran the stop before the checkin
+;; proves nothing about the drain, and its caller closes the socket itself, so it isn't counted either way.
+(def- stop-drained-tries ((lp (pair i64 i64)) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (cond ((stop-drained lp) t)
+        ((fx<= n 1) (check "stop drain: no drain was held" nil))
+        (t (stop-drained-tries lp (fx- n 1)))))
+
+;; A checkin that queues behind a stop is closed by the stop's drain. No backlog has to stay ahead of the pool here:
+;; the socket's state at the signal and the peer's down check are what order the stop, the checkin, and the pool's
+;; next run in its actual mailbox.
+(def- test-stop-drain () -> bool (!io !fs-ro !actors !try)
+  (if-some (lp (net/acr-tcp-listen-opt 0))
+    (progn (let* ((warm (http/acr-http-pool-start 4 60000)) (wfd (claim-seed warm lp))) (net/acr-tcp-close wfd) (http/acr-http-pool-stop warm)) (stop-drained-tries lp 8) (net/acr-tcp-close (car lp)) t)
+    (check "stop drain: no listener" nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; Sockets that nobody serves any more
@@ -658,13 +824,14 @@
     (check (cat mode ": rc=" (str (car r)) " out=" (nth 1 r) " err=" (nth 2 r))
       (and (fx= (car r) 0) (fx>= (string-find (nth 1 r) (cat "CHILD-OK " mode) 0) 0)))))
 
-;; Without an argument, run the three children.
+;; Without an argument, run the four children.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((args (cli-args)) (mode (if (null args) "" (car args))))
     (cond
       ((equal mode "mbox") (test-http) (test-https) (test-reports) (test-full-asker) (test-final-drain) (test-slow-waits) (test-held-stop) (test-no-reaper)
-       (test-pool) (test-full-pool) (test-late-reply) (test-lent 5) (print "CHILD-OK mbox") 0)
+       (test-pool) (test-full-pool) (test-late-reply) (test-lent 5) (test-claimed) (print "CHILD-OK mbox") 0)
       ((equal mode "busy") (test-busy-reaper 12) (print "CHILD-OK busy") 0)
+      ((equal mode "drain") (test-stop-drain) (print "CHILD-OK drain") 0)
       ((equal mode "live")
        (let (((me (pid i64)) (self)))
          (spawn mute-stop (list me))
@@ -679,7 +846,8 @@
       (t
        (run-child "mbox" (list "ALIEN_ACR_MAX_MBOX=1" "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_BUDGET=100000000"))
        (run-child "busy" (list "ALIEN_ACR_MAX_MBOX=1" "ALIEN_ACR_WORKERS=4"))
+       (run-child "drain" (list "ALIEN_ACR_MAX_MBOX=64" "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_BUDGET=100000000"))
        (run-child "live" (list "ALIEN_ACR_MAX_LIVE=64" "ALIEN_ACR_WORKERS=1"))
        (print (cat "PASS t107_acr_http_handoff: http=8/8 https=8/8 busy_reaper=closed no_reaper=closed stop=retried+timed "
-                   "pool=one_owner late=closed final=closed actor_limit=closed+recovered"))
+                   "pool=one_owner stop_drain=closed late=closed final=closed actor_limit=closed+recovered"))
        0))))
