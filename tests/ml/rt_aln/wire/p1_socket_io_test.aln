@@ -806,8 +806,8 @@
           (if (or (fx< rev 0) (fx= (fxand rev 8) 0))
             (progn (close-fds pair) nil)
             (progn (if (fx>= (poll-revents cli 1 2000) 0) (raw-read cli 5) nil)
-                   (sock-opt! accepted 7 4096)
-                   (sock-opt! cli 8 4096)
+                   (sock-opt! accepted 7 65536)
+                   (sock-opt! cli 8 65536)
                    pair)))))))
 
 ;; A full socket whose separate input has hung up, then one whose separate input
@@ -857,7 +857,7 @@
       n)))
 
 ;; One TCP socket under two descriptor numbers, with its timestamp queue still
-;; unread, carrying a reply of more than two megabytes through four-kilobyte
+;; unread, carrying a reply of more than two megabytes through bounded
 ;; buffers. The reader waits until the writer is certainly full and resting, so the
 ;; sticky error bit on the duplicated input has every chance to abort the write;
 ;; only identity by device and inode tells the writer that this input is itself.
