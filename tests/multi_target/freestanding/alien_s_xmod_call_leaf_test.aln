@@ -2084,73 +2084,160 @@
               sif)
             (mir-x64-fn t "f" 16 -1 "(12 4 8) (4 7 0) (9 \"xfn:h\") (11 4 8)" sif)))))
 
-;; Parse one unsigned field from `times` output, failing closed when it is not a number.
-(def- r8-times-uint ((x str)) -> i64
-  (let ((v (s/parse-uint x)))
-    (if (null v) (error (cat "[FAIL] r8-scale-kill-alias-16384: no number in the output of times: " x)) v)))
+;; True when `line` is exactly the verifier PASS line for `file` at `n`, with the fixture's exact counts: no AIR
+;; functions, the two MIR functions `h` and `f`, and `4n + 18` MIR instructions. Only the internal ms may vary.
+(def- r8-pass-line-p ((line str) (file str) (n i64)) -> bool
+  (let* ((head "IR-VERIFY PASS (")
+         (p (string-find line " ms): " 0))
+         (want (cat "air-file=" file " air_fns=0 mir_fns=2 mir_insts=" (str (fx+ (fx* 4 n) 18)))))
+    (and (s/starts-with line head) (fx> p (len head)) (fx<= (fx- p (len head)) 12)
+         (s/digits-p (sub line (len head) p))
+         (equal (sub line (fx+ p 6) (len line)) want))))
+
+;; True when `out` holds that exact PASS line and nothing else, so a stray or duplicate line cannot ride along.
+(def- r8-sole-pass-p ((out str) (file str) (n i64)) -> bool
+  (let ((ls (s/split-lines out)))
+    (and (s/ends-with out "\n") (fx= (len ls) 1) (r8-pass-line-p (car ls) file n))))
+
+;; Parse one `times` field such as `1m2.345s` into ms, or -1 when the whole field isn't in that form. The fraction
+;; must be all digits before we take its first three, and no part may be long enough to overflow a fixnum.
+(def- r8-time-ms ((u str)) -> i64
+  (let* ((n (len u)) (m (s/index-of u "m")) (dot (s/index-of u ".")))
+    (if (not (and (fx> m 0) (fx> dot (fx+ m 1)) (fx> n (fx+ dot 2)) (fx= (byte u (fx- n 1)) 115)))
+      -1
+      (let* ((mins (sub u 0 m)) (secs (sub u (fx+ m 1) dot)) (frac (sub u (fx+ dot 1) (fx- n 1))))
+        (if (not (and (s/digits-p mins) (s/digits-p secs) (s/digits-p frac)
+                      (fx<= (len mins) 6) (fx<= (len secs) 2) (fx<= (len frac) 9) (fx<= (int secs) 59)))
+          -1
+          (fx+ (fx* (fx+ (fx* (int mins) 60) (int secs)) 1000)
+               (int (sub (cat frac "000") 0 3))))))))
+
+;; User ms from one `times` line, or -1 unless the line holds exactly the user and system fields and both parse.
+(def- r8-times-line-ms ((line str)) -> i64
+  (let ((ts (s/split-ws line)))
+    (if (not (fx= (len ts) 2))
+      -1
+      (let ((u (r8-time-ms (nth 0 ts))) (sys (r8-time-ms (nth 1 ts))))
+        (if (and (fx>= u 0) (fx>= sys 0)) u -1)))))
 
 ;; User processor time of a verifier run in ms, from the shell's `times`. Time spent waiting for a processor does not count.
-(def- r8-cpu-ms ((label str) (argv (list str))) -> i64 (!io !exec)
-  (let ((r (sys-exec (append (list "/bin/sh" "-c" "LC_ALL=C; export LC_ALL; \"$@\" && times" "sh") argv) "")))
-    (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")))
+(def- r8-cpu-ms ((label str) (argv (list str)) (file str) (n i64)) -> i64 (!io !exec)
+  (let* ((r (sys-exec (append (list "/bin/sh" "-c" "LC_ALL=C; export LC_ALL; \"$@\" && times" "sh") argv) ""))
+         (ls (s/split-lines (at r 1))))
+    ;; The run prints the exact PASS line, then `times` prints its shell and children lines, so anything else fails.
+    (if (not (and (fx= (at r 0) 0) (s/ends-with (at r 1) "\n") (fx= (len ls) 3) (r8-pass-line-p (car ls) file n)))
       (error (cat "[FAIL] " label ": verifier or times failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))
-      (let* ((ls (s/split-lines (s/trim (at r 1))))
-             (u (car (s/split-ws (car (reverse ls)))))
-             (m (s/index-of u "m")) (dot (s/index-of u ".")))
-        (if (and (fx> m 0) (fx> dot m) (s/ends-with u "s") (fx> (len u) (fx+ dot 2)))
-          (fx+ (fx* (fx+ (fx* (r8-times-uint (sub u 0 m)) 60) (r8-times-uint (sub u (fx+ m 1) dot))) 1000)
-               (r8-times-uint (sub (cat (sub u (fx+ dot 1) (fx- (len u) 1)) "000") 0 3)))
-          (error (cat "[FAIL] " label ": cannot read processor time from times: " u)))))))
+      (let ((shell (r8-times-line-ms (nth 1 ls))) (kids (r8-times-line-ms (nth 2 ls))))
+        (if (and (fx>= shell 0) (fx>= kids 0))
+          kids
+          (error (cat "[FAIL] " label ": cannot read processor time from times:\n" (at r 1))))))))
 
 ;; Least user processor time of each size over `k` interleaved pairs, so both sizes meet the same host load.
-(def- r8-cpu-pairs ((small (list str)) (big (list str)) (k i64) (best-small i64) (best-big i64)) -> (vec i64) (!io !exec)
+(def- r8-cpu-pairs ((small (list str)) (big (list str)) (small-file str) (big-file str) (k i64) (best-small i64) (best-big i64)) -> (vec i64) (!io !exec)
   (if (fx<= k 0)
     (vec best-small best-big)
-    (let* ((a (r8-cpu-ms "r8-scale-kill-alias-4096" small))
-           (b (r8-cpu-ms "r8-scale-kill-alias-16384" big)))
-      (r8-cpu-pairs small big (fx- k 1)
+    (let* ((a (r8-cpu-ms "r8-scale-kill-alias-4096" small small-file 4096))
+           (b (r8-cpu-ms "r8-scale-kill-alias-16384" big big-file 16384)))
+      (r8-cpu-pairs small big small-file big-file (fx- k 1)
         (if (fx< a best-small) a best-small) (if (fx< b best-big) b best-big)))))
 
 ;; Scan forward over ASCII decimal digits starting at `i` in `text` of length `n`.
 (def- r8-digits-end ((text str) (i i64) (n i64)) -> i64
   (if (or (fx>= i n) (fx< (byte text i) 48) (fx> (byte text i) 57)) i (r8-digits-end text (fx+ i 1) n)))
 
+;; True when `i` lies outside `text` or on whitespace, which is where a whole stats field has to begin and end.
+(def- r8-field-boundary-p ((text str) (i i64)) -> bool
+  (or (fx< i 0) (fx>= i (len text))
+      (let ((b (byte text i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
+
+;; Parse the one `ALLOC_BYTES` field in GC stats, or -1 when the field is missing, repeated, glued to another name,
+;; followed by anything but whitespace, or too long to stay a fixnum.
+(def- r8-parse-alloc-bytes ((text str)) -> i64
+  (let ((p (string-find text "ALLOC_BYTES=" 0)))
+    (if (or (fx< p 0) (fx>= (string-find text "ALLOC_BYTES=" (fx+ p 1)) 0)
+            (not (r8-field-boundary-p text (fx- p 1))))
+      -1
+      (let* ((i0 (fx+ p 12)) (i1 (r8-digits-end text i0 (len text))))
+        (if (and (fx> i1 i0) (fx<= (fx- i1 i0) 15) (r8-field-boundary-p text i1))
+          (let ((v (int (sub text i0 i1)))) (if (fx> v 0) v -1))
+          -1)))))
+
 ;; Measure `ALLOC_BYTES` of a passing verifier run under `ALIEN_GC_STATS=1`, failing closed if the stat is absent.
-(def- r8-alloc-bytes ((argv (list str))) -> i64 (!io !exec)
+(def- r8-alloc-bytes ((argv (list str)) (file str) (n i64)) -> i64 (!io !exec)
   (let* ((r (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) argv ""))
-         (text (at r 2)) (p (string-find text "ALLOC_BYTES=" 0)))
+         (v (r8-parse-alloc-bytes (at r 2))))
     (cond
-      ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")))
+      ((not (and (fx= (at r 0) 0) (r8-sole-pass-p (at r 1) file n)))
        (error (cat "[FAIL] r8-scale-kill-alias-16384: ALLOC_BYTES run failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))
-      ((fx< p 0)
-       (error (cat "[FAIL] r8-scale-kill-alias-16384: ALLOC_BYTES missing from ALIEN_GC_STATS=1 stderr: " text)))
-      (t (let* ((i0 (fx+ p 12)) (i1 (r8-digits-end text i0 (len text)))
-                (v (if (fx> i1 i0) (int (sub text i0 i1)) -1)))
-           (if (fx> v 0) v (error (cat "[FAIL] r8-scale-kill-alias-16384: bad ALLOC_BYTES in: " text))))))))
+      ((fx<= v 0)
+       (error (cat "[FAIL] r8-scale-kill-alias-16384: bad or missing ALLOC_BYTES in ALIEN_GC_STATS=1 stderr: " (at r 2))))
+      (t v))))
+
+;; Check the scale parsers on fixed text before trusting them with a real run: junk suffixes, duplicate fields and
+;; wrong counts all have to fail, since each one could otherwise turn a bad measurement into a passing one.
+(def- r8-scale-parser-checks () -> bool (!io)
+  (let ((pass "IR-VERIFY PASS (104 ms): air-file=x.mir air_fns=0 mir_fns=2 mir_insts=16402"))
+    (xm-check "IRV scale: r8 parsers reject junk suffixes, duplicate fields and wrong counts"
+      (and (fx= (r8-time-ms "1m2.3456s") 62345) (fx= (r8-time-ms "0m0.4s") 400)
+           (fx= (r8-time-ms "0m0.123xs") -1) (fx= (r8-time-ms "0m0.123sX") -1)
+           (fx= (r8-time-ms "0m60.000s") -1) (fx= (r8-time-ms "1234567m0.000s") -1)
+           (fx= (r8-times-line-ms "0m0.100s 0m0.001s") 100)
+           (fx= (r8-times-line-ms "0m0.100s 0m0.001s 0m0.002s") -1)
+           (fx= (r8-times-line-ms "0m0.100s") -1) (fx= (r8-times-line-ms "0m0.100s junk") -1)
+           (fx= (r8-parse-alloc-bytes "GC_COLLECTIONS=17 ALLOC_BYTES=508694640 MINOR=17\n") 508694640)
+           (fx= (r8-parse-alloc-bytes "ALLOC_BYTES=508694640") 508694640)
+           (fx= (r8-parse-alloc-bytes "ALLOC_BYTES=508694640x MINOR=17") -1)
+           (fx= (r8-parse-alloc-bytes "ALLOC_BYTES=508694640, MINOR=17") -1)
+           (fx= (r8-parse-alloc-bytes "ALLOC_BYTES=1 ALLOC_BYTES=508694640") -1)
+           (fx= (r8-parse-alloc-bytes "XALLOC_BYTES=508694640") -1)
+           (fx= (r8-parse-alloc-bytes "ALLOC_BYTES=") -1)
+           (r8-pass-line-p pass "x.mir" 4096)
+           (not (r8-pass-line-p pass "x.mir" 16384))
+           (not (r8-pass-line-p "IR-VERIFY PASS (104 ms): air-file=x.mir air_fns=1 mir_fns=2 mir_insts=16402" "x.mir" 4096))
+           (not (r8-pass-line-p "IR-VERIFY PASS (104 ms): air-file=x.mir air_fns=0 mir_fns=3 mir_insts=16402" "x.mir" 4096))
+           (not (r8-pass-line-p "IR-VERIFY PASS (104x ms): air-file=x.mir air_fns=0 mir_fns=2 mir_insts=16402" "x.mir" 4096))
+           (not (r8-pass-line-p (cat pass " extra") "x.mir" 4096))
+           (r8-sole-pass-p (cat pass "\n") "x.mir" 4096)
+           (not (r8-sole-pass-p (cat pass "\n" pass "\n") "x.mir" 4096))))))
+
+;; Run the semantic 16384 case once on its own, because the timed runs shouldn't be the only evidence that the
+;; verifier accepts the fixture and reports its exact counts.
+(def- r8-kill-alias-semantic ((argv (list str)) (file str)) -> bool (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (and (fx= (at r 0) 0) (r8-sole-pass-p (at r 1) file 16384))
+      (xm-check "IRV pos: r8-scale-kill-alias-16384" t)
+      (error (cat "[FAIL] IRV pos: r8-scale-kill-alias-16384 (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
 ;; R8 kill/alias scaling seal. A wall-clock ceiling measures the runner, because parallel suites can leave this
 ;; verifier waiting for a processor, so the gate compares interleaved processor times instead: quadrupling `n`
-;; costs a healthy verifier about 4x and a spill-map fold per alias load about 15x, against a 6x limit. The
-;; fold need not allocate, so allocations only guard the other direction: a healthy run allocates about 510 MB
-;; at `n = 16384`, and the ceiling below still catches constant-factor bloat that stays linear.
+;; costs a healthy verifier about 4x and a spill-map fold per alias load about 15x, against a 6x limit. A ratio
+;; alone can't see a slowdown that multiplies both sizes alike, though, so the least user processor time at 16384
+;; also has to stay within 1500 ms. That keeps the old ceiling's number while dropping scheduler wait from it, and
+;; a healthy run needs only a few hundred ms alone, and it keeps clear headroom on a host loaded past its processor count.
+;; Allocations guard the remaining direction, since linear bloat need not cost much time either.
 (def- r8-kill-alias-scale ((irv str) (d str) (extra (list str))) -> bool (!io !fs !exec)
   (let* ((small-file (cat d "/irv_ok_r8-scale-kill-alias-4096.mir"))
          (big-file (cat d "/irv_ok_r8-scale-kill-alias-16384.mir"))
+         (_p (r8-scale-parser-checks))
          (_w (write-file small-file (r8-kill-alias-mir 4096)))
-         (_ok (irv-ok irv d "r8-scale-kill-alias-16384" "x86-64" extra (r8-kill-alias-mir 16384)))
+         (_w2 (write-file big-file (r8-kill-alias-mir 16384)))
          (small (append (list irv "--air-file" small-file "--strict-unpriv" "--arch" "x86-64") extra))
          (big (append (list irv "--air-file" big-file "--strict-unpriv" "--arch" "x86-64") extra))
-         (cpu (r8-cpu-pairs small big 3 1000000000 1000000000))
+         (_ok (r8-kill-alias-semantic big big-file))
+         (cpu (r8-cpu-pairs small big small-file big-file 3 1000000000 1000000000))
          (a (at cpu 0)) (b (at cpu 1)))
-    (if (or (fx<= a 0) (fx> b (fx* 6 a)))
-      (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 processor " (str b) " ms > 6x r8-scale-kill-alias-4096 processor " (str a) " ms"))
-      (let ((alloc (r8-alloc-bytes big)))
-        (if (fx> alloc 670000000)
-          (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 ALLOC_BYTES=" (str alloc) " > 670000000"))
-          (progn
-            (print (cat "[PASS] IRV scale: r8-scale-kill-alias-16384 (processor " (str b) " ms <= 6x " (str a)
-                        " ms at 4096, ALLOC_BYTES=" (str alloc) " <= 670000000)"))
-            t))))))
+    (cond
+      ((or (fx<= a 0) (fx> b (fx* 6 a)))
+       (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 processor " (str b) " ms > 6x r8-scale-kill-alias-4096 processor " (str a) " ms")))
+      ((fx> b 1500)
+       (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 least user processor " (str b) " ms > 1500 ms (4096 took " (str a) " ms)")))
+      (t (let ((alloc (r8-alloc-bytes big big-file 16384)))
+           (if (fx> alloc 670000000)
+             (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 ALLOC_BYTES=" (str alloc) " > 670000000"))
+             (progn
+               (print (cat "[PASS] IRV scale: r8-scale-kill-alias-16384 (processor " (str b) " ms <= 1500 ms and <= 6x " (str a)
+                           " ms at 4096, ALLOC_BYTES=" (str alloc) " <= 670000000)"))
+               t)))))))
 
 ;; Suite 11a: R7 IR-Verifier Mutant & Scaling Seal (R6 LOW-2 5 mutant pins + controls & R6 MED-1 4096-save O(N)).
 (def- test-suite11a-r7-irv ((irv str) (d str)) -> bool (!io !fs !exec)
