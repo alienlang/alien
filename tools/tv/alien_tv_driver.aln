@@ -544,22 +544,49 @@
            (seeds (if (and (not (equal tf "")) (has fset tf)) (cons tf fn-filters) fn-filters)))
       (air-cg-dfs seeds cg1 fset (map)))))
 
-;; Index compiler `(exps ...)` records by export name, keeping the first of any duplicate.
-(def- index-wasm-exps ((exps any) (m (map str any))) -> (map str any)
-  (if (not (pairp exps)) m
+;; Index compiler `(exps ...)` records by export name. A duplicate name fails closed, because the certificate
+;; emitter would otherwise keep a different record from the one this check read.
+(def- index-wasm-exps ((exps any) (m (map str any))) -> any
+  (if (not (pairp exps)) (cons t m)
     (let ((e (car exps)))
-      (index-wasm-exps (cdr exps)
-        (if (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)) (not (has m (nth 1 e)))) (put m (nth 1 e) e) m)))))
+      (if (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)))
+        (if (has m (nth 1 e)) (cons nil (cat "duplicate export-c record in compiler Wasm metadata: " (nth 1 e)))
+          (index-wasm-exps (cdr exps) (put m (nth 1 e) e)))
+        (index-wasm-exps (cdr exps) m)))))
+
+;; The compiler's own FFI type spelling: lowercase, with `int` as an alias for `i64`.
+(def- norm-ffi-ty ((ty str)) -> str (let ((t1 (string-downcase ty))) (if (equal t1 "int") "i64" t1)))
+
+;; Normalize each type in `tys` for comparison against compiler metadata.
+(def- norm-ffi-tys ((tys (list str)) (acc (list str))) -> (list str)
+  (if (null tys) (reverse acc) (norm-ffi-tys (cdr tys) (cons (norm-ffi-ty (car tys)) acc))))
 
 ;; Parameter types of one compiler export record, whose parameters are `(name . type)` pairs.
 (def- wasm-exp-param-tys ((ps any) (acc (list str))) -> (list str)
   (if (not (pairp ps)) (reverse acc)
     (wasm-exp-param-tys (cdr ps) (cons (if (pairp (car ps)) (drv-sym-name (cdr (car ps))) "") acc))))
 
-;; One declared export at a time: it must be in the compiler metadata with the source signature, among the
-;; binary exports (Stage 3 binds that list to the decoded module), and in AIR-L when this scope keeps it.
+;; Index just past the last `/` in `nm`, scanning from `i` with `acc` as the best seen so far.
+(def- fn-leaf-from ((nm str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len nm)) acc (fn-leaf-from nm (fx+ i 1) (if (fx= (byte nm i) 47) (fx+ i 1) acc))))
+
+;; The part of a function name after its last `/`, or the whole name when it has none.
+(def- fn-leaf ((nm str)) -> str (sub nm (fn-leaf-from nm 0 0) (len nm)))
+
+;; True when compiler target `afn` is the function the source declared as `want`. A target the source snapshot
+;; lists under its declared name must match exactly. Anything else was written through a module or an import
+;; alias the entry file never spelled in full, so its leaf must match and the snapshot must list the target,
+;; unless this scope filtered that function out of the snapshot itself.
+(def- exp-target-ok-p ((want str) (afn str) (hset (map str bool)) (keep (map str bool))) -> bool
+  (if (has hset want) (equal afn want)
+    (and (equal (fn-leaf afn) (fn-leaf want))
+         (or (has hset afn) (and (fx> (map-len keep) 0) (not (has keep afn)))))))
+
+;; One declared export at a time: it must be in the compiler metadata bound to the declared function with the
+;; source signature, among the binary exports (Stage 3 binds that list to the decoded module), and in AIR-L
+;; when this scope keeps it.
 (def- check-src-exps-loop ((decls (list any)) (exps (map str any)) (bin (map str bool))
-                           (lset (map str bool)) (keep (map str bool))) -> any
+                           (hset (map str bool)) (lset (map str bool)) (keep (map str bool))) -> any
   (if (null decls) (cons t "ok")
     (let* ((d (car decls)) (cs (nth 0 d)) (e (if (has exps cs) (get exps cs) nil))
            (afn (if (and (pairp e) (pairp (cdr (cdr e)))) (drv-sym-name (nth 2 e)) ""))
@@ -567,24 +594,29 @@
       (cond
         ((null e) (cons nil (cat "declared export-c missing from compiler Wasm metadata: " cs)))
         ((not (has bin cs)) (cons nil (cat "declared export-c missing from Wasm binary exports: " cs)))
-        ((or (not (equal (nth 2 d) (wasm-exp-param-tys (nth 3 e) nil))) (not (equal (nth 3 d) (drv-sym-name (nth 4 e))))
-             (not (= oe (nth 4 d))))
+        ((not (exp-target-ok-p (nth 1 d) afn hset keep))
+         (cons nil (cat "declared export-c bound to wrong AIR fn: " cs " -> " afn ", source declares " (nth 1 d))))
+        ((or (not (equal (norm-ffi-tys (nth 2 d) nil) (wasm-exp-param-tys (nth 3 e) nil)))
+             (not (equal (norm-ffi-ty (nth 3 d)) (drv-sym-name (nth 4 e)))) (not (= oe (nth 4 d))))
          (cons nil (cat "declared export-c signature disagrees with compiler Wasm metadata: " cs)))
         ((and (or (fx= (map-len keep) 0) (has keep afn)) (not (has lset afn)))
          (cons nil (cat "declared export-c target missing from optimized AIR-L: " cs " -> " afn)))
-        (t (check-src-exps-loop (cdr decls) exps bin lset keep))))))
+        (t (check-src-exps-loop (cdr decls) exps bin hset lset keep))))))
 
-;; Refuse a Wasm32 candidate that dropped an export the source declares. The subset Stage 1 checker can't see
-;; that loss, since a function dropped from AIR-L, metadata and binary alike is never claimed, and this is the
-;; leg native `--lib` already has. The check runs one way only, because a macro can declare an export that no
-;; literal `(export-c ...)` in the entry file names, and those exports stay certified by Stage 3 as before.
-(def- check-wasm-src-exports ((file-p str) (wsx any) (lmod-sx any) (keep (map str bool))) -> any (!fs !try)
+;; Refuse a Wasm32 candidate that dropped or rebound an export the source declares. The subset Stage 1 checker
+;; can't see either loss, since a function dropped from AIR-L, metadata and binary alike is never claimed, and
+;; this is the leg native `--lib` already has. The check runs one way only, because a macro can declare an
+;; export that no literal `(export-c ...)` in the entry file names, and Stage 3 certifies those as before.
+(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any) (keep (map str bool))) -> any (!fs !try)
   (let* ((src-r (arch/parse-src-export-c-decls file-p))
          (em-cl (if (pairp wsx) (sc-assoc-cl 'exps (cdr wsx)) nil))
-         (exps (if (and (pairp em-cl) (pairp (cdr em-cl))) (cadr em-cl) nil)))
-    (if (not (car src-r)) src-r
-      (check-src-exps-loop (cdr src-r) (index-wasm-exps exps (map)) (wasm-export-name-set wsx)
-        (air-fn-name-set lmod-sx) keep))))
+         (exps (if (and (pairp em-cl) (pairp (cdr em-cl))) (cadr em-cl) nil))
+         (ix (index-wasm-exps exps (map))))
+    (cond
+      ((not (car src-r)) src-r)
+      ((not (car ix)) ix)
+      (t (check-src-exps-loop (cdr src-r) (cdr ix) (wasm-export-name-set wsx)
+           (air-fn-name-set hmod-sx) (air-fn-name-set lmod-sx) keep)))))
 
 ;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
 ;; BOTH renamed export names (`(export-c "public_name" implementation ...)`) AND internal AIR function names
@@ -936,7 +968,7 @@
                   (let* ((wp (xa-try (lambda () (parse-lisp wm-txt))))
                          (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil))
                          (sc-r (sc/check-wasm-scope-meta wsx))
-                         (ex-r (check-wasm-src-exports file-p wsx lmod-sx keep-m))
+                         (ex-r (check-wasm-src-exports file-p wsx hmod-sx lmod-sx keep-m))
                          (w3-txt (ws3/synth-stage3-witness wsx (len cand-bytes)))
                          (w3 (sc/validate-witness-sexp w3-txt)))
                     (cond

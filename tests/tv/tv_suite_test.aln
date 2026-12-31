@@ -154,11 +154,14 @@
                      ;; check can tell that the candidate also dropped the declared `bb` export.
                      (_we (write-file exp-p (cat "(def bb ((x i64)) -> i64 (fx+ x 1))\n"
                                                  "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
-                                                 "(export-c \"aa\" aa ((x i64)) -> i64)\n"
+                                                 "(export-c \"aa\" aa ((x int)) -> int)\n"
                                                  "(export-c \"bb\" bb ((x i64)) -> i64)\n")))
                      (_wd (write-file drop-p (cat "(def- bb ((x i64)) -> i64 (fx+ x 1))\n"
                                                   "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
-                                                  "(export-c \"aa\" aa ((x i64)) -> i64)\n"))))
+                                                  "(export-c \"aa\" aa ((x i64)) -> i64)\n")))
+                     (redir-p (sh/path-join tdir "pb_redir.aln"))
+                     (o7 (sh/path-join sout "w32_redir.wasm")) (o8 (sh/path-join sout "w32_dup.wasm"))
+                     (_wr (write-file redir-p (cat (read-file drop-p) "(export-c \"bb\" aa ((x i64)) -> i64)\n"))))
                 (and
                   (expect-rc-sub "LIVE Panel B exploit: Stage 1 x86-64 miscompile 37->-5 rejected -> exit 1" 1 "checkStage1Mod"
                     (list tv-p "--verify-compile" "--tv-lean" lean-bin "--file" good-p "--out-elf" o1))
@@ -171,7 +174,7 @@
                   (if (and (not (sh/exists-p o1)) (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o4)))
                     (progn (print "  [OK] LIVE Panel B miscompile exploits published ZERO artifacts across all 3 targets") t)
                     (progn (print-err "  [FAIL] LIVE Panel B exploit leaked a miscompiled output!") nil))
-                  (expect-rc "LIVE dropped export: honest two-export Wasm32 library certified -> exit 0" 0
+                  (expect-rc "LIVE dropped export: honest two-export Wasm32 library with int alias certified -> exit 0" 0
                     (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
                           "--target" "wasm32" "--out-obj" o5))
                   ;; Repoint the same wrapper: it keeps the honest source snapshot, then takes AIR-L, the Wasm
@@ -182,8 +185,23 @@
                     "declared export-c missing from compiler Wasm metadata: bb"
                     (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
                           "--target" "wasm32" "--out-obj" o6))
-                  (if (not (sh/exists-p o6)) t
-                    (progn (print-err "  [FAIL] dropped-export candidate published an output!") nil)))))))))))
+                  (progn (write-file wrap-p (s/replace-all (read-file wrap-p) drop-p redir-p))
+                         (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "") t)
+                  (expect-rc-sub "LIVE rebound export: declared bb bound to aa rejected -> exit 1" 1
+                    "declared export-c bound to wrong AIR fn: bb"
+                    (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
+                          "--target" "wasm32" "--out-obj" o7))
+                  ;; A decoy first record must not hide the rebound second one from this check.
+                  (progn (write-file wrap-p
+                           (cat (read-file wrap-p)
+                                "sed -i 's|((export-c \"aa\"|((export-c \"bb\" \"bb\" ((\"x\" . \"i64\")) \"i64\") (export-c \"aa\"|' \"$TVDIR/tv_wasm_meta.sexp\"\n"))
+                         (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "") t)
+                  (expect-rc-sub "LIVE duplicate export record: decoy bb record rejected -> exit 1" 1
+                    "duplicate export-c record in compiler Wasm metadata: bb"
+                    (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
+                          "--target" "wasm32" "--out-obj" o8))
+                  (if (and (not (sh/exists-p o6)) (not (sh/exists-p o7)) (not (sh/exists-p o8))) t
+                    (progn (print-err "  [FAIL] export exploit published an output!") nil)))))))))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
 (def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)
