@@ -2073,6 +2073,85 @@
     (r8-mk-branches (fx+ i 1) n
       (cons (cat "(22 7 7) (5 \"e\" \".L" (str i) "\") (96 5 -16 14) (0 \".L" (str i) "\") (96 5 -24 14) ") acc))))
 
+;; Build the kill/alias scaling dump for `n`: `n` disjoint saves stay live while `n` repetitions each add a
+;; spill entry, kill it with a GPR store and load through a frame-pointer alias, so folding the map is O(N^2).
+(def- r8-kill-alias-mir ((n i64)) -> str
+  (let ((sif (mir-sig-if)))
+    (mir-dump-x64 t
+      (list (mir-x64-fn t "h" (fx+ (fx* 8 n) 48) (fx+ (fx* 8 n) 32)
+              (cat "(4 0 0) (3 5 -16 0) " (r8-mk-saves 0 n -24 8 8 nil) "(14 1 5 -16) "
+                   (r8-rep 0 n "(96 5 -16 9) (3 5 -16 0) (2 0 1 0) " nil) "(168 0 0)")
+              sif)
+            (mir-x64-fn t "f" 16 -1 "(12 4 8) (4 7 0) (9 \"xfn:h\") (11 4 8)" sif)))))
+
+;; Parse one unsigned field from `times` output, failing closed when it is not a number.
+(def- r8-times-uint ((x str)) -> i64
+  (let ((v (s/parse-uint x)))
+    (if (null v) (error (cat "[FAIL] r8-scale-kill-alias-16384: no number in the output of times: " x)) v)))
+
+;; User processor time of a verifier run in ms, from the shell's `times`. Time spent waiting for a processor does not count.
+(def- r8-cpu-ms ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sys-exec (append (list "/bin/sh" "-c" "LC_ALL=C; export LC_ALL; \"$@\" && times" "sh") argv) "")))
+    (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")))
+      (error (cat "[FAIL] " label ": verifier or times failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))
+      (let* ((ls (s/split-lines (s/trim (at r 1))))
+             (u (car (s/split-ws (car (reverse ls)))))
+             (m (s/index-of u "m")) (dot (s/index-of u ".")))
+        (if (and (fx> m 0) (fx> dot m) (s/ends-with u "s") (fx> (len u) (fx+ dot 2)))
+          (fx+ (fx* (fx+ (fx* (r8-times-uint (sub u 0 m)) 60) (r8-times-uint (sub u (fx+ m 1) dot))) 1000)
+               (r8-times-uint (sub (cat (sub u (fx+ dot 1) (fx- (len u) 1)) "000") 0 3)))
+          (error (cat "[FAIL] " label ": cannot read processor time from times: " u)))))))
+
+;; Least user processor time of each size over `k` interleaved pairs, so both sizes meet the same host load.
+(def- r8-cpu-pairs ((small (list str)) (big (list str)) (k i64) (best-small i64) (best-big i64)) -> (vec i64) (!io !exec)
+  (if (fx<= k 0)
+    (vec best-small best-big)
+    (let* ((a (r8-cpu-ms "r8-scale-kill-alias-4096" small))
+           (b (r8-cpu-ms "r8-scale-kill-alias-16384" big)))
+      (r8-cpu-pairs small big (fx- k 1)
+        (if (fx< a best-small) a best-small) (if (fx< b best-big) b best-big)))))
+
+;; Scan forward over ASCII decimal digits starting at `i` in `text` of length `n`.
+(def- r8-digits-end ((text str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx< (byte text i) 48) (fx> (byte text i) 57)) i (r8-digits-end text (fx+ i 1) n)))
+
+;; Measure `ALLOC_BYTES` of a passing verifier run under `ALIEN_GC_STATS=1`, failing closed if the stat is absent.
+(def- r8-alloc-bytes ((argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) argv ""))
+         (text (at r 2)) (p (string-find text "ALLOC_BYTES=" 0)))
+    (cond
+      ((not (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")))
+       (error (cat "[FAIL] r8-scale-kill-alias-16384: ALLOC_BYTES run failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))
+      ((fx< p 0)
+       (error (cat "[FAIL] r8-scale-kill-alias-16384: ALLOC_BYTES missing from ALIEN_GC_STATS=1 stderr: " text)))
+      (t (let* ((i0 (fx+ p 12)) (i1 (r8-digits-end text i0 (len text)))
+                (v (if (fx> i1 i0) (int (sub text i0 i1)) -1)))
+           (if (fx> v 0) v (error (cat "[FAIL] r8-scale-kill-alias-16384: bad ALLOC_BYTES in: " text))))))))
+
+;; R8 kill/alias scaling seal. A wall-clock ceiling measures the runner, because parallel suites can leave this
+;; verifier waiting for a processor, so the gate compares interleaved processor times instead: quadrupling `n`
+;; costs a healthy verifier about 4x and a spill-map fold per alias load about 15x, against a 6x limit. The
+;; fold need not allocate, so allocations only guard the other direction: a healthy run allocates about 510 MB
+;; at `n = 16384`, and the ceiling below still catches constant-factor bloat that stays linear.
+(def- r8-kill-alias-scale ((irv str) (d str) (extra (list str))) -> bool (!io !fs !exec)
+  (let* ((small-file (cat d "/irv_ok_r8-scale-kill-alias-4096.mir"))
+         (big-file (cat d "/irv_ok_r8-scale-kill-alias-16384.mir"))
+         (_w (write-file small-file (r8-kill-alias-mir 4096)))
+         (_ok (irv-ok irv d "r8-scale-kill-alias-16384" "x86-64" extra (r8-kill-alias-mir 16384)))
+         (small (append (list irv "--air-file" small-file "--strict-unpriv" "--arch" "x86-64") extra))
+         (big (append (list irv "--air-file" big-file "--strict-unpriv" "--arch" "x86-64") extra))
+         (cpu (r8-cpu-pairs small big 3 1000000000 1000000000))
+         (a (at cpu 0)) (b (at cpu 1)))
+    (if (or (fx<= a 0) (fx> b (fx* 6 a)))
+      (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 processor " (str b) " ms > 6x r8-scale-kill-alias-4096 processor " (str a) " ms"))
+      (let ((alloc (r8-alloc-bytes big)))
+        (if (fx> alloc 670000000)
+          (error (cat "[FAIL] IRV scale: r8-scale-kill-alias-16384 ALLOC_BYTES=" (str alloc) " > 670000000"))
+          (progn
+            (print (cat "[PASS] IRV scale: r8-scale-kill-alias-16384 (processor " (str b) " ms <= 6x " (str a)
+                        " ms at 4096, ALLOC_BYTES=" (str alloc) " <= 670000000)"))
+            t))))))
+
 ;; Suite 11a: R7 IR-Verifier Mutant & Scaling Seal (R6 LOW-2 5 mutant pins + controls & R6 MED-1 4096-save O(N)).
 (def- test-suite11a-r7-irv ((irv str) (d str)) -> bool (!io !fs !exec)
   (let* ((sff (mir-sig-ff)) (sii (mir-sig-ii)) (sif (mir-sig-if))
@@ -2212,15 +2291,14 @@
       (:ok "r8-x64-op391-harmless-ok" l1)
       (:ok "r8-x64-op391-fpr-ok" (funcall fix8 l1))
       (:ok "r8-x64-mov32-fpr-ok" (s/replace-all l1 "(391 1 5 -16)" "(135 1 5 -16)"))
-      ;; R7 MED-1 & LOW-3 bounded O(N) scaling pins (8192 >256B trims, 16384 kill/alias, 2048 non-eq branch joins).
+      ;; R7 MED-1 & LOW-3 bounded O(N) scaling pins (8192 >256B trims, 2048 non-eq branch joins).
       (:ok-bound "r8-scale-trim272-8192"
         (funcall mk-sc 2228256 2228240 (cat (r8-mk-saves 0 8192 -16 272 14 nil) (r8-rep 0 8192 "(11 4 272) " nil))) 1000)
-      (:ok-bound "r8-scale-kill-alias-16384"
-        (funcall mk-sc 131120 131104
-          (cat "(4 0 0) (3 5 -16 0) " (r8-mk-saves 0 16384 -24 8 8 nil) "(14 1 5 -16) "
-               (r8-rep 0 16384 "(96 5 -16 9) (3 5 -16 0) (2 0 1 0) " nil))) 1500)
       (:ok-bound "r8-scale-branches-2048"
         (funcall mk-sc 16448 16432 (cat (r8-mk-saves 0 2048 -32 8 14 nil) (r8-mk-branches 0 2048 nil))) 1000))
+    ;; The 16384 kill/alias pin compares processor times and allocations, since its old wall-clock ceiling
+    ;; could fail a healthy verifier that parallel suites kept waiting for a processor.
+    (r8-kill-alias-scale irv d ex)
     t))
 
 ;; Suite 12b: R7 LOW-2 14-fixture spill-map mutant-killing pack (`g1..g13` + `g7b`) + 3 exact controls.
