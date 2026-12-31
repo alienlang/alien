@@ -544,15 +544,39 @@
            (seeds (if (and (not (equal tf "")) (has fset tf)) (cons tf fn-filters) fn-filters)))
       (air-cg-dfs seeds cg1 fset (map)))))
 
-;; Index compiler `(exps ...)` records by export name. A duplicate name fails closed, because the certificate
-;; emitter would otherwise keep a different record from the one this check read.
+;; Length of a proper list, or -1 for an improper tail or a non-list. Metadata arrives from the untrusted
+;; compiler, so its shape gets checked rather than trusted to be the shape an honest compiler writes.
+(def- proper-len ((xs any) (n i64)) -> i64
+  (cond ((null xs) n) ((pairp xs) (proper-len (cdr xs) (fx+ n 1))) (t -1)))
+
+;; True for a compiler parameter list of `("name" . "type")` pairs, which is the only shape the certificate
+;; emitter should ever have to read.
+(def- wasm-exp-params-ok-p ((ps any)) -> bool
+  (cond ((null ps) t)
+        ((pairp ps) (and (pairp (car ps)) (stringp (car (car ps))) (stringp (cdr (car ps)))
+                         (wasm-exp-params-ok-p (cdr ps))))
+        (t nil)))
+
+;; True for one well-formed compiler export record, `(export-c "c" "air" params "ret" [:on-error-value])`.
+;; Symbol names, a short or long record, an improper tail and a non-numeric error value all fail here, since
+;; the certificate emitter would read some of them differently from this check.
+(def- wasm-exp-record-ok-p ((e any)) -> bool
+  (let ((n (proper-len e 0)))
+    (and (or (fx= n 5) (fx= n 6)) (eq (car e) 'export-c) (stringp (nth 1 e)) (stringp (nth 2 e))
+         (wasm-exp-params-ok-p (nth 3 e)) (stringp (nth 4 e)) (or (fx= n 5) (numberp (nth 5 e))))))
+
+;; Index compiler `(exps ...)` records by export name. A duplicate or malformed record fails closed before any
+;; reader sees the list, because the certificate emitter would otherwise keep a different record from the one
+;; this check read.
 (def- index-wasm-exps ((exps any) (m (map str any))) -> any
-  (if (not (pairp exps)) (cons t m)
-    (let ((e (car exps)))
-      (if (and (pairp e) (pairp (cdr e)) (stringp (nth 1 e)))
-        (if (has m (nth 1 e)) (cons nil (cat "duplicate export-c record in compiler Wasm metadata: " (nth 1 e)))
-          (index-wasm-exps (cdr exps) (put m (nth 1 e) e)))
-        (index-wasm-exps (cdr exps) m)))))
+  (cond ((null exps) (cons t m))
+        ((not (pairp exps)) (cons nil "malformed export-c record list in compiler Wasm metadata"))
+        (t (let ((e (car exps)))
+             (cond ((not (wasm-exp-record-ok-p e))
+                    (cons nil "malformed export-c record in compiler Wasm metadata"))
+                   ((has m (nth 1 e))
+                    (cons nil (cat "duplicate export-c record in compiler Wasm metadata: " (nth 1 e))))
+                   (t (index-wasm-exps (cdr exps) (put m (nth 1 e) e))))))))
 
 ;; The compiler's own FFI type spelling: lowercase, with `int` as an alias for `i64`.
 (def- norm-ffi-ty ((ty str)) -> str (let ((t1 (string-downcase ty))) (if (equal t1 "int") "i64" t1)))
@@ -563,60 +587,148 @@
 
 ;; Parameter types of one compiler export record, whose parameters are `(name . type)` pairs.
 (def- wasm-exp-param-tys ((ps any) (acc (list str))) -> (list str)
-  (if (not (pairp ps)) (reverse acc)
-    (wasm-exp-param-tys (cdr ps) (cons (if (pairp (car ps)) (drv-sym-name (cdr (car ps))) "") acc))))
+  (if (not (pairp ps)) (reverse acc) (wasm-exp-param-tys (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; Lowercase head symbol of a source form, or "" when it hasn't got one. The compiler downcases symbols, so
+;; `(MODULE A (DEF F ...))` declares the same program as its lowercase spelling.
+(def- src-head ((f any)) -> str
+  (if (and (pairp f) (symbolp (car f))) (string-downcase (drv-sym-name (car f))) ""))
+
+;; Names in a source `:only (...)` list, downcased the way the compiler stores them.
+(def- src-only-names ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs)) acc
+    (src-only-names (cdr xs) (if (symbolp (car xs)) (cons (string-downcase (drv-sym-name (car xs))) acc) acc))))
+
+;; The `:as` and `:only` options of one import as `(alias only-names has-only)`, in either written order.
+(def- src-import-opts ((opts any) (alias str) (only (list str)) (has-only bool)) -> any
+  (if (not (and (pairp opts) (pairp (cdr opts)))) (list alias only has-only)
+    (let ((k (string-downcase (drv-sym-name (car opts)))))
+      (cond ((and (equal k ":as") (symbolp (nth 1 opts)))
+             (src-import-opts (cdr (cdr opts)) (string-downcase (drv-sym-name (nth 1 opts))) only has-only))
+            ((equal k ":only") (src-import-opts (cdr (cdr opts)) alias (src-only-names (nth 1 opts) nil) t))
+            (t (src-import-opts (cdr (cdr opts)) alias only has-only))))))
+
+;; Imports declared directly in one source context, each as `(module alias only-names has-only)`. Imports don't
+;; cross a module boundary, so the top level and every module keep their own list.
+(def- src-imports ((forms any) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (src-imports (cdr forms)
+        (if (and (equal (src-head f) "import") (pairp (cdr f)) (symbolp (nth 1 f)))
+          (let ((o (src-import-opts (cdr (cdr f)) "" nil nil)))
+            (cons (list (string-downcase (drv-sym-name (nth 1 f))) (nth 0 o) (nth 1 o) (nth 2 o)) acc))
+          acc)))))
 
 ;; Index just past the last `/` in `nm`, scanning from `i` with `acc` as the best seen so far.
 (def- fn-leaf-from ((nm str) (i i64) (acc i64)) -> i64
   (if (fx>= i (len nm)) acc (fn-leaf-from nm (fx+ i 1) (if (fx= (byte nm i) 47) (fx+ i 1) acc))))
 
-;; The part of a function name after its last `/`, or the whole name when it has none.
-(def- fn-leaf ((nm str)) -> str (sub nm (fn-leaf-from nm 0 0) (len nm)))
+;; Module an import prefix names, where the prefix is an `:as` alias or the module name itself when the import
+;; wrote no alias. "" means this context imports nothing under that prefix.
+(def- src-alias-module ((imps (list any)) (pfx str)) -> str
+  (if (null imps) ""
+    (let* ((i (car imps)) (apfx (if (equal (nth 1 i) "") (nth 0 i) (nth 1 i))))
+      (if (equal apfx pfx) (nth 0 i) (src-alias-module (cdr imps) pfx)))))
 
-;; True when compiler target `afn` is the function the source declared as `want`. A target the source snapshot
-;; lists under its declared name must match exactly. Anything else was written through a module or an import
-;; alias the entry file never spelled in full, so its leaf must match and the snapshot must list the target,
-;; unless this scope filtered that function out of the snapshot itself.
-(def- exp-target-ok-p ((want str) (afn str) (hset (map str bool)) (keep (map str bool))) -> bool
-  (if (has hset want) (equal afn want)
-    (and (equal (fn-leaf afn) (fn-leaf want))
-         (or (has hset afn) (and (fx> (map-len keep) 0) (not (has keep afn)))))))
+;; The module-qualified name an unaliased import binds `nm` to, honoring `:only`, or "" when none does. An import
+;; written with `:as` binds nothing unqualified, even beside a `:only` list. The source snapshot settles which
+;; module really defines the name, which is what an import without `:only` leaves open.
+(def- src-unqual-import ((imps (list any)) (nm str) (hset (map str bool))) -> str
+  (if (null imps) ""
+    (let* ((i (car imps)) (q (cat (nth 0 i) "/" nm)))
+      (if (and (equal (nth 1 i) "") (or (not (nth 3 i)) (not (null (member nm (nth 2 i))))) (has hset q)) q
+        (src-unqual-import (cdr imps) nm hset)))))
 
-;; One declared export at a time: it must be in the compiler metadata bound to the declared function with the
-;; source signature, among the binary exports (Stage 3 binds that list to the decoded module), and in AIR-L
-;; when this scope keeps it.
-(def- check-src-exps-loop ((decls (list any)) (exps (map str any)) (bin (map str bool))
-                           (hset (map str bool)) (lset (map str bool)) (keep (map str bool))) -> any
+;; The AIR function a declared export target names, following the compiler's own module rewriting. A qualified
+;; name goes through this context's imports, and an unqualified one goes to a definition in the enclosing module
+;; first, then to an unaliased import, then to the name as written.
+(def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (hset (map str bool))) -> str
+  (let* ((nm (string-downcase want)) (sl (fn-leaf-from nm 0 0)))
+    (if (fx> sl 0)
+      (let ((m (src-alias-module imps (sub nm 0 (fx- sl 1)))))
+        (if (equal m "") nm (cat m (sub nm (fx- sl 1) (len nm)))))
+      (let* ((local (if (equal curmod "") nm (cat curmod "/" nm)))
+             (u (src-unqual-import imps nm hset)))
+        (cond ((has hset local) local) ((not (equal u "")) u) (t nm))))))
+
+;; Parameter types of a source `(export-c ...)` declaration.
+(def- src-exp-param-tys ((ps any) (acc (list str))) -> (list str)
+  (if (not (pairp ps)) (reverse acc)
+    (let ((p (car ps)))
+      (src-exp-param-tys (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (drv-sym-name (nth 1 p)) "") acc)))))
+
+;; The `:on-error` value a source declaration carries, where a boolean export may spell it `true`.
+(def- src-exp-on-error ((r6 any) (ret-ty str)) -> any
+  (if (and (pairp r6) (pairp (cdr r6)) (equal (string-downcase (drv-sym-name (car r6))) ":on-error"))
+    (let ((v (nth 1 r6)))
+      (cond ((numberp v) v)
+            ((and (equal (string-downcase ret-ty) "bool")
+                  (or (eq v t) (equal (string-downcase (drv-sym-name v)) "true"))) 1)
+            (t 0)))
+    0))
+
+;; One declared export as `(c-sym resolved-air-fn param-tys ret-ty on-err)`.
+(def- src-exp-record ((f any) (curmod str) (imps (list any)) (hset (map str bool))) -> any
+  (let* ((r4 (if (pairp (cdr (cdr (cdr (cdr f))))) (cdr (cdr (cdr (cdr f)))) nil))
+         (arr (and (pairp r4) (equal (drv-sym-name (car r4)) "->") (pairp (cdr r4))))
+         (ret (cond (arr (drv-sym-name (nth 1 r4))) ((pairp r4) (drv-sym-name (car r4))) (t ""))))
+    (list (nth 1 f) (resolve-exp-target (drv-sym-name (nth 2 f)) curmod imps hset)
+      (src-exp-param-tys (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) nil) ret
+      (src-exp-on-error (if (and arr (pairp (cdr (cdr r4)))) (cdr (cdr r4)) nil) ret))))
+
+;; Declared exports in one source context, entering each top-level module with that module's own imports. Only a
+;; form written directly at the top level or directly inside a module declares an export, so nothing else is read.
+(def- scan-src-exps ((forms any) (curmod str) (imps (list any)) (hset (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (cond
+        ((and (equal (src-head f) "export-c") (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)))
+         (scan-src-exps (cdr forms) curmod imps hset (cons (src-exp-record f curmod imps hset) acc)))
+        ((and (equal curmod "") (equal (src-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
+         (let ((body (cdr (cdr f))))
+           (scan-src-exps (cdr forms) curmod imps hset
+             (scan-src-exps body (string-downcase (drv-sym-name (nth 1 f))) (src-imports body nil) hset acc))))
+        (t (scan-src-exps (cdr forms) curmod imps hset acc))))))
+
+;; One declared export at a time: it must be in the compiler metadata bound to exactly the function the source
+;; names, with the source signature, among the binary exports (Stage 3 binds that list to the decoded module),
+;; and in AIR-L.
+(def- check-src-exps-loop ((decls (list any)) (exps (map str any)) (bin (map str bool)) (lset (map str bool))) -> any
   (if (null decls) (cons t "ok")
     (let* ((d (car decls)) (cs (nth 0 d)) (e (if (has exps cs) (get exps cs) nil))
-           (afn (if (and (pairp e) (pairp (cdr (cdr e)))) (drv-sym-name (nth 2 e)) ""))
-           (oe (if (and (pairp e) (fx>= (length e) 6) (numberp (nth 5 e))) (nth 5 e) 0)))
+           (afn (if (pairp e) (nth 2 e) ""))
+           (oe (if (and (pairp e) (fx= (proper-len e 0) 6)) (nth 5 e) 0)))
       (cond
         ((null e) (cons nil (cat "declared export-c missing from compiler Wasm metadata: " cs)))
         ((not (has bin cs)) (cons nil (cat "declared export-c missing from Wasm binary exports: " cs)))
-        ((not (exp-target-ok-p (nth 1 d) afn hset keep))
+        ((not (equal afn (nth 1 d)))
          (cons nil (cat "declared export-c bound to wrong AIR fn: " cs " -> " afn ", source declares " (nth 1 d))))
         ((or (not (equal (norm-ffi-tys (nth 2 d) nil) (wasm-exp-param-tys (nth 3 e) nil)))
-             (not (equal (norm-ffi-ty (nth 3 d)) (drv-sym-name (nth 4 e)))) (not (= oe (nth 4 d))))
+             (not (equal (norm-ffi-ty (nth 3 d)) (nth 4 e))) (not (= oe (nth 4 d))))
          (cons nil (cat "declared export-c signature disagrees with compiler Wasm metadata: " cs)))
-        ((and (or (fx= (map-len keep) 0) (has keep afn)) (not (has lset afn)))
+        ((not (has lset afn))
          (cons nil (cat "declared export-c target missing from optimized AIR-L: " cs " -> " afn)))
-        (t (check-src-exps-loop (cdr decls) exps bin hset lset keep))))))
+        (t (check-src-exps-loop (cdr decls) exps bin lset))))))
 
 ;; Refuse a Wasm32 candidate that dropped or rebound an export the source declares. The subset Stage 1 checker
 ;; can't see either loss, since a function dropped from AIR-L, metadata and binary alike is never claimed, and
-;; this is the leg native `--lib` already has. The check runs one way only, because a macro can declare an
-;; export that no literal `(export-c ...)` in the entry file names, and Stage 3 certifies those as before.
-(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any) (keep (map str bool))) -> any (!fs !try)
-  (let* ((src-r (arch/parse-src-export-c-decls file-p))
-         (em-cl (if (pairp wsx) (sc-assoc-cl 'exps (cdr wsx)) nil))
-         (exps (if (and (pairp em-cl) (pairp (cdr em-cl))) (cadr em-cl) nil))
-         (ix (index-wasm-exps exps (map))))
-    (cond
-      ((not (car src-r)) src-r)
-      ((not (car ix)) ix)
-      (t (check-src-exps-loop (cdr src-r) (cdr ix) (wasm-export-name-set wsx)
-           (air-fn-name-set hmod-sx) (air-fn-name-set lmod-sx) keep)))))
+;; this is the leg native `--lib` already has. The caller hands over the unfiltered snapshots and runs this before
+;; `--verify-compile-fn` picks a scope, so a scope chosen through untrusted metadata can't hide the declared
+;; function. The check runs one way only, because a macro can declare an export that no literal `(export-c ...)`
+;; in the entry file names, and Stage 3 certifies those as before.
+(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any)) -> any (!fs !try)
+  (if (or (equal file-p "") (not (sh/file-p file-p)))
+    (cons nil (cat "source file not readable for export-c verification: " file-p))
+    (let* ((pr (xa-try (lambda () (parse-lisp (read-file file-p)))))
+           (em-cl (if (pairp wsx) (sc-assoc-cl 'exps (cdr wsx)) nil))
+           (exps (if (and (pairp em-cl) (pairp (cdr em-cl))) (cadr em-cl) nil))
+           (ix (index-wasm-exps exps (map))))
+      (cond
+        ((not (eq (at pr 0) 'ok)) (cons nil (cat "failed parsing source file for export-c declarations: " file-p)))
+        ((not (car ix)) ix)
+        (t (let ((hset (air-fn-name-set hmod-sx)))
+             (check-src-exps-loop (scan-src-exps (at pr 1) "" (src-imports (at pr 1) nil) hset nil)
+               (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))
 
 ;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
 ;; BOTH renamed export names (`(export-c "public_name" implementation ...)`) AND internal AIR function names
@@ -891,7 +1003,9 @@
                    ((or (not (sh/file-p hm-p)) (not (sh/file-p lm-p)) (not (sh/file-p mt-p)))
                     (progn (print-err "ERROR: missing required on-path TV snapshots (tv_hmod_src/tv_lmod/tv_meta)") 1))
                    (t
-                    (let* ((hmod-txt (read-file hm-p)) (lmod-txt (read-file lm-p)) (meta-txt (read-file mt-p))
+                    (let* ((hmod-txt (read-file hm-p))
+                           (lmod-txt (read-file lm-p))
+                           (meta-txt (read-file mt-p))
                            ;; Snapshot target-specific files ONCE into memory & separate private `snap-dir`, then wipe compiler-visible paths!
                            (t-snap (snapshot-target-bundle arch out-kind bundle-dir snap-dir))
                            ;; Remove compiler-writable paths immediately so no external path remains!
@@ -899,10 +1013,18 @@
                            (_rm2 (sh/rm-rf staged-out)))
                       (if (not (eq (car t-snap) 'ok))
                         (progn (print-err (cat (if (eq (car t-snap) 'infra) "ERROR: " "[TV REJECT] ") (cdr t-snap))) (rc-of-tag (car t-snap)))
-                        (let* ((hmod-full (sc/parse-air-mod hmod-txt)) (lmod-full (sc/parse-air-mod lmod-txt))
+                        (let* ((hmod-full (sc/parse-air-mod hmod-txt))
+                               (lmod-full (sc/parse-air-mod lmod-txt))
                                (mp (xa-try (lambda () (parse-lisp meta-txt))))
                                (meta-sx (if (and (eq (at mp 0) 'ok) (pairp (at mp 1))) (car (at mp 1)) nil))
                                (fset (air-fn-name-set hmod-full))
+                               ;; Declared Wasm exports against the unfiltered snapshots, before metadata picks a scope!
+                               (ex-r
+                                 (if (equal arch "wasm32")
+                                   (let* ((wp (xa-try (lambda () (parse-lisp (nth 1 t-snap)))))
+                                          (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil)))
+                                     (check-wasm-src-exports file-p wsx hmod-full lmod-full))
+                                   (cons t "ok")))
                                ;; Resolve renamed C exports (`(export-c "pub" impl ...)`) AND internal AIR names on Wasm32 & native `.o`!
                                (fn-res
                                  (cond
@@ -924,29 +1046,33 @@
                                    (t
                                     (let ((miss-fn (check-fn-filters fn-filters fset)))
                                       (if (null miss-fn) (cons t (cons fn-filters fn-filters)) (cons nil miss-fn)))))))
-                          (if (not (car fn-res))
-                            (progn (print-err (cat "ERROR: --verify-compile-fn root not found or not exported: " (cdr fn-res))) 2)
-                            (let* ((air-filters (car (cdr fn-res)))
-                                   (exp-filters (cdr (cdr fn-res)))
-                                   (keep-m (compute-fn-closure air-filters hmod-full lmod-full meta-sx fset))
-                                   (hmod-sx (if (null air-filters) hmod-full (filter-air-mod hmod-full keep-m)))
-                                   (lmod-sx (if (null air-filters) lmod-full (filter-air-mod lmod-full keep-m)))
-                                   (d1 (sc/check-direct-only-air hmod-sx arch))
-                                   (d2 (sc/check-direct-only-air lmod-sx arch))
-                                   (w1-txt (ws1/synth-stage1-witness hmod-txt lmod-txt))
-                                   (w2-txt (ws2/synth-stage2-witness lmod-txt arch))
-                                   (w1 (sc/validate-witness-sexp w1-txt))
-                                   (w2 (sc/validate-witness-sexp w2-txt)))
-                              (cond
-                                ((not (car d1)) (progn (print-err (cat "[TV REJECT] source scope: " (cdr d1))) 1))
-                                ((not (car d2)) (progn (print-err (cat "[TV REJECT] optimized scope: " (cdr d2))) 1))
-                                ((not (car w1)) (progn (print-err (cat "[TV REJECT] Stage 1 witness: " (cdr w1))) 1))
-                                ((not (car w2)) (progn (print-err (cat "[TV REJECT] Stage 2 witness: " (cdr w2))) 1))
-                                (t
-                                 (verify-target-and-publish root lean-bin priv-od arch file-p out-p out-kind cert-dir fn-filters exp-filters keep-m
-                                   cli-lib-pfx stage-opt
-                                   timeout-sec stage-dir snap-dir snap-cand cand-bytes cand-sha
-                                   hmod-txt lmod-txt meta-txt (cat w1-txt w2-txt) hmod-sx lmod-sx meta-sx t-snap)))))))))))))))))))
+                          (cond
+                            ((not (car ex-r))
+                             (progn (print-err (cat "[TV REJECT] " (cdr ex-r))) 1))
+                            ((not (car fn-res))
+                             (progn (print-err (cat "ERROR: --verify-compile-fn root not found or not exported: " (cdr fn-res))) 2))
+                            (t
+                             (let* ((air-filters (car (cdr fn-res)))
+                                    (exp-filters (cdr (cdr fn-res)))
+                                    (keep-m (compute-fn-closure air-filters hmod-full lmod-full meta-sx fset))
+                                    (hmod-sx (if (null air-filters) hmod-full (filter-air-mod hmod-full keep-m)))
+                                    (lmod-sx (if (null air-filters) lmod-full (filter-air-mod lmod-full keep-m)))
+                                    (d1 (sc/check-direct-only-air hmod-sx arch))
+                                    (d2 (sc/check-direct-only-air lmod-sx arch))
+                                    (w1-txt (ws1/synth-stage1-witness hmod-txt lmod-txt))
+                                    (w2-txt (ws2/synth-stage2-witness lmod-txt arch))
+                                    (w1 (sc/validate-witness-sexp w1-txt))
+                                    (w2 (sc/validate-witness-sexp w2-txt)))
+                               (cond
+                                 ((not (car d1)) (progn (print-err (cat "[TV REJECT] source scope: " (cdr d1))) 1))
+                                 ((not (car d2)) (progn (print-err (cat "[TV REJECT] optimized scope: " (cdr d2))) 1))
+                                 ((not (car w1)) (progn (print-err (cat "[TV REJECT] Stage 1 witness: " (cdr w1))) 1))
+                                 ((not (car w2)) (progn (print-err (cat "[TV REJECT] Stage 2 witness: " (cdr w2))) 1))
+                                 (t
+                                  (verify-target-and-publish root lean-bin priv-od arch file-p out-p out-kind cert-dir fn-filters exp-filters keep-m
+                                    cli-lib-pfx stage-opt
+                                    timeout-sec stage-dir snap-dir snap-cand cand-bytes cand-sha
+                                    hmod-txt lmod-txt meta-txt (cat w1-txt w2-txt) hmod-sx lmod-sx meta-sx t-snap))))))))))))))))))))
 
 (def- verify-target-and-publish ((root str) (lean-bin str) (priv-od str) (arch str) (file-p str)
                                  (out-p str) (out-kind str) (cert-dir str) (fn-filters (list str)) (exp-filters (list str)) (keep-m (map str bool))
@@ -968,12 +1094,10 @@
                   (let* ((wp (xa-try (lambda () (parse-lisp wm-txt))))
                          (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil))
                          (sc-r (sc/check-wasm-scope-meta wsx))
-                         (ex-r (check-wasm-src-exports file-p wsx hmod-sx lmod-sx keep-m))
                          (w3-txt (ws3/synth-stage3-witness wsx (len cand-bytes)))
                          (w3 (sc/validate-witness-sexp w3-txt)))
                     (cond
                       ((not (car sc-r)) (cons 'reject (cdr sc-r)))
-                      ((not (car ex-r)) (cons 'reject (cdr ex-r)))
                       ((not (car w3)) (cons 'reject (cat "Stage 3 witness: " (cdr w3))))
                       (t (let ((cr (sc/emit-wasm-lean-cert hmod-sx lmod-sx cand-bytes wsx hmod-sha lmod-sha cand-sha exp-filters keep-m)))
                            (if (not (car cr))

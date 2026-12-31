@@ -159,6 +159,7 @@
                      (_wd (write-file drop-p (cat "(def- bb ((x i64)) -> i64 (fx+ x 1))\n"
                                                   "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
                                                   "(export-c \"aa\" aa ((x i64)) -> i64)\n")))
+                     (wrap0 (read-file wrap-p))
                      (redir-p (sh/path-join tdir "pb_redir.aln"))
                      (o7 (sh/path-join sout "w32_redir.wasm")) (o8 (sh/path-join sout "w32_dup.wasm"))
                      (_wr (write-file redir-p (cat (read-file drop-p) "(export-c \"bb\" aa ((x i64)) -> i64)\n"))))
@@ -201,7 +202,91 @@
                     (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" exp-p
                           "--target" "wasm32" "--out-obj" o8))
                   (if (and (not (sh/exists-p o6)) (not (sh/exists-p o7)) (not (sh/exists-p o8))) t
-                    (progn (print-err "  [FAIL] export exploit published an output!") nil)))))))))))
+                    (progn (print-err "  [FAIL] export exploit published an output!") nil))
+                  (test-module-export-exploits tdir lean-bin wrap-p wrap0 good-p bad-p tv-p sout))))))))))
+
+
+;; Point the scratch compiler wrapper at one source and one candidate, with `extra` shell run over the metadata.
+(def- arm-export-wrap ((wrap-p str) (wrap0 str) (good-p str) (bad-p str) (src-p str) (cand-p str) (extra str)) -> bool
+  (!fs !exec !try)
+  (progn (write-file wrap-p (cat (s/replace-all (s/replace-all wrap0 good-p src-p) bad-p cand-p) extra))
+         (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "") t))
+
+;; Module and import shapes for the declared-export check. Leaf names collide on purpose throughout, since a
+;; target matched by leaf alone can't tell `a/f` from `b/f` or either one from a top-level `f`.
+(def- test-module-export-exploits ((tdir str) (lean-bin str) (wrap-p str) (wrap0 str) (good-p str) (bad-p str)
+                                   (tv-p str) (sout str)) -> bool (!io !fs !exec !try)
+  (let* ((mod-p (sh/path-join tdir "pb_mod.aln")) (modc-p (sh/path-join tdir "pb_mod_cand.aln"))
+         (ali-p (sh/path-join tdir "pb_alias.aln")) (alic-p (sh/path-join tdir "pb_alias_cand.aln"))
+         (only-p (sh/path-join tdir "pb_only.aln")) (part-p (sh/path-join tdir "pb_part.aln"))
+         (partc-p (sh/path-join tdir "pb_part_cand.aln")) (dup-p (sh/path-join tdir "pb_dup.aln"))
+         (dupc-p (sh/path-join tdir "pb_dup_cand.aln"))
+         (defs (cat "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 1)) __A__)\n"
+                    "(module b (export f) (def f ((x i64)) -> i64 (fx+ x 100)) __B__)\n"
+                    "(import a :as ma)\n(import b :as mb)\n(def f ((x i64)) -> i64 (fx+ x 10))\n"
+                    "(export-c \"f_top\" f ((x i64)) -> i64)\n"))
+         (_m (write-file mod-p (s/replace-all (s/replace-all defs "__A__" "(export-c \"f_a\" f ((x i64)) -> i64)")
+                                 "__B__" "(export-c \"f_b\" f ((x i64)) -> i64)")))
+         (_mc (write-file modc-p (cat (s/replace-all (s/replace-all defs "__A__" "") "__B__" "")
+                                      "(export-c \"f_a\" mb/f ((x i64)) -> i64)\n"
+                                      "(export-c \"f_b\" mb/f ((x i64)) -> i64)\n")))
+         (_a (write-file ali-p (cat (read-file modc-p) "")))
+         (_ac (write-file alic-p (s/replace-all (read-file modc-p) "mb/f" "f")))
+         (_o (write-file only-p
+               (cat "(module a.b (export f) (def f ((x i64)) -> i64 (fx+ x 1)) (export-c \"f_ab\" f ((x i64)) -> i64))\n"
+                    "(module c (import a.b :as ab) (def g ((x i64)) -> i64 (ab/f x))\n"
+                    "  (export-c \"g_c\" g ((x i64)) -> i64) (export-c \"f_in_c\" ab/f ((x i64)) -> i64))\n"
+                    "(import a.b :only (f))\n(export-c \"f_only\" f ((x i64)) -> i64)\n")))
+         (_p (write-file part-p
+               (cat "(module m (export bb) (def bb ((x i64)) -> i64 (fx+ x 100)))\n(import m :as m)\n"
+                    "(def bb ((x i64)) -> i64 (fx+ x 1))\n(export-c \"bb\" bb ((x i64)) -> i64)\n"
+                    "(export-c \"m_bb\" m/bb ((x i64)) -> i64)\n")))
+         (_pc (write-file partc-p (s/replace-all (read-file part-p)
+                                    "(export-c \"bb\" bb" "(export-c \"bb\" m/bb")))
+         (_d (write-file dup-p (cat "(def bb ((x i64)) -> i64 (fx+ x 1))\n"
+                                    "(def aa ((x i64)) -> i64 (fx+ (bb x) 1))\n"
+                                    "(export-c \"aa\" aa ((x i64)) -> i64)\n"
+                                    "(export-c \"bb\" bb ((x i64)) -> i64)\n")))
+         (_dc (write-file dupc-p (s/replace-all (read-file dup-p) "(export-c \"bb\" bb" "(export-c \"bb\" aa")))
+         (o1 (sh/path-join sout "w32_mod.wasm")) (o2 (sh/path-join sout "w32_mod_rebind.wasm"))
+         (o3 (sh/path-join sout "w32_alias_rebind.wasm")) (o4 (sh/path-join sout "w32_only.wasm"))
+         (o5 (sh/path-join sout "w32_part_rebind.wasm")) (o6 (sh/path-join sout "w32_sym_dup.wasm")))
+    (and
+      ;; The honest shape leaf matching used to refuse: `f` means three different functions here.
+      (expect-rc "LIVE module exports: honest a/f, b/f and top-level f certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mod-p
+              "--target" "wasm32" "--out-obj" o1))
+      (expect-rc "LIVE module exports: dotted module, module import and :only certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" only-p
+              "--target" "wasm32" "--out-obj" o4))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p mod-p modc-p "")
+      (expect-rc-sub "LIVE module exports: f_a rebound from a/f to b/f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: f_a -> b/f, source declares a/f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mod-p
+              "--target" "wasm32" "--out-obj" o2))
+      ;; `ali-p` declares both exports through the mb alias, and the candidate binds them to top-level `f`.
+      (arm-export-wrap wrap-p wrap0 good-p bad-p ali-p alic-p "")
+      (expect-rc-sub "LIVE alias exports: mb/f rebound to top-level f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: f_b -> f, source declares b/f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" ali-p
+              "--target" "wasm32" "--out-obj" o3))
+      ;; Untrusted metadata picks the partial scope, so the check has to run before that scope exists.
+      (arm-export-wrap wrap-p wrap0 good-p bad-p part-p partc-p "")
+      (expect-rc-sub "LIVE partial scope: selected bb rebound to m/bb rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: bb -> m/bb, source declares bb"
+        (list tv-p "--verify-compile" "--verify-compile-fn" "bb" "--tv-lean" lean-bin "--lib" "--file" part-p
+              "--target" "wasm32" "--out-obj" o5))
+      ;; A symbol-keyed record is the one the certificate emitter used to keep while this check skipped it.
+      (arm-export-wrap wrap-p wrap0 good-p bad-p dup-p dupc-p
+        (cat "sed -i 's|((export-c \"aa\"|((export-c \"bb\" \"bb\" ((\"x\" . \"i64\")) \"i64\") (export-c \"aa\"|' "
+             "\"$TVDIR/tv_wasm_meta.sexp\"\n"
+             "sed -i 's|(export-c \"bb\" \"aa\"|(export-c bb \"aa\"|' \"$TVDIR/tv_wasm_meta.sexp\"\n"))
+      (expect-rc-sub "LIVE symbol-keyed export record: decoy plus symbol key rejected -> exit 1" 1
+        "malformed export-c record in compiler Wasm metadata"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" dup-p
+              "--target" "wasm32" "--out-obj" o6))
+      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o5)) (not (sh/exists-p o6))) t
+        (progn (print-err "  [FAIL] module export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
 (def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)
