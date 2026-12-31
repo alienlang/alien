@@ -358,7 +358,16 @@
          (_e2c (write-file (sh/path-join d2c "entry.aln")
                  (s/replace-all e2 "(export-c \"k\"" "(import q :as q)\n(export-c \"k\"")))
          (o1 (sh/path-join sout "w32_dep.wasm")) (o2 (sh/path-join sout "w32_dep_drop.wasm"))
-         (o3 (sh/path-join sout "w32_leak.wasm")) (o4 (sh/path-join sout "w32_leak_rebind.wasm")))
+         (o3 (sh/path-join sout "w32_leak.wasm")) (o4 (sh/path-join sout "w32_leak_rebind.wasm"))
+         (mac-p (sh/path-join tdir "pb_macro.aln")) (macc-p (sh/path-join tdir "pb_macro_cand.aln"))
+         ;; A macro defines top-level `f`, and the top level has no local map, so the import still wins for `x`.
+         (mac-defs (cat "(module a (export f) (def f ((x i64)) -> i64 (fx+ x 100)) (export-c \"af\" f ((x i64)) -> i64))\n"
+                        "(defmacro mk () '(def f ((x i64)) -> i64 (fx+ x 1)))\n"
+                        "(defmacro ex-tf () '(export-c \"tf\" f ((x i64)) -> i64))\n"
+                        "(defmacro ex-x () '(export-c \"x\" f ((x i64)) -> i64))\n"))
+         (_mac (write-file mac-p (cat mac-defs "(mk) (ex-tf) (import a) (export-c \"x\" f ((x i64)) -> i64)\n")))
+         (_macc (write-file macc-p (cat mac-defs "(mk) (ex-tf) (ex-x) (import a)\n")))
+         (o5 (sh/path-join sout "w32_macro.wasm")) (o6 (sh/path-join sout "w32_macro_rebind.wasm")))
     (and
       (expect-rc "LIVE dependency export: honest library certified -> exit 0" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d1 "entry.aln")
@@ -376,7 +385,15 @@
         "declared export-c bound to wrong AIR fn: x -> q/f, source declares b2/f"
         (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" (sh/path-join d2 "entry.aln")
               "--target" "wasm32" "--out-obj" o4))
-      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4))) t
+      (expect-rc "LIVE macro top-level fn: honest library certified -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mac-p
+              "--target" "wasm32" "--out-obj" o5))
+      (arm-export-wrap wrap-p wrap0 good-p bad-p mac-p macc-p "")
+      (expect-rc-sub "LIVE macro top-level fn: x rebound from a/f to f rejected -> exit 1" 1
+        "declared export-c bound to wrong AIR fn: x -> f, source declares a/f"
+        (list tv-p "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" mac-p
+              "--target" "wasm32" "--out-obj" o6))
+      (if (and (not (sh/exists-p o2)) (not (sh/exists-p o4)) (not (sh/exists-p o6))) t
         (progn (print-err "  [FAIL] dependency export exploit published an output!") nil)))))
 
 ;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!

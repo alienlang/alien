@@ -379,7 +379,8 @@
                (t (parse-tv-args (cdr r) (put opts "file" (car r)) (cons (car r) (cons a pass))))))
         ((equal a "--lib-dir")
          (if (null r) (cons 'cli "--lib-dir requires an argument")
-           (parse-tv-args (cdr r) opts (cons (car r) (cons a pass)))))
+           (parse-tv-args (cdr r) (put opts "lib-dirs" (cons (car r) (if (has opts "lib-dirs") (get opts "lib-dirs") nil)))
+             (cons (car r) (cons a pass)))))
         ((equal a "--lib-prefix")
          (cond ((null r) (cons 'cli "--lib-prefix requires an identifier argument"))
                ((has opts "lib-pfx") (cons 'cli "duplicate --lib-prefix flag specified"))
@@ -615,13 +616,6 @@
       (list (string-downcase (drv-sym-name (nth 1 f))) (nth 0 o) (nth 1 o) (nth 2 o)))
     nil))
 
-;; Imports declared directly in one source context. Imports don't cross a module boundary, so the top level and
-;; every module keep their own list.
-(def- src-imports ((forms any) (acc (list any))) -> (list any)
-  (if (not (pairp forms)) acc
-    (let ((r (src-import-record (car forms))))
-      (src-imports (cdr forms) (if (null r) acc (cons r acc))))))
-
 ;; Names one module body exports, from every `(export ...)` form in it. Compiler-generated trait exports aren't
 ;; read here, and no trait method makes a C-ABI target.
 (def- mod-export-names ((forms any) (acc (list str))) -> (list str)
@@ -629,7 +623,7 @@
     (mod-export-names (cdr forms)
       (if (equal (src-head (car forms)) "export") (src-only-names (cdr (car forms)) acc) acc))))
 
-;; Export lists of the modules the entry file itself defines, by module name.
+;; Export lists of the modules these forms define, by module name.
 (def- local-mod-exports ((forms any) (m (map str (list str)))) -> (map str (list str))
   (if (not (pairp forms)) m
     (let ((f (car forms)))
@@ -662,11 +656,11 @@
   (if (null names) stack (push-dep-visits (cdr names) (cons (list 'visit (car names)) stack))))
 
 ;; Dependency files in the CLI's postorder, each after its own dependencies, using the shared module lookup over
-;; the entry directory and the caller's `--lib-dir` roots. The compiler refuses cycles and missing modules, so a
-;; file this can't read simply contributes nothing and fails closed where a declared target needed it.
+;; the entry directory and the caller's `--lib-dir` roots. A dependency the compiler resolved but this can't
+;; find, read or parse rejects the run, since its declarations would otherwise go unchecked.
 (def- dep-files-dfs ((stack (list any)) (visited (map str bool)) (srch mp/Search)
-                     (acc (list any))) -> (list any) (!fs-ro !try)
-  (if (null stack) (reverse acc)
+                     (acc (list any))) -> any (!fs-ro !try)
+  (if (null stack) (cons t (reverse acc))
     (let* ((fr (car stack)) (rem (cdr stack)) (mname (nth 1 fr)))
       (cond
         ((eq (car fr) 'finish) (dep-files-dfs rem (put visited mname t) srch (cons (nth 2 fr) acc)))
@@ -676,33 +670,27 @@
                ((mp/Found p)
                 (let ((pr (xa-try (lambda () (parse-lisp (read-file p))))))
                   (if (not (eq (at pr 0) 'ok))
-                    (dep-files-dfs rem (put visited mname t) (car f) acc)
+                    (cons nil (cat "failed parsing dependency module for export-c verification: " mname))
                     (let* ((forms (at pr 1))
                            (ext (file-external-imports forms (local-mod-exports forms (map)) (map) nil)))
                       (dep-files-dfs
                         (push-dep-visits (reverse ext) (cons (list 'finish mname forms) rem))
                         (put visited mname t) (car f) acc)))))
-               (_ (dep-files-dfs rem (put visited mname t) (car f) acc)))))))))
+               (_ (cons nil (cat "dependency module not readable for export-c verification: " mname))))))))))
 
 ;; The program the compiler saw: dependency files in postorder, then the entry file. Top-level imports in a
 ;; dependency carry into the entry's top-level context, and an export declared in a dependency is as much a
 ;; declared export as one in the entry, so neither can be read from the entry alone.
-(def- concatenated-program ((file-p str) (forms any) (pass (list str))) -> any (!fs-ro !try)
+(def- concatenated-program ((file-p str) (forms any) (lib-dirs (list str))) -> any (!fs-ro !try)
   (let* ((ext (file-external-imports forms (local-mod-exports forms (map)) (map) nil))
          (deps (dep-files-dfs (push-dep-visits (reverse ext) nil) (map)
-                 (mp/open-search (sh/dirname file-p) (lib-dirs-of pass nil)) nil)))
-    (append-program-files (append deps (list forms)) nil)))
+                 (mp/open-search (sh/dirname file-p) lib-dirs) nil)))
+    (if (not (car deps)) deps
+      (cons t (reverse (append-program-files (append (cdr deps) (list forms)) nil))))))
 
-;; Forms of each file in order, as one list.
+;; Forms of each file onto one reversed list, so building the program stays linear in its forms.
 (def- append-program-files ((files (list any)) (acc any)) -> any
-  (if (null files) acc (append-program-files (cdr files) (append acc (car files)))))
-
-;; Library roots the caller passed, in order.
-(def- lib-dirs-of ((args (list str)) (acc (list str))) -> (list str)
-  (cond ((null args) (reverse acc))
-        ((and (equal (car args) "--lib-dir") (pairp (cdr args)))
-         (lib-dirs-of (cdr (cdr args)) (cons (nth 1 args) acc)))
-        (t (lib-dirs-of (cdr args) acc))))
+  (if (null files) acc (append-program-files (cdr files) (append (reverse (car files)) acc))))
 
 ;; Index just past the last `/` in `nm`, scanning from `i` with `acc` as the best seen so far.
 (def- fn-leaf-from ((nm str) (i i64) (acc i64)) -> i64
@@ -732,17 +720,19 @@
         (src-unqual-import (cdr imps) nm hset mexps)))))
 
 ;; The AIR function a declared export target names, following the compiler's own module rewriting. A qualified
-;; name goes through the imports written before it in this context. An unqualified one goes to a definition in
-;; the enclosing module first, then to an unaliased import, then to the name as written.
+;; name goes through the imports written before it in this context. Inside a module an unqualified one goes to
+;; a definition there first, while the top level has no local map and an unaliased import wins over the bare
+;; name, which is how the compiler rewrites a macro-defined top-level function beside an import.
 (def- resolve-exp-target ((want str) (curmod str) (imps (list any)) (hset (map str bool))
                           (mexps (map str (list str)))) -> str
   (let* ((nm (string-downcase want)) (sl (fn-leaf-from nm 0 0)))
     (if (fx> sl 0)
       (let ((q (src-qualified-import imps (sub nm 0 (fx- sl 1)) (sub nm sl (len nm)) mexps)))
         (if (equal q "") nm q))
-      (let* ((local (if (equal curmod "") nm (cat curmod "/" nm)))
+      (let* ((local (if (equal curmod "") "" (cat curmod "/" nm)))
              (u (src-unqual-import imps nm hset mexps)))
-        (cond ((has hset local) local) ((not (equal u "")) u) (t nm))))))
+        (cond ((and (not (equal local "")) (has hset local)) local)
+              ((not (equal u "")) u) (t nm))))))
 
 ;; Parameter types of a source `(export-c ...)` declaration.
 (def- src-exp-param-tys ((ps any) (acc (list str))) -> (list str)
@@ -812,7 +802,7 @@
 ;; `--verify-compile-fn` picks a scope, so a scope chosen through untrusted metadata can't hide the declared
 ;; function. The check runs one way only, because a macro can declare an export that no literal `(export-c ...)`
 ;; in the entry file names, and Stage 3 certifies those as before.
-(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any) (pass (list str))) -> any (!fs !try)
+(def- check-wasm-src-exports ((file-p str) (wsx any) (hmod-sx any) (lmod-sx any) (lib-dirs (list str))) -> any (!fs !try)
   (if (or (equal file-p "") (not (sh/file-p file-p)))
     (cons nil (cat "source file not readable for export-c verification: " file-p))
     (let* ((pr (xa-try (lambda () (parse-lisp (read-file file-p)))))
@@ -822,10 +812,12 @@
       (cond
         ((not (eq (at pr 0) 'ok)) (cons nil (cat "failed parsing source file for export-c declarations: " file-p)))
         ((not (car ix)) ix)
-        (t (let* ((forms (concatenated-program file-p (at pr 1) pass))
+        (t (let* ((prog (concatenated-program file-p (at pr 1) lib-dirs))
+                  (forms (if (car prog) (cdr prog) nil))
                   (mexps (local-mod-exports forms (map))))
+             (if (not (car prog)) prog
              (check-src-exps-loop (scan-src-exps forms "" nil (air-fn-name-set hmod-sx) mexps nil)
-               (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx))))))))
+               (cdr ix) (wasm-export-name-set wsx) (air-fn-name-set lmod-sx)))))))))
 
 ;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
 ;; BOTH renamed export names (`(export-c "public_name" implementation ...)`) AND internal AIR function names
@@ -1056,7 +1048,7 @@
 ;; read-once private snapshotting, verification, cert emission (pre-publish), and atomic commit!
 (def- run-tv-staged ((root str) (lean-bin str) (lean-ver str) (lean-sha str) (arch str) (file-p str)
                      (out-p str) (out-kind str) (cert-dir str) (fn-filters (list str)) (cli-lib-pfx str) (stage-opt str)
-                     (timeout-sec i64) (no-cache bool) (pass (list str)) (stage-dir str) (snap-dir str)) -> i64 (!io !fs !exec !try)
+                     (timeout-sec i64) (no-cache bool) (pass (list str)) (lib-dirs (list str)) (stage-dir str) (snap-dir str)) -> i64 (!io !fs !exec !try)
   (let ((pin-r (nb/prepare-pinned-oleans root snap-dir lean-bin lean-ver lean-sha no-cache timeout-sec)))
     (if (not (eq (car pin-r) 'ok))
       (progn (print-err (cat "ERROR: " (cdr pin-r))) 3)
@@ -1120,7 +1112,7 @@
                                  (if (equal arch "wasm32")
                                    (let* ((wp (xa-try (lambda () (parse-lisp (nth 1 t-snap)))))
                                           (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil)))
-                                     (check-wasm-src-exports file-p wsx hmod-full lmod-full pass))
+                                     (check-wasm-src-exports file-p wsx hmod-full lmod-full lib-dirs))
                                    (cons t "ok")))
                                ;; Resolve renamed C exports (`(export-c "pub" impl ...)`) AND internal AIR names on Wasm32 & native `.o`!
                                (fn-res
@@ -1368,7 +1360,7 @@
                                      (print-err (cat "ERROR: failed to create private 0700 stage/snap dir in " parent)) 3)
                               (let* ((tr (xa-try (lambda ()
                                            (run-tv-staged root lean-bin (car (cdr lv)) (cdr (cdr lv)) arch file-p out-p out-kind
-                                             cert-dir fn-fs cli-lib-pfx st-opt t-sec no-cache pass stage-dir snap-dir))))
+                                             cert-dir fn-fs cli-lib-pfx st-opt t-sec no-cache pass (if (has opts "lib-dirs") (reverse (get opts "lib-dirs")) nil) stage-dir snap-dir))))
                                      (rc (if (eq (at tr 0) 'ok) (at tr 1)
                                            (progn (print-err (cat "ERROR: TV driver I/O/runtime failure: " (str (at tr 1)))) 3))))
                                 (sh/rm-rf stage-dir)
