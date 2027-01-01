@@ -527,7 +527,7 @@
     (with-subpaths td
       ((f1 "f1.txt") (f2 "f2.txt") (f3 "f3.txt") (f3b "f3b.txt") (f4 "f4.txt")
        (lnk "sym.txt") (hl "hard.txt") (nested "a/b/c" mkdir) (tree-dst "tree-copy")
-       (fifo-p "test.fifo") (ro-dir "rodir" mkdir) (real-dir "real_tgt_dir" mkdir)
+       (durable "durable.txt") (fifo-p "test.fifo") (ro-dir "rodir" mkdir) (real-dir "real_tgt_dir" mkdir)
        (sym-dir "sym_tgt_dir") (dangling "dangling_sym") (zf-file "zf_write.txt"))
       (let* ((tf (sh/mktemp-file td "scratch"))
              (w1 (sh/write-atomic f1 "hello-atomic\n" 420))
@@ -548,6 +548,20 @@
           (eq "mktemp-dir mode 0700" (if st-td (fxand (nth 2 st-td) 511) -1) 448)
           (ok "mktemp-file created" (and (stringp tf) (sh/file-p tf)))
           (eq "write-atomic ok" w1 t)
+          (eq "durable create" (sh/write-atomic-durable durable "first version" 384) 1)
+          (eq "durable replace" (sh/write-atomic-durable durable "v2" 384) 1)
+          (eq "durable rejects invalid mode" (sh/write-atomic-durable durable "bad" 512) 0)
+          (eq "durable keeps exact bytes" (sh/read-file-or durable "missing") "v2")
+          (eq "durable rejects drive path" (sh/write-atomic-durable "C:/x" "bad" 384) 0)
+          (eq "durable rejects backslash" (sh/write-atomic-durable "a\\b" "bad" 384) 0)
+          (eq "durable rejects symlink" (sh/write-atomic-durable lnk "bad" 384) 0)
+          (eq "durable rejects directory" (sh/write-atomic-durable td "bad" 384) 0)
+          (do (sh/chmod "300" ro-dir))
+          (eq-dac dac-read-ok "durable reports failed parent sync after rename"
+                  (sh/write-atomic-durable (sh/path-join ro-dir "visible") "new" 384) -1)
+          (do (sh/chmod "755" ro-dir))
+          (eq-dac dac-read-ok "renamed bytes visible after failed parent sync"
+                  (sh/read-file-or (sh/path-join ro-dir "visible") "missing") "new")
           (eq "exists-p file" (sh/exists-p f1) t)
           (eq "file-p file" (sh/file-p f1) t)
           (eq "dir-p file -> nil" (sh/dir-p f1) nil)
@@ -940,6 +954,10 @@
 (def helper-write-atomic-big (dir) (!io !fs !exec !try)
   (sh/write-atomic (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
 
+;; Exercise short positional writes under the file-size limit.
+(def helper-durable-big (dir) (!io !fs !exec !try)
+  (sh/write-atomic-durable (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
+
 ;; Builds a string of exactly n copies of 1-byte chunk by doubling.
 (def big-str (chunk n)
   (cond
@@ -1113,6 +1131,7 @@
                      (list "b1") 5 nil (sh/path-join ab "w")
                      (list (sh/path-join ab "capw") (sh/path-join ab "cap.log"))))
              (ab-e (if (at r-ab 0) (car (at r-ab 1)) nil))
+             (dur-sh "trap '' XFSZ; ulimit -f 8; exec \"$0\" --call helper-durable-big --args \"$1\"")
              (wa-sh "trap '' XFSZ; ulimit -f 8; exec \"$0\" --call helper-write-atomic-big --args \"$1\"")
              (wt-dir (sh/with-temp-dir "w1-lock"
                        (lambda (d)
@@ -1129,6 +1148,8 @@
               (len (s-lines (sh/read-file-or (sh/path-join ab "cap.log") ""))) 4)
           (eq "LOW29 oversized write-atomic fails"
               (at (sh/exec-cmd (list "/bin/sh" "-c" wa-sh self-bin (format-sexp (list wa))) "") 1) "nil\n")
+          (eq "durable fails on short write"
+              (at (sh/exec-cmd (list "/bin/sh" "-c" dur-sh self-bin (format-sexp (list wa))) "") 1) "0\n")
           (eq "LOW29 no partial .tmp file left behind" (sys-readdir wa) (list "target.txt"))
           (eq "LOW29 original target intact" (read-file (sh/path-join wa "target.txt")) "seventeen bytes!\n")
           (eq "LOW30 with-temp-dir removes locked subdirectories" (sh/exists-p wt-dir) nil)

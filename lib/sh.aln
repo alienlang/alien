@@ -7,7 +7,7 @@
   (export getenv getenv-or getenv-many
           dirname basename path-join cwd realpath realpath-existing abs-path win-abs-path
           exists-p file-p dir-p exec-p symlink-p file-size
-          files-equal-p read-file-or write-atomic
+          files-equal-p read-file-or write-atomic write-atomic-durable
           mkdir-p rm-rf rm-rf-allowed-p safe-scratch-dir-p resolve-scratch-dir cp-file copy-tree chmod hardlink
           mktemp-dir mktemp-file with-temp-dir with-temp-dir-in
           sys-which which nproc find-qemu-aarch64 find-lean safe-exe-p find-gnu-time find-timeout rand-hex
@@ -829,6 +829,31 @@
                 ((and (not (symlink-or-unknown-p dst)) (sys-rename tmp dst)) t)
                 (t (progn (sys-unlink tmp) nil))))))
         nil)))
+
+  ;; Own the sibling only after exclusive creation. Always close before publishing.
+  (def- durable-publish ((dst str) (tmp str) (body str) (mode i64)) -> i64 (!fs !try)
+    (let ((fd (fd-open tmp 13 mode)))
+      (if (fx< fd 0) 0
+        (let* ((full (fx= (fd-pwrite fd body 0) (len body)))
+               (synced (and full (fx= (fd-fdatasync fd) 0)))
+               (closed (fx= (fd-close fd) 0)))
+          (if (and synced closed (not (symlink-or-unknown-p dst)) (sys-rename tmp dst))
+            (if (fx= (fd-fsync-dir (dirname dst)) 0) 1 -1)
+            (progn (sys-unlink tmp) 0))))))
+
+  ;; Replace a file under a trusted stable parent using slash paths. Compare explicitly: 1 synced, 0 unpublished,
+  ;; -1 renamed but parent sync failed. On -1 the new bytes may already be visible.
+  (def (write-atomic-durable m) ((path (? str)) (content (? str)) (mode m)) -> i64 (!fs !try)
+    (let ((mm (normalize-write-mode mode)))
+      (if (and (not (null mm)) (stringp path) (valid-nonempty-str-p path)
+               (not (win-drive-p path)) (fx< (bytes-find-byte path 0 92) 0)
+               (not (fx= (at path (fx- (len path) 1)) 47)) (stringp content))
+        (let* ((dst path) (pre (xa-try (lambda () -> (? str) (atomic-tmp-path dst)))))
+          (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1))) 0
+            (let ((tmp (at pre 1)))
+              (if (equal (basename tmp) (basename dst)) 0
+                (durable-publish dst tmp content mm)))))
+        0)))
 
   ;; Recursively create directory prefixes via sys-mkdir so mkdir-p requires zero subprocess forks.
   (def- mkdir-p-rec ((path str)) -> bool !fs
