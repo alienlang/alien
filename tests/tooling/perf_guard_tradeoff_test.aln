@@ -1039,7 +1039,7 @@
         "ext/touch/ios/am_uikit_leaf_s.aln" "ext/touch/ios/sdk/app_scene.als" "ext/db_mobile/core/adm_core.c" "ext/db_mobile/core/adm_core_s.aln" "ext/db_mobile/core/adm_codec_s.als"
         "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_apple_hooks.m" "ext/db_mobile/android/adm_jni.c"
         "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "ext/ml/alien_ml_rt.c" "ext/ml/alien_ml_rt_lib.c" "ext/ml/alien_ml_dlpack.c" "ext/ml/rt_shm.h"
-        "ext/ml/rt_dw_stream.h" "ext/ml/rt_metal_ops.m" "ext/ml/rt_vulkan_ops.c" "ext/ml/mock_libcuda.c" "ext/ml/mock_libcublas.c" "ext/ml/mock_libnccl.c"
+        "ext/ml/rt_dw_stream.c" "ext/ml/rt_dw_stream.h" "ext/ml/rt_metal_ops.m" "ext/ml/rt_vulkan_ops.c" "ext/ml/mock_libcuda.c" "ext/ml/mock_libcublas.c" "ext/ml/mock_libnccl.c"
         "ext/ml/kernels/rt_safetensors_parse_leaves.aln" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "ext/ml/kernels/rt_vk_metal_leaves.aln" "ext/ml/kernels/build_fs_leaf_obj.aln"
         "ext/ml/kernels/emit_metal_msl.aln" "ext/ml/diffusion/ad_malloc_interpose.als" "ext/ml/diffusion/build_cupti_gate.aln" "ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln" "ext/ml/dw_gpu/dw_gate_z_preload.als"
         "ext/ml/diffusion/gen_unicode_tables.aln" "ext/ml/moe/moe_deps.aln" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
