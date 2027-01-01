@@ -160,8 +160,8 @@
     (cons "PAGED_ATTN_DECODE" "ERR_INVALID_ARG PAGED_ATTN_DECODE expects six handles, six dimensions, scale and optional part_blocks")
     (cons "REDUCE_AXIS" "ERR_PARSE wrong number of REDUCE_AXIS args: 0")
     (cons "SCATTER_ADD" "ERR_PARSE wrong number of SCATTER_ADD args: 0")
-(cons "PLAN_CREATE_INLINE" nil)
-(cons "PLAN_DECODE_GREEDY" nil)
+(cons "PLAN_CREATE_INLINE" "ERR_PARSE invalid plan buffer length")
+(cons "PLAN_DECODE_GREEDY" "ERR_PARSE PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>")
 (cons "BMM_EX" nil)
 (cons "QGEMM" nil)
 (cons "EW_CHAIN" nil)
@@ -197,7 +197,7 @@
 (cons "GEMM_EPI" nil)
 (cons "LAYERNORM_FWD" nil)
 (cons "LAYERNORM_BWD" nil)
-(cons "BATCH_INLINE" nil)
+(cons "BATCH_INLINE" "ERR_PARSE batch blob too short")
 (cons "DIST_ALLREDUCE" nil)
 (cons "DIST_BROADCAST" nil)
 (cons "DIST_ALL_TO_ALL_V" nil)
@@ -260,7 +260,7 @@
     (fx+ id 99)))
 
 ;; Probe each listed name in turn, with the verb itself as the failure label. Returns both counts.
-(def- sweep-each ((fd i64) (table (list (pair str any))) (id i64) (n-unsup i64) (n-shadow i64)) -> (pair i64 i64) (!net !try)
+(def- sweep-each ((fd i64) (folder str) (table (list (pair str any))) (id i64) (n-unsup i64) (n-shadow i64)) -> (pair i64 i64) (!net !try)
   (if (null table)
     (cons n-unsup n-shadow)
     (let ((verb (car (car table))) (rest (cdr (car table))))
@@ -269,12 +269,14 @@
           (expect-line (cat verb " listed unsupported")
             (rpc-id fd id verb)
             (cat "ERR " (str id) " 0 ERR_UNSUPPORTED " verb " not supported on CPU"))
-          (sweep-each fd (cdr table) (fx+ id 1) (fx+ n-unsup 1) n-shadow))
+          (sweep-each fd folder (cdr table) (fx+ id 1) (fx+ n-unsup 1) n-shadow))
         (progn
           (expect-line (cat verb " listed handled")
             (rpc-id fd id verb)
-            (cat "ERR " (str id) " 0 " rest))
-          (sweep-each fd (cdr table) (fx+ id 1) n-unsup (fx+ n-shadow 1)))))))
+            (cond ((eq rest 'ok) (cat "OK " (str id)))
+                  ((eq rest 'shm-init) (cat "OK " (str id) " SHM " folder "/rpc.shm 8388672"))
+                  (t (cat "ERR " (str id) " 0 " rest))))
+          (sweep-each fd folder (cdr table) (fx+ id 1) n-unsup (fx+ n-shadow 1)))))))
 
 ;; Free each handle, checking every exact reply. Returns the next request id.
 (def- free-each ((fd i64) (handles (list str)) (id i64)) -> i64 (!net !try)
@@ -376,7 +378,7 @@
         (expect-line "GGUF_OPEN arity" (rpc fd "V1 39 GGUF_OPEN") "ERR 39 0 ERR_INVALID_ARG GGUF_OPEN path")
         (expect-line "CKPT_MANIFEST arity" (rpc fd "V1 40 CKPT_MANIFEST") "ERR 40 0 ERR_INVALID_ARG expected a checkpoint path")
         ;; Probe the 99 listed names, pin ADD and SUB values, and finish with the fallback samples.
-        (let* ((after-sweep (sweep-unported fd 41)) (next (check-add-sub fd after-sweep)))
+        (let* ((after-sweep (sweep-unported fd folder 41)) (next (check-add-sub fd after-sweep)))
           (expect-line "NO_SUCH_VERB"
             (rpc-id fd next "NO_SUCH_VERB x")
             (cat "ERR " (str next) " 0 ERR_PARSE unknown verb"))

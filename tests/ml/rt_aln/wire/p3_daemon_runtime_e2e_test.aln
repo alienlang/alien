@@ -43,9 +43,14 @@
 (import cpu.compat_paged_fused_emb :as pfe)
 (import cpu.rt_iface :as rt)
 (import submods_daemon_cli :as d)
+(import core.error :as e)
 (import wire.daemon_runtime :as dr)
+(import wire.shm_ring :as ring)
 (import sh :as sh)
 (import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 
 ;; Decimal parser for PID output.
 (def- parse-loop ((x str) (i i64) (n i64) (acc i64)) -> i64
@@ -364,10 +369,10 @@
     (expect-line "CU_POOL_STATS" (rpc fd "V1 86 CU_POOL_STATS")
       "OK 86 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
     (expect-line "RESET_PEAK" (rpc fd "V1 87 RESET_PEAK") "OK 87")
-    (expect-line "BATCH_INLINE unsupported" (rpc fd "V1 88 BATCH_INLINE")
-      "ERR 88 0 ERR_UNSUPPORTED BATCH_INLINE not supported on CPU")
-    (expect-line "SHM unsupported" (rpc fd "V1 89 SHM_ENTER")
-      "ERR 89 0 ERR_UNSUPPORTED SHM_ENTER not supported on CPU")
+    (expect-line "BATCH_INLINE empty" (rpc fd "V1 88 BATCH_INLINE")
+      "ERR 88 0 ERR_PARSE batch blob too short")
+    (expect-line "SHM_ENTER before init" (rpc fd "V1 89 SHM_ENTER")
+      "ERR 89 0 ERR_INVALID_ARG SHM ring not initialized or already active")
     ;; A target of zero is a trim, not a stats request with a stray argument,
     ;; and the cap the client set earlier survives it.
     (expect-line "CU_POOL_TRIM 0" (rpc fd "V1 90 CU_POOL_TRIM 0")
@@ -389,6 +394,207 @@
       (expect-line "GGUF after runtime verb" (rpc fd (cat "V1 96 GGUF_LIST " gh)) "OK 96 w")
       (expect-line "epoch pop over GGUF" (rpc fd "V1 97 EPOCH_POP 0") "OK 97 0")
       (expect-line "GGUF still open" (rpc fd (cat "V1 98 GGUF_LIST " gh)) "OK 98 w"))))
+
+
+;; One whole ring exchange, answering the reply bytes or a marker naming the status.
+(def- ring-call ((cli ring/ShmRing) (frame str)) -> str !ffi
+  (let* ((buf (if (fx= (len frame) 0) 0 (c-malloc (len frame))))
+         (sent (progn (if (fx> (len frame) 0) (ffi-write-bytes buf (len frame) frame))
+                      (ring/shm-ring-exchange! cli buf (len frame) 10000))))
+    (c-free buf)
+    (cond ((not (fx= (ring/ShmFrame-status sent) (ring/shm-ok)))
+           (cat "STATUS " (str (ring/ShmFrame-status sent))))
+          ((fx= (ring/ShmFrame-nbytes sent) 0) "")
+          (t (ffi-read-str (ring/shm-ring-resp-ptr cli) (ring/ShmFrame-nbytes sent))))))
+
+;; Exact reply bytes, for the binary frames whose payloads aren't text.
+(def- expect-bytes ((label str) (got str) (want str)) -> bool
+  (if (equal got want)
+    t
+    (error (cat "p3_daemon_runtime_e2e: " label ": expected " (str (len want))
+                " bytes, got " (str (len got)) " starting " (sub got 0 (if (fx> (len got) 60) 60 (len got)))))))
+
+;; A decimal handle token as the u64 a binary frame carries.
+(def- handle-int ((x str)) -> int
+  (let ((v (s/parse-uint x))) (if (integerp v) v 0)))
+
+;; The device verbs on a CPU session. Arguments are judged before the backend, so a
+;; malformed PTX request keeps its parse error and only a good one learns there's no CUDA.
+(def- device-checks ((fd i64)) -> bool (!net !try)
+  (expect-line "KERNEL_LIST empty" (rpc fd "V1 1 KERNEL_LIST") "OK 1")
+  (expect-line "KERNEL_LIST args" (rpc fd "V1 2 KERNEL_LIST x")
+    "ERR 2 0 ERR_PARSE KERNEL_LIST takes no args")
+  (expect-line "KERNEL_LOAD ptx" (rpc fd "V1 3 KERNEL_LOAD ptx k 1 1 1 0 0 1")
+    "ERR 3 0 ERR_NO_CUDA PTX kernel requires CUDA")
+  (expect-line "KERNEL_LOAD dims" (rpc fd "V1 4 KERNEL_LOAD ptx k 0 1 1 0 0 1")
+    "ERR 4 0 ERR_INVALID_ARG KERNEL_LOAD dims or DYN_SMEM out of u32 range")
+  (expect-line "KERNEL_LOAD alias" (rpc fd "V1 5 KERNEL_LOAD ptx k 1 1 1 0 1 0:0 1")
+    "ERR 5 0 ERR_PARSE bad KERNEL_LOAD args")
+  (expect-line "KERNEL_LOAD c11" (rpc fd "V1 6 KERNEL_LOAD c11 k 1 1 1 0 0 1")
+    "ERR 6 0 ERR_UNSUPPORTED KERNEL_LOAD c11 is not supported on the Pure Alien daemon; send a PTX kernel to a CUDA daemon")
+  (expect-line "KERNEL_LAUNCH id" (rpc fd "V1 7 KERNEL_LAUNCH 1 1 1 1 1 1 1 0 0")
+    "ERR 7 0 ERR_INVALID invalid kernel id 1")
+  (expect-line "KERNEL_LAUNCH stale" (rpc fd "V1 8 KERNEL_LAUNCH 1 1 1 1 1 1 1 0 1 r:f32:123")
+    "ERR 8 0 ERR_STALE_HANDLE stale handle")
+  (expect-line "KERNEL_LAUNCH cap" (rpc fd "V1 9 KERNEL_LAUNCH 4096 1 1 1 1 1 1 0 0")
+    "ERR 9 0 ERR_PARSE bad KERNEL_LAUNCH args")
+  (expect-line "CGRAPH_BEGIN" (rpc fd "V1 10 CGRAPH_BEGIN")
+    "ERR 10 0 ERR_UNSUPPORTED CUDA Graphs require CUDA Driver API support")
+  (expect-line "CGRAPH_BEGIN group" (rpc fd "V1 11 CGRAPH_BEGIN 0")
+    "ERR 11 0 ERR_INVALID_ARG invalid or inactive pg_id 0")
+  (expect-line "CGRAPH_BEGIN args" (rpc fd "V1 12 CGRAPH_BEGIN 0 1")
+    "ERR 12 0 ERR_PARSE CGRAPH_BEGIN takes 0 or 1 args")
+  (expect-line "CGRAPH_END" (rpc fd "V1 13 CGRAPH_END")
+    "ERR 13 0 ERR_INVALID_ARG no active CUDA Graph capture")
+  (expect-line "STREAM_CREATE" (rpc fd "V1 14 STREAM_CREATE -1")
+    "ERR 14 0 ERR_NO_CUDA CUDA streams require --backend cuda")
+  (expect-line "STREAM_CREATE args" (rpc fd "V1 15 STREAM_CREATE x")
+    "ERR 15 0 ERR_PARSE STREAM_CREATE invalid arguments or state (code=-1)"))
+
+;; Inline batches and plans, then decode in every ending. The hundred-operation batch and
+;; the three-hundred-KV decode are the rows a 256-token splitter would have refused, and
+;; the wrong-width plan has to fail before it runs rather than after a replay.
+(def- inline-checks ((fd i64)) -> (list str) (!net !try)
+  (let* ((a (ok-tok "inline source" (rpc fd "V1 20 ARANGE f32 1 5") 2))
+         (b (ok-tok "BATCH_INLINE"
+              (rpc fd (cat "V1 21 BATCH_INLINE DONATE 0;OUTPUTS 1 1;NOPS 2;EW_UNARY relu h:" a ";CAST i32 r:0")) 2)))
+    (expect-line "inline batch slot" (rpc fd (cat "V1 22 SLOT_INFO " b)) "OK 22 i32:4")
+    (expect-line "inline batch index"
+      (rpc fd "V1 23 BATCH_INLINE DONATE 0;OUTPUTS 1 0;NOPS 2;ARANGE f32 2;EW_BINARY add r:0 r:5")
+      "ERR 23 1 ERR_INVALID_ARG invalid reg ref in batch op")
+    (ok-tok "inline batch past token cap"
+      (rpc fd (cat "V1 24 BATCH_INLINE DONATE 0;OUTPUTS 1 99;NOPS 100;"
+                   (repeated "ARANGE f32 1" ";" 100))) 2)
+    (let* ((plan (ok-tok "PLAN_CREATE_INLINE"
+                   (rpc fd "V1 25 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY relu p:0") 2))
+           (out (ok-tok "inline PLAN_RUN" (rpc fd (cat "V1 26 PLAN_RUN " plan " 1 " a " 0")) 2))
+           (dp (ok-tok "decode plan"
+                 (rpc fd "V1 27 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 2 0 1;NOPS 2;FILL f32 2 -7;ARANGE f32 3") 2))
+           (meta (ok-tok "decode meta" (rpc fd "V1 28 ALLOC i32 8") 2)))
+      (expect-line "inline plan slot" (rpc fd (cat "V1 29 SLOT_INFO " out)) "OK 29 f32:4")
+      (expect-line "decode finished"
+        (rpc fd (cat "V1 30 PLAN_DECODE_GREEDY " dp " 3 16 " meta " 0 0")) "OK 30 0 3 7 7 7")
+      (expect-line "decode stop"
+        (rpc fd (cat "V1 31 PLAN_DECODE_GREEDY " dp " 3 16 " meta " 0 1 7")) "OK 31 1 1 7")
+      (let ((small (ok-tok "decode small meta" (rpc fd "V1 32 ALLOC i32 5") 2)))
+        (expect-line "decode context full"
+          (rpc fd (cat "V1 33 PLAN_DECODE_GREEDY " dp " 5 1 " small " 0 0")) "OK 33 3 1 7"))
+      (let ((np (ok-tok "decode nan plan"
+                  (rpc fd "V1 34 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 2 0 1;NOPS 2;FILL f32 2 nan;ARANGE f32 1") 2)))
+        (expect-line "decode non-finite"
+          (rpc fd (cat "V1 35 PLAN_DECODE_GREEDY " np " 2 16 " meta " 0 0")) "OK 35 2 0"))
+      (expect-line "decode wrong width"
+        (rpc fd (cat "V1 36 PLAN_DECODE_GREEDY " plan " 3 16 " meta " 0 0"))
+        "ERR 36 0 ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]")
+      (expect-line "decode stop id"
+        (rpc fd (cat "V1 37 PLAN_DECODE_GREEDY " dp " 3 16 " meta " 0 1 x"))
+        "ERR 37 0 ERR_PARSE bad PLAN_DECODE_GREEDY stop id")
+      (expect-line "decode stale meta"
+        (rpc fd (cat "V1 38 PLAN_DECODE_GREEDY " dp " 2 16 123 0 0"))
+        "ERR 38 0 ERR_STALE_HANDLE PLAN_DECODE_GREEDY metadata must be live i32 [>= 5]")
+      (expect-line "decode counts"
+        (rpc fd (cat "V1 39 PLAN_DECODE_GREEDY " dp " 0 16 " meta " 0 0"))
+        "ERR 39 0 ERR_PARSE PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>")
+      (let ((wide (ok-tok "decode wide plan"
+                    (rpc fd "V1 40 PLAN_CREATE_INLINE INPUTS 301;OUTPUTS 2 0 1;NOPS 2;FILL f32 2 -3;ARANGE f32 1") 2)))
+        (expect-line "decode past token cap"
+          (rpc fd (cat "V1 41 PLAN_DECODE_GREEDY " wide " 2 16 " meta " 300 " (repeated meta " " 300) " 0"))
+          "OK 41 0 2 3 3"))
+      (expect-line "decode token cap"
+        (rpc fd (cat "V1 42 PLAN_DECODE_GREEDY " (repeated "1" " " 8206)))
+        "ERR 42 0 ERR_PARSE command too many tokens")
+      (list a b meta))))
+
+;; A one-tensor MLB1 update frame for target h, with data at the aligned offset.
+(def- bulk-frame ((dt i64) (numel i64) (h int) (data str)) -> str
+  (cat "MLB1" (bytes-u32 1) (bytes-u32 dt) (bytes-u32 0) (bytes-u64 numel)
+       (bytes-u32 40) (bytes-u32 (len data)) (bytes-u64 h) data))
+
+;; A 0x03 envelope around a bulk payload and an optional chained line.
+(def- bulk-envelope ((flags i64) (payload str) (chain str)) -> str
+  (cat (bytes-byte 3) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0)
+       (bytes-u32 (len payload)) (bytes-u32 0) payload chain))
+
+;; Little-endian u32 lanes in order.
+(def- lane-bytes ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (lane-bytes (cdr xs) (cat acc (bytes-u32 (car xs))))))
+
+;; The f32 lanes of a small tensor as a download answers them, header included.
+(def- f32-download ((lanes (list i64))) -> str
+  (cat (bytes-u32 0) (bytes-u64 (fx* 4 (len lanes))) (lane-bytes lanes "")))
+
+;; The ring against the same session: values come back raw, so a batch wired to the wrong
+;; runner or a bulk update that only echoed handles can't pass. The pipelined PING behind
+;; SHM_ENTER has to answer after the detach, and QUIT inside the ring ends the daemon.
+(def- shm-checks ((fd i64) (folder str) (hs (list str))) -> bool (!ffi !net !try)
+  (expect-line "SHM_DETACH before init" (rpc fd "V1 50 SHM_DETACH")
+    "ERR 50 0 ERR_INVALID_ARG SHM_DETACH requires active SHM session")
+  (expect-line "SHM_INIT clamp" (rpc fd "V1 51 SHM_INIT 1")
+    (cat "OK 51 SHM " folder "/rpc.shm 131136"))
+  (expect-line "SHM_INIT again" (rpc fd "V1 52 SHM_INIT")
+    "ERR 52 0 ERR_IO SHM ring already initialized")
+  (let* ((opened (ring/shm-ring-open (cat folder "/rpc.shm")))
+         (cli (if (e/rt-ok? opened) (e/rt-val opened) (error "p3_daemon_runtime_e2e: ring open"))))
+    (send-raw fd "V1 53 SHM_ENTER\nV1 54 PING\n")
+    (expect-line "SHM_READY" (read-line fd) "OK 53 SHM_READY")
+    (expect-bytes "ring ping" (ring-call cli "V1 100 PING") "OK 100 PONG\n")
+    (expect-bytes "ring sees socket tensor" (ring-call cli (cat "V1 101 SLOT_INFO " (car hs)))
+      "OK 101 f32:4\n")
+    ;; The inline batch's i32 values, downloaded raw behind the download header.
+    (expect-bytes "binary download"
+      (ring-call cli (cat (bytes-u32 2) (bytes-u64 (handle-int (cadr hs)))))
+      (cat (bytes-u32 0) (bytes-u64 16) (bytes-u32 1) (bytes-u32 2) (bytes-u32 3) (bytes-u32 4)))
+    (expect-bytes "binary download shape" (ring-call cli (bytes-u32 2))
+      (cat (bytes-byte 255) "ERR_PARSE binary download expects 12-byte request"))
+    (expect-bytes "binary upload mismatch"
+      (ring-call cli (cat (bytes-u32 1) (bytes-u64 2) "abcd"))
+      "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n")
+    (let* ((made (ring-call cli (cat (bytes-u32 1) (bytes-u64 2)
+                                     (bytes-u32 1069547520) (bytes-u32 3223322624))))
+           (h (ok-tok "binary upload" made 1)))
+      ;; 1.5 and -2.5 went in raw, a bulk update replaces them with 9.0 and 10.0 chained
+      ;; to a request whose own output (arange [1 2]) comes back behind its reply.
+      (let* ((frame (bulk-frame 0 2 (handle-int h) (cat (bytes-u32 1091567616) (bytes-u32 1092616192))))
+             (chained (ring-call cli (bulk-envelope 1 frame "V1 102 ARANGE f32 1 3")))
+             (line (sub chained 0 (fx+ (string-find chained "\n" 0) 1))))
+        (check "chained arange" (s/starts-with line "OK 102 "))
+        (expect-bytes "appended output"
+          (sub chained (len line) (len chained))
+          (cat (bytes-u32 1065353216) (bytes-u32 1073741824))))
+      (expect-bytes "bulk update landed"
+        (ring-call cli (cat (bytes-u32 2) (bytes-u64 (handle-int h))))
+        (f32-download (list 1091567616 1092616192)))
+      ;; A failed update keeps its chained line from running at all.
+      (expect-bytes "bad bulk update"
+        (ring-call cli (bulk-envelope 0 (bulk-frame 0 2 123 (cat (bytes-u32 0) (bytes-u32 0)))
+                                      "V1 103 PING"))
+        "ERR 0 0 ERR_STALE_HANDLE stale bulk upload target\n")
+      (expect-bytes "empty bulk frame" (ring-call cli (bulk-envelope 0 "" ""))
+        "ERR 0 0 ERR_PARSE empty binary bulk frame\n")
+      (expect-bytes "ring init refused" (ring-call cli "V1 104 SHM_INIT")
+        "ERR 104 0 ERR_INVALID_ARG SHM_INIT cannot be called while SHM is active\n")
+      (expect-bytes "ring detach" (ring-call cli "V1 105 SHM_DETACH") "OK 105 SHM_DETACHED\n")
+      (expect-line "pipelined after detach" (read-line fd) "OK 54 PONG")
+      (expect-line "ring tensor on socket" (rpc fd (cat "V1 55 SLOT_INFO " h)) "OK 55 f32:2")
+      (expect-line "re-enter" (rpc fd "V1 56 SHM_ENTER") "OK 56 SHM_READY")
+      (expect-bytes "ring quit" (ring-call cli "V1 106 QUIT") "OK 106 BYE\n")
+      (ring/shm-ring-close! cli)
+      t)))
+
+;; One daemon for the inline, device and ring checks, ending with the QUIT a ring
+;; frame sent. Cleanup still has to take the ring, the socket and the folder.
+(def- plan-kernel-shm-checks ((exe str)) -> bool (!ffi !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env "/tmp"))) (proc (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let ((fd (connect-sock (nth 1 parts))))
+        (device-checks fd)
+        (shm-checks fd (nth 2 parts) (inline-checks fd))
+        (unix-close fd)
+        (let ((w (xa-try (lambda () (proc-wait proc)))))
+          (check "ring quit exit zero" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          (check "ring socket cleaned" (null (sys-lstat (nth 1 parts))))
+          (check "ring folder cleaned" (null (sys-lstat (nth 2 parts))))))
+      (reap-fail proc))))
 
 ;; One daemon for the shared-state checks, because shared state is the thing
 ;; under test there. A second client after the first hangs up still sees the
@@ -709,8 +915,8 @@
 (def- source-order-checks () -> bool !fs-ro
   (let ((src (read-file "ext/ml/rt_aln/wire/cli_entry.aln")))
     (check "runtime branch keeps GGUF list"
-      (fx>= (string-find (source-function src "(def- handle-dispatch")
-                         "(dr/daemon-runtime-reply run req verb owned)) (cons 'continue ids)"
+      (fx>= (string-find (source-function src "(def- dispatch-request")
+                         "(cons (dr/daemon-runtime-reply run req verb owned) ids)"
                          0) 0))
     (check-order "runtime closes before GGUF" src "(def teardown"
       "(dr/daemon-runtime-close! run)" "(close-ggufs! st ids)")
@@ -1383,7 +1589,7 @@
   (let ((r (sh/exec-cmd (list exe "--help") "")))
     (check "help exit" (fx= (at r 0) 0))
     (expect-contains "help EXT_MULTI" (at r 1) "EXT_MULTI")
-    (expect-contains "help SHM" (at r 1) "SHM_* stays unsupported")))
+    (expect-contains "help SHM" (at r 1) "SHM_INIT, SHM_ENTER, SHM_DETACH")))
 
 ;; Entry point. The build tree exists before building starts, so the unwind
 ;; guard covers a build failure too, and success verifies the removal.
@@ -1401,6 +1607,7 @@
                     (direct-checks (or tmp ""))
                     (blob-full-checks (or tmp ""))
                     (cpu-op-checks exe)
+                    (plan-kernel-shm-checks exe)
                     (poison-checks exe)
                     (env-checks exe)
                     (private-checks exe)

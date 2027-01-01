@@ -11,7 +11,9 @@
 ;;; for standard verbs (including CKPT_LOAD), and up to 4096 total tokens for
 ;;; CKPT_SAVE so 300+ tensor manifests fit while an 8M-token line still fails at
 ;;; once in bounded memory with ERR_PARSE. SLOT_INFO keeps the C handler's own
-;;; table of 17 handles, so a longer list gets its arity error instead.
+;;; table of 17 handles, so a longer list gets its arity error instead. Inline
+;;; batches and plans keep their tail unsplit, as EXT_MULTI does, and
+;;; PLAN_DECODE_GREEDY gets the C table of 8205 arguments.
 ;;; Pure-Alien extensions beyond the C daemon (not same as C): RESHAPE
 ;;; returns OK <new-handle> with a fresh handle sharing the source bytes
 ;;; re-shaped to numel, CKPT_LOAD returns OK <handle ...> with one fresh
@@ -49,7 +51,10 @@
 (import io.safetensors :as st)
 (import io.wire_reply_v1 :as v1)
 (import submods_daemon_cli :as d)
+(import io.compat_arrow_ckpt_bulk :as compat)
+(import wire.daemon_plan_kernel_shm :as pks)
 (import wire.daemon_runtime :as dr)
+(import wire.daemon_shm_loop :as shm)
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
@@ -241,19 +246,30 @@
     ((no-arg-verb? verb) (cons 'ok (list (cdr parsed) verb nil "")))
     (t (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3) "")))))
 
+;; PLAN_DECODE_GREEDY, with the table the C dispatcher gives it: two plan-sized
+;; lists and change, counted before anything is split. Its own counts then bound
+;; the KV and stop lists far below this, so the cap only stops a hostile line.
+(def- parse-decode ((line str) (parsed (pair sym any))) -> (pair sym any)
+  (let ((rest (header-rest line)))
+    (if (fx> (count-toks-cap rest 0 (len rest) 0 8205) 8205)
+      (cons 'err (cons (cdr parsed) "command too many tokens"))
+      (cons 'ok (list (cdr parsed) "PLAN_DECODE_GREEDY" (split-sp-tab rest) "")))))
+
 ;; A request whose header read cleanly. The id and verb checks keep the C order,
-;; and EXT_MULTI keeps its tail unsplit for its own bounded scan.
+;; and EXT_MULTI and the inline programs keep their tails unsplit for their own
+;; bounded scans, because a program's semicolons aren't token boundaries here.
 (def- parse-body ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
   (cond
     ((eq (car parsed) 'err) (cons 'err "invalid req_id"))
     ((not (d/daemon-verb-ok verb))
       (cons 'err (cons (cdr parsed) "malformed or overlong verb")))
-    ((equal verb "EXT_MULTI")
+    ((member verb (list "EXT_MULTI" "BATCH_INLINE" "PLAN_CREATE_INLINE"))
       (cons 'ok (list (cdr parsed) verb nil (header-rest line))))
+    ((equal verb "PLAN_DECODE_GREEDY") (parse-decode line parsed))
     (t (parse-capped line parsed verb))))
 
 ;; Parse one V1 line. Ok value is (req verb args rest), where rest holds the
-;; unsplit tail for EXT_MULTI and is empty for every other verb.
+;; unsplit tail for EXT_MULTI and the inline programs, and is empty otherwise.
 ;; Err value is a message string, or (req . message) for bad verbs.
 ;; Over 253 args fails at once with too many command tokens, not a huge list.
 ;; CKPT_SAVE lifts the cap to 4096 so 300-tensor checkpoints round-trip like C,
@@ -442,7 +458,6 @@
 ;; verbs return ERR_PARSE unknown verb).
 (def- unported-verb? ((verb str)) -> bool
   (or (member verb (list
-        "PLAN_CREATE_INLINE" "PLAN_DECODE_GREEDY"
         "GEMM" "BMM" "BMM_EX"
         "QGEMM" "EW_CHAIN" "EW_UNARY" "EW_BINARY" "EW_TERNARY"
         "CAST" "COPY_STRIDED" "CONCAT2" "GEMV_ROWS" "REDUCE_AXIS"
@@ -454,7 +469,7 @@
         "CUDA_VEC_BIN" "CUDA_VEC_BCAST" "CUDA_VEC_UNARY" "CUDA_TRIL_MASK" "CUDA_COPY_STRIDED_F32"
         "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_SOFTMAX_ROW_F32" "GEMM_EPI" "LAYERNORM_FWD"
         "LAYERNORM_BWD" "FILL" "FILL_RAND" "ARANGE"
-        "BATCH_INLINE" "DIST_ALLREDUCE" "DIST_BROADCAST" "DIST_ALL_TO_ALL_V" "DIST_ALLTOALLV_QUANT"
+        "DIST_ALLREDUCE" "DIST_BROADCAST" "DIST_ALL_TO_ALL_V" "DIST_ALLTOALLV_QUANT"
         "DIST_INIT" "DIST_ALLREDUCE_SLICE" "DIST_ALLGATHER" "DIST_REDUCESCATTER" "DIST_BARRIER"
         "DIST_DESTROY" "DIST_SEND" "DIST_P2P_AR_FREE" "DIST_SENDRECV" "KERNEL_LOAD"
         "KERNEL_LAUNCH" "KERNEL_LIST" "CGRAPH_BEGIN" "CGRAPH_END" "SHM_INIT"
@@ -541,52 +556,100 @@
       (if (eq (car h) 'err) ids (remove-id ids (cdr h))))
     (gg-track ids verb res)))
 
+;; Dispatch one clean line to its reply text and the fresh GGUF handle list. The socket and
+;; the shared-memory ring both come through here, so a verb can't mean one thing in a ring
+;; frame and another on the socket. Control lines never reach this function with a header
+;; the ring loop accepted; a SHUTDOWN or QUIT that still arrives carries a header that loop
+;; refused, and its parse below is what answers it.
+(def- dispatch-line ((st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair str (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+  (let ((parsed (parse-request line)))
+    (if (eq (car parsed) 'err)
+      (let ((e (cdr parsed)))
+        (cons (if (pairp e)
+                (v1/format-v1-err (car e) 0 "ERR_PARSE" (cdr e))
+                (v1/format-v1-err 0 0 "ERR_PARSE" e))
+              ids))
+      (let ((body (cdr parsed)))
+        (dispatch-request st ctx run dir sock ids (car body) (cadr body) (nth 2 body) (nth 3 body))))))
+
+;; Gate poison, then dispatch one parsed request. The runtime session answers its own verbs
+;; first, so an admin name can't be shadowed by the CPU table, and its reply keeps the failed
+;; batch or plan index. Everything else keeps the core routing above, GGUF tracking included.
+(def- dispatch-request ((st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str)) (rest str)) -> (pair str (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+  (if (rt/rt-poisoned? st)
+    (cons (v1/format-v1-err req 0 "ERR_SESSION_POISONED" "session is poisoned") ids)
+    (let ((owned (dr/daemon-runtime-dispatch! run ctx req verb args rest)))
+      (if (not (null owned))
+        (cons (dr/daemon-runtime-reply run req verb owned) ids)
+        (let ((res (dispatch-core st ctx dir sock verb args)))
+          (cons (v1/format-v1-reply req verb (rt/rt-poisoned? st) res)
+                (gg-track2 ids verb args res)))))))
+
+;; The session facts the ring loop calls back for. The cell carries the GGUF handles across
+;; frames, because the loop's dispatcher returns text alone while teardown still owes every
+;; file a ring frame opened. There's no capture to abort on a CPU session, so an error this
+;; loop composed needs no note, and the bulk session hears about the live ring for exactly as
+;; long as the loop serves it.
+(def- shm-hooks ((st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (cell i64)) -> (shm/ShmLoopHooks (!actors !ffi !try !fs !fs-ro !io)) (!actors !ffi !try !fs !fs-ro !io)
+  (shm/make-shmloophooks
+    (lambda ((line str))
+      (let ((r (dispatch-line st ctx run dir sock (ffi-handle-get cell) line)))
+        (ffi-handle-set cell (cdr r))
+        (car r)))
+    (lambda ((tag sym) (frame str) (cap i64)) (pks/daemon-shm-binary! st tag frame cap))
+    (lambda ((line str))
+      (let* ((h (d/daemon-parse-header line)) (verb (d/daemonheader-verb h)))
+        (compat/compat-io-guard! st verb)
+        (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+          (v1/format-v1-err (d/daemonheader-req-id h) 0 "ERR_SESSION_POISONED" "session is poisoned")
+          "")))
+    (lambda ((reply str) (_text bool)) reply)
+    (lambda ((req i64) (cap i64) (reply i64))
+      (eq (car (compat/compat-io-ring! st req cap reply)) 'ok))
+    (lambda () (eq (car (compat/compat-io-ring! st 0 0 0)) 'ok))))
+
+;; One control line on the socket, or nil when the ring loop wouldn't own it and the ordinary
+;; parser should name what's wrong with its header. An 'enter answer sends SHM_READY first and
+;; only then serves the ring, which is the one order a client can use. A detach or a timeout
+;; comes back to this socket with the mapping intact; a shutdown, a stop signal, a dead client
+;; and a broken ring all end the daemon, as the legacy loop's answer did. Lines a client had
+;; already pipelined behind SHM_ENTER stay in the socket buffer and run after the detach.
+(def- handle-control ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (? (pair sym (list i64))) (!actors !ffi !try !fs !fs-ro !io)
+  (let ((cell (ffi-handle-new ids)))
+    (if (fx<= cell 0)
+      (error "daemon handle table is full")
+      (unwind-protect
+        (let* ((hooks (shm-hooks st ctx run dir sock cell))
+               (ctl (shm/shm-loop-handle-control! (dr/daemon-runtime-shm run) line hooks)))
+          (cond
+            ((null ctl) nil)
+            (t (emit-reply fd (shm/shmcontrol-reply ctl))
+               (cond
+                 ((eq (shm/shmcontrol-action ctl) 'enter)
+                  (let ((outcome (shm/shm-loop-serve! (dr/daemon-runtime-shm run) fd hooks)))
+                    (cons (if (shm/shm-loop-keep-running? outcome) 'continue 'shutdown)
+                          (ffi-handle-get cell))))
+                 ((eq (shm/shmcontrol-action ctl) 'shutdown) (cons 'shutdown (ffi-handle-get cell)))
+                 (t (cons 'continue (ffi-handle-get cell)))))))
+        (ffi-handle-free cell)))))
+
 ;; Handle one input line and report the action and fresh handle list.
-;; Result is (action . ids) where action is continue or shutdown.
+;; Result is (action . ids) where action is continue or shutdown. Only a line naming a
+;; control verb pays for the ring loop's hooks, so ordinary traffic goes straight to dispatch.
 (def handle-line ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (cond
     ((has-nul line)
       (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "NUL byte not allowed")) (cons 'continue ids)))
     ((has-cr line)
       (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "CR not allowed")) (cons 'continue ids)))
-    (t (handle-parsed fd st ctx run dir sock ids line))))
-
-;; Parse, gate poison, dispatch and format one clean line.
-(def- handle-parsed ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (let ((parsed (parse-request line)))
-    (if (eq (car parsed) 'err)
-      (let ((e (cdr parsed)))
-        (if (pairp e)
-          (progn (emit-reply fd (v1/format-v1-err (car e) 0 "ERR_PARSE" (cdr e))) (cons 'continue ids))
-          (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" e)) (cons 'continue ids))))
-      (let ((body (cdr parsed)))
-        (handle-request fd st ctx run dir sock ids (car body) (cadr body) (nth 2 body) (nth 3 body))))))
-
-;; Run one parsed request. SHUTDOWN always stops, QUIT stops unless poisoned.
-(def- handle-request ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str)) (rest str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (cond
-    ((equal verb "SHUTDOWN")
-      (progn (emit-reply fd (v1/format-v1-ok req "BYE")) (cons 'shutdown ids)))
-    ((equal verb "QUIT")
-      (if (rt/rt-poisoned? st)
-        (progn (emit-reply fd (v1/format-v1-err req 0 "ERR_SESSION_POISONED" "session is poisoned")) (cons 'continue ids))
-        (progn (emit-reply fd (v1/format-v1-ok req "BYE")) (cons 'shutdown ids))))
-    ((rt/rt-poisoned? st)
-      (progn (emit-reply fd (v1/format-v1-err req 0 "ERR_SESSION_POISONED" "session is poisoned")) (cons 'continue ids)))
-    (t (handle-dispatch fd st ctx run dir sock ids req verb args rest))))
-
-;; Dispatch and format one gated request. The runtime session answers its own
-;; verbs first, so an admin name can't be shadowed by the CPU table, and its
-;; reply keeps the failed batch or plan index. Everything else keeps the core
-;; routing below, including GGUF handle tracking.
-(def- handle-dispatch ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str)) (rest str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (let ((owned (dr/daemon-runtime-dispatch! run ctx req verb args rest)))
-    (if (not (null owned))
-      (progn (emit-reply fd (dr/daemon-runtime-reply run req verb owned)) (cons 'continue ids))
-      (let ((res (dispatch-core st ctx dir sock verb args)))
-        (progn
-          (emit-reply fd (v1/format-v1-reply req verb (rt/rt-poisoned? st) res))
-          (cons 'continue (gg-track2 ids verb args res)))))))
+    (t (let* ((verb (d/daemonheader-verb (d/daemon-parse-header line)))
+              (ctl (if (member verb (list "SHM_INIT" "SHM_ENTER" "SHM_DETACH" "SHUTDOWN" "QUIT"))
+                     (handle-control fd st ctx run dir sock ids line)
+                     nil)))
+         (if ctl ctl
+           (let ((r (dispatch-line st ctx run dir sock ids line)))
+             (emit-reply fd (car r))
+             (cons 'continue (cdr r))))))))
 
 ;; One read from a client socket into buf at the given offset.
 (def- read-at! ((fd i64) (buf c-ptr) (off i64) (want i64)) -> i64 !ffi

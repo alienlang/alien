@@ -1,0 +1,503 @@
+;;; ext/ml/rt_aln/wire/daemon_plan_kernel_shm.aln -- Decode, device refusals and ring binary frames
+;;;
+;;; Three pieces of the CPU daemon live here because none of them belongs to the socket loop, and
+;;; each one used to be the reason a verb answered ERR_UNSUPPORTED. PLAN_DECODE_GREEDY runs a blob
+;;; plan once a step through a callback into wire.core_admin_verbs. The kernel, graph and stream
+;;; verbs parse their arguments and then say exactly why a daemon with no CUDA context can't run
+;;; them. The shared-memory binary callback answers the upload, download and bulk frames that
+;;; wire.daemon_shm_loop hands over whole.
+;;;
+;;; Blob plans are the plans this daemon has. PLAN_CREATE and PLAN_CREATE_INLINE store them in the
+;;; admin session, so decode asks that session for PLAN_INFO before it runs anything and then
+;;; replays with PLAN_RUN, which is also how the C daemon's loop reaches its compiled plan. The
+;;; captured plans of wire.daemon_plan_replay aren't wired into the entry point yet, and decode
+;;; doesn't pretend otherwise: a captured id is simply not a live blob plan here. Checking the
+;;; output count up front matters, because a one-output plan must fail with no side effects
+;;; rather than run once and then disappoint the probe reader.
+;;;
+;;; A device verb still has a grammar on a CPU daemon. Clients tell a malformed request from a
+;;; backend that can't serve a good one, so arity, dimensions, alias pairs and tensor arguments
+;;; are judged before the refusal, in the order the C handlers judge them. Two answers aren't
+;;; refusals at all. No kernel can load here, so KERNEL_LIST is the empty list the C daemon
+;;; prints for an empty table, and CGRAPH_END with nothing capturing is its "no active CUDA
+;;; Graph capture". KERNEL_LOAD c11 is the one real loss: the C daemon compiles host C through a
+;;; C compiler, and this runtime won't grow that pipeline, so it says so instead of faking a
+;;; kernel that a later launch would have to invent work for.
+;;;
+;;; Ring binary frames keep their legacy shapes. An upload answers a text handle line, a download
+;;; answers a 12-byte header and raw bytes or a 0xFF-led error, and the 0x03 update goes to
+;;; io.compat_arrow_ckpt_bulk, which owns the bulk frame format for every other lane. Appended
+;;; output is best effort by contract: the first handle of a chained reply, at most 32 KiB, and
+;;; only when the raw bytes fit the response capacity beside the reply that named them.
+
+(module wire.daemon_plan_kernel_shm
+  (export daemon-decode-greedy! daemon-device-verb? daemon-device-dispatch daemon-shm-binary!)
+  (import cpu.rt_iface :as rt)
+  (import io.compat_arrow_ckpt_bulk :as compat)
+  (import ml.num :as num)
+  (import str :as s)
+
+  ;; One verb result, as every daemon family returns it.
+  (type Res (pair sym any))
+
+  ;; ---- Bounded numbers ----
+
+  ;; Digits from i on as an exact integer of at most max-val, or nil. The accumulator refuses
+  ;; the digit that would pass the bound, so a token of any length costs one linear scan and
+  ;; never builds an integer the size of the line.
+  (def- digits ((x str) (i i64) (acc int) (max-val int) (any bool)) -> (? int)
+    (if (fx>= i (len x))
+      (if any acc nil)
+      (let ((d (fx- (byte x i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (> acc (/ (- max-val d) 10)))
+          nil
+          (digits x (fx+ i 1) (+ (* acc 10) d) max-val t)))))
+
+  ;; A strict unsigned decimal u64, digits only.
+  (def- u64-of ((x str)) -> (? int) (digits x 0 0 18446744073709551615 nil))
+
+  ;; A strict decimal i64 with an optional minus sign and no plus sign.
+  (def- i64-of ((x str)) -> (? int)
+    (if (and (fx> (len x) 0) (fx= (byte x 0) 45))
+      (let ((v (digits x 1 0 9223372036854775808 nil))) (if (null v) nil (- 0 v)))
+      (digits x 0 0 9223372036854775807 nil)))
+
+  ;; A C i32 token, which the stream and graph parsers also bound to 32 bytes.
+  (def- i32-of ((x str)) -> (? int)
+    (let ((v (if (fx> (len x) 32) nil (i64-of x))))
+      (if (and (not (null v)) (>= v -2147483648) (<= v 2147483647)) v nil)))
+
+  ;; A number already checked into a small range, as a fixnum. Anything else is -1, which no
+  ;; caller that ran its bounds first can meet.
+  (def- fx ((v (? int))) -> i64 (if (and (not (null v)) (fixnump v)) v -1))
+
+  ;; The i64 at args[i], or nil when there is no such token.
+  (def- arg-i64 ((args (list str)) (i i64)) -> (? int)
+    (if (fx< i (len args)) (i64-of (nth i args)) nil))
+
+  ;; Tokens [lo, hi) of args. Both ends were checked against the length first.
+  (def- slice ((args (list str)) (lo i64) (hi i64) (acc (list str))) -> (list str)
+    (if (fx>= lo hi) (reverse acc) (slice args (fx+ lo 1) hi (cons (nth lo args) acc))))
+
+  ;; A live tensor a handle value names, or nil. A handle past the fixnum range can't live in
+  ;; this table, so it reads as stale rather than wrapping into a live one.
+  (def- live ((st rt/RtState) (h (? int))) -> (? rt/TensorSlot) !ffi
+    (if (or (null h) (not (fixnump h)) (fx<= h 0))
+      nil
+      (let ((r (rt/rt-tensor-get st h))) (if (eq (car r) 'ok) (cdr r) nil))))
+
+  ;; ---- PLAN_DECODE_GREEDY ----
+
+  ;; The one parse refusal for a decode whose counts don't account for its tokens.
+  (def- decode-usage () -> Res
+    (rt/err-val "ERR_PARSE" "PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>"))
+
+  ;; The refusal for a plan that isn't live or doesn't return the pair decode reads.
+  (def- decode-no-plan () -> Res
+    (rt/err-val "ERR_INVALID_ARG" "PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"))
+
+  ;; Stop ids as a set, or the parse refusal for the first token that isn't an i64.
+  (def- stop-set ((toks (list str)) (acc (map int bool))) -> Res
+    (if (null toks)
+      (rt/ok-val acc)
+      (let ((v (i64-of (car toks))))
+        (if (null v)
+          (rt/err-val "ERR_PARSE" "bad PLAN_DECODE_GREEDY stop id")
+          (stop-set (cdr toks) (map-put acc v t))))))
+
+  ;; The metadata slot for one step, judged again every time because a replay runs real ops.
+  ;; Borrowed memory is the mmap case this runtime can see, and it keeps the legacy refusal
+  ;; instead of letting the loop write a position into a mapped file.
+  (def- meta-slot ((st rt/RtState) (meta int)) -> Res !ffi
+    (let ((x (live st meta)))
+      (cond
+        ((or (null x) (not (fx= (rt/tensorslot-dtype x) 2)) (fx< (rt/tensorslot-numel x) 5)
+             (rt/tensorslot-is-cuda x) (fx= (rt/tensorslot-host-ptr x) 0))
+         (rt/err-val "ERR_STALE_HANDLE" "PLAN_DECODE_GREEDY metadata must be live i32 [>= 5]"))
+        ((rt/rt-tensor-borrowed? st (rt/tensorslot-handle x))
+         (rt/err-val "ERR_INVALID_ARG" "PLAN_DECODE_GREEDY metadata cannot be mmap or kv_pool"))
+        (t (rt/ok-val x)))))
+
+  ;; The token a probe [-id, witness] names, or -1 when the tensor or either lane can't be
+  ;; trusted. A wrong dtype or width is a non-finite probe to the client, as in C, where the
+  ;; reader starts from NaN lanes and only overwrites them for an exact f32 pair.
+  (def- probe-token ((st rt/RtState) (h int)) -> i64 !ffi
+    (let ((x (live st h)))
+      (if (or (null x) (not (fx= (rt/tensorslot-dtype x) 0)) (not (fx= (rt/tensorslot-numel x) 2))
+              (fx= (rt/tensorslot-host-ptr x) 0))
+        -1
+        (let ((a (ffi-read-f32 (rt/tensorslot-host-ptr x) 0))
+              (b (ffi-read-f32 (rt/tensorslot-host-ptr x) 4)))
+          (if (and (num/f64-finite-p a) (num/f64-finite-p b)
+                   (not (f64> a 0.0)) (not (f64< a -16777216.0)))
+            (f64->int (f64- 0.0 a))
+            -1)))))
+
+  ;; Handles of a PLAN_RUN reply, or nil when the text isn't exactly two canonical decimals.
+  ;; The admin runner writes them itself, so this is a guard against a changed reply shape
+  ;; being read as a probe rather than a check a client can provoke.
+  (def- pair-handles ((text any)) -> (? (list int))
+    (let ((toks (if (stringp text) (s/split-ws text) nil)))
+      (if (not (fx= (len toks) 2))
+        nil
+        (let ((a (u64-of (car toks))) (b (u64-of (cadr toks))))
+          (if (or (null a) (null b)) nil (list a b))))))
+
+  ;; Frees each handle that still lives. Outputs go before the next step, win or lose, so a
+  ;; long decode holds no more tensors than one replay made.
+  (def- free-live! ((st rt/RtState) (hs (list int))) -> nil !ffi
+    (cond
+      ((null hs) nil)
+      (t (let ((x (live st (car hs))))
+           (if x (rt/rt-tensor-free! st (rt/tensorslot-handle x)))
+           (free-live! st (cdr hs))))))
+
+  ;; One decode in progress: the PLAN_RUN arguments every step reuses, the metadata handle,
+  ;; the stop set, and how far the loop has got.
+  (struct Decode (run (list str)) (meta int) (stops (map int bool)) (steps i64) (bs i64))
+
+  ;; Appends the tokens to a reply buffer in order.
+  (def- push-tokens ((sb !strbuf) (xs (list i64))) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (push-tokens (strbuf-push-i64! (strbuf-push-byte! sb 32) (car xs)) (cdr xs))))
+
+  ;; "<status> <count> <tokens...>", built in one buffer because a decode may run a million
+  ;; steps and joining that many strings by concatenation would cost their square.
+  (def- decode-reply ((status i64) (rev (list i64))) -> Res
+    (let (((sb !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-new 64) status) 32)
+                                          (len rev))))
+      (rt/ok-val (push-tokens sb (reverse rev)))))
+
+  ;; Moves [token, position, page, offset, block table...] to the next position, or answers
+  ;; false when the context is full. The page comes from the tensor's own table, checked
+  ;; against its length before any lane is read or written.
+  (def- advance-meta! ((x rt/TensorSlot) (tok i64) (bs i64)) -> bool !ffi
+    (let* ((p (rt/tensorslot-host-ptr x)) (pos (fx+ (ffi-read-i32 p 4) 1)) (page (fx/ pos bs)))
+      (if (or (fx< pos 1) (fx> pos 2147483647) (fx>= page (fx- (rt/tensorslot-numel x) 4)))
+        nil
+        (progn
+          (ffi-write-i32 p 0 tok)
+          (ffi-write-i32 p 4 pos)
+          (ffi-write-i32 p 8 (ffi-read-u32 p (fx* (fx+ 4 page) 4)))
+          (ffi-write-i32 p 12 (fxmod pos bs))
+          t))))
+
+  ;; Runs steps until the plan stops, the probe fails, the context fills or a replay fails.
+  ;; A replay error comes back as itself, operation index and all, because the client sent a
+  ;; plan and that error is the plan's. The last requested token ends the loop before the
+  ;; position moves, so a request may end exactly at the context limit.
+  (def- (decode-steps! !e) ((st rt/RtState) (d Decode)
+                            (admin (fn (str (list str)) (? Res) !e))
+                            (done i64) (rev (list i64))) -> Res (!ffi !e)
+    (let ((m (meta-slot st (decode-meta d))))
+      (if (eq (car m) 'err)
+        m
+        (let* ((ran (funcall admin "PLAN_RUN" (decode-run d)))
+               (hs (if (and ran (eq (car ran) 'ok)) (pair-handles (cdr ran)) nil)))
+          (cond
+            ((null ran) (decode-no-plan))
+            ((eq (car ran) 'err) ran)
+            ((null hs) (rt/err-val "ERR_INTERNAL" "PLAN_DECODE_GREEDY: plan must return [probe, logits]"))
+            (t (let* ((tok (probe-token st (car hs))) (count (fx+ done 1)) (xs (cons tok rev)))
+                 (free-live! st hs)
+                 (cond
+                   ((rt/rt-poisoned? st)
+                    (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                   ((fx< tok 0) (decode-reply 2 rev))
+                   ((map-has (decode-stops d) tok) (decode-reply 1 xs))
+                   ((fx= count (decode-steps d)) (decode-reply 0 xs))
+                   (t (let ((again (meta-slot st (decode-meta d))))
+                        (cond
+                          ((eq (car again) 'err) again)
+                          ((advance-meta! (cdr again) tok (decode-bs d))
+                           (decode-steps! st d admin count xs))
+                          (t (decode-reply 3 xs)))))))))))))
+
+  ;; PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>.
+  ;; Counts are judged before the plan, the plan before the stop ids, and the KV handles only
+  ;; by the first replay, which is the C order and the one that keeps a bad stop id from
+  ;; hiding an unknown plan. n_kv stops at 4095 because the metadata is the 4096th input.
+  (def (daemon-decode-greedy! !e) ((st rt/RtState) (args (list str))
+                                   (admin (fn (str (list str)) (? Res) !e))) -> Res (!ffi !e)
+    (let* ((n (len args)) (steps (arg-i64 args 1)) (bs (arg-i64 args 2))
+           (meta (if (fx>= n 6) (u64-of (nth 3 args)) nil)) (nkv (fx (arg-i64 args 4)))
+           (fits (and (fx>= n 6) (fx<= 0 nkv) (fx<= nkv 4095)
+                      (fx>= n (fx+ nkv 6))))
+           (nstop (if fits (arg-i64 args (fx+ nkv 5)) nil)))
+      (cond
+        ((or (not fits) (null steps) (< steps 1) (> steps 1000000)
+             (null bs) (< bs 1) (> bs 2147483647) (null meta)
+             (null nstop) (< nstop 0) (> nstop 64) (not (= n (+ 6 (+ nkv nstop)))))
+         (decode-usage))
+        ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "PLAN_DECODE_GREEDY needs the CPU dispatcher"))
+        (t (let* ((plan (i64-of (car args)))
+                  (info (if (and plan (<= 1 plan) (<= plan 2147483647))
+                          (funcall admin "PLAN_INFO" (list (str plan)))
+                          nil))
+                  (outs (if (and info (eq (car info) 'ok) (mapp (cdr info)))
+                          (map-get-or (cdr info) "outputs" nil)
+                          nil)))
+             (if (not (fx= (len outs) 2))
+               (decode-no-plan)
+               (let ((stops (stop-set (slice args (fx+ nkv 6) n nil) (map))))
+                 (if (eq (car stops) 'err)
+                   stops
+                   (decode-steps! st
+                     (make-decode (append (list (str plan) (str (fx+ nkv 1)) (nth 3 args))
+                                          (append (slice args 5 (fx+ nkv 5) nil) (list "0")))
+                                  meta (cdr stops) (fx steps) (fx bs))
+                     admin 0 nil)))))))))
+
+  ;; ---- Kernels, graphs and streams ----
+
+  ;; The six device verbs this module answers for a CPU session.
+  (def daemon-device-verb? ((verb str)) -> bool
+    (if (member verb '("KERNEL_LOAD" "KERNEL_LAUNCH" "KERNEL_LIST"
+                       "CGRAPH_BEGIN" "CGRAPH_END" "STREAM_CREATE")) t nil))
+
+  ;; True when v is a u32 of at least lo.
+  (def- u32? ((v (? int)) (lo int)) -> bool (and (not (null v)) (<= lo v) (<= v 4294967295)))
+
+  ;; Alias pairs read:write over args[i, hi), or false for the first bad one. Positions stop
+  ;; at 63 and a pair may not name one argument twice.
+  (def- aliases? ((args (list str)) (i i64) (hi i64)) -> bool
+    (or (fx>= i hi)
+        (let* ((x (nth i args)) (q (string-find x ":" 0))
+               (r (if (fx< q 0) nil (i64-of (sub x 0 q))))
+               (w (if (fx< q 0) nil (i64-of (sub x (fx+ q 1) (len x))))))
+          (and r w (<= 0 r) (<= r 63) (<= 0 w) (<= w 63) (not (= r w))
+               (aliases? args (fx+ i 1) hi)))))
+
+  ;; The value of a trailing NAME=digits token: the number, 'big past u64, or nil when the
+  ;; token hasn't that shape at all.
+  (def- named-u64 ((x str) (name str)) -> any
+    (if (or (fx<= (len x) (len name)) (not (s/starts-with x name)))
+      nil
+      (let ((v (u64-of (sub x (len name) (len x)))))
+        (cond (v v) ((all-digits? x (len name)) 'big) (t nil)))))
+
+  ;; True when every byte from i on is a digit, with at least one.
+  (def- all-digits? ((x str) (i i64)) -> bool
+    (and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57)
+         (or (fx= (fx+ i 1) (len x)) (all-digits? x (fx+ i 1)))))
+
+  ;; KERNEL_LOAD kind name bx by bz shared aliases [read:write...] blob [DYN_SMEM=bytes].
+  ;; The shape, the dynamic shared memory, the aliases and the dimensions are judged in that
+  ;; order before the backend is, so a PTX request that could never load anywhere keeps its
+  ;; parse error and only a good one learns there's no CUDA context here.
+  (def- kernel-load ((args (list str))) -> Res
+    (let* ((n (len args)) (bad (rt/err-val "ERR_PARSE" "bad KERNEL_LOAD args"))
+           (range (rt/err-val "ERR_INVALID_ARG" "KERNEL_LOAD dims or DYN_SMEM out of u32 range"))
+           (kd (if (fx>= n 1) (car args) "")) (ptx (equal kd "ptx"))
+           (d (if (and (fx>= n 8) (or ptx (equal kd "c11")))
+                (list (arg-i64 args 2) (arg-i64 args 3) (arg-i64 args 4)
+                      (arg-i64 args 5) (arg-i64 args 6))
+                (list nil)))
+           (na (if (member nil d) -1 (fx (nth 4 d)))) (more (- n (+ 8 na))))
+      (if (or (< na 0) (> na 32) (not (or (= more 0) (= more 1))))
+        bad
+        (let ((dyn (if (= more 1) (named-u64 (nth (fx- n 1) args) "DYN_SMEM=") 0)))
+          (cond
+            ((null dyn) bad)
+            ((or (eq dyn 'big) (> dyn 4294967295)) range)
+            ((and (= more 1) (not ptx))
+             (rt/err-val "ERR_UNSUPPORTED" "KERNEL_LOAD DYN_SMEM requires a PTX kernel"))
+            ((not (aliases? args 7 (fx+ 7 na))) bad)
+            ((not (and (u32? (nth 0 d) 1) (u32? (nth 1 d) 1) (u32? (nth 2 d) 1) (u32? (nth 3 d) 0)))
+             range)
+            ((fx>= (len (nth 1 args)) 128) (rt/err-val "ERR_INVALID" "invalid kernel_load args"))
+            (ptx (rt/err-val "ERR_NO_CUDA" "PTX kernel requires CUDA"))
+            ((null (u64-of (nth (fx+ 7 na) args))) (rt/err-val "ERR_PARSE" "bad code blob_id"))
+            (t (rt/err-val "ERR_UNSUPPORTED"
+                           "KERNEL_LOAD c11 is not supported on the Pure Alien daemon; send a PTX kernel to a CUDA daemon")))))))
+
+  ;; The dtype a launch argument names, or -1. Aliases don't count, as in the C table.
+  (def- dtype-of ((x str)) -> i64
+    (let ((dt (rt/dtype-from-str x)))
+      (if (and (fx>= dt 0) (equal (rt/dtype-to-str dt) x)) dt -1)))
+
+  ;; The first bad launch argument's refusal, or nil. Tensor arguments must name a live tensor
+  ;; of the dtype they claim, and a writable one may not borrow its memory.
+  (def- launch-args? ((st rt/RtState) (args (list str)) (i i64) (hi i64)) -> (? Res) !ffi
+    (if (fx>= i hi)
+      nil
+      (let* ((x (nth i args)) (bad (rt/err-val "ERR_PARSE" "bad kernel arg spec"))
+             (q (if (and (fx>= (len x) 2) (fx= (byte x 1) 58)) (string-find x ":" 2) -1))
+             (w (fx- q 2)) (kind (if (fx> (len x) 0) (sub x 0 1) "")))
+        (cond
+          ((or (fx< q 0) (fx<= w 0) (fx>= w 16)) bad)
+          ((fx< (dtype-of (sub x 2 q)) 0) (rt/err-val "ERR_INVALID_ARG" "unknown dtype"))
+          ((not (member kind '("s" "r" "w"))) bad)
+          ((equal kind "s")
+           (if (fx= (fx+ q 1) (len x))
+             (rt/err-val "ERR_PARSE" "bad scalar value")
+             (launch-args? st args (fx+ i 1) hi)))
+          (t (let* ((h (u64-of (sub x (fx+ q 1) (len x)))) (slot (live st h)))
+               (cond
+                 ((null h) (rt/err-val "ERR_PARSE" "invalid handle integer"))
+                 ((null slot) (rt/err-val "ERR_STALE_HANDLE" "stale handle"))
+                 ((not (fx= (rt/tensorslot-dtype slot) (dtype-of (sub x 2 q))))
+                  (rt/err-val "ERR_INVALID_ARG" "kernel arg dtype mismatch"))
+                 ((and (equal kind "w") (rt/rt-tensor-borrowed? st (rt/tensorslot-handle slot)))
+                  (rt/err-val "ERR_INVALID_ARG" "cannot pass read-only mmap slot as writable slice"))
+                 (t (launch-args? st args (fx+ i 1) hi)))))))))
+
+  ;; True when every dimension in xs is a nonzero u32.
+  (def- dims? ((xs (list any))) -> bool (or (null xs) (and (u32? (car xs) 1) (dims? (cdr xs)))))
+
+  ;; KERNEL_LAUNCH kernel gx gy gz bx by bz checked count [argument...] [smem=bytes]. A good
+  ;; request still names a kernel this daemon never loaded, because no load can succeed here,
+  ;; and that id is the honest thing to refuse.
+  (def- kernel-launch ((st rt/RtState) (args (list str))) -> Res !ffi
+    (let* ((n (len args)) (bad (rt/err-val "ERR_PARSE" "bad KERNEL_LAUNCH args"))
+           (d (if (fx>= n 9)
+                (list (arg-i64 args 0) (arg-i64 args 1) (arg-i64 args 2) (arg-i64 args 3)
+                      (arg-i64 args 4) (arg-i64 args 5) (arg-i64 args 6) (arg-i64 args 7)
+                      (arg-i64 args 8))
+                (list nil))))
+      (if (member nil d)
+        bad
+        (let* ((na (fx (nth 8 d))) (more (- n (+ 9 na)))
+               (dyn (if (= more 1) (named-u64 (nth (fx- n 1) args) "smem=") 0)))
+          (cond
+            ((not (and (fx<= 1 (fx (car d))) (fx<= (fx (car d)) 4095) (fx<= 0 (fx (nth 7 d))) (fx<= (fx (nth 7 d)) 1)
+                       (fx<= 0 na) (fx<= na 64) (dims? (slice-any d 1 7))
+                       (or (= more 0) (= more 1)) (not (null dyn)) (not (eq dyn 'big))
+                       (< dyn 4294967296)))
+             bad)
+            (t (let ((e (launch-args? st args 9 (fx+ 9 na))))
+                 (or e (rt/err-val "ERR_INVALID" (cat "invalid kernel id " (str (car d))))))))))))
+
+  ;; Elements [lo, hi) of a list of parsed numbers.
+  (def- slice-any ((xs (list any)) (lo i64) (hi i64)) -> (list any)
+    (if (fx>= lo hi) nil (cons (nth lo xs) (slice-any xs (fx+ lo 1) hi))))
+
+  ;; One device verb on a session with no CUDA context. A declared graph group is judged before
+  ;; the backend, as in C, and this daemon has no process groups, so every named one is inactive.
+  (def daemon-device-dispatch ((st rt/RtState) (verb str) (args (list str))) -> Res !ffi
+    (let ((n (len args)))
+      (cond
+        ((equal verb "KERNEL_LOAD") (kernel-load args))
+        ((equal verb "KERNEL_LAUNCH") (kernel-launch st args))
+        ((equal verb "KERNEL_LIST")
+         (if (fx> n 0) (rt/err-val "ERR_PARSE" "KERNEL_LIST takes no args") (rt/ok-val "")))
+        ((equal verb "CGRAPH_END")
+         (if (fx> n 0)
+           (rt/err-val "ERR_PARSE" "CGRAPH_END takes no args")
+           (rt/err-val "ERR_INVALID_ARG" "no active CUDA Graph capture")))
+        ((equal verb "CGRAPH_BEGIN")
+         (cond
+           ((fx= n 0) (rt/err-val "ERR_UNSUPPORTED" "CUDA Graphs require CUDA Driver API support"))
+           ((fx> n 1) (rt/err-val "ERR_PARSE" "CGRAPH_BEGIN takes 0 or 1 args"))
+           (t (let ((pg (i32-of (car args))))
+                (if (or (null pg) (< pg 0))
+                  (rt/err-val "ERR_PARSE" "CGRAPH_BEGIN expects optional pg_id")
+                  (rt/err-val "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg))))))))
+        (t (if (and (fx<= n 1) (or (fx= n 0) (i32-of (car args))))
+             (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda")
+             (rt/err-val "ERR_PARSE" "STREAM_CREATE invalid arguments or state (code=-1)"))))))
+
+  ;; ---- Ring binary frames ----
+
+  ;; A little-endian u64 at byte i. The caller checked the frame holds it.
+  (def- le64 ((x str) (i i64) (k i64) (acc int)) -> int
+    (if (fx= k 0) acc (le64 x (fx+ i 1) (fx- k 1) (+ acc (* (byte x i) (fxshl 1 (fx* 8 (fx- 8 k))))))))
+
+  ;; Four little-endian bytes and eight, for the download header.
+  (def- le-bytes ((v int) (k i64) (acc str)) -> str
+    (if (fx= k 0) acc (le-bytes (/ v 256) (fx- k 1) (cat acc (bytes-byte (mod v 256))))))
+
+  ;; A text error line for a binary frame, clipped whole to the response capacity.
+  (def- frame-err ((code str) (msg str) (cap i64)) -> str
+    (let ((line (cat "ERR 0 0 " code " " msg "\n")))
+      (if (fx> (len line) cap) (sub line 0 cap) line)))
+
+  ;; The 0x01 upload: [1, dtype, 0, 0, numel u64, raw bytes], answered with "OK <handle>".
+  ;; The header is judged against the frame's real length before anything is allocated, so a
+  ;; numel that overflows or a payload that doesn't match it changes nothing.
+  (def- bin-upload! ((st rt/RtState) (frame str) (cap i64)) -> str !ffi
+    (compat/compat-io-guard! st "SHM_BIN_UPLOAD")
+    (cond
+      ((rt/rt-poisoned? st) (frame-err "ERR_SESSION_POISONED" "session is poisoned" cap))
+      ((fx< (len frame) 12) (frame-err "ERR_PARSE" "binary upload header truncated" cap))
+      ((fx> (byte frame 1) 9) (frame-err "ERR_INVALID_ARG" "unknown dtype code" cap))
+      (t (let* ((dt (byte frame 1)) (numel (le64 frame 4 8 0)) (want (* numel (rt/dtype-size dt))))
+           (cond
+             ((or (> numel 9223372036854775807) (> want 18446744073709551615))
+              (frame-err "ERR_INVALID_ARG" "binary upload numel overflow" cap))
+             ((not (= (- (len frame) 12) want))
+              (frame-err "ERR_INVALID_ARG" "binary upload byte size mismatch" cap))
+             (t (let ((made (rt/rt-tensor-alloc-uninit! st dt (list numel) nil)))
+                  (if (eq (car made) 'err)
+                    (frame-err (if (rt/rt-poisoned? st) "ERR_SESSION_POISONED" "ERR_OOM")
+                               (rt/rterr-msg (cdr made)) cap)
+                    (let ((slot (cdr made)))
+                      (if (fx> (rt/tensorslot-nbytes slot) 0)
+                        (ffi-write-bytes (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)
+                                         (sub frame 12 (len frame))))
+                      (let ((line (cat "OK " (str (rt/tensorslot-handle slot)) "\n")))
+                        (if (fx> (len line) cap) (sub line 0 cap) line)))))))))))
+
+  ;; The 0x02 download: exactly [2, 0, 0, 0, handle u64], answered with a zero header word,
+  ;; the byte count and the raw bytes. Borrowed memory refuses rather than risk a mapped file
+  ;; that shrank under us, which is the failure the C daemon guards with a signal handler.
+  (def- bin-download! ((st rt/RtState) (frame str) (cap i64)) -> str !ffi
+    (compat/compat-io-guard! st "SHM_BIN_DOWNLOAD")
+    (let* ((x (if (and (fx= (len frame) 12) (not (rt/rt-poisoned? st)))
+                (live st (le64 frame 4 8 0))
+                nil))
+           (msg (cond
+                  ((rt/rt-poisoned? st) "ERR_SESSION_POISONED session is poisoned")
+                  ((not (fx= (len frame) 12)) "ERR_PARSE binary download expects 12-byte request")
+                  ((null x) "ERR_STALE_HANDLE stale handle")
+                  ((rt/rt-tensor-borrowed? st (rt/tensorslot-handle x))
+                   "ERR_IO binary download mmap I/O error (SIGBUS: backing file truncated)")
+                  ((fx> (rt/tensorslot-nbytes x) (fx- cap 12))
+                   "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity")
+                  (t nil))))
+      (cond
+        (msg (let ((line (cat (bytes-byte 255) msg))) (if (fx> (len line) cap) (sub line 0 cap) line)))
+        ((null x) "")
+        (t (cat (le-bytes 0 4 "") (le-bytes (rt/tensorslot-nbytes x) 8 "")
+                (if (fx= (rt/tensorslot-nbytes x) 0) ""
+                  (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))))))
+
+  ;; The first handle of an "OK <id> <handle>...\n" reply, or nil. A reply without a trailing
+  ;; line break, without a handle, or with a handle past u64 names nothing to append.
+  (def- ok-first-handle ((reply str)) -> (? int)
+    (let ((n (len reply)))
+      (if (or (fx< n 6) (not (s/starts-with reply "OK ")) (not (fx= (byte reply (fx- n 1)) 10)))
+        nil
+        (let* ((a (string-find reply " " 3)) (b (if (fx< a 0) -1 (string-find reply " " (fx+ a 1))))
+               (hi (if (fx< b 0) (fx- n 1) b)))
+          (if (or (fx<= a 3) (null (u64-of (sub reply 3 a))))
+            nil
+            (let ((h (u64-of (sub reply (fx+ a 1) hi)))) (if (and h (> h 0)) h nil)))))))
+
+  ;; A chained reply with the raw bytes of its first output behind it, when they fit and the
+  ;; session is still healthy. Anything else leaves the plain reply intact, because the client
+  ;; can always download by handle.
+  (def- append-output ((st rt/RtState) (reply str) (cap i64)) -> str !ffi
+    (let ((x (if (rt/rt-poisoned? st) nil (live st (ok-first-handle reply)))))
+      (if (or (null x) (fx> (rt/tensorslot-nbytes x) 32768)
+              (fx> (rt/tensorslot-nbytes x) (fx- cap (len reply)))
+              (rt/rt-tensor-borrowed? st (rt/tensorslot-handle x)))
+        reply
+        (cat reply (if (fx= (rt/tensorslot-nbytes x) 0) ""
+                     (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x)))))))
+
+  ;; The binary callback wire.daemon_shm_loop calls, by tag. A staged-bulk guard names the verb
+  ;; the loop is standing in for, the update echoes its target handles, and an unknown tag
+  ;; answers nothing rather than inventing a frame.
+  (def daemon-shm-binary! ((st rt/RtState) (tag sym) (frame str) (cap i64)) -> str !ffi
+    (cond
+      ((eq tag 'stage-guard) (compat/compat-io-guard! st frame) "")
+      ((eq tag 'upload) (bin-upload! st frame cap))
+      ((eq tag 'download) (bin-download! st frame cap))
+      ((eq tag 'bulk-into)
+       (let ((r (compat/compat-io-shm-bulk-into! st frame)))
+         (if (eq (car r) 'ok)
+           (let ((line (cat "OK " (cdr r) "\n"))) (if (fx> (len line) cap) (sub line 0 cap) line))
+           (frame-err (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)) cap))))
+      ((eq tag 'append-output) (append-output st frame cap))
+      (t ""))))

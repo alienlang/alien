@@ -26,9 +26,14 @@
 ;;; - ALLOC stays with cli_entry, even though the admin module can answer it too. The daemon's
 ;;;   allocator seeds handles per process and its errors are pinned by live tests, so routing the
 ;;;   same name to two handlers could only drift.
-;;; - SHM_INIT, SHM_ENTER and SHM_DETACH stay unsupported. The admin module only marks a ring
-;;;   active, and serving that ring is a socket-loop change in cli_entry. Answering SHM_READY
-;;;   without serving anything would hang every client that believed the reply.
+;;; - SHM_INIT, SHM_ENTER and SHM_DETACH don't dispatch here. This session owns the ring loop
+;;;   from wire.daemon_shm_loop, over the admin session's pinned directory, while cli_entry
+;;;   drives it, because only the socket loop can send SHM_READY before it serves the ring and
+;;;   hand the loop a dispatcher for the frames inside. The admin module's own ring marks would
+;;;   lose that transport action, so they stay unrouted.
+;;; - BATCH_INLINE, PLAN_CREATE_INLINE and PLAN_DECODE_GREEDY do dispatch here, beside the blob
+;;;   plans they need. wire.daemon_plan_kernel_shm also answers the kernel, graph and stream
+;;;   verbs for a session with no CUDA context, after judging their arguments.
 ;;; - The EXT_MULTI chain is the safetensors verbs plus the verbs cpu.static_dispatch owns. The C
 ;;;   daemon batches only its extension chain, which is mostly GPU handlers this CPU daemon hasn't
 ;;;   got, so a batched CPU verb is a Pure Alien extension in the same spirit as RESHAPE. Core,
@@ -48,7 +53,7 @@
 
 (module wire.daemon_runtime
   (export DaemonRuntime daemon-runtime-open daemon-runtime-close!
-          daemon-runtime-dispatch! daemon-runtime-reply daemon-runtime-verb?)
+          daemon-runtime-dispatch! daemon-runtime-reply daemon-runtime-verb? daemon-runtime-shm)
   (import cpu.rt_iface :as rt)
   (import cpu.compat_paged_fused_emb :as pfe)
   (import cpu.static_dispatch :as cpud)
@@ -58,15 +63,17 @@
   (import io.wire_reply_v1 :as v1)
   (import str :as s)
   (import wire.core_admin_verbs :as admin)
+  (import wire.daemon_plan_kernel_shm :as pks)
+  (import wire.daemon_shm_loop :as shm)
 
   (type Reply (pair sym any))
 
   ;; The process-wide runtime session: the admin session, plus the state it was opened over.
   ;; The caller keeps the state and destroys it after daemon-runtime-close!.
-  (struct DaemonRuntime (st rt/RtState) (admin admin/AdminSession))
+  (struct DaemonRuntime (st rt/RtState) (admin admin/AdminSession) (ring shm/ShmLoop))
 
   ;; Names this module refuses to route, even though the admin session knows some of them.
-  ;; ALLOC belongs to the daemon entry point, and the ring verbs need a serving loop first.
+  ;; ALLOC belongs to the daemon entry point, and the ring verbs belong to its serving loop.
   (def- unrouted? ((verb str)) -> bool
     (or (equal verb "ALLOC") (s/starts-with verb "SHM_")))
 
@@ -83,6 +90,10 @@
              (equal verb "SLOT_INFO")
              (kv-pool-verb? verb)
              (not (null (admin/admin-verb-owner verb))))))
+
+  ;; The ring loop the entry point serves. It borrows the admin session's directory, so this
+  ;; session closes it before that one.
+  (def daemon-runtime-shm ((r DaemonRuntime)) -> shm/ShmLoop (daemonruntime-ring r))
 
   ;; Applies the startup pool cap through the admin verb that owns the counters, so the
   ;; cap a client can set later and the one from the environment share one code path.
@@ -109,12 +120,20 @@
            (if (not (eq (car made) 'ok))
              made
              (let ((bad (apply-pool-cap! (cdr made) pool-cap)))
-               (if (null bad)
-                 (rt/ok-val (make-daemonruntime st (cdr made)))
-                 (progn (admin/admin-close! (cdr made)) bad))))))))
+               (if (not (null bad))
+                 (progn (admin/admin-close! (cdr made)) bad)
+                 (let ((loop (shm/shm-loop-new (admin/admin-dir-fd (cdr made)) dir)))
+                   (if (null loop)
+                     (progn (admin/admin-close! (cdr made))
+                            (rt/err-val "ERR_OOM" "FFI handle table is full"))
+                     (rt/ok-val (make-daemonruntime st (cdr made) loop)))))))))))
 
-  ;; Removes blobs and ends the admin session. Closing twice is harmless, as in the admin module.
+  ;; Closes the ring, then removes blobs and ends the admin session. The ring goes first
+  ;; because it borrows the directory descriptor the admin session is about to close, and
+  ;; its close marks the header so a parked client wakes instead of hanging. Closing twice
+  ;; is harmless, as in both modules.
   (def daemon-runtime-close! ((r DaemonRuntime)) -> Reply !ffi
+    (shm/shm-loop-destroy! (daemonruntime-ring r))
     (admin/admin-close! (daemonruntime-admin r)))
 
   ;; ---- SLOT_INFO ----
@@ -268,8 +287,10 @@
   ;; ---- Dispatch and replies ----
 
   ;; Answers a verb this module owns, or nil when it belongs to the entry point or the CPU table.
-  ;; rest is the unsplit text after an EXT_MULTI verb and is ignored by every other verb, whose
-  ;; arguments arrive as the tokens the entry point already bounded.
+  ;; rest is the unsplit text after an EXT_MULTI or inline verb and is ignored by every other
+  ;; verb, whose arguments arrive as the tokens the entry point already bounded. Decode clears
+  ;; the failed operation index first, since its own parse errors run no admin verb, while a
+  ;; failing replay sets the index the reply should carry.
   (def daemon-runtime-dispatch! ((r DaemonRuntime) (ctx int) (req int) (verb str)
                                  (args (list str)) (rest str))
       -> (? Reply) (!actors !ffi !try)
@@ -284,7 +305,8 @@
   ;; admin session keeps its last index, so reading it for SLOT_INFO would blame an old batch.
   ;; EXT_MULTI and SLOT_INFO aren't admin verbs, so the owner check already leaves them out.
   (def- failed-op ((r DaemonRuntime) (verb str)) -> i64 !ffi
-    (if (not (null (admin/admin-verb-owner verb)))
+    (if (or (not (null (admin/admin-verb-owner verb)))
+            (member verb '("BATCH_INLINE" "PLAN_CREATE_INLINE" "PLAN_DECODE_GREEDY")))
       (admin/admin-last-failed-op (daemonruntime-admin r))
       0))
 
@@ -305,4 +327,9 @@
       ((eq (car res) 'err)
        (v1/format-v1-err req (failed-op r verb)
                          (rt/rterr-code (cdr res)) (rt/rterr-msg (cdr res))))
+      ;; A decode may name a million tokens, past the shared formatter's frame limit, and the
+      ;; legacy loop sized its payload from the request instead. The text is digits and spaces
+      ;; this module built, so framing it directly can't smuggle a control byte onto the wire.
+      ((and (equal verb "PLAN_DECODE_GREEDY") (eq (car res) 'ok) (stringp (cdr res)))
+       (cat "OK " (str req) " " (cdr res) "\n"))
       (t (v1/format-v1-reply req verb nil res)))))

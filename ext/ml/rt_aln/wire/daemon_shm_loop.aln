@@ -79,7 +79,9 @@
     (on-ring-detach (fn () bool !e)))
 
   ;; One control answer: 'reply for a finished line, 'enter when the caller should send SHM_READY and
-  ;; then serve, and 'shutdown for a BYE the caller still has to send.
+  ;; then serve, and 'shutdown for a BYE the caller still has to send. QUIT is a control line for
+  ;; the same reason SHUTDOWN is: a dispatcher that only returns text can't end the ring, so a
+  ;; BYE from inside it would leave the loop waiting for a client that already left.
   (struct ShmControl (action sym) (reply str))
 
   ;; One decoded bulk frame: flag 1 asks for appended output, the payload may be empty only when a
@@ -237,7 +239,8 @@
       (if (or (null st) (not (d/daemonheader-ok h)) (not (d/daemonheader-v1 h))
               (not (d/daemonheader-req-ok h))
               (not (or (equal verb "SHM_INIT") (equal verb "SHM_ENTER")
-                       (equal verb "SHM_DETACH") (equal verb "SHUTDOWN"))))
+                       (equal verb "SHM_DETACH") (equal verb "SHUTDOWN")
+                       (equal verb "QUIT"))))
         nil
         (let ((refused (funcall (shmloophooks-admit-control hooks) line))
               (req (d/daemonheader-req-id h)))
@@ -248,6 +251,9 @@
                  (cond
                    ((fx> (args-count args) 253)
                     (control-err hooks req "ERR_PARSE" "too many command tokens"))
+                   ;; QUIT ignores its arguments on the socket, and admit-control already
+                   ;; refused a poisoned one, so only the token cap stands before its BYE.
+                   ((equal verb "QUIT") (make-shmcontrol 'shutdown (d/daemon-fmt-ok req "BYE")))
                    ((equal verb "SHM_INIT") (init! l st hooks req args))
                    (t (switch st hooks req args (equal verb "SHM_ENTER") in-ring))))))))))
 

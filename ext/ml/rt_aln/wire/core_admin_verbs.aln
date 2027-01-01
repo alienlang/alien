@@ -7,6 +7,8 @@
 ;;;   DOWNLOAD handle -> id path nbytes                   DOWNLOAD_INLINE handle -> INLINE nbytes [hex] or BLOB id path nbytes
 ;;;   EPOCH_PUSH -> depth    EPOCH_KEEP handle            EPOCH_POP nkeep [handle ...] -> tensors freed
 ;;;   BATCH_RUN blob -> handles                           PLAN_CREATE blob -> plan id  PLAN_FREE plan
+;;;   BATCH_INLINE and PLAN_CREATE_INLINE take the same programs from the unsplit rest of a line,
+;;;   through admin-batch-inline! and admin-plan-create-inline! rather than the token dispatch.
 ;;;   PLAN_RUN plan ni [in ...] nd [donate ...] [ASYNC] -> handles
 ;;;   PLAN_PROFILE plan ni [in ...] -> timings            PLAN_INFO plan -> map of counters
 ;;;   PLAN_CG_PATCH plan 0|1 -> cgraph=0                  SET_DETERMINISTIC, SET_TF32, SET_PLAN_CGRAPH 0|1
@@ -65,7 +67,8 @@
 (module wire.core_admin_verbs
   (export AdminSession admin-open admin-close! admin-dispatch! admin-verb-names admin-verb-owner admin-register-tags!
           admin-last-failed-op admin-live-bytes admin-peak-bytes admin-epoch-depth admin-kept-count admin-deterministic? admin-tf32?
-          admin-cgraph-mode admin-shm-active? admin-shm-ptr mmap-failed?)
+          admin-cgraph-mode admin-shm-active? admin-shm-ptr admin-dir-fd admin-reset-failed-op!
+          admin-batch-inline! admin-plan-create-inline! mmap-failed?)
   (import core.exact_f32_parse :as f32)
   (import cpu.compat_paged_fused_emb :as pfe)
   (import cpu.ops :as ops)
@@ -252,6 +255,18 @@
   (def admin-shm-ptr ((a AdminSession)) -> int !ffi
     (if (not (live-session? a)) 0
       (let ((r (admin-shm-ring (admin-of a)))) (if (null r) 0 (shm/shm-ring-base r)))))
+
+  ;; The pinned session directory descriptor. The socket loop borrows it for the shared-memory
+  ;; ring, which has to create rpc.shm in exactly the directory blobs already live in; closing
+  ;; it stays with admin-close!, so a borrower must finish before that call.
+  (def admin-dir-fd ((a AdminSession)) -> i64 (adminsession-dir-fd a))
+
+  ;; Clears the failed operation index before a verb this module doesn't dispatch itself, such
+  ;; as PLAN_DECODE_GREEDY, can report one. Without it a parse error ahead of any admin call
+  ;; would blame an operation from an earlier batch.
+  (def admin-reset-failed-op! ((a AdminSession)) -> nil !ffi
+    (if (live-session? a) (save! a (admin-with-failed-op (admin-of a) 0)))
+    nil)
 
   ;; ---- Tokens ----
 
@@ -1539,7 +1554,48 @@
         ((and (not on) (not (admin-shm-on m))) (bad-arg "SHM_DETACH requires active SHM session"))
         (t (save! a (admin-with-shm-on m on)) (rt/ok-val (if on "SHM_READY" "SHM_DETACHED"))))))
 
-  ;; ---- Dispatch ----
+  ;; ---- Inline programs and dispatch ----
+
+  ;; Why this session may not run anything, or nil. A forked child, a closed session and a
+  ;; poisoned one refuse every verb before its arguments are read, and a device state isn't
+  ;; ours at all. verb only names the refusal the device case spells.
+  (def- session-refusal ((a AdminSession) (verb str)) -> (? Reply) !ffi
+    (cond
+      ((not (fx= (c-getpid) (adminsession-pid a))) (rt/err-val "ERR_CLOSED" "session belongs to another process"))
+      ((not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) (rt/err-val "ERR_CLOSED" "session is closed"))
+      ((rt/rt-poisoned? (adminsession-st a)) (fail-at! a 0 (rt/err-val "ERR_SESSION_POISONED" "session is poisoned")))
+      ((rt/rt-is-cuda (adminsession-st a)) (rt/err-val "ERR_NO_CUDA" (cat verb " requires a CPU runtime")))
+      (t nil)))
+
+  ;; An inline body as the blob text it stands for. The C daemon turns every semicolon of
+  ;; PLAN_CREATE_INLINE into a line break and lets its batch splitter treat one the same way,
+  ;; so both verbs share this one reading, a semicolon inside a path included. Leading spaces
+  ;; and tabs go too, because the caller's rest of line still carries the separator after the
+  ;; verb while the C rest starts behind it.
+  (def- inline-text ((text str) (i i64)) -> str
+    (if (and (fx< i (len text)) (or (fx= (byte text i) 32) (fx= (byte text i) 9)))
+      (inline-text text (fx+ i 1))
+      (s/replace-all (sub text i (len text)) ";" "\n")))
+
+  ;; BATCH_INLINE, from the unsplit rest of the request line. It runs the blob batch runner
+  ;; itself, so prevalidation, donate, expiry, the failed operation index and the poison a
+  ;; failure after an overwrite leaves behind can't drift from BATCH_RUN. The caller bounds
+  ;; the line (16 MiB on the socket, the ring capacity in shared memory), and the runner's
+  ;; own counts bound the program inside it.
+  (def admin-batch-inline! ((a AdminSession) (text str)) -> Reply !ffi
+    (let ((refused (session-refusal a "BATCH_INLINE")))
+      (if refused refused
+        (progn (save! a (admin-with-failed-op (admin-of a) 0))
+               (run-batch-text! a (inline-text text 0))))))
+
+  ;; PLAN_CREATE_INLINE, from the unsplit rest of the request line, through the blob plan
+  ;; creator for the same reason. An empty body is the one spelling that differs: C reads no
+  ;; blob here, so it names the buffer rather than a failed read.
+  (def admin-plan-create-inline! ((a AdminSession) (text str)) -> Reply !ffi
+    (let ((refused (session-refusal a "PLAN_CREATE_INLINE")) (body (inline-text text 0)))
+      (if refused refused
+        (progn (save! a (admin-with-failed-op (admin-of a) 0))
+               (if (equal body "") (parse-err "invalid plan buffer length") (create-plan! a body))))))
 
   ;; EPOCH_PUSH. Like RESET_PEAK, it ignores arguments, as in the C daemon. The next handle is word 0 of the state.
   ;; Depth is kept as an integer so push and depth are O(1) instead of walking the marks list.
@@ -1588,11 +1644,8 @@
   ;; one refuse every verb before its arguments are read.
   (def admin-dispatch! ((a AdminSession) (verb str) (args (list str))) -> (? Reply) !ffi
     (let ((tag (map-get-or (verb-tags) verb 0)))
-      (cond
-        ((fx= tag 0) nil)
-        ((not (fx= (c-getpid) (adminsession-pid a))) (rt/err-val "ERR_CLOSED" "session belongs to another process"))
-        ((not (fx= (ffi-handle-valid-p (adminsession-cell a)) 1)) (rt/err-val "ERR_CLOSED" "session is closed"))
-        ((rt/rt-poisoned? (adminsession-st a)) (fail-at! a 0 (rt/err-val "ERR_SESSION_POISONED" "session is poisoned")))
-        ((rt/rt-is-cuda (adminsession-st a)) (rt/err-val "ERR_NO_CUDA" (cat verb " requires a CPU runtime")))
-        (t (save! a (admin-with-failed-op (admin-of a) 0))
-           (run-tag! a tag args))))))
+      (if (fx= tag 0) nil
+        (let ((refused (session-refusal a verb)))
+          (if refused refused
+            (progn (save! a (admin-with-failed-op (admin-of a) 0))
+                   (run-tag! a tag args))))))))

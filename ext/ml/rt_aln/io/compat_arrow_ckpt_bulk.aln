@@ -68,7 +68,7 @@
   (import io.path_guard :as pg)
   (import str :as s)
   (export register-compat-io-verbs! compat-io-call compat-io-call-with compat-io-verb-names
-          compat-io-open! compat-io-close! compat-io-ring! compat-io-guard!)
+          compat-io-open! compat-io-close! compat-io-ring! compat-io-guard! compat-io-shm-bulk-into!)
 
   ;; Modules that bind one C symbol must agree on its signature, so these match the other rt_aln modules.
   (extern-c cio-openat "openat" ((fd i32) (name c-str) (flags i32) (mode u32)) -> i32)
@@ -2823,6 +2823,27 @@
             (save-bulk! st ses (bulkstate-with-ring bk
                                  (if (= req 0) nil (make-bulkring req cap reply (bulkstate-ring-ticket bk))))))
           (rt/ok-val 0)))))
+
+  ;; The shared-memory 0x03 in-place update, from the private snapshot the ring loop already
+  ;; took. A staged part ends first, exactly as the legacy frame aborted one, and the size
+  ;; gate comes before the frame parser so a hostile length can't reach a descriptor. What
+  ;; runs after that is apply-frame! itself, so this lane and UPLOAD_MULTI_INTO can't drift
+  ;; on targets, overlap or the handles they echo. The reply text is those handles.
+  (def compat-io-shm-bulk-into! ((st rt/RtState) (frame str)) -> (pair sym any) !ffi
+    (let ((r (session-get! st)))
+      (if (eq (car r) 'err) r
+        (let* (((ses CompatSession) (abort-part! st (cdr r))) (size (len frame)))
+          (cond
+            ((rt/rt-is-cuda st) (bad "ERR_NO_CUDA" "binary bulk frames require a CPU session here"))
+            ((rt/rt-poisoned? st) (bad "ERR_SESSION_POISONED" "session is poisoned"))
+            ((or (fx< size 8) (fx> size 262144)) (bad "ERR_INVALID_ARG" "binary bulk frame size"))
+            (t (let ((buf (alloc! size)))
+                 (if (= buf 0)
+                   (bad "ERR_OOM" "bulk host buffer allocation failed")
+                   (let ((_ (ffi-write-bytes buf size frame))
+                         (out (apply-frame! st ses buf size t (now-ns))))
+                     (ffi-free-buf buf size)
+                     out)))))))))
 
   ;; Closes every Arrow file.
   (def- close-arrows! ((files (map i64 ArrowFile)) (ids (list i64))) -> i64 !ffi
