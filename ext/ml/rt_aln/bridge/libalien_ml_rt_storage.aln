@@ -40,17 +40,13 @@
 
 ;; Entries 0 to 12 are indexed by the negated ABI status, including zero for no error. Entries 13 and 14
 ;; name an accelerator that is not built in, 15 is the prefix of the unknown-backend text, and 16 is the
-;; symbol whose address becomes the destructor of the buffer key. An out-of-range index keeps the
-;; empty diagnostic of index 0, matching the caller that already maps a non-integer status to zero.
+;; symbol whose address becomes the destructor of the buffer key.
+
+;; Returns a NUL-terminated diagnostic whose lifetime is independent of the registry. The index
+;; goes straight to table-ref, as it did over the const pointer table, so an index outside 0 to
+;; 16 traps with SIGILL rather than quietly answering with some other message.
 (def ml_bridge_message ((idx i64)) -> i64
-  (return (cond
-    ((= idx 0) (table-ref messages 0)) ((= idx 1) (table-ref messages 1)) ((= idx 2) (table-ref messages 2))
-    ((= idx 3) (table-ref messages 3)) ((= idx 4) (table-ref messages 4)) ((= idx 5) (table-ref messages 5))
-    ((= idx 6) (table-ref messages 6)) ((= idx 7) (table-ref messages 7)) ((= idx 8) (table-ref messages 8))
-    ((= idx 9) (table-ref messages 9)) ((= idx 10) (table-ref messages 10)) ((= idx 11) (table-ref messages 11))
-    ((= idx 12) (table-ref messages 12)) ((= idx 13) (table-ref messages 13)) ((= idx 14) (table-ref messages 14))
-    ((= idx 15) (table-ref messages 15)) ((= idx 16) (table-ref messages 16))
-    (t (table-ref messages 0)))))
+  (return (table-ref messages idx)))
 
 ;; Views one bridge heap block as words. A pin holds refs, data and bytes in words 0 to 2, while an
 ;; exported descriptor block holds manager_ctx in word 6 and its pin in word 16, past the shape.

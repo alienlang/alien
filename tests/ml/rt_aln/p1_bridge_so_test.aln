@@ -67,6 +67,21 @@
               "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--file" entry))))
     so))
 
+;; The storage leaf also has to compile for arm64 Mach-O, because the const pointer table it
+;; once used had no Mach-O form at all, and a Linux-only build can't notice that coming back.
+;; Checking the header as well as the exit code keeps an ELF object, or an empty file a failed
+;; write left behind, from passing as a Mach-O compile.
+(def- check-macho-storage ((wd str) (alien str) (flags (list str))) -> nil (!exec !fs-ro !io)
+  (let* ((obj (sh/path-join wd "ml_bridge_storage_macho.o"))
+         (_ (checked-output
+              (list alien (car flags) "--alien-s" "--target" "aarch64-apple-darwin" "--allow-static-mut"
+                    "--allow-extern-c" "--hidden" "--out-obj" obj
+                    "--file" "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln")))
+         (b (read-file obj)))
+    (check (and (fx>= (len b) 20) (fx= (byte b 0) 207) (fx= (byte b 1) 250) (fx= (byte b 2) 237)
+                (fx= (byte b 3) 254) (fx= (byte b 4) 12) (fx= (byte b 7) 1))
+      "the storage leaf compiles to an arm64 Mach-O 64 object")))
+
 ;; Look up an exact exported name and reject unresolved symbols before an indirect call.
 (def- sym ((lib int) (name str)) -> int !ffi
   (let ((p (c-sym lib name)))
@@ -2255,6 +2270,7 @@
 ;; The 105-byte scratch holds a 32-byte command, one guard byte, a 64-byte dst
 ;; and eight guard bytes after it.
 (def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !fs !fs-ro !io !try)
+  (check-macho-storage wd alien flags)
   (let* ((so (build-bridge wd alien target flags)) (worker-so (sh/path-join wd "worker.so")))
     (checked-output (cons alien (append flags
       (list "--lib" "--lib-prefix" "p1_worker_" "--lib-dir" "lib" "--link-shared" worker-so
