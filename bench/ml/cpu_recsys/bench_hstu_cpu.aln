@@ -235,11 +235,13 @@
 (def- parse-int-list ((xs (list str)) (acc (list i64))) -> (list i64)
   (if (null xs) (reverse acc) (parse-int-list (cdr xs) (cons (s/parse-int-strict (car xs)) acc))))
 
-;; Parses "--flag value" style options into a map.
+;; Parses "--flag value" style options into a map. A trailing flag with no operand
+;; aborts, because dropping it would silently run a different benchmark than the one
+;; asked for, a missing --base-repo row most of all.
 (def- parse-opts ((args (list str)) (acc (map str str))) -> (map str str)
-  (if (or (null args) (null (cdr args)))
-    acc
-    (parse-opts (cdr (cdr args)) (put acc (car args) (car (cdr args))))))
+  (cond ((null args) acc)
+        ((null (cdr args)) (error (cat "bench: " (car args) " needs a value")))
+        (t (parse-opts (cdr (cdr args)) (put acc (car args) (car (cdr args)))))))
 
 ;; Compiles a worker binary for lib-dir into out. A worker this run asked for isn't optional,
 ;; so a build failure aborts with the compiler's own output instead of dropping the row and

@@ -655,7 +655,7 @@
          ;; launches the path the builder returns, because a Pure-Alien build has its own name.
          (rt-bin (sh/abs-path (assert-ok "build alien-ml-rt"
                                 (rt/rt-build-daemon-requiring "." "bench_serve_v2"
-                                  (bench-daemon-verbs) (list "cpu_threads" "active_handles")))))
+                                  (bench-daemon-verbs) (list "cpu_threads" "active_handles" "active_blobs")))))
          (_c1 (assert-true "build serve_recsys -O2"
                            (fx= (at (sh/exec-timeout 180 nil
                                       (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"

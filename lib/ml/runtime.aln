@@ -351,6 +351,32 @@
   (def rt-fast-raw-rpc! ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
     (if (or (fx= (len line) 0) (has-ctl-char-p line)) (cons 'err "rt-fast-raw-rpc!: expected one clean V1 line")
       (rt-raw-rpc sess line)))
+  ;; True when x is a canonical integer, negative allowed, as an ERR return code is.
+  (def- rc-text-p ((x str)) -> bool
+    (let* ((neg (and (fx> (len x) 1) (fx= (byte x 0) 45))) (d (if neg (sub x 1 (len x)) x)))
+      (and (fx> (len d) 0) (not (equal x "-0"))
+           (or (equal d "0") (not (fx= (byte d 0) 48)))
+           (s/digits-p d))))
+  ;; True when every byte from i on can sit in an error code.
+  (def- err-code-chars-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (let ((c (byte x i)))
+          (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+               (err-code-chars-p x (fx+ i 1))))))
+  ;; True only for a whole V1 error frame answering id-str: "ERR <id> <rc> <CODE> ...",
+  ;; where the code carries ERR_ or is one of the closed legacy names. Anything shorter,
+  ;; like "ERR not-a-v1-reply" or a reply for another request, isn't a daemon error at
+  ;; all, so no caller can classify it as a missing verb or a rejected argument.
+  (def- v1-err-p ((resp str) (id-str str)) -> bool
+    (let ((toks (s/split-ws resp)))
+      (and (fx>= (len toks) 4) (equal (nth 0 toks) "ERR") (equal (nth 1 toks) id-str)
+           (rc-text-p (nth 2 toks))
+           (let ((code (nth 3 toks)))
+             (or (and (s/starts-with code "ERR_") (fx> (len code) 4) (err-code-chars-p code 4))
+                 (not (null (member code '("ALIAS_ERR" "ALLOC_FAIL" "BAD_ARG" "BAD_ARGS" "BAD_DTYPE"
+                                            "BAD_HANDLE" "BAD_OP" "BAD_SHAPE" "BATCH_FORBIDDEN" "DIV_ZERO"
+                                            "IO_ERROR" "NON_FINITE" "OOB" "OOM" "OVERFLOW" "SHAPE_MISMATCH"
+                                            "UNSUPPORTED" "UNSUPPORTED_BACKEND" "WPACK_ACTIVE")))))))))
   ;; Exchanges a pre-framed clean line and extracts only the payload after matching its ID.
   (def- rt-rpc-framed ((sess RtSession) (id-str str) (line str)) -> (pair sym any) (!net !try)
     (let ((rr (rt-raw-rpc sess line)))
@@ -364,7 +390,7 @@
                  ((or (not (string-eq-at resp 3 id-str)) (and (fx< end n) (not (fx= (byte resp end) 32))))
                   (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str ", got " resp)))
                  ((fx= end n) (cons 'ok "")) (t (cons 'ok (sub resp (fx+ end 1) n))))))
-            ((s/starts-with resp "ERR ") (cons 'err resp))
+            ((v1-err-p resp id-str) (cons 'err resp))
             (t (cons 'err (cat "rt-rpc: unexpected response: " resp))))))))
   ;; Adds the V1 framing to a command already validated by its caller.
   (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)

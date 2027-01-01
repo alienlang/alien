@@ -456,6 +456,8 @@
                  (t (cat "OK " rid " backend=cpu peak_bytes=0 cpu_threads=1 active_handles=0\n"))))
           ((equal verb "SHM_INIT") (cat "ERR " rid " 0 ERR_UNSUPPORTED SHM_INIT not supported on CPU\n"))
           ((equal verb "BROKEN") "GARBAGE not-a-v1-reply\n")
+          ((equal verb "BADERR") "ERR not-a-v1-reply\n")
+          ((equal verb "WRONGID") "ERR 999999 0 ERR_PARSE other request\n")
           ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "UPLOAD"))
            (cat "ERR " rid " 0 ERR_UNSUPPORTED UPLOAD not supported on CPU\n"))
           ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "PLAN_RUN"))
@@ -505,14 +507,17 @@
 (def- fake-log ((dir str)) -> str !fs-ro
   (let ((log (sh/path-join dir "log"))) (if (sh/file-p log) (read-file log) "<absent>")))
 
-;; Run rt-build-daemon-requiring in a fresh worker under mode and scenario, in a scratch
-;; directory of its own so its socket and log can't be another case's. Returns (output . log).
+;; Run rt-build-daemon-requiring in a fresh worker under mode and scenario. The daemon's
+;; socket and log sit in a short directory of their own under /tmp, removed on every path,
+;; because the nested case directory under a long TMPDIR can pass the 125-byte sun_path
+;; limit and fail a case that has nothing to do with paths. Returns (output . log), with
+;; the log read before the directory goes away.
 (def- requiring-case ((self str) (cwd str) (root str) (tmp str) (bin str) (name str) (scenario str)
-                      (mode str) (verbs str) (fields str)) -> (pair str str) (!fs !fs-ro !exec)
-  (let ((dir (sh/path-join tmp (cat "g-" name))))
-    (sh/mkdir-p dir)
-    (cons (worker self cwd (fake-env bin dir scenario) mode (list "--requiring" root verbs fields))
-          (fake-log dir))))
+                      (mode str) (verbs str) (fields str)) -> (pair str str) (!fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "rt"
+    (lambda ((dir str))
+      (cons (worker self cwd (fake-env bin dir scenario) mode (list "--requiring" root verbs fields))
+            (fake-log dir)))))
 
 ;; Run build-daemon-in-mode in a fresh worker whose process switch says something else, so
 ;; the explicit mode is the only thing that can explain which daemon comes back.
@@ -537,7 +542,7 @@
 ;; point has just changed, so a build that reached the Pure-Alien side would have to republish
 ;; it: the unchanged inode is what shows auto and mode 0 never touched that side at all.
 (def- requiring-build-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (pure str))
-  -> nil (!io !fs !fs-ro !exec)
+  -> nil (!io !fs !fs-ro !exec !try)
   (write-file (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln") (fake-daemon-source))
   (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
          (hash (s/trim (worker self cwd env "auto" (list "--legacy-hash" root))))
@@ -571,7 +576,7 @@
 ;; to end with its shutdown in the log, the errors included, and the missing-capability errors
 ;; are compared whole so an empty clause can't slip into the message.
 (def- requiring-probe-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (pure str))
-  -> nil (!io !fs !fs-ro !exec)
+  -> nil (!io !fs !fs-ro !exec !try)
   (let ((stopped "start\nshutdown\n") (verbs (probe-verbs)) (fields (probe-fields)))
     (check-case "mode 1 names the exact missing verbs and INFO fields, then stops the session"
       (missing-err pure "missing verbs: UPLOAD, PLAN_RUN; missing INFO fields: peak_bytes, active_handles")
@@ -588,6 +593,14 @@
       (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure
            ": probing BROKEN failed: rt-rpc: unexpected response: GARBAGE not-a-v1-reply\n")
       (requiring-case self cwd root tmp bin "rpc" "ok" "1" "UPLOAD,BROKEN,SYNC" fields) stopped)
+    (check-case "a bare ERR prefix isn't a daemon error, so the probe fails loudly"
+      (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure
+           ": probing BADERR failed: rt-rpc: unexpected response: ERR not-a-v1-reply\n")
+      (requiring-case self cwd root tmp bin "baderr" "ok" "1" "UPLOAD,BADERR,SYNC" fields) stopped)
+    (check-case "an ERR frame for another request isn't this verb's answer either"
+      (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure
+           ": probing WRONGID failed: rt-rpc: unexpected response: ERR 999999 0 ERR_PARSE other request\n")
+      (requiring-case self cwd root tmp bin "wrongid" "ok" "1" "UPLOAD,WRONGID,SYNC" fields) stopped)
     (let ((got (requiring-case self cwd root tmp bin "info" "info-error" "1" verbs fields)))
       (check "a daemon that won't answer INFO fails with its own error and still stops"
         (and (s/starts-with (car got)
@@ -646,7 +659,7 @@
            (equal (rb/capability-gated-mode "yes") "yes")))))
 
 ;; Reuse a single foreign checkout and its script/artifact caches across checks.
-(def- suite ((self str) (cwd str) (tmp str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
+(def- suite ((self str) (cwd str) (tmp str) (ld str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/path-join tmp "b/checkout")) (out (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
          (bin (install-driver cwd tmp ld)))
     (fixture root)
