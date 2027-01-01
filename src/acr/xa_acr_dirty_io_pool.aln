@@ -1269,8 +1269,9 @@ wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tail
              ;; classified below before anything keeps it.
              (first i64 (or (if (and append_p (== disp 1)) app access)
                             (if (== disp 1) 65536 0)))
-             ;; OPEN_REPARSE_POINT for both pins, plus BACKUP_SEMANTICS for directories.
-             (attrs i64 (if (== flags 576) 35651584 (if (or (== disp 1) (== flags 448)) 2097280 128))) (granted i64 first) (only i64 0) (rc i64 0)
+             ;; OPEN_REPARSE_POINT for both pins, plus BACKUP_SEMANTICS so the handle inspection
+             ;; can tell a directory opened as a regular file (448) from a regular file.
+             (attrs i64 (if (or (== flags 576) (== flags 448)) 35651584 (if (== disp 1) 2097280 128))) (granted i64 first) (only i64 0) (rc i64 0)
              (created i64 0) (h i64 0))
         (if (or (== mode 3) (and (== mode 0) truncating)) (ret -22))
         ;; The slot and its close come first, before CreateFileW does. The reservation holds no

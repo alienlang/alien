@@ -132,7 +132,7 @@
     (check "absent unlink and rename" (and (null (sys-unlink gone)) (null (sys-rename gone (cat dir "/other")))))
     (check "absent open" (fx< (fd-open gone 0 0) 0))
     (check "device open" (fx< (fd-open "NUL" 0 0) 0))
-    (check "device pin open" (and (fx< (fd-open "NUL" 448 0) 0) (fx< (fd-open "NUL" 576 0) 0)))
+    (check "device pin open" (and (fx= (fd-open "NUL" 448 0) -22) (fx= (fd-open "NUL" 576 0) -22)))
     (check "closed descriptor" (fx< (fd-close 1000000) 0))))
 
 ;; The same calls through function values, which use a different dispatch path from direct calls.
@@ -195,10 +195,10 @@
     (check "mkdir by dots" (and (null (sys-mkdir (cat none "/."))) (null (sys-mkdir (cat none "/../new"))) (null (sys-stat none)) (null (sys-stat (cat dir "/new")))))
     (let ((dfd (fd-open dir 576 0)) (rfd (fd-open f 448 0)))
       (check "pin directory and regular file" (and (fx>= dfd 0) (fx>= rfd 0)))
-      (let ((rd (xa-try (lambda () (sys-fd-read-bytes dfd 16)))))
-        (check "reading a pinned directory is refused" (or (eq (at rd 0) 'err) (and (numberp (at rd 1)) (fx< (at rd 1) 0)))))
+      (check "reading a pinned directory is refused"
+        (eq (at (xa-try (lambda () (sys-fd-read-bytes dfd 16))) 0) 'err))
       (check "close both pins" (and (fx= (fd-close dfd) 0) (fx= (fd-close rfd) 0))))
-    (check "reject wrong pin kinds" (and (fx= (fd-open f 576 0) -20) (fx< (fd-open dir 448 0) 0)))
+    (check "reject wrong pin kinds" (and (fx= (fd-open f 576 0) -20) (fx= (fd-open dir 448 0) -21)))
     (check "open by dots" (equal (list (fd-open (cat none "/.") 5 420) (fd-open (cat f "/.") 0 0) (fd-open (cat none "/../dot-file") 0 0) (fd-open (cat f "/") 0 0) (fd-open (cat f "/a") 5 420)) (list -2 -20 -2 -20 -20)))
     (check "stat by dots" (and (null (sys-stat (cat f "/."))) (null (sys-lstat (cat none "/.."))) (nth 3 (sys-stat (cat x "/sub/..")))))
     (check "listing by dots" (equal (list (sys-readdir-result (cat x "/sub/..")) (sys-readdir-result (cat f "/a/../..")) (sys-readdir-result (cat f "//.."))) (list (list "sub") -20 -20)))
