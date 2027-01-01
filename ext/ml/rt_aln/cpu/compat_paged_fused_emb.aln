@@ -43,7 +43,7 @@
 
 (module cpu.compat_paged_fused_emb
   (export register-compat-paged-fused-emb-verbs! compat-pfe-call compat-pfe-open! compat-pfe-teardown!
-          compat-pfe-kv-pool? compat-pfe-mapped? compat-pfe-paged-total compat-pfe-roots)
+          compat-pfe-kv-pool? compat-pfe-kv-pool-slot? compat-pfe-mapped? compat-pfe-paged-total compat-pfe-roots)
   (import cpu.bf16 :as bf)
   (import cpu.rt_iface :as rt)
   (import cpu.simd_kernels :as simd)
@@ -304,6 +304,13 @@
 
   ;; True for a tensor that KV_POOL_ALLOC made. Only the KV and attention verbs may write to one.
   (def compat-pfe-kv-pool? ((st rt/RtState) (x rt/TensorSlot)) -> bool !ffi (fx= (kind-of st x) (KV-POOL)))
+
+  ;; The same question for a slot a caller is already walking, by its address in the slot
+  ;; array. A walk over a large table shouldn't rebuild a tensor or probe the handle hash
+  ;; for every ordinary slot just to learn that it has no record, and only a rank-4 slot can
+  ;; be a pool, so most slots cost that one read.
+  (def compat-pfe-kv-pool-slot? ((slot int)) -> bool !ffi
+    (and (fx= (ffi-read-i64-fx slot 48) 4) (fx= (kind-at slot 0) (KV-POOL))))
 
   ;; Records a kind for tensor h of rank <= 3, with up to three words that only packs use. A KV pool has rank 4 and
   ;; passes zero words, which leave its shape alone.

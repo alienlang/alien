@@ -340,14 +340,23 @@
 
   ;; Walks the slot table of cpu.rt_iface, whose layout its header map documents, from slot i on: slots of 144 bytes at
   ;; word 64 with the handle at 0, the bytes at 40 and an alive bit at 56. Returns the live handles from lo on.
-  (def- live-from ((raw int) (i i64) (n i64) (lo i64) (acc (list i64))) -> (list i64) !ffi
+  (def- live-from ((raw int) (i i64) (n i64) (lo i64) (skip-kv bool) (acc (list i64))) -> (list i64) !ffi
     (if (fx>= i n) acc
       (let* ((slot (ffi-ptr-add (ffi-read-ptr raw 64) (fx* i 144))) (h (ffi-read-i64-fx slot 0)))
-        (live-from raw (fx+ i 1) n lo (if (and (fx= (fxand (ffi-read-i64-fx slot 56) 1) 1) (fx>= h lo)) (cons h acc) acc)))))
+        (live-from raw (fx+ i 1) n lo skip-kv
+          (if (and (fx= (fxand (ffi-read-i64-fx slot 56) 1) 1) (fx>= h lo)
+                   (not (and skip-kv (pfe/compat-pfe-kv-pool-slot? slot))))
+            (cons h acc) acc)))))
 
   ;; Live tensors of the session whose handle is at least lo.
   (def- live-handles ((a AdminSession) (lo i64)) -> (list i64) !ffi
-    (let ((raw (rt/rtstate-raw (adminsession-st a)))) (live-from raw 0 (ffi-read-i64-fx raw 104) lo nil)))
+    (let ((raw (rt/rtstate-raw (adminsession-st a)))) (live-from raw 0 (ffi-read-i64-fx raw 104) lo nil nil)))
+
+  ;; The same walk without the KV pools, judged on the slot the walk is already standing on.
+  ;; A pool lives in the root epoch, so an epoch pop must not free one, and asking that
+  ;; question afterward would rebuild every ordinary tensor of the epoch to answer it.
+  (def- epoch-handles ((a AdminSession) (lo i64)) -> (list i64) !ffi
+    (let ((raw (rt/rtstate-raw (adminsession-st a)))) (live-from raw 0 (ffi-read-i64-fx raw 104) lo t nil)))
 
   ;; Frees tensors and counts the live ones. Only the epoch pop and the donate finish call this, so
   ;; exported tensors are detached rather than refused.
@@ -898,14 +907,10 @@
         (if (null x) (rt/err-val "ERR_STALE_HANDLE" "invalid keep handle")
           (keep-list a (cdr toks) (fx- n 1) (map-put keep (rt/tensorslot-handle x) t))))))
 
-  ;; Tensors of an epoch that a pop may free: everything at or past its mark, except the handles
-  ;; it keeps and the KV pools. A pool lives in the root epoch in C, so one made inside this
-  ;; epoch survives it just as one made before the push does, and it isn't counted as freed.
-  (def- epoch-tensors ((a AdminSession) (hs (list i64)) (keep (map i64 bool)) (acc (list i64))) -> (list i64) !ffi
-    (if (null hs) acc
-      (let ((x (if (map-has keep (car hs)) nil (live-slot a (car hs)))))
-        (epoch-tensors a (cdr hs) keep
-          (if (or (null x) (pfe/compat-pfe-kv-pool? (adminsession-st a) x)) acc (cons (car hs) acc))))))
+  ;; Handles that aren't in keep. The KV pools never reach this list, since the slot
+  ;; walk already left them out.
+  (def- without ((hs (list i64)) (keep (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (null hs) acc (without (cdr hs) keep (if (map-has keep (car hs)) acc (cons (car hs) acc)))))
 
   ;; EPOCH_POP frees the tensors of the current epoch, except the listed ones, which join the one before. A dead
   ;; handle outranks a wrong count, and nothing changes on an error.
@@ -920,7 +925,7 @@
         (t (save! a (admin-with-depth (admin-with-marks m (cdr (admin-marks m))) (fx- (admin-depth m) 1)))
            ;; Only EPOCH_KEEP entries stay in the map: a handle listed here still belongs to the epoch before.
            (save-pruned! a (admin-of a) (admin-kept m))
-           (rt/ok-val (str (drop-all! a (epoch-tensors a (live-handles a (car (admin-marks m))) (cdr keep) nil) 0)))))))
+           (rt/ok-val (str (drop-all! a (without (epoch-handles a (car (admin-marks m))) (cdr keep) nil) 0)))))))
 
   ;; ---- Programs ----
 
