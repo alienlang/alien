@@ -1,5 +1,6 @@
-# On Linux a bare make builds the Pure Alien pair, which needs no legacy C source, leaf object,
-# CUDA SDK or GPU. test-host remains the named legacy route below, and Darwin keeps it as the
+# On Linux a bare make builds the standalone Pure Alien pair, which needs no legacy C source,
+# leaf object, CUDA SDK or GPU and refuses a GPU it can't dispatch yet. The root default adds
+# a legacy companion for those backends. test-host remains the named legacy route below, and Darwin keeps it as the
 # default until the Pure Alien builder has a route there.
 ML_HOST_OS := $(shell uname -s 2>/dev/null || echo unknown)
 .DEFAULT_GOAL := $(if $(filter Linux,$(ML_HOST_OS)),runtime-pure,test-host)

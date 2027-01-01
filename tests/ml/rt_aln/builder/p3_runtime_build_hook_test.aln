@@ -1082,14 +1082,24 @@
 (def- guard-stub-source () -> str
   (cat "#!/bin/sh\n"
        "printf '%s\n' \"$@\" > builder-ran\n"
-       "out=\nprev=\nkind=\ncanon=\nckind=\n"
+       "out=\nprev=\nkind=\ncanon=\nckind=\nlegacy=\ndaemon=\n"
        "for a in \"$@\"; do\n"
        "  if [ \"$prev\" = --out ]; then out=$a; fi\n"
        "  if [ \"$prev\" = --kind ]; then kind=$a; fi\n"
        "  if [ -n \"$canon\" ] && [ -z \"$ckind\" ] && [ \"$a\" != \"$canon\" ]; then ckind=$a; fi\n"
        "  if [ \"$prev\" = --canonical ]; then canon=$a; fi\n"
+       "  if [ \"$a\" = tools/scripts/ml_build/build-ml-legacy-gpu.aln ]; then legacy=1; fi\n"
+       "  if [ \"$prev\" = --daemon ]; then daemon=$a; fi\n"
        "  prev=$a\n"
        "done\n"
+       ;; The companion stand-in keeps the cache behavior make leans on too: a
+       ;; published companion stays on its inode when make asks again.
+       "if [ -n \"$legacy\" ]; then\n"
+       "  out=\"$daemon-legacy-gpu\"\n"
+       "  if [ -f \"$out\" ]; then exit 0; fi\n"
+       "  mkdir -p \"$(dirname -- \"$out\")\"\n"
+       "  printf 'legacy gpu\\n' > \"$out.tmp\"; mv -f -- \"$out.tmp\" \"$out\"; exit 0\n"
+       "fi\n"
        ;; The canonical stand-in copies the one builder behavior the cutover rules lean on: the
        ;; stamp decides. A matching stamp rewrites nothing, and a moved bridge source, which
        ;; no Makefile prerequisite names, publishes a fresh inode beside a fresh stamp.
@@ -1111,6 +1121,7 @@
 (def- guard-fixture ((root str)) -> nil (!fs !fs-ro !exec)
   (put-file root "Makefile" (read-file "Makefile"))
   (put-file root "ext/ml/rt_aln/builder/runtime_build.aln" ";; stub prerequisite\n")
+  (put-file root "tools/scripts/ml_build/build-ml-legacy-gpu.aln" ";; stub prerequisite\n")
   (let ((stub (put-file root "build/alien-run" (guard-stub-source))))
     (run! (list "chmod" "+x" stub))
     nil))
@@ -1378,7 +1389,8 @@
 ;; The cutover default, against the real rules and the stamp stand-in above. An explicit 0
 ;; and the Darwin default still ask for the legacy C source in a fixture that hasn't got one,
 ;; which is the cheapest honest proof that the rollback changed no rule. The Linux default
-;; needs no legacy file at all, and it asks the builder every time so the stamp decides.
+;; asks for its legacy GPU companion and then for the pure builder every time, so each
+;; builder's own cache decides what actually moves.
 (def- make-cutover-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
   (let* ((root (sh/path-join tmp "make-cutover"))
          (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
@@ -1404,15 +1416,17 @@
            (guard-refused? (guard-make2 make root "ml-runtime" "ML_RT_CUTOVER=1" "ML_RT_BUILD=out/custom") root
              "publishes the fixed ext/ml/build defaults")))
     (let ((r (guard-make make root "ml-runtime" "HOST_OS=Linux")))
-      (check "the Linux default publishes both defaults through the canonical builder, with no legacy files"
+      (check "the Linux default publishes the legacy GPU companion and both canonical defaults"
         (and (fx= (at r 0) 0) (s/contains (read-file (sh/path-join root "builder-ran")) "--canonical\n")
+             (equal (read-file (cat daemon "-legacy-gpu")) "legacy gpu\n")
              (equal (read-file daemon) "pure A\n") (equal (read-file lib) "pure A\n")
              (equal (read-file (cat daemon ".pure.sha256")) "A")
              (equal (read-file (cat lib ".pure.sha256")) "A"))))
-    (let ((di (ino daemon)) (li (ino lib)))
-      (check "a second cutover run keeps both inodes, because the stamp hits"
+    (let ((di (ino daemon)) (li (ino lib)) (gi (ino (cat daemon "-legacy-gpu"))))
+      (check "a second cutover run keeps every inode, because both caches hit"
         (and (fx= (at (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1") 0) 0)
-             (equal di (ino daemon)) (equal li (ino lib))))
+             (equal di (ino daemon)) (equal li (ino lib))
+             (equal gi (ino (cat daemon "-legacy-gpu")))))
       (put-file root "bridge-src" "B\n")
       (check "a bridge edit no prerequisite names rebuilds both, through the phony stamp check"
         (and (fx= (at (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1") 0) 0)

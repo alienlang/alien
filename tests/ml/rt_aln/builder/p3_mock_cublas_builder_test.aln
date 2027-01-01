@@ -110,6 +110,15 @@
         (list (cons (+ e 6) 242) (cons (+ e 7) 255)))
       nil)))
 
+;; Patches that point every bindable symbol at section index n, which the object hasn't got
+;; when n is e_shnum. Names and bindings stay, and n is far below the reserved range.
+(def- section-patches ((v str) (n i64)) -> (list (pair i64 i64))
+  (let ((t1 (symtab v)))
+    (entry-patches v (at t1 1) 0 (fx/ (at t1 2) 24)
+      (lambda ((e i64) (info i64)) -> (list (pair i64 i64))
+        (list (cons (+ e 6) (fxand n 255)) (cons (+ e 7) (fxand (fxshr n 8) 255))))
+      nil)))
+
 ;; Little-endian fields for the one crafted object.
 (def- w16 ((v i64)) -> str (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
 (def- w32 ((v i64)) -> str (bytes-concat (list (w16 (fxand v 65535)) (w16 (fxand (fxshr v 16) 65535)))))
@@ -165,6 +174,10 @@
                    "with global or weak binding, so the DSO could not bind to them")
        ;; The localized leaf keeps every section and every name, so only the binding gives it away.
        (leaf-case! c "common-only" (patched v (common-patches v))
+                   "with global or weak binding, so the DSO could not bind to them")
+       (leaf-case! c "section-at-shnum" (patched v (section-patches v (le v 60 2)))
+                   "with global or weak binding, so the DSO could not bind to them")
+       (leaf-case! c "section-past-shnum" (patched v (section-patches v 65279))
                    "with global or weak binding, so the DSO could not bind to them")
        (leaf-case! c "local-only" (patched v (binding-patches v 0))
                    "with global or weak binding, so the DSO could not bind to them")

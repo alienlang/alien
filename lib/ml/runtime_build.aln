@@ -842,24 +842,24 @@
                                     src-hash asan-p gen-ptx-p gen-spirv-p gen-msl-p is-repo)))))
           (fd-close fd)))))
 
-  ;; Compiles ext/ml/alien_ml_rt.c (a repo build to a key-scoped alien-ml-rt-native-<64hex> / alien-ml-rt-asan-<64hex>,
-  ;; never over make's packed alien-ml-rt), reusing a verified safe binary whose source hash and SHA-256 match its
-  ;; sidecar and serializing same-mode cold builds via flock. Returns `(ok . path)`, `(no-cc|no-sanitizer . reason)`, or `(err . msg)`.
-  (def- legacy-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((is-repo (and (sh/dir-p out-or-repo) (rt-repo-root-p out-or-repo)))
-           (repo-root (if is-repo out-or-repo "."))
-           (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
-           (src-path (sh/path-join src-dir "alien_ml_rt.c"))
-           (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
+  ;; Compiles ext/ml/alien_ml_rt.c to a fixed path, or to the key-scoped repo path when
+  ;; fixed-out is empty. A verified cache hit has to match both the source hash and the
+  ;; binary SHA-256 in its sidecar, and cold builds of one output serialize on its lock.
+  (def- legacy-build-at ((repo-root str) (src-dir str) (bdir str) (is-repo bool) (fixed-out str)
+                         (sidecar-suffix str) (lock-suffix str) (asan-p bool))
+    -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((src-path (sh/path-join src-dir "alien_ml_rt.c"))
            (gen-ptx-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_PTX")))
            (gen-spirv-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_SPIRV")))
            (gen-msl-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_MSL"))))
       (if (not (sh/file-p src-path))
         (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
         (let* ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p))
-               (out-path (if is-repo (repo-daemon-path bdir asan-p src-hash) out-or-repo))
-               (sidecar-path (if is-repo (repo-sidecar-path bdir asan-p src-hash) (cat out-or-repo ".rt_src.sha256")))
-               (lock-path (if is-repo (rbc/repo-lock-path bdir asan-p) (cat out-or-repo ".rt_src.lock"))))
+               (out-path (if (fx> (len fixed-out) 0) fixed-out (repo-daemon-path bdir asan-p src-hash)))
+               (sidecar-path (if (fx> (len fixed-out) 0) (cat out-path sidecar-suffix)
+                               (repo-sidecar-path bdir asan-p src-hash)))
+               (lock-path (if (fx> (len fixed-out) 0) (cat out-path lock-suffix)
+                            (rbc/repo-lock-path bdir asan-p))))
           (if (and (or (not is-repo) (rbc/safe-cache-dir-p bdir))
                    (rbc/daemon-cache-hit-p out-path sidecar-path src-hash))
             (cons 'ok out-path)
@@ -868,6 +868,31 @@
                 (cons 'err dir-err)
                 (build-daemon-locked repo-root src-dir src-path out-path sidecar-path lock-path
                                      src-hash asan-p gen-ptx-p gen-spirv-p gen-msl-p is-repo))))))))
+
+  ;; The legacy daemon on its own: a checkout gets a key-scoped name under ext/ml/build,
+  ;; never make's alien-ml-rt, while an explicit path belongs to the caller.
+  (def- legacy-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((is-repo (and (sh/dir-p out-or-repo) (rt-repo-root-p out-or-repo))))
+      (legacy-build-at (if is-repo out-or-repo ".")
+                       (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml")
+                       (if is-repo (sh/path-join out-or-repo "ext/ml/build") "")
+                       is-repo (if is-repo "" out-or-repo)
+                       ".rt_src.sha256" ".rt_src.lock" asan-p)))
+
+  ;; The legacy GPU companion beside a Pure Alien daemon. The name has to stay a plain
+  ;; stem, because the cutover gate reads ext/ml/build and refuses stray extensions there.
+  (def legacy-gpu-companion-path ((daemon str)) -> str (cat daemon "-legacy-gpu"))
+
+  ;; Builds the legacy daemon that serves CUDA, auto, Metal and Vulkan for a default
+  ;; Pure Alien daemon. The pure wire serves CPU only today, so the default isn't whole
+  ;; without this companion, and a missing C compiler keeps its own no-cc answer rather
+  ;; than leaving a daemon that can only refuse a GPU.
+  (def build-legacy-gpu-companion ((root str) (daemon str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((out (legacy-gpu-companion-path daemon)) (bdir (sh/path-join root "ext/ml/build")))
+      (if (or (equal root "") (equal daemon "") (s/ends-with daemon "/") (sh/dir-p daemon))
+        (cons 'err (cat "rt-build-daemon: invalid legacy GPU companion daemon path: " daemon))
+        (legacy-build-at root (sh/path-join root "ext/ml") bdir (equal (sh/dirname out) bdir)
+                         out ".sha256" ".lock" nil))))
 
   ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
   ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.
@@ -893,7 +918,8 @@
   ;; Canonicalize checkout directories physically, but preserve the explicit output's directory
   ;; chain so the builder can reject symlinks there. Every explicit Pure-Alien name gets its own suffix.
   (def- pure-build-daemon ((arg str) (mode str)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((checkout (pure-checkout-p arg)) (repo (if checkout arg "."))
+    (let* ((checkout (pure-checkout-p arg))
+           (repo (if checkout arg "."))
            (root (or (sh/realpath-existing repo) (rbc/resolve-physical-dir repo)))
            (entry (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
            (cli (sh/path-join root "ext/ml/rt_aln/builder/runtime_build.aln"))
@@ -910,11 +936,21 @@
         ((null ar) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": alien-run not found; refusing silent C fallback")))
         ((and (not checkout) (or (equal arg "") (s/ends-with arg "/") (sh/dir-p arg)))
          (cons 'err (cat "rt-build-daemon: invalid Pure-Alien daemon output path: " arg)))
-        (t (let* ((canonical (or (equal mode "canonical") (and (equal mode "default") checkout)))
-                  (out (cond (canonical (sh/path-join root "ext/ml/build/alien-ml-rt"))
-                             (checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
-                             (t (sh/path-join root (cat arg "-pure"))))))
-             (run-pure-builder root cli out ar mode canonical))))))
+        (t
+         (let* ((canonical (or (equal mode "canonical") (and (equal mode "default") checkout)))
+                (out (cond (canonical (sh/path-join root "ext/ml/build/alien-ml-rt"))
+                           (checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
+                           (t (sh/path-join root (cat arg "-pure")))))
+                ;; The companion goes first. A default daemon that appeared before its GPU
+                ;; half could be launched in between, and it would refuse CUDA instead of
+                ;; serving it. Explicit pure modes stay standalone, which is what they ask for.
+                (gpu (if (or (equal mode "default") (equal mode "canonical"))
+                       (build-legacy-gpu-companion root out)
+                       (cons 'ok out))))
+           (if (eq (car gpu) 'ok)
+             (run-pure-builder root cli out ar mode canonical)
+             (cons (car gpu) (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode
+                                  ": legacy GPU companion failed: " (str (cdr gpu))))))))))
 
   ;; POSIX single-quoted form of text for embedding in an sh script. Single quotes stop every
   ;; shell expansion, so a checkout path holding a literal $, backticks, spaces or double quotes

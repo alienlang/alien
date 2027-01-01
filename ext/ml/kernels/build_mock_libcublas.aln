@@ -130,24 +130,27 @@
 ;; over the symbol table. Defining takes both halves of the entry: a real section,
 ;; because undefined references carry section index 0 and common symbols carry
 ;; SHN_COMMON (0xfff2, in the reserved range from 0xff00 on), and neither holds code
-;; the linker can bind to, so an object that merely calls the leaf can't pass itself off as the leaf, and a binding the linker can bind to, STB_GLOBAL (1)
+;; the linker can bind to. The index also has to name a section this object really has,
+;; since staying below the reserved range says nothing when e_shnum is much smaller, and
+;; this leaf never carries the extended numbering that would put a real index elsewhere.
+;; The other half is a binding the linker can bind to, STB_GLOBAL (1)
 ;; or STB_WEAK (2) in the high half of st_info at e+4. A leaf whose symbols someone
 ;; localized (STB_LOCAL) still carries sections and names, but nothing outside it can
 ;; bind to them, so linking it would leave the DSO's imports undefined.
-(def- defined-set ((v str) (tab i64) (count i64) (soff i64) (slen i64) (want (list str))
+(def- defined-set ((v str) (tab i64) (count i64) (soff i64) (slen i64) (shnum i64) (want (list str))
                     (i i64) (acc (map str bool))) -> (map str bool)
   (if (>= i count)
     acc
     (let* ((e (+ tab (* i 24))) (bind (fxshr (byte v (+ e 4)) 4))
-           (name (if (and (let ((shndx (le v (+ e 6) 2))) (and (> shndx 0) (< shndx 65280))) (or (fx= bind 1) (fx= bind 2)))
+           (name (if (and (let ((shndx (le v (+ e 6) 2))) (and (> shndx 0) (< shndx shnum) (< shndx 65280))) (or (fx= bind 1) (fx= bind 2)))
                    (wanted-at v (+ soff (le v e 4)) soff slen want)
                    "")))
-      (defined-set v tab count soff slen want (fx+ i 1)
+      (defined-set v tab count soff slen shnum want (fx+ i 1)
         (if (equal name "") acc (put acc name t))))))
 
 ;; The names from want that the symbol table doesn't define, in wanted order.
-(def- missing-syms ((v str) (tab i64) (count i64) (soff i64) (slen i64) (want (list str))) -> (list str)
-  (let ((found (defined-set v tab count soff slen want 0 (map))))
+(def- missing-syms ((v str) (tab i64) (count i64) (soff i64) (slen i64) (shnum i64) (want (list str))) -> (list str)
+  (let ((found (defined-set v tab count soff slen shnum want 0 (map))))
     (missing-from want found)))
 
 ;; The names of want that aren't in found.
@@ -170,7 +173,7 @@
           (t (let* ((soff (le v (+ s 24) 8)) (slen (le v (+ s 32) 8)))
                (if (not (in-range? v soff slen))
                  (bad-leaf! path "its symbol string table is truncated")
-                 (let ((gone (missing-syms v tab (fx/ size 24) soff slen (leaf-symbols))))
+                 (let ((gone (missing-syms v tab (fx/ size 24) soff slen shnum (leaf-symbols))))
                    (if (pairp gone)
                      (bad-leaf! path (cat "it doesn't define " (string-join gone ", ")
                                   " with global or weak binding, so the DSO could not bind to them"))

@@ -1,0 +1,30 @@
+#!/usr/bin/env alien-run
+;;; Builds the legacy GPU companion for a default Pure Alien ML daemon.
+;;;
+;;; lib/ml/runtime_build.aln owns the recipe and its cache, because the library
+;;; default and the Makefile default have to publish the same companion beside
+;;; the same daemon. This entry point only gives make a command to run.
+;;;
+;;; Usage: build-ml-legacy-gpu.aln --repo ROOT --daemon PATH
+
+(import ml.runtime_build :as rb)
+(import str :as s)
+
+;; One usage line, printed for every shape this command doesn't accept.
+(def- usage () -> str
+  "usage: build-ml-legacy-gpu.aln --repo ROOT --daemon PATH\n")
+
+;; True for a value that could name a path rather than another option.
+(def- path-p ((x str)) -> bool
+  (and (fx> (len x) 0) (not (s/starts-with x "--"))))
+
+;; Builds the companion and names it, or reports the builder's own refusal.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (not (and (fx= (len args) 4) (equal (nth 0 args) "--repo") (path-p (nth 1 args))
+                  (equal (nth 2 args) "--daemon") (path-p (nth 3 args))))
+      (progn (print-err (usage)) 2)
+      (let ((r (rb/build-legacy-gpu-companion (nth 1 args) (nth 3 args))))
+        (if (eq (car r) 'ok)
+          (progn (print (cat "[PASS] legacy GPU companion: " (str (cdr r)))) 0)
+          (progn (print-err (cat (str (car r)) ": " (str (cdr r)) "\n")) 1))))))

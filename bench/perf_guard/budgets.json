@@ -40,7 +40,7 @@
     "size.codec_webp_only_a64.bytes": 4096,
     "size.codec_yuv_only_a64.bytes": 4096,
     "size.examples_non_aln.loc": 0,
-    "size.ext_ml_c.loc": 1,
+    "size.ext_ml_c.loc": 0,
     "size.ext_ml_cu.loc": 1,
     "size.ext_ml_h.loc": 1,
     "size.tests_non_aln.loc": 0,

@@ -166,7 +166,7 @@
       "size.examples_non_aln.loc": 0,
       "size.tests_non_aln.loc": 0,
       "size.tools_non_aln.loc": 0,
-      "size.ext_ml_c.loc": 1,
+      "size.ext_ml_c.loc": 0,
       "size.ext_ml_cu.loc": 1,
       "size.ext_ml_h.loc": 1,
       "size.codec_gif_only_a64.bytes": 4096,

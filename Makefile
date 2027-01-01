@@ -1545,8 +1545,9 @@ ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 # Builds only the freestanding W1C CPU leaf object (ext/ml/build/rt_ops_plan_leaves.o) for direct compiles of alien_ml_rt{,_lib}.c.
 ml-cpu-leaves: $(ML_CPU_LEAVES_OBJS)
 
-# The Pure Alien runtime of ext/ml/rt_aln/. On Linux ml-runtime publishes it at the default paths
-# through the canonical rules below, while these side targets keep their own names for a pair or an
+# The Pure Alien runtime of ext/ml/rt_aln/. On Linux ml-runtime publishes the CPU daemon and the
+# library at the default paths through the canonical rules below, with a legacy GPU companion
+# beside the daemon, while these side targets keep their own names for a pair or an
 # explicit output. They still must not overwrite a default artifact,
 # so the daemon takes the -pure name that lib/ml/runtime_build.aln already publishes for a checkout,
 # and the shared library keeps its SONAME in a folder of its own. The defaults alone don't prove
