@@ -1642,6 +1642,7 @@
       "tests/ml/rt_aln/engines/p3_wave3_moe_hopper_cstruct_test.aln"
       "tests/ml/rt_aln/ffi/p1_bridge_so_rt_dw_test.aln"
       "tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln"
+      "tests/ml/rt_aln/ffi/p3_dw_hsoc_cutover_parity_test.aln"
       "tests/ml/rt_aln/ffi/p3_engine_cu_driver_contract_test.aln"
       "tests/ml/rt_aln/ffi/p3_freestanding_sdk_gaps_test.aln"
       "tests/ml/rt_aln/ffi/p3_mock_dso_abi_test.aln"

@@ -1,0 +1,398 @@
+;;; tests/ml/rt_aln/ffi/p3_dw_hsoc_cutover_parity_test.aln -- The DW stream and Hopper
+;;; microkernel contracts that only the legacy suites used to reach.
+;;;
+;;; The neighboring suites already cover the happy paths well: the bridge suite drives all
+;;; eleven DW exports on CPU, the stream suite drives the workers and one CUDA submit plan,
+;;; and the Hopper suites record every launch. What they don't reach is the refusal side of
+;;; the two adapters, so this file keeps exactly that side after the cutover. On the DW side
+;;; it pins the retained public header against the pure wire constants, the codec tags, and
+;;; the submit plans for a stream with no history and a stream with no dense columns. On the
+;;; Hopper side it pins the exact "1" spelling of the disable flags, the permanent and
+;;; transient RMSNorm loader states, microkernel init rollback, capture deferral, and the
+;;; dispatch guards that must refuse before they touch the driver. A recording mock driver
+;;; makes "touched nothing" an exact count rather than an assumption.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln/hopper \
+;;;     --lib-dir ext/ml/rt_aln/submods \
+;;;     --file tests/ml/rt_aln/ffi/p3_dw_hsoc_cutover_parity_test.aln --link-exe BIN && BIN
+
+(import hopper_wgmma_ctx :as c)
+(import hopper_wgmma_tma :as w)
+(import submods_dw_stream_wire :as dw)
+
+;; Fails unless ok holds, naming the contract that broke.
+(def- chk ((msg str) (ok bool)) -> i64 (if ok 1 (error (cat "p3_dw_hsoc_cutover_parity FAIL: " msg))))
+
+;; Fails unless got equals want, showing both so a drifted plan says what moved.
+(def- same ((msg str) (got any) (want any)) -> i64
+  (if (equal got want) 1
+    (error (cat "p3_dw_hsoc_cutover_parity FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; Checks in a section.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; True when every name appears in xs.
+(def- all-in? ((names (list str)) (xs (list str))) -> bool
+  (or (null names) (and (not (null (member (car names) xs))) (all-in? (cdr names) xs))))
+
+;;; ---- DW: the retained header and the pure wire ----
+
+;; The pure wire keeps the public ABI numbers exactly. The contract-gate suite owns
+;; reading the retained header itself, so this file pins the values without needing it,
+;; and a drift on either side then fails one suite or the other.
+(def- test-dw-header () -> i64
+  (total
+    (list
+      (same "pure wire constants"
+            (list (dw/rt-dw-magic) (dw/rt-dw-version) (dw/rt-dw-header-bytes) (dw/rt-dw-host-slots)
+                  (dw/rt-dw-slab-slots) (dw/rt-dw-columns) (dw/rt-dw-args) (dw/rt-dw-align)
+                  (dw/rt-dw-offset-i32) (dw/rt-dw-auto) (dw/rt-dw-cpu) (dw/rt-dw-cuda)
+                  (dw/rt-dw-raw) (dw/rt-dw-rle) (dw/rt-dw-bitpack))
+            (list 1464093761 1 120 3 2 7 6 256 16777216 0 1 2 0 1 4))
+      ;; Three flag bits per column in wire order, so a tag can't bleed into its neighbor.
+      (same "codec tags"
+            (list (dw/dw-codec-tag 0 0) (dw/dw-codec-tag 4 0) (dw/dw-codec-tag 32 1)
+                  (dw/dw-codec-tag 1048576 6) (dw/dw-codec-tag 262143 6) (dw/dw-codec-tag 16777216 6)
+                  (dw/dw-codec-tag 2925 0) (dw/dw-codec-tag 2925 1) (dw/dw-codec-tag 2925 2))
+            (list 0 4 4 4 0 0 5 5 5))
+      (same "finite binary32 patterns"
+            (list (dw/dw-f32-finite? 0) (dw/dw-f32-finite? 2139095039) (dw/dw-f32-finite? 2139095040)
+                  (dw/dw-f32-finite? 2143289344) (dw/dw-f32-finite? 4286578687) (dw/dw-f32-finite? 4286578688))
+            (list t t nil nil t nil)))))
+
+;; The plan of a config that must succeed.
+(def- plan-of ((g dw/DwCfg)) -> dw/DwPlan
+  (let ((p (cdr (dw/dw-plan g)))) (if (null p) (error "p3_dw_hsoc_cutover_parity FAIL: no plan") p)))
+
+;; A stream with no history at all and 64-bit sparse offsets. The existing submit test
+;; carries history with 32-bit offsets, so it can't see the history copies vanish or the
+;; wide-offset word reach the hash kernel.
+(def- test-dw-no-history () -> i64
+  (let* ((g (dw/make-dwcfg 3 2 2 0 0 1 2 0 4 7 0 4096 (list 17 5) 42
+                           (list 0 1065353216) (list 1065353216 1056964608)))
+         (p (plan-of g)) (sz (dw/dw-alloc-sizes p g))
+         (v (dw/dw-bind-view p g 1048576 2 9 5))
+         ;; Five history ids would be a lie for this shape, and the plan must ignore them.
+         (x (dw/dw-cuda-submit-plan p g 2097152 3145728 4194304 5 5 v)))
+    (total
+      (list
+        (same "layouts" (list (dw/dwplan-input-at p) (dw/dwplan-stage-at p) (dw/dwplan-output-at p)
+                              (dw/dwplan-input-bytes p) (dw/dwplan-stage-bytes p) (dw/dwplan-output-bytes p))
+              (list (list 0 256 512 768 1024 1024 1280) (list 0 0 256 512 768 0 0)
+                    (list 0 256 512 768 768 1024 0) 1536 768 1280))
+        (same "counts" (list (dw/dwplan-dense p) (dw/dwplan-sparse-rows p) (dw/dwplan-uhm-rows p)
+                             (dw/dwplan-uhm-cells p) (dw/dwplan-labels p) (dw/dwplan-offset-width p))
+              (list 6 6 0 0 3 8))
+        (same "sizes" (list (dw/dwallocsizes-options sz) (dw/dwallocsizes-indices sz)
+                            (dw/dwallocsizes-host-ring sz) (dw/dwallocsizes-slab-ring sz)
+                            (dw/dwallocsizes-stage sz))
+              (list 32 264 4608 2560 768))
+        (same "history copies vanish and offsets stay wide" (dw/dwsubmit-copy-bytes x)
+              (list 24 56 40 0 0 12 12))
+        (same "copy destinations" (dw/dwsubmit-copy-dst x)
+              (list 2097152 1048832 2097408 2097664 2097920 1049344 1049600))
+        (same "copy sources" (dw/dwsubmit-copy-src x)
+              (list 4194304 4194560 4194816 4195072 4195328 4195328 4195584))
+        (same "hash kernel takes the wide word" (dw/dwsubmit-hash-args x)
+              (list 2097408 5 1048832 7 3145744 2 1049088 5 3 42 1 0))
+        (same "history kernel has no work" (list (dw/dwsubmit-uhm-args x) (dw/dwsubmit-blocks x)
+                                                 (dw/dwsubmit-offset-i64 x))
+              (list (list 2097664 1 2097920 5 1049344 0 0 0) (list 1 1 0) 1))
+        (same "slab identity" (list (dw/dwslab-sequence v) (dw/dwslab-offsets v) (dw/dwslab-backend v))
+              (list 9 (list 0 256 512 768 768 1024) 2))))))
+
+;; A stream with no dense columns. Absent mean and deviation arrays must stay legal here,
+;; the options hold table rows alone, and the dense kernel gets no grid.
+(def- test-dw-no-dense () -> i64
+  (let* ((g (dw/make-dwcfg 2 0 2 1 3 1 2 0 2 5 5 4096 (list 17 5) 42 nil nil))
+         (p (plan-of g)) (sz (dw/dw-alloc-sizes p g))
+         (v (dw/dw-bind-view p g 1048576 2 4 5))
+         (x (dw/dw-cuda-submit-plan p g 2097152 3145728 4194304 5 5 v)))
+    (total
+      (list
+        (same "layouts" (list (dw/dwplan-input-at p) (dw/dwplan-stage-at p) (dw/dwplan-output-at p))
+              (list (list 0 0 256 512 768 1024 1280) (list 0 0 0 256 512 0 0)
+                    (list 0 0 256 512 768 1024 0)))
+        (same "options are rows alone" (list (dw/dwallocsizes-options sz) (len (dw/dw-pack-options g))
+                                              (bytes-u64-at (dw/dw-pack-options g) 0)
+                                              (bytes-u64-at (dw/dw-pack-options g) 8))
+              (list 16 16 17 5))
+        (same "no dense copy or grid" (list (dw/dwsubmit-copy-bytes x) (dw/dwsubmit-blocks x))
+              (list (list 0 20 40 24 40 8 8) (list 0 1 1)))
+        (same "dense kernel still names its cells" (dw/dwsubmit-dense-args x)
+              (list 2097152 0 3145728 0 3145728 0 1048576 0 0))
+        ;; The same shape with dense columns but no arrays is invalid, not a limit.
+        (same "dense without arrays" (car (dw/dw-plan (dw/dwcfg-with-d-dense g 1))) -1)))))
+
+;;; ---- Hopper: a recording mock driver ----
+
+;; Buffer slots: 0 loads, 1 function lookups, 2 unloads, 3 attributes, 4 tensor maps,
+;; 5 launches, 6 defers. Configuration sits higher: 20 and 21 are the compute capability,
+;; 22 fails that tensor map, 23 fails the module load, 24 fails that function lookup,
+;; 25 is the attribute result, and 26 is the launch result. The last launch lands at 30,
+;; with its grid, block, shared memory and integer arguments after it.
+(def- slot ((buf int) (i i64)) -> i64 !ffi (ffi-read-i64 buf (fx* i 8)))
+(def- put! ((buf int) (i i64) (v i64)) -> i64 !ffi (ffi-write-i64 buf (fx* i 8) v) v)
+(def- bump! ((buf int) (i i64)) -> i64 !ffi (put! buf i (fx+ (slot buf i) 1)))
+
+;; A fresh H100-shaped mock with no failure armed.
+(def- mock-buf () -> int !ffi
+  (let ((buf (ffi-alloc-buf 4096))) (put! buf 20 9) buf))
+
+;; Records the integer kernel arguments of the last launch; floats become -7, because
+;; the neighboring suites already pin every float by value.
+(def- record-args! ((buf int) (i i64) (args (list any))) -> i64 !ffi
+  (if (null args) 0
+    (progn (put! buf (fx+ 34 i) (if (eq (car (car args)) 'f32) -7 (c/int-to-i64 (nth 1 (car args)))))
+           (record-args! buf (fx+ i 1) (cdr args)))))
+
+;; One mock driver operation. Unknown operations raise, so a new driver call can't
+;; pass this suite by being ignored.
+(def- mock-op ((buf int) (snap c/HSnap) (op sym) (a (list any))) -> any !ffi
+  (case op
+    (snapshot snap)
+    (device-attr (cons 0 (cond ((fx= (nth 1 a) 75) (slot buf 20)) ((fx= (nth 1 a) 76) (slot buf 21)) (t 132))))
+    (module-load (let ((n (bump! buf 0))) (if (fx= (slot buf 23) n) (cons 702 0) (cons 0 (+ 5000 n)))))
+    (module-get-fn (let ((n (bump! buf 1))) (if (fx= (slot buf 24) n) (cons 500 0) (cons 0 (+ 100000 n)))))
+    (module-unload (bump! buf 2) 0)
+    (func-set-attr (bump! buf 3) (slot buf 25))
+    (tmap-encode (let ((n (bump! buf 4))) (if (fx= (slot buf 22) n) (cons 1 0) (cons 0 (+ 8000 n)))))
+    (launch (let ((spec (nth 0 a)))
+              (bump! buf 5)
+              (put! buf 30 (nth 0 (c/launch-grid spec)))
+              (put! buf 31 (nth 0 (c/launch-block spec)))
+              (put! buf 32 (c/launch-smem spec))
+              (put! buf 33 (length (c/launch-args spec)))
+              (record-args! buf 0 (c/launch-args spec))
+              (slot buf 26)))
+    (ptx-source (cat "PTX:" (nth 0 a)))
+    (defer-handle (bump! buf 6) 0)
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; Session facts for a loaded Hopper session with every entry point present.
+(def- snap-of ((env (map str str)) (capturing bool)) -> c/HSnap
+  (c/make-hsnap t nil nil capturing nil t t 0 77 env 0 t t t t t t))
+
+;; The seven driver counts, in slot order.
+(def- counts ((buf int)) -> (list i64) !ffi
+  (list (slot buf 0) (slot buf 1) (slot buf 2) (slot buf 3) (slot buf 4) (slot buf 5) (slot buf 6)))
+
+;; Microkernel state with all four symbols resolved.
+(def- ready-ws () -> c/Sm90
+  (c/sm90-with-fn-set-attr
+    (c/sm90-with-fn-tmap
+      (c/sm90-with-hsoc (c/sm90-new)
+        (c/make-hsoc 5001
+                     (map "alien_hopper_ggemm_bf16_c1" 100001 "alien_hopper_ggemm_fp8_c1" 100002
+                          "alien_hopper_fa3_bf16_s2q2" 100003 "alien_hopper_fa3_fp8_bc128" 100004)
+                     t))
+      7000)
+    7001))
+
+;; Distinct 16 MiB-spaced aligned device pointer.
+(def- p ((n i64)) -> int (* n 16777216))
+
+;; The wrappers below hand each entry point its own mock lambda, because a session
+;; function is passed down and never stored.
+(def- fa3-enabled ((buf int) (snap c/HSnap)) -> bool !ffi
+  (w/rt-hopper-soc-fa3-enabled (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a))))
+(def- rmsnorm ((buf int) (snap c/HSnap) (ws c/Sm90) (capturing bool)) -> (pair w/RmsResult c/Sm90) !ffi
+  (w/rt-hopper-soc-res-rmsnorm-bf16 (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a))
+                                    ws (p 1) (p 2) (p 3) (p 4) (p 5) 2 4096 0.001 capturing 256))
+(def- hsoc-init ((buf int) (snap c/HSnap) (ws c/Sm90)) -> c/Sm90 !ffi
+  (w/rt-hopper-soc-90a-init (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a)) ws))
+(def- hsoc-free ((buf int) (snap c/HSnap) (ws c/Sm90)) -> (pair int c/Sm90) !ffi
+  (w/rt-hopper-soc-90a-free-ex (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a)) ws))
+(def- bf16-launch ((buf int) (snap c/HSnap) (ws c/Sm90) (gx i64)) -> (pair i64 c/Sm90) !ffi
+  (w/rt-hopper-soc-fa3-bf16-launch (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a))
+                                   ws 8001 8002 8003 8004 (p 4) (p 5) (p 6) 3 256 384 12 4 0.125 1 0 gx))
+(def- dense-dispatch ((buf int) (snap c/HSnap) (ws c/Sm90) (a int) (sca int) (m int) (n int) (k int)
+                       (alpha f64))
+    -> (pair i64 c/Sm90) !ffi
+  (w/rt-hopper-soc-dense-fp8-dispatch (lambda ((op sym) (a2 (list any))) -> any (mock-op buf snap op a2))
+                                      ws 132 a (p 2) (p 3) sca (p 5) m n k alpha))
+(def- fa3-dispatch ((buf int) (snap c/HSnap) (ws c/Sm90) (fp8 bool) (b int) (sq int)) -> (pair i64 c/Sm90) !ffi
+  (w/rt-hopper-soc-fa3-4d-dispatch (lambda ((op sym) (a (list any))) -> any (mock-op buf snap op a))
+                                   ws fp8 (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) b sq 384 12 4 0.125 1.0 0 16))
+
+;; Only the exact spelling "1" disables a path. Anything else, including "10" and an
+;; empty value, leaves it on, which is what an operator setting =0 expects.
+(def- test-hopper-env () -> i64 !ffi
+  (let ((buf (mock-buf)))
+    (total
+      (list
+        (same "FA3 disable spellings"
+              (list (fa3-enabled buf (snap-of (map) nil))
+                    (fa3-enabled buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_FA3" "1") nil))
+                    (fa3-enabled buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_FA3" "10") nil))
+                    (fa3-enabled buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_FA3" "0") nil))
+                    (fa3-enabled buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_FA3" "") nil)))
+              (list t nil t t t))
+        (same "a build without microkernels has no FA3"
+              (fa3-enabled buf (c/make-hsnap t nil nil nil nil t nil 0 77 (map) 0 t t t t t t)) nil)
+        (chk "all ten microkernel names survive"
+             (all-in? '("rt_hopper_soc_fa3_enabled" "rt_hopper_soc_res_rmsnorm_bf16"
+                        "rt_hopper_soc_rms_clear_host" "rt_hopper_soc_90a_init"
+                        "rt_hopper_soc_90a_free_ex" "rt_hopper_soc_fa3_bf16_launch"
+                        "rt_hopper_soc_fa3_fp8_launch" "rt_hopper_soc_ggemm_launch"
+                        "rt_hopper_soc_fa3_4d_dispatch" "rt_hopper_soc_dense_fp8_dispatch")
+                      (w/hopper-wgmma-verb-names)))))))
+
+;; The RMSNorm loader tells permanent ineligibility from a transient capture, and that
+;; difference decides whether a later call may still load the module.
+(def- test-hopper-rms-states () -> i64 !ffi
+  (let* ((off-buf (mock-buf))
+         (off (rmsnorm off-buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_RMSNORM" "1") nil) (c/sm90-new) nil))
+         (again (rmsnorm off-buf (snap-of (map) nil) (cdr off) nil))
+         (cap-buf (mock-buf))
+         (cap (rmsnorm cap-buf (snap-of (map) nil) (c/sm90-new) t))
+         (after (rmsnorm cap-buf (snap-of (map) nil) (cdr cap) nil))
+         (cc-buf (mock-buf)) (_cc (put! cc-buf 20 8))
+         (cc (rmsnorm cc-buf (snap-of (map) nil) (c/sm90-new) nil))
+         (noptx-buf (mock-buf))
+         (noptx (rmsnorm noptx-buf (c/make-hsnap t nil nil nil nil nil t 0 77 (map) 0 t t t t t t)
+                         (c/sm90-new) nil))
+         (mock-buf2 (mock-buf))
+         (mocked (rmsnorm mock-buf2 (c/make-hsnap t nil t nil nil t t 0 77 (map) 0 t t t t t t)
+                          (c/sm90-new) nil))
+         (ten-buf (mock-buf))
+         (ten (rmsnorm ten-buf (snap-of (map "ALIEN_ML_DISABLE_HSOC_RMSNORM" "10") nil) (c/sm90-new) nil)))
+    (total
+      (list
+        (same "disabled is permanent and touches nothing"
+              (list (w/rmsresult-rc (car off)) (c/rms-state (c/sm90-rms (cdr off)))
+                    (w/rmsresult-rc (car again)) (c/rms-state (c/sm90-rms (cdr again))) (counts off-buf))
+              (list 0 -1 0 -1 (list 0 0 0 0 0 0 0)))
+        (same "capture only skips this call"
+              (list (w/rmsresult-rc (car cap)) (c/rms-state (c/sm90-rms (cdr cap)))
+                    (w/rmsresult-rc (car after)) (c/rms-state (c/sm90-rms (cdr after)))
+                    (slot cap-buf 0) (slot cap-buf 5))
+              (list 0 0 1 1 1 1))
+        (same "another architecture is permanent"
+              (list (w/rmsresult-rc (car cc)) (c/rms-state (c/sm90-rms (cdr cc))) (counts cc-buf))
+              (list 0 -1 (list 0 0 0 0 0 0 0)))
+        (same "no generated PTX is permanent"
+              (list (w/rmsresult-rc (car noptx)) (c/rms-state (c/sm90-rms (cdr noptx))) (slot noptx-buf 0))
+              (list 0 -1 0))
+        (same "a mock driver isn't judged at all"
+              (list (w/rmsresult-rc (car mocked)) (c/rms-state (c/sm90-rms (cdr mocked))) (counts mock-buf2))
+              (list 0 0 (list 0 0 0 0 0 0 0)))
+        (same "ten doesn't disable RMSNorm" (list (w/rmsresult-rc (car ten)) (slot ten-buf 5)) (list 1 1))))))
+
+;; Init is all-or-nothing: a missing symbol or a refused shared-memory opt-in unloads
+;; the module it just loaded, and a refused init still releases the module before it.
+(def- test-hopper-lifecycle () -> i64 !ffi
+  (let* ((buf (mock-buf)) (ws (hsoc-init buf (snap-of (map) nil) (ready-ws)))
+         (attr-buf (mock-buf)) (_a (put! attr-buf 25 9))
+         (attr (hsoc-init attr-buf (snap-of (map) nil) (c/sm90-with-fn-set-attr (c/sm90-new) 7001)))
+         (miss-buf (mock-buf)) (_m (put! miss-buf 24 3))
+         (miss (hsoc-init miss-buf (snap-of (map) nil) (c/sm90-with-fn-set-attr (c/sm90-new) 7001)))
+         (guard-buf (mock-buf))
+         (guard (hsoc-init guard-buf (snap-of (map) nil) (c/sm90-with-fn-set-attr (ready-ws) 0)))
+         (cap-buf (mock-buf)) (cap (hsoc-free cap-buf (snap-of (map) t) (ready-ws)))
+         (stuck-buf (mock-buf))
+         (stuck (hsoc-free stuck-buf (c/make-hsnap t nil nil nil t t t 0 77 (map) 0 t t t t t t) (ready-ws)))
+         (bare-buf (mock-buf))
+         (bare (hsoc-free bare-buf (c/make-hsnap t nil nil nil nil t t 0 77 (map) 0 t t nil t t t) (ready-ws))))
+    (total
+      (list
+        ;; ready-ws already holds a module, so init unloads that one before loading anew.
+        (same "init resolves four symbols and opts each in"
+              (list (c/hsoc-ready (c/sm90-hsoc ws)) (length (map-keys (c/hsoc-fns (c/sm90-hsoc ws))))
+                    (counts buf))
+              (list t 4 (list 1 4 1 4 0 0 0)))
+        (same "a refused opt-in rolls the module back"
+              (list (c/hsoc-ready (c/sm90-hsoc attr)) (c/hsoc-mod (c/sm90-hsoc attr)) (counts attr-buf))
+              (list nil 0 (list 1 4 1 1 0 0 0)))
+        (same "a missing symbol rolls back before any opt-in"
+              (list (c/hsoc-ready (c/sm90-hsoc miss)) (counts miss-buf))
+              (list nil (list 1 3 1 0 0 0 0)))
+        (same "a refused init releases the old module and loads none"
+              (list (c/hsoc-ready (c/sm90-hsoc guard)) (c/hsoc-mod (c/sm90-hsoc guard)) (counts guard-buf))
+              (list nil 0 (list 0 0 1 0 0 0 0)))
+        (same "capture defers the module to the caller"
+              (list (car cap) (c/hsoc-mod (c/sm90-hsoc (cdr cap))) (counts cap-buf))
+              (list 5001 0 (list 0 0 0 0 0 0 0)))
+        (same "a stuck capture defers too" (list (car stuck) (slot stuck-buf 2)) (list 5001 0))
+        (same "without an unload entry point there's nothing to defer"
+              (list (car bare) (c/hsoc-mod (c/sm90-hsoc (cdr bare))) (counts bare-buf))
+              (list 0 0 (list 0 0 0 0 0 0 0)))))))
+
+;; One dense dispatch that must refuse, as its result and driver counts.
+(def- dense-refusal ((env (map str str)) (a int) (sca int) (m int) (n int) (k int) (alpha f64))
+    -> (list any) !ffi
+  (let* ((buf (mock-buf)) (r (dense-dispatch buf (snap-of env nil) (ready-ws) a sca m n k alpha)))
+    (list (car r) (counts buf))))
+
+;; Dispatch guards refuse before the driver, an optional output map may fail without
+;; sinking the launch, and only a launch that landed earns a counter.
+(def- test-hopper-dispatch () -> i64 !ffi
+  (let* ((never (list -1 (list 0 0 0 0 0 0 0)))
+         (bad-buf (mock-buf)) (_f (put! bad-buf 26 5))
+         (failed (bf16-launch bad-buf (snap-of (map) nil) (ready-ws) 32))
+         (ok-buf (mock-buf)) (ok (bf16-launch ok-buf (snap-of (map) nil) (ready-ws) 32))
+         (wide-buf (mock-buf))
+         (wide (dense-dispatch wide-buf (snap-of (map) nil) (ready-ws) (p 1) (p 4) 2048 8256 2048 1.0))
+         (wide-flags (slot wide-buf 49))
+         (plain-buf (mock-buf))
+         (plain (dense-dispatch plain-buf (snap-of (map) nil) (ready-ws) (p 1) (p 4) 2048 8192 2048 1.0))
+         (out-buf (mock-buf)) (_o (put! out-buf 22 4))
+         (out (fa3-dispatch out-buf (snap-of (map) nil) (ready-ws) nil 3 256))
+         (qkv-buf (mock-buf)) (_q (put! qkv-buf 22 2))
+         (qkv (fa3-dispatch qkv-buf (snap-of (map) nil) (ready-ws) nil 3 256))
+         (ragged-buf (mock-buf)) (ragged (fa3-dispatch ragged-buf (snap-of (map) nil) (ready-ws) t 3 160)))
+    (total
+      (list
+        (same "an unready state launches nothing"
+              (let ((b (mock-buf))) (list (car (bf16-launch b (snap-of (map) nil) (c/sm90-new) 32)) (counts b))) never)
+        (same "an empty grid launches nothing"
+              (let ((b (mock-buf))) (list (car (bf16-launch b (snap-of (map) nil) (ready-ws) 0)) (counts b))) never)
+        (same "no launch entry point launches nothing"
+              (let ((b (mock-buf)))
+                (list (car (bf16-launch b (c/make-hsnap t nil nil nil nil t t 0 77 (map) 0 t t t t t nil)
+                                        (ready-ws) 32))
+                      (counts b)))
+              never)
+        (same "a failed launch earns no counter"
+              (list (car failed) (c/counter-get (cdr failed) "hsoc_fa3_bf16_launches") (slot bad-buf 5))
+              (list 5 0 1))
+        (same "a landed launch earns one, at 384 threads"
+              (list (car ok) (c/counter-get (cdr ok) "hsoc_fa3_bf16_launches")
+                    (slot ok-buf 30) (slot ok-buf 31) (slot ok-buf 32) (slot ok-buf 33))
+              (list 0 1 32 384 230400 15))
+        (same "dense refusals never reach the driver"
+              (list (dense-refusal (map) (p 1) (p 4) 2047 8192 2048 1.0)
+                    (dense-refusal (map) (p 1) (p 4) 2048 8192 2177 1.0)
+                    (dense-refusal (map) (p 1) (p 4) 2048 8193 2048 1.0)
+                    (dense-refusal (map) (+ (p 1) 8) (p 4) 2048 8192 2048 1.0)
+                    (dense-refusal (map) (p 1) (+ (p 4) 2) 2048 8192 2048 1.0)
+                    (dense-refusal (map) (p 1) (p 4) 2048 1048576 1048576 1.0)
+                    (dense-refusal (map "ALIEN_ML_DISABLE_HSOC_GG" "1") (p 1) (p 4) 2048 8192 2048 1.0))
+              (list never never never never never never never))
+        ;; Slot 49 is the flags argument: three maps, four pointers, four sizes, two
+        ;; scales, then epilogue, bias and flags. Only a width past 8192 earns 3.
+        (same "the wide flag starts past 8192"
+              (list (car wide) wide-flags (car plain) (slot plain-buf 49) (slot wide-buf 4))
+              (list 0 3 0 1 3))
+        (same "a failed output map still launches, without TMA output"
+              (list (car out) (slot out-buf 4) (slot out-buf 5) (slot out-buf 37) (slot out-buf 48))
+              (list 0 4 1 0 0))
+        (same "a failed QKV map sinks the dispatch"
+              (list (car qkv) (slot qkv-buf 4) (slot qkv-buf 5)) (list -1 2 0))
+        (same "a ragged query length asks for no output map"
+              (list (car ragged) (slot ragged-buf 4) (slot ragged-buf 5)) (list 0 3 1))
+        (same "bad 4D dimensions never reach the driver"
+              (list (let ((b (mock-buf)))
+                      (list (car (fa3-dispatch b (snap-of (map) nil) (ready-ws) nil 0 256)) (counts b)))
+                    (let ((b (mock-buf)))
+                      (list (car (fa3-dispatch b (snap-of (map) nil) (ready-ws) nil 3 2147483648)) (counts b))))
+              (list never never))))))
+
+;; Runs every section.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((n (total (list (test-dw-header) (test-dw-no-history) (test-dw-no-dense)
+                        (test-hopper-env) (test-hopper-rms-states) (test-hopper-lifecycle)
+                        (test-hopper-dispatch)))))
+    (print (cat "p3_dw_hsoc_cutover_parity_test: PASS (" (str n) " checks)"))
+    0))
