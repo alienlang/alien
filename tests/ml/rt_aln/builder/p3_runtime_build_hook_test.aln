@@ -124,10 +124,17 @@
        ")\n"))
 
 ;; Assemble a single fixture entry point without quadratic string concatenation. The
-;; Shampoo diagnostic comes from the CPU storage leaf, just as it does in production.
+;; Shampoo diagnostic comes from the CPU storage leaf, just as it does in production, and
+;; so do the three DW source opens: their aggregate returns live only in the Alien-S leaf,
+;; so a fixture that defined them here too would keep all 93 symbols with that leaf gone.
+(def- leaf-export? ((name str)) -> bool
+  (if (member name '("alien_ml_test_shampoo_reg_stats" "rt_dw_source_fd_open"
+                     "rt_dw_source_file_open" "rt_dw_source_mem_open")) t nil))
+
+;; The hosted exports, which are every published name no leaf owns.
 (def- bridge-source-lines ((names (list str)) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
-        ((equal (car names) "alien_ml_test_shampoo_reg_stats") (bridge-source-lines (cdr names) acc))
+        ((leaf-export? (car names)) (bridge-source-lines (cdr names) acc))
         (t (bridge-source-lines (cdr names) (cons (bridge-export (car names)) acc)))))
 
 ;; The rebuild differs by one byte in a lib dependency of a nested runtime module.
@@ -152,13 +159,15 @@
         (cat "(def fixture_shampoo_stats ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> void\n"
              "  (attrs (visibility default) (link-name \"alien_ml_test_shampoo_reg_stats\"))\n  (return))\n"))
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als"
-        "(static-i64 cell 0 :atomic) (def fixture_dw_root () -> i64 (return (static-atomic-load-acq cell)))\n")
+        (cat "(static-i64 cell 0 :atomic) (def fixture_dw_root () -> i64 (return (static-atomic-load-acq cell)))\n"
+             "(def fixture_dw_fd () -> i64 (attrs (link-name \"alien_ml_dw_source_fd_open\")) (return 1003))\n"
+             "(def fixture_dw_file () -> i64 (attrs (link-name \"alien_ml_dw_source_file_open\")) (return 1004))\n"
+             "(def fixture_dw_mem () -> i64 (attrs (link-name \"alien_ml_dw_source_mem_open\")) (return 1005))\n"))
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln"
         (cat "(extern-c load-cell \"fixture_load\" () -> i64) (def load () -> i64 !ffi (load-cell))\n"
              "(def number () -> i64 42)\n"
              "(def dw_dense_ref () -> i64 1001)\n" "(def dw_hash_ref () -> i64 1002)\n"
-             "(def dw_source_fd_open () -> i64 1003)\n" "(def dw_source_file_open () -> i64 1004)\n"
-             "(def dw_source_mem_open () -> i64 1005)\n" "(def dw_stream_acquire_gpu_batch () -> i64 1006)\n"
+             "(def dw_stream_acquire_gpu_batch () -> i64 1006)\n"
              "(def dw_stream_create () -> i64 1007)\n" "(def dw_stream_destroy () -> i64 1008)\n"
              "(def dw_stream_release_gpu_batch () -> i64 1009)\n" "(def dw_stream_start () -> i64 1010)\n"
              "(def dw_uhm_ref () -> i64 1011)\n"
@@ -855,6 +864,17 @@
       (check (cat fault ": neither shared library nor cache stamp nor staging directory was left behind")
         (equal (sys-readdir (sh/path-join root "ext/ml/build")) (list "libalien_ml_rt.so.pure.lock"))))))
 
+;; The DW leaf on its own. Hiding it has to sink the shared build by name, because the
+;; three source opens exist nowhere else; a suite that passed here would prove nothing
+;; about the leaf the production library needs for its last three symbols.
+(def- check-missing-dw-leaf ((tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((root (sh/path-join tmp "missing-dw-leaf")))
+    (build-fixtures root)
+    (sys-unlink (sh/path-join root "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als"))
+    (let ((r (rb/build-shared root)))
+      (check (cat "a hidden DW leaf fails the shared build by name: " (cdr r))
+        (and (eq (car r) 'err) (s/contains (cdr r) "dw_source_"))))))
+
 ;; Redirect only the fault-injection child links, leaving normal builds on the installed driver and linker.
 (def- link-fault-tests ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !fs !fs-ro !exec !try)
   (let ((dir (sh/path-join tmp "linker")))
@@ -869,7 +889,8 @@
     (check-link-fault self tmp readelf ld "dw-single")
     (check-link-fault self tmp readelf ld "dw-all")
     (check-link-fault self tmp readelf ld "no-symtab")
-    (check-link-fault self tmp readelf ld "undef")))
+    (check-link-fault self tmp readelf ld "undef")
+    (check-missing-dw-leaf tmp)))
 
 ;; One private driver wrapper per case. Each wrapper logs the exact argv it received, then forwards to the
 ;; installed driver unless its case rejects the invocation. The supported case accepts the version flag the
