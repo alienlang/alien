@@ -10,7 +10,7 @@
 ;;;           --batch-w2 w1b omits it; runtime binary freshness + .o.sha256 sidecar +
 ;;;           17/17 .symtab + 0/17 .dynsym leaks in libalien_ml_rt.so & alien-ml-rt.
 ;;;   Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES -> #error on
-;;;           ext/ml/rt_vulkan_ops.c, the dispatch leaf on three targets, plus GCC/Clang -Werror matrix.
+;;;           ext/ml/rt_vulkan_ops.c, the dispatch leaf on four targets, plus GCC/Clang -Werror matrix.
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
 ;;;   Gate 5: Pure-Alien parity driver: reference checks + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
 ;;;           dispatch leaf integration under GCC -fstack-protector-all, trapping UBSan, the configured
@@ -1118,6 +1118,42 @@
   (let ((r (sh/exec-cmd argv "")))
     (chk! (cat tag " failed: " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "C7C_PARITY_OK")))))
 
+
+;; The recording driver builds jobs at raw offsets, so the real header has to
+;; agree with every one of them. A tiny _Static_assert translation unit pins
+;; the op enum, all three records and their sizes against rt_vulkan_dispatch.h
+;; itself, rather than against a second copy of the numbers in Alien.
+(def- dispatch-layout! ((tmp str) (cc (list str))) -> bool (!io !fs !exec)
+  (let ((src (sh/path-join tmp "dispatch_layout.c")))
+    (write-file src
+      (string-join (list
+        "#include <stddef.h>"
+        "#include \"ext/ml/rt_vulkan_dispatch.h\""
+        "#define O(s,f,v) _Static_assert(offsetof(s,f)==v,#s \".\" #f)"
+        "#define S(s,v) _Static_assert(sizeof(s)==v,#s)"
+        "_Static_assert(RT_VK_ADD==0&&RT_VK_SWIGLU==1&&RT_VK_RMSNORM==2&&RT_VK_SOFTMAX==3,\"ops 0..3\");"
+        "_Static_assert(RT_VK_ROPE==4&&RT_VK_GEMM==5&&RT_VK_GEMV==6&&RT_VK_Q8_GEMV==7,\"ops 4..7\");"
+        "_Static_assert(RT_VK_EMBED==8&&RT_VK_Q4_GEMV==9&&RT_VK_SDPA==10,\"ops 8..10\");"
+        "_Static_assert(RT_VK_CAST_F32_F16==11&&RT_VK_CAST_F16_F32==12&&RT_VK_COPY_STRIDED==13,\"ops 11..13\");"
+        "_Static_assert(RT_VK_Q4_GEMM==14,\"RT_VK_Q4_GEMM\");"
+        "S(RtVulkanInput,24); O(RtVulkanInput,data,0); O(RtVulkanInput,bytes,8); O(RtVulkanInput,present,16);"
+        "S(RtVulkanCopy3D,64); O(RtVulkanCopy3D,n0,0); O(RtVulkanCopy3D,n1,4); O(RtVulkanCopy3D,n2,8);"
+        "O(RtVulkanCopy3D,src_off,16); O(RtVulkanCopy3D,src_s0,24); O(RtVulkanCopy3D,src_s1,32);"
+        "O(RtVulkanCopy3D,dst_off,40); O(RtVulkanCopy3D,dst_s0,48); O(RtVulkanCopy3D,dst_s1,56);"
+        "S(RtVulkanJob,208); O(RtVulkanJob,op,0); O(RtVulkanJob,in,8);"
+        "O(RtVulkanJob,out,80); O(RtVulkanJob,out_bytes,88);"
+        "O(RtVulkanJob,m,96); O(RtVulkanJob,n,100); O(RtVulkanJob,k,104);"
+        "O(RtVulkanJob,ta,108); O(RtVulkanJob,tb,109); O(RtVulkanJob,eps,112); O(RtVulkanJob,g,116);"
+        "O(RtVulkanJob,b,120); O(RtVulkanJob,h,124); O(RtVulkanJob,h_kv,128); O(RtVulkanJob,kv_cap,132);"
+        "O(RtVulkanJob,scale,136); O(RtVulkanJob,copy,144);"
+        "typedef char dispatch_layout_pinned;") "\n"))
+    (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                          "-I." "-Iext/ml" "-c" src
+                                          "-o" (sh/path-join tmp "dispatch_layout.o"))) "")))
+      (chk! (cat "dispatch layout against the real header: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+      (print "[OK] Gate 4b: RT_VK_Q4_GEMM == 14 and every job offset pinned to the real header")
+      t)))
+
 ;; Gate 4 + Gate 5: Direct Pure-Alien C-ABI driver + parity driver under GCC SSP, Valgrind Memcheck, trapping UBSan
 ;; and the plain configured compiler.
 (def- gate45-cabi-and-differential! ((tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -1134,6 +1170,7 @@
          (_rr (chk! (cat "run Pure-Alien C-ABI driver failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0)))
          (drv-o (compile-driver! tmp "c7c_parity_driver")))
     (print (s/trim-right (at rr 1)))
+    (dispatch-layout! tmp cc)
     (let* ((rec-o (compile-driver! tmp "c7c_dispatch_recording_driver"))
            (disp-o (sh/path-join tmp "rt_vulkan_dispatch_recording.o"))
            (bd (vd/build-object (find-tool "alien") (vd/source-rel) disp-o (ch/host-target) "" t))
@@ -1143,8 +1180,8 @@
            (_rl2 (chk! (cat "link recording driver failed: " (at rl2 2)) (fx= (at rl2 0) 0)))
            (rr2 (sh/exec-cmd (list bin) "")))
       (chk! (cat "recording-mock dispatch suite failed: " (at rr2 1) (at rr2 2))
-            (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "C7C_DISPATCH_RECORDING_OK cases=182")))
-      (print "[OK] Gate 4b: recording-mock dispatch traces, 182 cases"))
+            (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "C7C_DISPATCH_RECORDING_OK cases=200")))
+      (print "[OK] Gate 4b: recording-mock dispatch traces, 200 cases"))
     (if (stringp gcc)
       (let ((bin (build-parity! "GCC SSP" (list (str gcc) "-fstack-protector-all" "-D_FORTIFY_SOURCE=2")
                                 (sh/path-join tmp "c7c_gcc_ssp") drv-o leaf-o)))
