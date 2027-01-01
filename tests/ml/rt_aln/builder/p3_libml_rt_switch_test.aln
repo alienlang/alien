@@ -11,6 +11,7 @@
 ;;; system candidates can't build plain text, the fixture driver is the last candidate, and
 ;;; the case proves the builder writes a sidecar the next build accepts as a cache hit.
 
+(import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
@@ -436,6 +437,171 @@
              (equal (read-file witness)
                     (cat root "/ext/ml/alien" "_ml_rt.c\n" root "/ext/ml/rt_vulkan_ops.c\n")))))))
 
+;; Source of the fake Pure-Alien daemon the capability tests install as the fixture checkout's
+;; entry point, so the real builder publishes it and rt-build-daemon-requiring probes it over a
+;; real socket. With no --backend it stays the plain Pure-Alien fixture the earlier cases run.
+;; SWITCH_FAKE_SCENARIO picks the INFO and verb replies in the daemon's own V1 wording, and the
+;; daemon appends start and shutdown to its log, which is how the suite proves the throwaway
+;; session was opened and then stopped rather than trusting the returned value alone.
+(def- fake-daemon-source () -> str
+  (forms-text
+    '((import sh :as sh)
+      (import str :as s)
+      (def- reply ((scenario str) (rid str) (verb str)) -> str
+        (cond
+          ((equal verb "INFO")
+           (cond ((equal scenario "info-error") (cat "ERR " rid " 0 ERR_INTERNAL fake INFO failure\n"))
+                 ((or (equal scenario "missing") (equal scenario "fields-only"))
+                  (cat "OK " rid " backend=cpu cpu_threads=1\n"))
+                 (t (cat "OK " rid " backend=cpu peak_bytes=0 cpu_threads=1 active_handles=0\n"))))
+          ((equal verb "SHM_INIT") (cat "ERR " rid " 0 ERR_UNSUPPORTED SHM_INIT not supported on CPU\n"))
+          ((equal verb "BROKEN") "GARBAGE not-a-v1-reply\n")
+          ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "UPLOAD"))
+           (cat "ERR " rid " 0 ERR_UNSUPPORTED UPLOAD not supported on CPU\n"))
+          ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "PLAN_RUN"))
+           (cat "ERR " rid " 0 ERR_PARSE unknown verb\n"))
+          ((equal verb "SYNC") (cat "OK " rid "\n"))
+          (t (cat "ERR " rid " 0 ERR_PARSE " verb " expects arguments\n"))))
+      (def- serve ((cfd i64) (scenario str) (log str)) -> i64 (!fs !net !try)
+        (let ((rd (xa-try (lambda () (unix-read-line-bounded cfd 65536 30000)))))
+          (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1))) 0
+            (let ((toks (s/split-ws (s/rstrip-nl (at rd 1)))))
+              (if (fx< (len toks) 3) 0
+                (let ((rid (nth 1 toks)) (verb (nth 2 toks)))
+                  (if (equal verb "SHUTDOWN")
+                    (progn (append-file log "shutdown\n")
+                           (unix-write-bounded cfd (cat "OK " rid " BYE\n") 5000) 0)
+                    (progn (unix-write-bounded cfd (reply scenario rid verb) 5000)
+                           (serve cfd scenario log)))))))))
+      (def main () -> i64 (!io !fs !net !exec !try)
+        (if (not (member "--backend" (sys-argv))) (progn (print "Pure Alien fixture") 0)
+          (let* ((scenario (sh/getenv-or "SWITCH_FAKE_SCENARIO" ""))
+                 (dir (sh/getenv-or "SWITCH_FAKE_DIR" ""))
+                 (log (sh/getenv-or "SWITCH_FAKE_LOG" ""))
+                 (sock (cat dir "/s")))
+            (append-file log "start\n")
+            (if (equal scenario "nostart") 1
+              (let ((lfd (unix-listen sock)))
+                (print (cat "READY " sock " " dir " cpu"))
+                (serve (unix-accept lfd) scenario log)))))))
+    nil))
+
+;; Verbs every capability case asks for: one unported name, one bare OK, one name the daemon has
+;; never heard of, and one handler that rejects its missing arguments, in that order.
+(def- probe-verbs () -> str "UPLOAD,SYNC,PLAN_RUN,FREE")
+
+;; INFO fields every capability case asks for, with the present one in the middle so an error
+;; naming the missing fields also has to keep the order the caller gave.
+(def- probe-fields () -> str "peak_bytes,cpu_threads,active_handles")
+
+;; Clean discovery inputs plus one fake daemon case. SHM stays unset, so rt-start still has to
+;; take the daemon's ERR_UNSUPPORTED for SHM_INIT and carry on over the socket.
+(def- fake-env ((bin str) (dir str) (scenario str)) -> (list any)
+  (append (clean-env (cat bin ":/usr/bin:/bin") (driver-name))
+          (list (cons "ALIEN_ML_SHM" nil) (cons "SWITCH_FAKE_SCENARIO" scenario)
+                (cons "SWITCH_FAKE_DIR" dir) (cons "SWITCH_FAKE_LOG" (sh/path-join dir "log")))))
+
+;; What the fake daemon logged, or a marker when no daemon ever started in dir.
+(def- fake-log ((dir str)) -> str !fs-ro
+  (let ((log (sh/path-join dir "log"))) (if (sh/file-p log) (read-file log) "<absent>")))
+
+;; Run rt-build-daemon-requiring in a fresh worker under mode and scenario, in a scratch
+;; directory of its own so its socket and log can't be another case's. Returns (output . log).
+(def- requiring-case ((self str) (cwd str) (root str) (tmp str) (bin str) (name str) (scenario str)
+                      (mode str) (verbs str) (fields str)) -> (pair str str) (!fs !fs-ro !exec)
+  (let ((dir (sh/path-join tmp (cat "g-" name))))
+    (sh/mkdir-p dir)
+    (cons (worker self cwd (fake-env bin dir scenario) mode (list "--requiring" root verbs fields))
+          (fake-log dir))))
+
+;; Run build-daemon-in-mode in a fresh worker whose process switch says something else, so
+;; the explicit mode is the only thing that can explain which daemon comes back.
+(def- in-mode-case ((self str) (cwd str) (root str) (env (list any)) (env-mode str) (mode str)) -> str !exec
+  (worker self cwd env env-mode (list "--build-in-mode" mode root)))
+
+;; Exact error rt-build-daemon-requiring owes the caller for one set of missing clauses.
+(def- missing-err ((pure str) (clauses str)) -> str
+  (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 selects the Pure-Alien daemon at " pure
+       ", but it doesn't support what this program needs yet (" clauses
+       "). Unset ALIEN_ML_PURE_RT, or set it to 0 or auto, to run on the legacy daemon.\n"))
+
+;; Require one case's exact output and exact daemon log. Bypassing the probe would return the
+;; daemon path with no log at all, and the failure prints both, so it can't pass quietly.
+(def- check-case ((label str) (expected str) (got (pair str str)) (log str)) -> nil !io
+  (if (and (equal (car got) expected) (equal (cdr got) log))
+    (progn (print (cat "[PASS] " label)) nil)
+    (error (cat "runtime switch: " label "\nexpected: " expected "got: " (car got)
+                "expected log: " log "\ngot log: " (cdr got)))))
+
+;; Mode selection against the fake daemon checkout, before any probe runs. The checkout's entry
+;; point has just changed, so a build that reached the Pure-Alien side would have to republish
+;; it: the unchanged inode is what shows auto and mode 0 never touched that side at all.
+(def- requiring-build-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (pure str))
+  -> nil (!io !fs !fs-ro !exec)
+  (write-file (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln") (fake-daemon-source))
+  (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
+         (hash (s/trim (worker self cwd env "auto" (list "--legacy-hash" root))))
+         (bdir (sh/path-join root "ext/ml/build"))
+         (legacy (rb/repo-daemon-path bdir nil hash)))
+    (seed-legacy! self cwd env "auto" bin root legacy (rb/repo-sidecar-path bdir nil hash))
+    (let* ((pure-before (ino pure)) (legacy-ino (ino legacy))
+           (auto (requiring-case self cwd root tmp bin "auto" "missing" "auto" (probe-verbs) (probe-fields))))
+      (check "auto with required verbs builds the legacy daemon and starts no Pure-Alien daemon"
+        (and (equal (car auto) (ok-line legacy)) (equal (cdr auto) "<absent>")
+             (equal legacy-ino (ino legacy)) (equal pure-before (ino pure))
+             (equal (run! (list legacy)) "Legacy fixture\n"))))
+    (let* ((dir (sh/path-join tmp "g-build")) (pure-before (ino pure)) (legacy-ino (ino legacy)))
+      (sh/mkdir-p dir)
+      (let* ((env (fake-env bin dir "ok")) (zero (in-mode-case self cwd root env "1" "0")))
+        (check "build-daemon-in-mode 0 ignores a process switch of 1 and keeps the legacy cache"
+          (and (equal zero (ok-line legacy)) (equal legacy-ino (ino legacy))
+               (equal pure-before (ino pure)) (equal (fake-log dir) "<absent>")))
+        (let ((auto (in-mode-case self cwd root env "0" "auto")))
+          (check "build-daemon-in-mode auto ignores a process switch of 0 and republishes the fake daemon"
+            (and (equal auto (ok-line pure)) (not (equal pure-before (ino pure)))
+                 (pure-stamp-ok? pure) (equal (run! (list pure)) "Pure Alien fixture\n")
+                 (equal (fake-log dir) "<absent>"))))
+        (let ((published (ino pure)) (one (in-mode-case self cwd root env "0" "1")) (bad (in-mode-case self cwd root env "1" "yes")))
+          (check "build-daemon-in-mode 1 reuses the auto build and a malformed mode fails before building"
+            (and (equal one (ok-line pure)) (equal published (ino pure))
+                 (equal bad "err: ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"yes\"\n")
+                 (equal (fake-log dir) "<absent>"))))))))
+
+;; The throwaway session itself, one reply shape per case. Every case that starts a daemon has
+;; to end with its shutdown in the log, the errors included, and the missing-capability errors
+;; are compared whole so an empty clause can't slip into the message.
+(def- requiring-probe-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (pure str))
+  -> nil (!io !fs !fs-ro !exec)
+  (let ((stopped "start\nshutdown\n") (verbs (probe-verbs)) (fields (probe-fields)))
+    (check-case "mode 1 names the exact missing verbs and INFO fields, then stops the session"
+      (missing-err pure "missing verbs: UPLOAD, PLAN_RUN; missing INFO fields: peak_bytes, active_handles")
+      (requiring-case self cwd root tmp bin "missing" "missing" "1" verbs fields) stopped)
+    (check-case "mode 1 with every INFO field present omits the INFO clause"
+      (missing-err pure "missing verbs: UPLOAD, PLAN_RUN")
+      (requiring-case self cwd root tmp bin "v1" "verbs-only" "1" verbs fields) stopped)
+    (check-case "mode 1 with every verb present omits the verbs clause"
+      (missing-err pure "missing INFO fields: peak_bytes, active_handles")
+      (requiring-case self cwd root tmp bin "f1" "fields-only" "1" verbs fields) stopped)
+    (check-case "mode 1 accepts a bare OK and arity errors when every INFO field exists"
+      (ok-line pure) (requiring-case self cwd root tmp bin "ok" "ok" "1" verbs fields) stopped)
+    (check-case "a malformed reply partway through the probe propagates and still stops the session"
+      (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure
+           ": probing BROKEN failed: rt-rpc: unexpected response: GARBAGE not-a-v1-reply\n")
+      (requiring-case self cwd root tmp bin "rpc" "ok" "1" "UPLOAD,BROKEN,SYNC" fields) stopped)
+    (let ((got (requiring-case self cwd root tmp bin "info" "info-error" "1" verbs fields)))
+      (check "a daemon that won't answer INFO fails with its own error and still stops"
+        (and (s/starts-with (car got)
+               (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure " won't answer INFO: ERR "))
+             (s/contains (car got) " 0 ERR_INTERNAL fake INFO failure\n")
+             (equal (cdr got) stopped))))
+    (check-case "a daemon that won't start fails before any probe"
+      (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure
+           " won't start: rt-start: failed to read READY line: EOF\n")
+      (requiring-case self cwd root tmp bin "nostart" "nostart" "1" verbs fields) "start\n")
+    (check-case "a malformed switch value propagates from the builder and starts no daemon"
+      "err: ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"2\"\n"
+      (requiring-case self cwd root tmp bin "bad" "ok" "2" verbs fields) "<absent>")))
+
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (sys-unlink (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
@@ -493,6 +659,8 @@
     (explicit-test self cwd root bin)
     (legacy-publish-tests self cwd root bin)
     (cli-tests cwd root tmp bin)
+    (requiring-build-tests self cwd root tmp bin out)
+    (requiring-probe-tests self cwd root tmp bin out)
     (fallback-test self cwd root bin)
     (wrapper-tests tmp)
     (print "[PASS] P3_LIBML_RT_SWITCH")
@@ -521,16 +689,26 @@
 (def- worker-args ((argv (list str))) -> (list str)
   (cond ((null argv) nil) ((equal (car argv) "--") (cdr argv)) (t (worker-args (cdr argv)))))
 
-;; Run the public builder in a worker, or launch the isolated regression suite.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+;; Comma-separated worker argument as a list, with "-" for the empty list.
+(def- csv ((x str)) -> (list str) (if (equal x "-") nil (s/split-char x ",")))
+
+;; Print one builder result as "<tag>: <value>" for the parent to compare whole.
+(def- print-result ((r (pair sym any))) -> i64 !io
+  (print (cat (str (car r)) ": " (str (cdr r)))) 0)
+
+;; Run the public builders in a worker, or launch the isolated regression suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv)) (args (worker-args (cdr argv))) (mode (car args)) (ld (sh/which "ld")))
     (cond
       ((equal mode "--legacy-hash") (print (legacy-hash (nth 1 args) nil)) 0)
       ((equal mode "--legacy-hash-asan") (print (legacy-hash (nth 1 args) t)) 0)
       ((equal mode "--seed-legacy") (seed-legacy (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
       ((or (equal mode "--build") (equal mode "--build-asan"))
-       (let ((r (rb/build-daemon (nth 1 args) (equal mode "--build-asan"))))
-         (print (cat (str (car r)) ": " (str (cdr r)))) 0))
+       (print-result (rb/build-daemon (nth 1 args) (equal mode "--build-asan"))))
+      ((equal mode "--build-in-mode") (print-result (rb/build-daemon-in-mode (nth 2 args) nil (nth 1 args))))
+      ((equal mode "--requiring")
+       (print-result (rt/rt-build-daemon-requiring (nth 1 args) "switch_fixture"
+                       (csv (nth 2 args)) (csv (nth 3 args)))))
       ((not (stringp ld)) (print "[SKIP-SUITE] runtime switch: ld not found") 0)
       ((null (sh/which "strip")) (print "[SKIP-SUITE] runtime switch: strip not found") 0)
       (t (let ((self (sh/realpath-existing (car argv))) (cwd (sh/cwd)))
