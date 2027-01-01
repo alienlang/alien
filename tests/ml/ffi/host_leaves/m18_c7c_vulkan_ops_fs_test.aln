@@ -2,24 +2,25 @@
 ;;; tests/ml/ffi/host_leaves/m18_c7c_vulkan_ops_fs_test.aln
 ;;; Certification suite for Wave C7C freestanding Typed Alien-S Vulkan ops & dispatch leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln (17 GLOBAL HIDDEN vkops_* symbols)
-;;; Covers ext/ml/rt_vulkan_ops.{h,c} and ext/ml/rt_vulkan_dispatch.{h,c}:
+;;; Covers ext/ml/rt_vulkan_ops.{h,c} and the dispatch leaf:
 ;;;   Gate 1: 3-target --strict-unpriv --verify-ir --visibility hidden
 ;;;           (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64), 0 UND, 0 relocs,
 ;;;           exact 17/17 vkops_* census (ELF64 HIDDEN + Mach-O 64 LC_SYMTAB N_PEXT), 0 w3_* leaks.
 ;;;   Gate 2: --batch-w2 c7c / vk-ops emits -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + .o;
 ;;;           --batch-w2 w1b omits it; runtime binary freshness + .o.sha256 sidecar +
 ;;;           17/17 .symtab + 0/17 .dynsym leaks in libalien_ml_rt.so & alien-ml-rt.
-;;;   Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES -> #error on BOTH
-;;;           ext/ml/rt_vulkan_ops.c and ext/ml/rt_vulkan_dispatch.c, plus GCC/Clang -Werror matrix.
+;;;   Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES -> #error on
+;;;           ext/ml/rt_vulkan_ops.c, the dispatch leaf on three targets, plus GCC/Clang -Werror matrix.
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
 ;;;   Gate 5: Pure-Alien parity driver: reference checks + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
-;;;           rt_vulkan_dispatch.c integration under GCC -fstack-protector-all, trapping UBSan, the configured
+;;;           dispatch leaf integration under GCC -fstack-protector-all, trapping UBSan, the configured
 ;;;           compiler, and Valgrind Memcheck (0 errors, 0 definite leaks).
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import ml.vulkan_dispatch_build :as vd)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
 (import ml_ffi_pure_helpers :only (rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
@@ -201,7 +202,7 @@
         (s1 (path-mtime "ext/ml/rt_vulkan_ops.h"))
         (s2 (path-mtime "ext/ml/rt_vulkan_ops.c"))
         (s3 (path-mtime "ext/ml/rt_vulkan_dispatch.h"))
-        (s4 (path-mtime "ext/ml/rt_vulkan_dispatch.c"))
+        (s4 (path-mtime "ext/ml/kernels/rt_vulkan_dispatch.als"))
         (s5 (path-mtime "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln"))
         (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
         (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
@@ -1017,33 +1018,29 @@
       (print "[OK] Gate 2: --batch-w2 c7c/vk-ops/w1b selectors + independent per-artifact runtime audit completed"))
     t))
 
+;; True when the dispatch leaf builds for every target.
+(def- dispatch-targets-ok? ((tmp str) (targets (list str))) -> bool (!fs-ro !exec)
+  (or (null targets)
+      (and (eq (car (vd/build-object (find-tool "alien") (vd/source-rel)
+                                     (sh/path-join tmp (cat "disp-" (car targets) ".o")) (car targets) "" t)) 'ok)
+           (dispatch-targets-ok? tmp (cdr targets)))))
+
 ;; Gate 3: verifies fail-closed #error without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + GCC/Clang -Werror matrix.
 (def- gate3-fail-closed-and-matrix! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((gcc (sh/which "gcc")) (clang (sh/which "clang")))
     (let ((check-cc
             (lambda ((cc (list str)) (tag str)) -> bool
               (let* ((r1 (sh/exec-cmd (append cc (list "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_bad_ops.o")))) ""))
-                     (r2 (sh/exec-cmd (append cc (list "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_bad_disp.o")))) ""))
                      (g1 (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
                                             "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops11.o")))) ""))
-                     (g2 (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
-                                            "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp11.o")))) ""))
                      (g3 (sh/exec-cmd (append cc (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops99.o")))) ""))
-                     (g4 (sh/exec-cmd (append cc (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                                            "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp99.o")))) "")))
+                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops99.o")))) "")))
                 (chk! (cat tag ": rt_vulkan_ops.c must fail closed (#error) without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
                       (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_VULKAN_OPS_LEAVES")))
-                (chk! (cat tag ": rt_vulkan_dispatch.c must fail closed (#error) without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
-                      (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "ALIEN_ML_HAVE_VULKAN_OPS_LEAVES")))
                 (chk! (cat tag " -std=c11 -Wpedantic -Wshadow -Werror rt_vulkan_ops.c: " (at g1 2)) (fx= (at g1 0) 0))
-                (chk! (cat tag " -std=c11 -Wpedantic -Wshadow -Werror rt_vulkan_dispatch.c: " (at g2 2)) (fx= (at g2 0) 0))
                 (chk! (cat tag " -std=c99 -D__ANDROID__ -Werror rt_vulkan_ops.c: " (at g3 2)) (fx= (at g3 0) 0))
-                (chk! (cat tag " -std=c99 -D__ANDROID__ -Werror rt_vulkan_dispatch.c: " (at g4 2)) (fx= (at g4 0) 0))
                 t))))
       (if gcc
         (progn (check-cc (list gcc) "gcc") (print "[OK] Gate 3: GCC #error and warning checks"))
@@ -1051,6 +1048,8 @@
       (if clang
         (progn (check-cc (list clang) "clang") (print "[OK] Gate 3: Clang #error and warning checks"))
         (print "[SKIP] Gate 3: clang not found"))
+      (chk! "dispatch leaf builds for every runtime target"
+        (dispatch-targets-ok? tmp (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin")))
       (let ((cc (if (or gcc clang) (ch/compiler-command "CC" nil) (ch/cc-command))))
         (if (and cc (not (equal cc (list gcc))) (not (equal cc (list clang))))
           (progn (check-cc cc "host") (print "[OK] Gate 3: host C compiler #error and warning checks"))
@@ -1065,11 +1064,16 @@
     (chk! (cat "compile " name " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
     obj))
 
-;; Links the parity driver with the C dispatch layer and the leaf object. -rdynamic exports rt_vulkan_* for dlsym.
-(def- build-parity! ((tag str) (cc (list str)) (bin str) (drv-o str) (leaf-o str)) -> str (!exec)
-  (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
-                                         "-I." "-Iext/ml" "-rdynamic" drv-o "ext/ml/rt_vulkan_ops.c"
-                                         "ext/ml/rt_vulkan_dispatch.c" leaf-o "-o" bin "-ldl" "-lm")) "")))
+;; Links the parity driver with the adapter, the visible dispatch leaf and the ops leaves.
+;; -rdynamic exports rt_vulkan_* for dlsym.
+(def- build-parity! ((tag str) (cc (list str)) (bin str) (drv-o str) (leaf-o str)) -> str (!fs-ro !exec)
+  (let* ((disp-o (sh/path-join (sh/dirname bin) "rt_vulkan_dispatch_visible.o"))
+         (bd (vd/build-object (find-tool "alien") (vd/source-rel) disp-o (ch/host-target) "" nil))
+         (_bd (chk! (cat tag " dispatch leaf: " (str (cdr bd))) (eq (car bd) 'ok)))
+         (r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+                                         "-I." "-Iext/ml" "-rdynamic" drv-o "ext/ml/rt_vulkan_ops.c")
+                                 (vd/link-flags (s/contains (ch/host-target) "darwin") disp-o)
+                                 (list leaf-o "-o" bin "-ldl" "-lm")) "")))
     (chk! (cat tag " parity build failed: " (at r 2)) (fx= (at r 0) 0))
     bin))
 

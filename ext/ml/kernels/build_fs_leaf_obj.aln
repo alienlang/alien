@@ -1318,7 +1318,7 @@
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "c7c") (equal sel "vk-ops") (equal sel "fs-leaves")))
 
-;; Returns Wave C7C (rt_vulkan_ops.{h,c} + rt_vulkan_dispatch.{h,c}) freestanding Typed Alien-S leaf specs matching sel.
+;; Returns Wave C7C (rt_vulkan_ops.{h,c} + rt_vulkan_dispatch.h) freestanding Typed Alien-S leaf specs matching sel.
 (def- c7c-leaf-specs ((sel str)) -> (list (list str))
   (if (c7c-selected-p sel)
     (list (list "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "auto" "rt_vulkan_ops_leaves.o"))

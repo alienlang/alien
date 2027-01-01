@@ -48,7 +48,7 @@
 ;; and no source inputs, and the driver really links that object with ld and the glibc startup
 ;; files. A legacy compile carries either one of san_probe's two sanitizer probe calls (C
 ;; header preprocessing of one .h file with -x c -E -P, or assembly linking of one .s file
-;; with -x assembler) or the runtime's three legacy .c inputs, whose names the driver records
+;; with -x assembler) or the runtime's two legacy .c inputs, whose names the driver records
 ;; in driver-witness beside itself before publishing the prebuilt Pure Alien legacy daemon.
 (def- driver-source () -> str
   (forms-text
@@ -178,7 +178,7 @@
              (probe-pp args))
             ((and (fx= n 9) (null sources) (null hdrs) (fx= (len asms) 1))
              (probe-asm args))
-            ((and (fx> (len out) 0) (fx= (len sources) 3) (null hdrs) (null asms) (all-files? sources)
+            ((and (fx> (len out) 0) (fx= (len sources) 2) (null hdrs) (null asms) (all-files? sources)
                   (not (member "-E" args)) (member "-DALIEN_ML_WITH_VULKAN" args))
              (publish-legacy sources out t))
             (t (fail (cat "unexpected legacy sources: " (format-sexp args)))))))
@@ -249,10 +249,9 @@
   (put-file root "ext/ml/rt_aln/submods/nested/switch_fixture.aln"
     "(module switch_fixture (export text) (def text () -> str \"Pure Alien fixture\"))\n")
   (put-file root "ext/ml/kernels/build_fs_leaf_obj.aln" "(def xa-cli-main () -> i64 0)\n")
-  ;; The legacy builder hardcodes these three input names and hashes their bytes, so the
+  ;; The legacy builder hardcodes these two input names and hashes their bytes, so the
   ;; fixture keeps the names while the contents stay plain text that nothing compiles.
   (put-file root (cat "ext/ml/alien" "_ml_rt.c") "Legacy runtime input for the switch fixture.\n")
-  (put-file root "ext/ml/rt_vulkan_dispatch.c" "Legacy dispatch input for the switch fixture.\n")
   (put-file root "ext/ml/rt_vulkan_ops.c" "Legacy operations input for the switch fixture.\n")
   nil)
 
@@ -408,7 +407,7 @@
                          ":" (s/bytes-to-hex (sha256 (read-file cold))) "\n"))
              (not (sh/file-p (cat cold "-pure")))
              (equal (read-file witness)
-                    (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_dispatch.c\next/ml/rt_vulkan_ops.c\n"))))
+                    (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_ops.c\n"))))
       (let ((before (ino cold)))
         (check "the sidecar from the cold plain build makes the next plain build a cache hit"
           (and (equal (build self root env "0" "--build" cold-arg) (ok-line cold-arg))
@@ -419,7 +418,7 @@
            (equal (run! (list out)) "Legacy fixture\n") (sh/file-p (cat out ".rt_src.sha256"))
            (not (sh/file-p (cat out "-pure")))
            (equal (read-file witness)
-                  (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_dispatch.c\next/ml/rt_vulkan_ops.c\n"))))
+                  (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_ops.c\n"))))
     (sys-unlink witness)
     (let* ((aenv (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
            (ahash (s/trim (worker self cwd aenv "auto" (list "--legacy-hash-asan" root))))
@@ -435,8 +434,7 @@
              (equal (run! (list asan)) "Legacy fixture\n")
              (sh/file-p asidecar)
              (equal (read-file witness)
-                    (cat root "/ext/ml/alien" "_ml_rt.c\n" root "/ext/ml/rt_vulkan_dispatch.c\n"
-                         root "/ext/ml/rt_vulkan_ops.c\n")))))))
+                    (cat root "/ext/ml/alien" "_ml_rt.c\n" root "/ext/ml/rt_vulkan_ops.c\n")))))))
 
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)

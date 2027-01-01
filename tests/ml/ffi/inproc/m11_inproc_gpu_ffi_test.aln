@@ -15,6 +15,7 @@
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml.vulkan_dispatch_build :as vd)
 (import ml_ffi_effect_helpers :only (prepend-ld relay-lines))
 (import ml_ffi_pure_helpers :only (c-libs))
 
@@ -30,9 +31,13 @@
 (def- c-flags () -> (list str)
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wshadow"))
 
-;; Vulkan C sources compiled alongside alien_ml_rt.
-(def- vk-srcs () -> (list str)
-  (list "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"))
+;; The retained Vulkan SDK adapter plus the dispatch leaf built into tmp.
+(def- vk-srcs ((tmp str)) -> (list str) (!fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "rt_vulkan_dispatch.o"))
+         (r (vd/build-object (tool "alien") (vd/source-rel) obj (host-target) "" t)))
+    (if (eq (car r) 'ok)
+      (cons "ext/ml/rt_vulkan_ops.c" (vd/link-flags (s/contains (host-target) "darwin") obj))
+      (error (str (cdr r))))))
 
 ;; Alien --target of this host; a host without one is an error.
 (def- host-target () -> str !exec
@@ -161,7 +166,7 @@
                                       (append (c-flags)
                                               (append ov-flags
                                                       (append (list "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt.c")
-                                                              (append (vk-srcs) (append (list "-o" rt-bin) (c-libs)))))))
+                                                              (append (vk-srcs tmp) (append (list "-o" rt-bin) (c-libs)))))))
                               nil "" nil)))
          (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
@@ -176,7 +181,7 @@
                                                       (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
                                                                     "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
                                                                     dlp-o dw-o)
-                                                              (append (vk-srcs) (append (list "-o" so-path) (c-libs)))))))
+                                                              (append (vk-srcs tmp) (append (list "-o" so-path) (c-libs)))))))
                               nil "" nil)))
          (co (build-aln-obj! "compile m11_inproc_gpu_ffi_cabi_test.aln"
                              "tests/ml/ffi/inproc/m11_inproc_gpu_ffi_cabi_test.aln"
@@ -229,7 +234,7 @@
                                                        (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
                                                                      "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
                                                                      dlp-o dw-o)
-                                                               (append (vk-srcs) (append (list "-o" asan-so) (c-libs)))))))
+                                                               (append (vk-srcs tmp) (append (list "-o" asan-so) (c-libs)))))))
                                nil "" nil)))
            (b2 (and (run-step! "san link harness_asan"
                                (append (cons san-cc af)
@@ -253,7 +258,7 @@
                                                        (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
                                                                      "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
                                                                      dlp-o dw-o)
-                                                               (append (vk-srcs) (append (list "-o" tsan-so) (c-libs)))))))
+                                                               (append (vk-srcs tmp) (append (list "-o" tsan-so) (c-libs)))))))
                                nil "" nil)))
            (b4 (run-step! "san link harness_tsan"
                           (append (cons san-cc tf)

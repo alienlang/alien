@@ -484,7 +484,7 @@
 ;; Pre-cutover C basenames, grouped by suffix. Bare includes must still be found after their files are gone.
 (def- c-groups () -> (list (pair str str))
   (list
-    (cons ".c" "ad_malloc_interpose ae_cuda_host_stub alien_ml_dlpack alien_ml_rt alien_ml_rt_lib alien_recsys_e2e dw_gate_z_preload h100_cu_driver mock_libcublas mock_libcuda mock_libnccl rt_cuda_hopper_soc rt_dw_stream rt_vulkan_dispatch")
+    (cons ".c" "ad_malloc_interpose ae_cuda_host_stub alien_ml_dlpack alien_ml_rt alien_ml_rt_lib alien_recsys_e2e dw_gate_z_preload h100_cu_driver mock_libcublas mock_libcuda mock_libnccl rt_cuda_hopper_soc rt_dw_stream")
     (cons ".cpp" "ad_cupti_gate")
     (cons ".h"
       (cat "alien_diffusion_cuda alien_dw_gpu_cuda alien_embed_cuda alien_h100_batch1 alien_h100_batch2 alien_moe_cuda "

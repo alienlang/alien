@@ -1,5 +1,5 @@
 ;;; tests/ml/ffi/host_leaves/w30_pure_drivers/c7c_parity_driver.aln -- Pure Alien parity driver for the Vulkan ops
-;;; leaves (vkops_*) and the C dispatch layer above them (rt_vulkan_ops.c, rt_vulkan_dispatch.c).
+;;; leaves (vkops_*) and the adapter and dispatch leaf above them.
 ;;; Checks error formatting against a reference, id validation on unaligned random ids, device and slot helpers,
 ;;; prepare_op for all 15 ops, the job-check matrix, and the unavailable-device paths of the dispatch layer.
 ;;; Prints C7C_PARITY_OK when every check passes. m18_c7c_vulkan_ops_fs_test.aln builds and runs it.

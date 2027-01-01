@@ -10,6 +10,7 @@
 (import runner_fixtures :only (safe-home-exe))
 (import ml.cabi_harness :as ch)
 (import ml.cabi_callee_guard :as cg)
+(import ml.vulkan_dispatch_build :as vd)
 (import mt_test_helpers :only (exec-sh record-tag3))
 
 ;; True when SKIP must fail this suite: only explicit --no-skip or ALIEN_NO_SKIP set
@@ -457,9 +458,9 @@
            (d-obj (cat tmp "/rt_vk_disp_and.o"))
            (o-obj (cat tmp "/rt_vk_ops_and.o"))
            (c1 (if (fx= (nth 0 cg) 0)
-                 (sys-exec (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
-                                 "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" spv-dir)
-                                 "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj)) "")
+                 (let ((r (vd/build-object (if (sh/file-p "build/alien") "build/alien" "alien") (vd/source-rel)
+                                            d-obj "aarch64-linux-android" "" t)))
+                   (list (if (eq (car r) 'ok) 0 1) "" (if (eq (car r) 'ok) "" (str (cdr r)))))
                  cg))
            (c2 (if (fx= (nth 0 cg) 0)
                  (sys-exec (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"

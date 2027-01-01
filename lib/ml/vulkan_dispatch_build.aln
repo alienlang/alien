@@ -1,0 +1,49 @@
+;;; Builds the freestanding Vulkan job dispatch leaf and names the linker aliases it needs.
+;;; Typed Alien-S reserves the rt_ symbol prefix, so the leaf calls and exports vkdisp_ names.
+;;; Every link binds those names to the rt_vulkan_* symbols of the retained SDK adapter, the
+;;; same way the pure Vulkan test drivers bind their drv_vulkan_ imports.
+
+(module ml.vulkan_dispatch_build
+  (import sh :as sh)
+  (import str :as s)
+  (export source-rel ops alias-flags link-flags build-object)
+
+  ;; Leaf source below a checkout root.
+  (def source-rel () -> str "ext/ml/kernels/rt_vulkan_dispatch.als")
+
+  ;; Adapter functions the dispatch calls, without their rt_vulkan_ or vkdisp_ prefix.
+  (def ops () -> (list str)
+    (list "alloc" "free" "upload" "download" "add_f32" "swiglu_f32" "rmsnorm_f32" "softmax_f32"
+          "rope_f32" "gemm_f32" "gemv_f32" "q8_0_gemv" "embed_f32" "q4_g32_gemv" "sdpa_f32"
+          "cast_f32_to_f16" "cast_f16_to_f32" "copy_strided_f32" "q4_g32_gemm"))
+
+  ;; One alias flag binding leaf name to adapter name, in the host linker's spelling.
+  (def- alias ((darwin bool) (real str) (name str)) -> str
+    (if darwin (cat "-Wl,-alias,_" real ",_" name) (cat "-Wl,--defsym=" name "=" real)))
+
+  ;; Alias flags for the adapter imports, in ops order.
+  (def- import-aliases ((darwin bool) (names (list str))) -> (list str)
+    (if (null names) nil
+      (cons (alias darwin (cat "rt_vulkan_" (car names)) (cat "vkdisp_" (car names)))
+            (import-aliases darwin (cdr names)))))
+
+  ;; Every alias a dispatch link needs: the adapter imports, then the exported job entry.
+  (def alias-flags ((darwin bool)) -> (list str)
+    (append (import-aliases darwin (ops)) (list (alias darwin "vkdisp_run_job" "rt_vulkan_run_job"))))
+
+  ;; The dispatch object followed by its alias flags, ready to splice into a link.
+  (def link-flags ((darwin bool) (obj str)) -> (list str)
+    (cons obj (alias-flags darwin)))
+
+  ;; Compiles src to out with alien, for target (empty for the host) and minos (empty off Darwin).
+  ;; Production links keep the leaf hidden, so a shared library exports nothing new; a driver
+  ;; that finds the entry through dlsym asks for it visible. Answers (ok . out) or (err . msg).
+  (def build-object ((alien str) (src str) (out str) (target str) (minos str) (hidden bool)) -> (pair sym any) !exec
+    (let* ((tgt (if (fx> (len target) 0) (list "--target" target) nil))
+           (mn (if (fx> (len minos) 0) (list "--minos" minos) nil))
+           (r (sh/exec-cmd (append (list alien) tgt mn
+                             (append (list "--alien-s" "--allow-extern-c" "--allow-fp-simd" "--verify-ir") (if hidden (list "--hidden") nil)
+                                   (list
+                                   "-O2" "--out-obj" out "--file" src))) "")))
+      (if (fx= (at r 0) 0) (cons 'ok out)
+        (cons 'err (cat "Vulkan dispatch leaf failed: " (at r 1) (at r 2)))))))

@@ -39,7 +39,7 @@
         (drv (read-file "tests/ml/fixtures/m13_vulkan_driver.aln"))
         (interp (read-file "tests/ml/fixtures/m13_vulkan_interp.aln"))
         (rt (read-file "ext/ml/alien_ml_rt.c"))
-        (dispatch (read-file "ext/ml/rt_vulkan_dispatch.c"))
+        (dispatch (read-file "ext/ml/kernels/rt_vulkan_dispatch.als"))
         (dispatch-h (read-file "ext/ml/rt_vulkan_dispatch.h")))
     (expect-all! "rt_vulkan_ops.c" imp
       (list "dlopen(" "dlsym(ctx->dl, \"vkGetInstanceProcAddr\")" "\"libvulkan.so.1\"" "\"libvulkan.so\""
@@ -76,10 +76,10 @@
     (expect-absent! "rt_vulkan_spirv.h" spv "#include <shaderc")
     (expect-absent! "rt_vulkan_spirv.h" spv "#include <glslang")
     (expect-contains! "alien_ml_rt.c" rt "#include \"rt_vulkan_dispatch.h\"")
-    (expect-all! "rt_vulkan_dispatch.c" dispatch
-      (list "rt_vulkan_run_job(" "rt_vulkan_upload(" "rt_vulkan_download(" "rt_vulkan_free("))
+    (expect-all! "rt_vulkan_dispatch.als" dispatch
+      (list "vkdisp_run_job" "vk-upload" "vk-download" "vk-free" "vkops_job_check"))
     (expect-absent! "alien_ml_rt.c" rt "#include <vulkan")
-    (expect-absent! "rt_vulkan_dispatch.c" dispatch "#include <vulkan")
+    (expect-absent! "rt_vulkan_dispatch.als" dispatch "#include")
     (expect-absent! "rt_vulkan_dispatch.h" dispatch-h "#include <vulkan")
     (print "[PASS] Static audit: dlopen loader, Vulkan ABI, SPIR-V verifier, thin C boundary, Pure-Alien interpreter + 8-op driver, SDK-free runtime dispatch")
     t))

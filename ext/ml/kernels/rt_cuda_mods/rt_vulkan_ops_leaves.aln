@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/rt_vulkan_ops_leaves.aln -- Freestanding Typed Alien-S leaves for Vulkan ops & dispatch.
 ;;;
-;;; Ports ALL eligible pure logic out of ext/ml/rt_vulkan_ops.{h,c} and ext/ml/rt_vulkan_dispatch.{h,c}
+;;; Ports ALL eligible pure logic out of ext/ml/rt_vulkan_ops.{h,c} and ext/ml/rt_vulkan_dispatch.h
 ;;; into 17 standalone zero-UND, zero-reloc, hidden-visibility Typed Alien-S leaves (vkops_*):
 ;;;   - Embedding ID bounds/overflow validation across U32/I32/I64 (vkops_embed_ids_ok)
 ;;;   - Zero-libc error-buffer copy & VkResult formatting (vkops_copy_err, vkops_format_vk_err)

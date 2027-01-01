@@ -1,0 +1,24 @@
+;;; Builds the Vulkan dispatch leaf and prints its link flags, one per line.
+;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_vulkan_dispatch.aln --alien build/alien \
+;;;     --src ext/ml/kernels/rt_vulkan_dispatch.als --out <obj> [--target <t>] [--minos <v>] [--darwin]
+
+(import ml.vulkan_dispatch_build :as vd)
+(import str :as s)
+
+;; Value after flag in args, or "".
+(def- opt ((args (list str)) (flag str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) flag) (nth 1 args))
+        (t (opt (cdr args) flag))))
+
+;; Prints each flag on its own line.
+(def- print-flags ((flags (list str))) -> nil !io
+  (if (null flags) nil (progn (print (car flags)) (print-flags (cdr flags)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv))) (out (opt args "--out")) (target (opt args "--target"))
+         (darwin (or (not (null (member "--darwin" args))) (s/contains target "darwin")))
+         (r (vd/build-object (opt args "--alien") (opt args "--src") out target (opt args "--minos") (null (member "--visible" args)))))
+    (if (eq (car r) 'ok)
+      (progn (print-flags (vd/link-flags darwin out)) 0)
+      (progn (print-err (str (cdr r))) 1))))

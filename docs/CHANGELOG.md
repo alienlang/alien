@@ -15,6 +15,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   compiler features, runtime primitives and correctness fixes stay in core because nothing downstream can supply
   them. The policy also tells triage to say plainly that `alien-deps` is young; its hosted CI is green on
   `8152d7888705`, but that isn't a mature ecosystem yet.
+- **The Vulkan job dispatch leaves C:** `ext/ml/rt_vulkan_dispatch.c` is deleted, and a freestanding Typed Alien-S leaf stages each job's slices, runs its operation through the retained SDK adapter, and frees every handle on success and failure alike. Typed Alien-S reserves the `rt_` symbol prefix, so the leaf uses `vkdisp_` names and each link binds them to the adapter symbols, exactly as the pure Vulkan drivers already did. A differential run against the C original matched on all 172 cases, covering every operation and every failure step, and the leaf builds for x86-64 and AArch64 Linux, Android, and Darwin.
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.

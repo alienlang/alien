@@ -26,7 +26,6 @@
   (write-file (sh/path-join root "ext/ml/kernels/emit_ml_ptx.aln") "(def xa-cli-main () -> i64 0)\n")
   (write-file (sh/path-join root "ext/ml/kernels/emit_shaders_cli.aln") "(def xa-cli-main () -> i64 0)\n")
   (write-file (sh/path-join root (cat "ext/ml/alien" "_ml_rt.c")) "Legacy runtime placeholder input.\n")
-  (write-file (sh/path-join root "ext/ml/rt_vulkan_dispatch.c") "Legacy dispatch placeholder input.\n")
   (write-file (sh/path-join root "ext/ml/rt_vulkan_ops.c") "Legacy ops placeholder input.\n")
   t)
 

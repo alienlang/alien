@@ -9,6 +9,7 @@
   (import sh :as sh)
   (import san_probe :as sp)
   (import ml.runtime_build_cache :as rbc)
+  (import ml.vulkan_dispatch_build :as vd)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
           build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash kernel-source-files rt-lib-inputs repo-daemon-path repo-sidecar-path
           cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
@@ -19,7 +20,7 @@
     (append
       (list "lib/audit_mods/san_probe.aln" "lib/common_util.aln" "lib/devtools/mod_path.aln"
             "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/math_pure.aln"
-            "lib/ml/runtime_build.aln" "lib/ml/runtime_build_cache.aln" "lib/sh.aln" "lib/str.aln")
+            "lib/ml/runtime_build.aln" "lib/ml/runtime_build_cache.aln" "lib/ml/vulkan_dispatch_build.aln" "lib/sh.aln" "lib/str.aln")
       (if gen-ptx-p
         (list "lib/crypto.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_hash.aln"
               "lib/crypto_scalar25519.aln" "lib/gpu_bank_sm90a.aln" "lib/gpu_join_sm90a.aln" "lib/gpu_o2_sm90a.aln"
@@ -111,10 +112,11 @@
             (cons 'ok (list obj "-framework" "Metal" "-framework" "Foundation"))
             (cons 'err (cat "rt_metal_ops.m failed to compile with " cc ": " (at res 2))))))))
 
-  ;; Links the Vulkan adapter when building the runtime; its loader remains a runtime-only dependency.
+  ;; Links the retained Vulkan SDK adapter when building the runtime; its loader remains a
+  ;; runtime-only dependency, and the dispatch leaf arrives with the overlay leaf flags.
   (def- vulkan-link-args ((src-path str)) -> (list str)
     (let ((dir (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c")))))
-      (list "-DALIEN_ML_WITH_VULKAN" (cat dir "rt_vulkan_dispatch.c") (cat dir "rt_vulkan_ops.c"))))
+      (list "-DALIEN_ML_WITH_VULKAN" (cat dir "rt_vulkan_ops.c"))))
 
   ;; Tries every compiler in ccs with native ISA flags (native-p=t, o3-p=t for -O3 or nil for -O2) or portable flags.
   ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
@@ -222,6 +224,18 @@
           (if (and (stringp src-dir) (not (equal (str src-dir) ptx-dir))) src-dir nil))
         nil)))
 
+  ;; Builds the Vulkan dispatch leaf into ptx-dir with the resolved alien of tc: (ok . link-flags),
+  ;; (ok . nil) for a tree that predates the leaf, or (err . msg) when the header needs it and it is gone.
+  (def- vulkan-dispatch-flags ((repo-root str) (tc any) (ptx-dir str)) -> (pair sym any) (!fs-ro !exec)
+    (let ((src (sh/path-join repo-root (vd/source-rel))) (hdr (sh/path-join repo-root "ext/ml/rt_vulkan_dispatch.h")))
+      (cond
+        ((and (not (sh/file-p src)) (not (sh/file-p hdr))) (cons 'ok nil))
+        ((not (sh/file-p src)) (cons 'err (cat "emit-ptx-overlays: " hdr " needs the dispatch leaf, but " src " is missing")))
+        ((null (at tc 1)) (cons 'err "emit-ptx-overlays: alien required for the Vulkan dispatch leaf"))
+        (t (let* ((obj (sh/path-join ptx-dir "rt_vulkan_dispatch.o"))
+                  (r (vd/build-object (str (at tc 1)) src obj "" "" t)))
+             (if (eq (car r) 'ok) (cons 'ok (vd/link-flags (darwin-host-p) obj)) r))))))
+
   ;; Emits Pure-Alien PTX overlays and/or freestanding W2/W4 leaf objects into an existing non-symlink directory out-dir.
   ;; Callers union several single-batch leaf-only selectors, so those never carry the CPU leaves; "w2", "w2+w4" and every
   ;; PTX/SPIR-V/MSL selection append the cached W1C CPU leaf flags (1 guard + the leaf objects) exactly once.
@@ -252,10 +266,14 @@
                (if (not (eq (car lf) 'ok))
                  lf
                  (let* ((cpu (if subset-p (cons 'ok nil) (cpu-leaf-link-flags repo-root)))
+                        (disp (if (member only (list "c7c" "vk-ops"))
+                                (vulkan-dispatch-flags repo-root tc ptx-dir) (cons 'ok nil)))
                         (lflags (append (keep-if (lambda ((l str)) -> bool (fx> (len l) 0)) (s/split-lines (str (cdr lf))) nil)
-                                        (if (eq (car cpu) 'ok) (cdr cpu) nil))))
+                                        (append (if (eq (car cpu) 'ok) (cdr cpu) nil)
+                                                (if (eq (car disp) 'ok) (cdr disp) nil)))))
                    (cond
                      ((not (eq (car cpu) 'ok)) cpu)
+                     ((not (eq (car disp) 'ok)) disp)
                      ((and (member "-DALIEN_ML_HAVE_W3A_LEAVES" lflags)
                            (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln"))
                            (null (member (sh/path-join ptx-dir "rt_st_bulkio_leaves.o") lflags)))
@@ -591,7 +609,7 @@
   ;; leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
   ;; non-runtime compile must splice this list; only a link that really needs the CPU verbs takes the full list.
   (def overlay-compile-flags ((flags (list str))) -> (list str)
-    (keep-if (lambda ((f str)) -> bool (not (s/ends-with f ".o"))) flags nil))
+    (keep-if (lambda ((f str)) -> bool (and (not (s/ends-with f ".o")) (not (s/starts-with f "-Wl,")))) flags nil))
 
   ;; True when some argv element is one of flags.
   (def- argv-has-any-p (argv (flags (list str))) -> bool
@@ -625,8 +643,13 @@
            (r (cond
                 ((null root) (cons 'err "cannot locate the repo root (ext/ml/alien_ml_rt.c) from the C source or the cwd"))
                 ((argv-has-any-p argv (wave-leaf-guards)) (cpu-leaf-link-flags (str root)))
-                (t (all-leaf-flags (str root))))))
-      (unwired-flags (ok-or-raise "with-cpu-leaves: " r) argv)))
+                (t (all-leaf-flags (str root)))))
+           (disp (if (and (stringp root) (member "-DALIEN_ML_WITH_VULKAN" argv))
+                   (let ((dir (sh/path-join (str root) "ext/ml/build/w2_leaves")))
+                     (sh/mkdir-p dir)
+                     (vulkan-dispatch-flags (str root) (rbc/leaf-toolchain (str root)) dir))
+                   (cons 'ok nil))))
+      (unwired-flags (append (ok-or-raise "with-cpu-leaves: " r) (ok-or-raise "with-cpu-leaves: " disp)) argv)))
 
   ;; True when dir is a checkout root (it carries ext/ml/alien_ml_rt.c).
   (def- rt-repo-root-p ((dir str)) -> bool !fs-ro
@@ -719,7 +742,8 @@
       (if (not (eq (car ov) 'ok))
         ov
         (let* ((ptx-dir (car (cdr ov)))
-               (ptx-flags (cdr (cdr ov)))
+               (disp (vulkan-dispatch-flags repo-root (rbc/leaf-toolchain repo-root) ptx-dir))
+               (ptx-flags (if (eq (car disp) 'ok) (append (cdr (cdr ov)) (cdr disp)) (cdr (cdr ov))))
                (tok (s/bytes-to-hex (sys-random-bytes 8)))
                (tmp-out (cat out-path ".tmp." tok))
                (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
@@ -732,6 +756,7 @@
                (_uo (sys-unlink tmp-obj))
                (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
           (cond
+            ((not (eq (car disp) 'ok)) (sys-unlink tmp-out) disp)
             ((not (eq (car res) 'ok)) (sys-unlink tmp-out) res)
             (t
              (let ((post-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p)))

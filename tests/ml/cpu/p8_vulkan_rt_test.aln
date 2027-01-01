@@ -6,6 +6,7 @@
 (import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
 (import ml.metal_rt :as mtl)
+(import ml.vulkan_dispatch_build :as vd)
 
 ;; Treats transport and server failures as test failures with the original diagnostic.
 (def- ok! ((r (pair sym any))) -> any
@@ -205,7 +206,10 @@
        (cross-objs! tmp
          (list (str clang) "--target=aarch64-linux-gnu" (cat "--sysroot=" root) "-std=c11" "-O0" "-Wall" "-Wextra"
            "-Werror" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
-         (list "alien_ml_rt" "alien_ml_rt_lib" "rt_vulkan_dispatch" "rt_vulkan_ops"))
+         (list "alien_ml_rt" "alien_ml_rt_lib" "rt_vulkan_ops"))
+       (check! "AArch64 Vulkan dispatch leaf"
+         (eq (car (vd/build-object (if (sh/exec-p "build/alien") "build/alien" "alien") (vd/source-rel)
+                                   (sh/path-join tmp "rt_vulkan_dispatch.o") "aarch64-linux" "" t)) 'ok))
        (print "[PASS] clang --target=aarch64-linux-gnu: daemon, FFI and Vulkan backend objects"))))
   t)
 

@@ -20,6 +20,7 @@
 (import ml.num :as num)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml.vulkan_dispatch_build :as vd)
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers: assertions, strings, formatting, CLI options
@@ -737,11 +738,15 @@
             (dlp-o (sh/path-join dir "rt_dlpack_leaves.o"))
             (dw-o (sh/path-join dir "rt_dw_stream_leaves.o"))
             (w2f (rb/w2-leaf-flags "." dir))
+            (disp-o (sh/path-join dir "rt_vulkan_dispatch.o"))
+            (bd (vd/build-object (if (sh/exec-p "./build/alien") "./build/alien" "alien") (vd/source-rel) disp-o "" "" t))
+            (disp (if (eq (car bd) 'ok)
+                    (vd/link-flags (equal (strx/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin") disp-o)
+                    (error (str (cdr bd)))))
             (r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
-                                          "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_vulkan_dispatch.c"
-                                          "ext/ml/rt_vulkan_ops.c" dlp-o dw-o)
-                                    w2f (list "-o" (sh/path-join dir "libalien_ml_rt.so") "-pthread" "-ldl" "-lm")) "")))
+                                          "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_vulkan_ops.c" dlp-o dw-o)
+                                    (append w2f disp) (list "-o" (sh/path-join dir "libalien_ml_rt.so") "-pthread" "-ldl" "-lm")) "")))
        (if (fx= (at r 0) 0)
          (progn (print (cat "  bf16 lib: native -O3 -march=native libalien_ml_rt.so built with " cc)) dir)
          (progn (print (cat "[WARN] native libalien_ml_rt.so build failed with " cc ": " (at r 2)))
