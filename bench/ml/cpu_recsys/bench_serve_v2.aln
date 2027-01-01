@@ -24,7 +24,6 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.recsys_serve :as rs)
 (import ml.serve_quant :as sq)
 
@@ -633,23 +632,15 @@
          (large (equal (sh/getenv "ALIEN_SERVE_BENCH_LARGE") "1"))
          (threads-opt (strx/parse-int-strict (str (sh/getenv "ALIEN_SERVE_BENCH_THREADS"))))
          (threads (if (and (not (null threads-opt)) (fx> threads-opt 0)) threads-opt 4))
-         (gcc (sh/sys-which "gcc"))
-         (_g (assert-true "gcc available" (not (null gcc))))
          (_py (assert-true "reference python (ALIEN_SERVE_BENCH_PYTHON) available" (fx> (len py-bin) 0)))
-         (rt-bin (sh/path-join scr "alien-ml-rt-native"))
          (srv-bin (sh/path-join scr "serve_recsys"))
          (lg-bin (sh/path-join scr "loadgen_recsys"))
          (mini-src (sh/path-join scr "mini_http.aln"))
          (mini-bin (sh/path-join scr "mini_http"))
-         ;; Native -O3 -march=native daemon (AVX-512 / AVX-512_BF16 / VNNI paths) + -O2 ACR server and loadgen
-         (w2f (rb/w2-leaf-flags "." scr))
-         (_c0 (assert-true "build alien-ml-rt"
-                           (fx= (at (sh/exec-cmd
-                                      (append (list gcc "-std=c11" "-O3" "-march=native"
-                                                    "-ffp-contract=off" "-fno-fast-math"
-                                                    "-Wall" "-Wextra" "-Werror"
-                                                    "ext/ml/alien_ml_rt.c")
-                                              w2f (list "-o" rt-bin "-pthread" "-ldl" "-lm")) "") 0) 0)))
+         ;; The shared builder publishes this checkout's cached native daemon (its first pass is
+         ;; -O3 -march=native, so the AVX-512 / AVX-512_BF16 / VNNI paths stay in) and it follows
+         ;; ALIEN_ML_PURE_RT. Launch the path it returns, because a Pure-Alien build has its own name.
+         (rt-bin (sh/abs-path (assert-ok "build alien-ml-rt" (rt/rt-build-daemon "." nil))))
          (_c1 (assert-true "build serve_recsys -O2"
                            (fx= (at (sh/exec-timeout 180 nil
                                       (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"

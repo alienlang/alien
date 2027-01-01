@@ -656,7 +656,7 @@
   (def- missing-leaf-flags ((argv (list str))) -> (list str) (!fs !fs-ro !exec)
     (let* ((root (argv-repo-root argv))
            (r (cond
-                ((null root) (cons 'err "cannot locate the repo root (ext/ml/alien_ml_rt.c) from the C source or the cwd"))
+                ((null root) (cons 'err "cannot locate the repo root (ext/ml/rt_aln/wire/cli_entry.aln or ext/ml/alien_ml_rt.c) from the C source or the cwd"))
                 ((argv-has-any-p argv (wave-leaf-guards)) (cpu-leaf-link-flags (str root)))
                 (t (all-leaf-flags (str root)))))
            (disp (if (and (stringp root) (member "-DALIEN_ML_WITH_VULKAN" argv))
@@ -666,9 +666,9 @@
                    (cons 'ok nil))))
       (unwired-flags (append (ok-or-raise "with-cpu-leaves: " r) (ok-or-raise "with-cpu-leaves: " disp)) argv)))
 
-  ;; True when dir is a checkout root (it carries ext/ml/alien_ml_rt.c).
+  ;; True when dir is a checkout root, marked by the Pure-Alien entry or, in a tree that still has it, the legacy C source.
   (def- rt-repo-root-p ((dir str)) -> bool !fs-ro
-    (sh/file-p (sh/path-join dir "ext/ml/alien_ml_rt.c")))
+    (or (sh/file-p (sh/path-join dir "ext/ml/rt_aln/wire/cli_entry.aln")) (sh/file-p (sh/path-join dir "ext/ml/alien_ml_rt.c"))))
 
   ;; Walks from dir up to 64 parents for the nearest checkout root; nil at the filesystem root.
   (def- find-repo-root-up ((dir str) (hops i64)) -> (? str) !fs-ro
@@ -682,7 +682,7 @@
     (list-head-or (keep-if c-source-arg-p argv nil) nil))
 
   ;; Checkout root of a direct compile argv: the tree of its first C source when that is <root>/ext/ml/<file>.c, else the
-  ;; nearest ancestor of the absolute cwd holding ext/ml/alien_ml_rt.c, so a caller running from a subdirectory keeps its leaves.
+  ;; nearest checkout ancestor of the absolute cwd, so a caller running from a subdirectory keeps its leaves.
   (def- argv-repo-root (argv) -> (? str) !fs-ro
     (let* ((src (first-c-source argv))
            (cut (if (stringp src) (s/last-index-of (str src) "ext/ml/") -1))
@@ -877,7 +877,7 @@
         ((not (rbc/user-exec-p out)) (cons 'err (cat prefix "did not publish an executable at " out)))
         (t (cons 'ok out)))))
 
-  ;; A directory is a checkout argument only when it carries the legacy source or Pure-Alien builder.
+  ;; A directory is a checkout argument only when it carries a checkout marker or the Pure-Alien builder.
   (def- pure-checkout-p ((path str)) -> bool !fs-ro
     (and (sh/dir-p path)
          (or (rt-repo-root-p path) (sh/file-p (sh/path-join path "ext/ml/rt_aln/builder/runtime_build_pure.aln")))))

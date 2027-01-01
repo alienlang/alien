@@ -11,7 +11,7 @@
 ;;;
 ;;; Variants (each a long-lived worker process, driven block by block in A B C A B C ... order):
 ;;;   new   : this tree's lib + daemon (jagged no-pad stack, fused dense-bias HSTU attention)
-;;;   base  : --base-repo lib + daemon built from its ext/ml (padded composed HSTU)
+;;;   base  : --base-repo lib + that checkout's rt-build-daemon (padded composed HSTU)
 ;;;   torch : PyTorch eager padded composed HSTU (bench_hstu_cpu_ref_pt.py)
 ;;;
 ;;; Usage (from the repo root):
@@ -28,7 +28,6 @@
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.optim :as optim)
-(import ml.runtime_build :as rb)
 (import ml.recsys :as rec)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as ex)
@@ -405,7 +404,7 @@
 ;; Writes an executable wrapper running a daemon with ALIEN_ML_THREADS fixed.
 (def- thread-wrapper! ((dir str) (tag str) (rt-bin str) (nt i64)) -> str (!fs !exec)
   (let ((p (sh/path-join dir (cat "rt_" tag "_" (str nt) ".sh"))))
-    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " exec " rt-bin " \"$@\"\n"))
+    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " exec \"" rt-bin "\" \"$@\"\n"))
     (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
     p))
 
@@ -509,19 +508,18 @@
   (let ((r (sh/exec-cmd (list alien "-O1" "--lib-dir" lib "--file" script "--bin" out) "")))
     (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] worker build failed for " lib ": " (at r 2))) nil))))
 
-;; Builds the BASE daemon from <base>/ext/ml with the rt-build-daemon release flags.
-(def- build-base-rt! ((base str) (out str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "gcc")))
-    (if (null cc)
-      (progn (print "[SKIP] base daemon: gcc not found") nil)
-      (let* ((w2f (if (or (sh/file-p (sh/path-join base "ext/ml/kernels/rt_core_mods/rt_cuda_kernels_leaves.aln"))
-                          (sh/file-p (sh/path-join base "ext/ml/kernels/rt_cuda_kernels_leaves.aln")))
-                    (rb/w2-leaf-flags base (sh/dirname out)) nil))
-             (r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                           (sh/path-join base "ext/ml/alien_ml_rt.c"))
-                                     w2f (list "-o" out "-pthread" "-ldl" "-lm"))
-                             "")))
-        (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] base daemon build failed: " (at r 2))) nil))))))
+;; Builds the BASE daemon through the shared builder for that checkout, returning the path it published.
+;; ALIEN_ML_PURE_RT therefore governs the new and base sides alike, with auto using the Pure-Alien daemon
+;; only where a checkout has one. The base side stays optional: a checkout too old for the builder's inputs,
+;; a missing compiler, or any other build failure prints [SKIP] and drops the variant instead of aborting.
+(def- build-base-rt! ((base str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () (rt/rt-build-daemon base nil))))
+         (v (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
+    (if (and (pairp v) (eq (car v) 'ok) (stringp (cdr v)))
+      (cdr v)
+      (progn
+        (print (cat "[SKIP] base daemon build failed: " (format-sexp (if (null v) (at r 1) v))))
+        nil))))
 
 ;; Orchestrator entry (or --worker <cfg> <rt-bin> worker entry).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -535,9 +533,10 @@
              (new-rt (must (rt/rt-build-daemon "." nil) "rt-build-daemon"))
              (_b1 (if (build-worker! alien "lib" script (sh/path-join tmp "worker_new")) t (error "bench: new worker build failed")))
              (base (map-get-or o "--base-repo" nil))
-             (base-ok (and (stringp base)
-                           (build-worker! alien (sh/path-join base "lib") script (sh/path-join tmp "worker_base"))
-                           (build-base-rt! base (sh/path-join tmp "rt_base"))))
+             (base-rt (if (and (stringp base)
+                               (build-worker! alien (sh/path-join base "lib") script (sh/path-join tmp "worker_base")))
+                        (build-base-rt! base)
+                        nil))
              (_sb (if (null base) (print "[SKIP] base variant: --base-repo not given") nil))
              (py (map-get-or o "--python" nil))
              (py-ok (and (stringp py)
@@ -545,8 +544,8 @@
              (_sp (if py-ok nil (print "[SKIP] torch variant: --python with torch not given/usable")))
              (bins0 (put (put (put (map) "new-worker" (sh/path-join tmp "worker_new")) "new-rt" (sh/abs-path new-rt))
                          "pt-script" "bench/ml/cpu_recsys/bench_hstu_cpu_ref_pt.py"))
-             (bins (if base-ok
-                     (put (put bins0 "base-worker" (sh/path-join tmp "worker_base")) "base-rt" (sh/path-join tmp "rt_base"))
+             (bins (if (stringp base-rt)
+                     (put (put bins0 "base-worker" (sh/path-join tmp "worker_base")) "base-rt" (sh/abs-path base-rt))
                      bins0))
              (cfgs (let ((c (map-get-or o "--cfg" "all"))) (if (equal c "all") (list "small" "large") (list c))))
              (threads (parse-int-list (s/split-char (map-get-or o "--threads" "1,8") ",") nil))
