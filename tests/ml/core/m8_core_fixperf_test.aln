@@ -721,8 +721,13 @@
          (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                 "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") "")))
     (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0))
+    ;; The probe links the Pure Alien mock directly, while the C facts it needs are only the
+    ;; shared ABI header's enumerators.
+    (let ((rm (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out-obj" (sh/path-join tmpdir "mock_libcublas.o")) "")))
+      (assert-eq (cat "build mock_libcublas.o: " (at rm 2)) 0 (at rm 0)))
     (run-probe! "mock cuBLAS k==0 with NaN alpha computes C = beta * C" tmpdir "cublas_k0_probe"
-                (list "-include" "ext/ml/mock_libcublas.c") (list fs-o) nil))
+                (list "-include" "ext/ml/rt_device_abi.h")
+                (list (sh/path-join tmpdir "mock_libcublas.o") (sh/path-join tmpdir "mock_libcublas_storage.o") fs-o) nil))
   t)
 
 ;; ---------------------------------------------------------------------------

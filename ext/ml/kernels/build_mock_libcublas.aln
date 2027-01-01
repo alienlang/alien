@@ -1,0 +1,108 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/kernels/build_mock_libcublas.aln -- Builds the Pure Alien mock cuBLAS.
+;;;
+;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcublas.aln --out <lib.so>
+;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcublas.aln --out-obj <mock.o>
+;;;
+;;; Options --repo, --alien and --alien-run name the checkout and tools when the caller isn't
+;;; sitting at the repo root with build/ next to it. The shared form links the hidden
+;;; freestanding GEMM leaf, reusing mock_libcublas_fs.o beside the library when the caller
+;;; already built one there, plus the storage object the DSO keeps its sanitizer cache in.
+;;; The object form writes only the DSO object and that storage object, because a program
+;;; linking the mock directly may want the real leaf beside it or its own hooks in its place.
+;;;
+;;; Linux LP64 only. Four cuBLAS entry points take more parameters than export-c allows, and
+;;; the DSO carries them in argument pairs that land exactly where SysV x86-64 and AAPCS64
+;;; on Linux put them. Darwin arm64 packs 32-bit stack arguments four bytes apart, so this
+;;; builder refuses there instead of emitting a library whose wide calls read the wrong slots.
+;;; Raising the export-c parameter cap would remove that limit, as the DSO header explains.
+;;;
+;;; Sanitized callers need no second build. The DSO asks the process whether
+;;; AddressSanitizer is present and touches matrices itself, so the same library serves an
+;;; ordinary process and an instrumented one.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Command-line options: checkout, tools, and exactly one of a library or an object.
+(struct Opts (repo str) (alien str) (alien-run str) (out str) (out-obj str))
+
+;; One option value, or an error naming the option that didn't get one.
+(def- value! ((args (list str))) -> str
+  (if (pairp (cdr args)) (nth 1 args) (error (cat "build_mock_libcublas: missing value for " (car args)))))
+
+;; Parses the arguments after the script name, refusing anything it doesn't know.
+(def- parse ((args (list str)) (o Opts)) -> Opts
+  (cond
+    ((null args) o)
+    ((equal (car args) "--repo") (parse (cdr (cdr args)) (opts-with-repo o (value! args))))
+    ((equal (car args) "--alien") (parse (cdr (cdr args)) (opts-with-alien o (value! args))))
+    ((equal (car args) "--alien-run") (parse (cdr (cdr args)) (opts-with-alien-run o (value! args))))
+    ((equal (car args) "--out") (parse (cdr (cdr args)) (opts-with-out o (value! args))))
+    ((equal (car args) "--out-obj") (parse (cdr (cdr args)) (opts-with-out-obj o (value! args))))
+    (t (error (cat "build_mock_libcublas: unknown argument: " (car args))))))
+
+;; Runs one build step. A failure names the step and shows what the tool said.
+(def- step! ((what str) (argv (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat "build_mock_libcublas: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; A tool path as given, or the one under the checkout's build directory.
+(def- tool ((given str) (repo str) (name str)) -> str
+  (if (fx> (len given) 0) given (sh/path-join repo (cat "build/" name))))
+
+;; The directory an output goes in, which also holds the objects it links.
+(def- out-dir ((out str)) -> str
+  (let ((d (sh/dirname out))) (if (equal d "") "." d)))
+
+;; Builds the storage object beside the output and answers its path.
+(def- storage! ((o Opts) (dir str) (src str)) -> str !exec
+  (let ((obj (sh/path-join dir "mock_libcublas_storage.o")))
+    (step! "cuBLAS storage object"
+      (list (tool (opts-alien o) (opts-repo o) "alien") "-Os" "--alien-s" "--allow-static-mut" "--hidden"
+            "--quoted-def" "xa-mock-libcublas-storage-src" "--out-obj" obj "--file" src))
+    obj))
+
+;; Builds the hidden GEMM leaf unless the caller already left one beside the library.
+;; Callers often audit or link that object themselves, so rebuilding it would waste the work
+;; and could replace the exact object they checked.
+(def- leaf! ((o Opts) (dir str)) -> bool (!fs-ro !exec)
+  (if (sh/file-p (sh/path-join dir "mock_libcublas_fs.o"))
+    t
+    (step! "mock_libcublas_fs.o"
+      (list (tool (opts-alien-run o) (opts-repo o) "alien-run") "--lib-dir" (sh/path-join (opts-repo o) "lib")
+            (sh/path-join (opts-repo o) "ext/ml/build_rt_lib_leaves.aln") "--repo" (opts-repo o)
+            "--alien" (tool (opts-alien o) (opts-repo o) "alien") "--out-dir" dir
+            "--leaf" "mock_libcublas_fs"))))
+
+;; Builds whichever form the caller asked for. The prefix keeps the mock's Alien lifecycle
+;; exports from interposing on the other mocks or on the ML runtime in the same process.
+(def- build! ((o Opts)) -> bool (!fs !fs-ro !exec)
+  (let* ((shared (fx> (len (opts-out o)) 0)) (out (if shared (opts-out o) (opts-out-obj o)))
+         (dir (out-dir out)) (src (sh/path-join (opts-repo o) "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
+         (alien (tool (opts-alien o) (opts-repo o) "alien")))
+    (sh/mkdir-p dir)
+    (if shared (leaf! o dir) t)
+    (storage! o dir src)
+    (step! (if shared "mock cuBLAS library" "mock cuBLAS object")
+      (append (list alien "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libcublas_")
+        (if shared
+          (list "--link-shared" out "--link-dir" dir "--link-lib" ":mock_libcublas_storage.o"
+                "--link-lib" ":mock_libcublas_fs.o" "--link-lib" "dl" "--link-lib" "pthread"
+                "--link-lib" "m" "--file" src)
+          (list "--out-obj" out "--file" src))))))
+
+;; Linux LP64 only, and exactly one output.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((o (parse (cdr (sys-argv)) (make-opts "." "" "" "" "")))
+         (os (s/trim (at (sh/exec-cmd '("uname" "-sm") "") 1))))
+    (cond
+      ((not (or (equal os "Linux x86_64") (equal os "Linux aarch64")))
+       (error (cat "build_mock_libcublas: the Pure Alien mock cuBLAS requires Linux LP64, not " os
+                   "; export-c stops at 16 parameters and Darwin arm64 packs 32-bit stack arguments"
+                   " four bytes apart, so the wide GEMMs need a higher export-c cap there")))
+      ((not (or (and (fx> (len (opts-out o)) 0) (fx= (len (opts-out-obj o)) 0))
+                (and (fx= (len (opts-out o)) 0) (fx> (len (opts-out-obj o)) 0))))
+       (error "build_mock_libcublas: give exactly one of --out and --out-obj"))
+      (t (build! o) 0))))

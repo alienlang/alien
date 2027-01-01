@@ -70,8 +70,7 @@ test-bmm-ex: cpu-leaves
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/libmock_cublas.so" -lm $(LDLIBS); \
+	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcublas.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/libmock_cublas.so"; \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_bmm_ex_ffi_test.aln \
 		--out-obj "$$d/test_rt_bmm_ex.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_bmm_ex.o" -L"$$d" -Wl,-rpath,"$$d" \
@@ -109,8 +108,7 @@ test-pinned-async-lt: cpu-leaves
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
+	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcublas.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/mock_libcublas.so"; \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_pinned_async_lt_ffi_test.aln \
 		--out-obj "$$d/test_rt_pinned_async_lt.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_pinned_async_lt.o" -L"$$d" -Wl,-rpath,"$$d" \

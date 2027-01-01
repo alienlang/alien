@@ -134,10 +134,10 @@
                (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/fuzz/build_mock_cuda.aln" "--driver"
                              "tests/ml/fuzz/w3_mock_cuda_ext.aln" "--out" (sh/path-join dir "libw3cuda.so") "--cc" cc "-O1" "-g")
                        flags))
+          ;; The Pure Alien DSO serves both flavors: it finds AddressSanitizer in the process and
+          ;; touches matrices itself, and its exports declare :on-error sentinels.
           (job (cat flavor " mock cuBLAS")
-               (append (cons cc flags)
-                       (list "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml" "ext/ml/mock_libcublas.c"
-                             (sh/path-join tmp "mock_libcublas_fs.o") "-o" (sh/path-join dir "libw3cublas.so")))))))
+               (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" (sh/path-join dir "libw3cublas.so"))))))
 
 ;; Link jobs of one flavor: each harness object with w3_ipc_line_fuzz.c's, the driver and the runtime's leaves, as <tmp>/<name>_<flavor>.
 (def- link-jobs ((flavor str) (cc str) (flags (list str)) (names (list str)) (drv (list str)) (tmp str) (w2-objs (list str)))

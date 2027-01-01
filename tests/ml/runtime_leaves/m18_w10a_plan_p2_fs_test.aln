@@ -325,8 +325,8 @@
                                 "--out-dir" tmp "--leaf" leaf) ""))
          (_l (check! (cat "Gate 3 build " leaf ": " (at rl 2)) (fx= (at rl 0) 0)))
          (so (sh/path-join tmp (cat "mock_lib" name ".so")))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                               (cat "ext/ml/mock_lib" name ".c") (sh/path-join tmp (cat leaf ".o")) "-lm") "")))
+         (r (if (equal name "cublas") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so
+                               (cat "ext/ml/mock_lib" name ".c") (sh/path-join tmp (cat leaf ".o")) "-lm") ""))))
     (check! (cat "Gate 3 build " so ": " (at r 2)) (fx= (at r 0) 0))
     so))
 

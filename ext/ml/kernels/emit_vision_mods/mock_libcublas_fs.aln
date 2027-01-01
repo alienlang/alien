@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/mock_libcublas_fs.aln -- Zero-UND --lib --freestanding
 ;;; Pure GEMM / GemmEx / StridedBatched / IEEE-754 F16-BF16-F32-F64 / validation core
-;;; for ext/ml/mock_libcublas.c (zero GC, zero libc, zero TC, zero stack-arena boxing in loops).
+;;; for the Pure Alien mock cuBLAS in ext/ml/rt_aln/ffi/mock_libcublas_dso.aln (zero GC, zero libc, zero TC, zero stack-arena boxing in loops).
 ;;;
 ;;; Floating-point & stream semantics contract:
 ;;;   - Deterministic IEEE-754 round-to-nearest-even without FMA contraction
@@ -9,14 +9,14 @@
 ;;;     alpha == 0.0 or k == 0 short-circuits C = beta * C without reading A or B.
 ;;;   - Immediate entrypoints (cublasDgemm_v2, cublasSgemmStridedBatched,
 ;;;     cublasDgemmStridedBatched, cublasGemmEx, and default/unhooked streams on all
-;;;     entrypoints) reload *alpha_p / *beta_p per batch in the thin C batch dispatcher
+;;;     entrypoints) reload *alpha_p / *beta_p per batch in the DSO batch dispatcher
 ;;;     (matching baseline C aliasing semantics). Only cublasSgemm_v2 and
 ;;;     cublasGemmStridedBatchedEx opt into the hooked mock-stream enqueue path
 ;;;     (MOCK_STREAM_MAGIC + enqueue_host, covering CUDA Graph capture and explicit mock
-;;;     streams, matching baseline C and mock_libcuda.c), where C snapshots *alpha_p /
+;;;     streams, matching baseline C and mock_libcuda.c), where the DSO snapshots *alpha_p /
 ;;;     *beta_p into alpha_v / beta_v after validation and clears alpha_p / beta_p.
 
-;; MockGemmDesc flat layout (144 bytes, 8-byte aligned; pinned by _Static_assert in mock_libcublas.c):
+;; MockGemmDesc flat layout (144 bytes, 8-byte aligned; the layout mock_libcublas_dso.aln marshals):
 ;;   +0:   transa (i32)        +4:  transb (i32)
 ;;   +8:   m (i32)             +12: n (i32)
 ;;   +16:  k (i32)             +20: lda (i32)

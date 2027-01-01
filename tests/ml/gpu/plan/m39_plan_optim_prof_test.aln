@@ -201,8 +201,8 @@
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((cu-so (sh/path-join tmpdir "mock_libcuda.so")))
     (link-so! cu-so (list "ext/ml/mock_libcuda.c" (build-mock-leaf! tmpdir "mock_libcuda_fs") "-lm"))
-    (link-so! (sh/path-join tmpdir "mock_libcublas.so")
-              (list "ext/ml/mock_libcublas.c" (build-mock-leaf! tmpdir "mock_libcublas_fs") "-lm"))
+    (progn (build-mock-leaf! tmpdir "mock_libcublas_fs")
+           (must-run! "build mock_libcublas.so" (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" (sh/path-join tmpdir "mock_libcublas.so"))))
     (build-launcher! tmpdir "m39_mock_launcher" rt-bin
                      (append (mock-env tmpdir cu-so) (list "ALIEN_ML_PLAN_CGRAPH=0")))))
 

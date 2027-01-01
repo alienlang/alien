@@ -293,7 +293,7 @@
 
 ;; ---- Entry points: streams ----
 
-;; The hook that mock_libcublas.c reaches through a stream: runs fn on a copy of its argument block in stream order.
+;; The hook that the mock cuBLAS reaches through a stream: runs fn on a copy of its argument block in stream order.
 (def enqueue-host ((s int) (fn int) (ctx int) (n int)) -> i64 !ffi
   (cond
     ((or (= s 0) (= fn 0) (> n 160)) (k-invalid))

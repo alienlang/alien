@@ -10,7 +10,7 @@
   (def build-mock-so! ((so str) (src str)) -> str (!fs-ro !exec)
     (let* ((dir (sh/dirname so))
            (leaf (cond
-                   ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
+                   ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
                    ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
                    (t "")))
            (extra (if (fx> (len leaf) 0)
@@ -19,6 +19,6 @@
                       (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
                       (list (sh/path-join dir (cat leaf ".o"))))
                     nil))
-           (r (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src) extra) "")))
+           (r (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src) extra) ""))))
       (check (cat "build " so ": " (at r 2)) (fx= 0 (at r 0)))
       so)))

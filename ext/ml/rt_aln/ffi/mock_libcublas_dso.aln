@@ -1,10 +1,10 @@
 ;;; ext/ml/rt_aln/ffi/mock_libcublas_dso.aln -- Pure Alien C-ABI mock cuBLAS for Linux LP64.
 ;;;
-;;; This is the DSO replacement for ext/ml/mock_libcublas.c. The GEMM mathematics, dtype
+;;; This DSO is the mock cuBLAS. The GEMM mathematics, dtype
 ;;; validation and IEEE-754 conversions stay in the hidden freestanding mock_libcublas_fs
-;;; leaf, exactly where they were, and this file owns what the C shim owned: handles, the
+;;; leaf, exactly where they were, and this file owns what a C shim once owned: handles, the
 ;;; log, descriptor marshaling, the hooked-stream capture path and the sanitizer touches.
-;;; There are no cuBLASLt symbols here, because the C mock never had any. Lt callers resolve
+;;; There are no cuBLASLt symbols here, because the mock never had any. Lt callers resolve
 ;;; libcublasLt separately.
 ;;;
 ;;; Build it without compiling any C. The host driver only links objects that Alien emitted:
@@ -154,7 +154,7 @@
                 (c-free buf)
                 nil))))))))
 ;; The dispatch log line, whose shape depends on whether the call is Ex, batched, or both.
-;; Tests match on these, so the wording is the C shim's.
+;; Tests match on these, so the wording hasn't changed.
 (def- gemm-log ((name str) (d int)) -> nil !ffi
   (let* ((flags (r32 d 52))
          (head (cat name " m=" (str (r32 d 8)) " n=" (str (r32 d 12)) " k=" (str (r32 d 16))))
@@ -239,7 +239,7 @@
              nil)))))))
 ;; Validates a descriptor and runs it in stream order. A hooked mock stream takes the work
 ;; through its own enqueue hook, which records it while that stream captures; the entry
-;; points that never opted into capture keep running immediately, as they did in C.
+;; points that never opted into capture keep running immediately, as they always did.
 (def- dispatch ((name str) (d int) (allow-capture bool)) -> i64 !ffi
   (gemm-log name d)
   (let ((rc (fs-validate d)))

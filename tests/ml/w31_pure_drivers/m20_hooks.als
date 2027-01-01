@@ -170,7 +170,7 @@
   (call-leaf observe-tf32)
   (return 0))
 
-;; The fake cublasGemmEx is the one of ext/ml/mock_libcublas.c, because its compute type is the 18th argument and a leaf takes 16.
+;; The fake cublasGemmEx is the Pure Alien DSO's, because its compute type is the 18th argument and a leaf takes 16; the DSO carries the wide call in argument pairs.
 ;; It packs the arguments into a descriptor, with the compute type at offset 48, and returns what this answers for it: success.
 (def mock_cublas_fs_validate ((desc i64)) -> i32
   (static-set! g_c6a_xf_gemm_ex_calls (+ (static-get g_c6a_xf_gemm_ex_calls) 1))

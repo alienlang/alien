@@ -1,4 +1,4 @@
-;;; With k = 0 a product is beta C, whatever alpha is, so ext/ml/mock_libcublas.c must not let a NaN alpha through. A and B
+;;; With k = 0 a product is beta C, whatever alpha is, so the Pure Alien mock cuBLAS must not let a NaN alpha through. A and B
 ;;; have one element each, which nothing may read past.
 ;;;
 ;;; C names: CUBLAS_STATUS_SUCCESS CUBLAS_OP_N CUDA_R_16F CUBLAS_COMPUTE_32F CUBLAS_GEMM_DEFAULT_TENSOR_OP

@@ -1148,8 +1148,7 @@
                  (at (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                         "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") "") 0)))
          (_b2 (assert-eq "build mock_libcublas.so" 0
-                (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cublas-so
-                                       "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o")) "") 0)))
+                (at (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" cublas-so) "") 0)))
          (cuda-log (sh/path-join tmpdir "mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "mock_cublas.log"))
          (launcher (mock-cuda-launcher! tmpdir rt-bin cuda-so cublas-so cuda-log cublas-log))

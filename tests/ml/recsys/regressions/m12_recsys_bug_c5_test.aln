@@ -473,7 +473,7 @@
 (def- build-mock! ((dir str) (src str) (name str) (defs (list str))) -> str (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir name))
          (leaf (cond
-                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
+                 ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
                  ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
                  (t "")))
          (extra (if (fx> (len leaf) 0)
@@ -482,8 +482,8 @@
                     (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
                     (list (sh/path-join dir (cat leaf ".o"))))
                   nil))
-         (r (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
-                                 (append defs (append (list "-o" so src) (append extra (list "-lm"))))) "")))
+         (r (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
+                                 (append defs (append (list "-o" so src) (append extra (list "-lm"))))) ""))))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
 
@@ -528,7 +528,7 @@
 ;; Mock CUDA gates (always run when cc exists).
 (def- mock-gates! ((rt-bin str) (dir str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so" nil))
-         (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so" nil))
+         (mb (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas.so" nil))
          (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb))
          (_m (with-dev! 'mock (launcher! dir "mock.sh" rt-bin env) cpu))
          (_c (with-dev! 'mock-cg (launcher! dir "mock_cg.sh" rt-bin (cat "ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))

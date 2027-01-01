@@ -3,7 +3,7 @@
 ;;; Wave C7E Pure-Alien C-ABI differential + trapping-UBSan + GCC/Clang NCCL regression suite
 ;;; for freestanding zero-UND Typed Alien-S mock driver leaves:
 ;;;   - ext/ml/kernels/emit_vision_mods/mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln) <-> ext/ml/mock_libcuda.c
-;;;   - ext/ml/kernels/emit_vision_mods/mock_libcublas_fs.aln <-> ext/ml/mock_libcublas.c
+;;;   - ext/ml/kernels/emit_vision_mods/mock_libcublas_fs.aln <-> ext/ml/rt_aln/ffi/mock_libcublas_dso.aln
 ;;;   - ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln <-> ext/ml/mock_libnccl.c
 ;;; Audits (all Pure-Alien binary parsers, zero external nm/readelf dependency, fail-closed):
 ;;;   1. Cross-target 0-UND + 100% STV_HIDDEN/N_PEXT audit across x86-64 ELF64,
@@ -1146,10 +1146,11 @@
             (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" shflag "-Iext/ml")
                     (append xflags (list c-src leaf-o "-o" out-so "-ldl" "-lm"))))))
 
-;; Compiles one mock shared library and audits its dynamic exports.
+;; Compiles one mock shared library and audits its dynamic exports. cuBLAS is the Pure Alien DSO, whose
+;; exports declare :on-error sentinels and whose leaf must not leak; the trapping-UBSan flags cover the C mocks.
 (def- build-mock-so! ((cc-cmd (list str)) (xflags (list str)) (c-src str) (leaf-o str)
                       (out-so str) (want-pub str)) -> str (!io !fs-ro !exec)
-  (let ((r (sh/exec-cmd (mock-so-argv cc-cmd xflags c-src leaf-o out-so) "")))
+  (let ((r (if (equal c-src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out-so) "") (sh/exec-cmd (mock-so-argv cc-cmd xflags c-src leaf-o out-so) ""))))
     (check! (cat "build " out-so ": " (at r 2)) (fx= (at r 0) 0))
     (audit-shlib-exports! out-so want-pub)
     out-so))
@@ -1212,13 +1213,13 @@
          (_n1 (if (not (null gcc-bin)) (verify-nccl-send-first-ab! tmp "gcc" (list gcc-bin) nc-o drv-o) t))
          (_n2 (if (not (null clang-bin)) (verify-nccl-send-first-ab! tmp "clang" (list clang-bin) nc-o drv-o) t))
          (_p_nc (print "[PASS] m18_c7e_mock_cuda_fs: mock_libnccl ncclSend first=ab verified"))
-         ;; 3. Fail-closed trapping-UBSan E2E verification + Pure-Alien shlib export leak audit
+         ;; 3. Fail-closed trapping-UBSan E2E verification for the C mocks, the Pure Alien cuBLAS DSO beside them, + shlib export leak audit
          (_neg_ub (check! "trapping-UBSan probe rejects unsanitized compile" (not (probe-ubsan-flags! tmp cc-cmd nil nc-o drv-o))))
          (ub (resolve-trapping-ubsan! tmp cc-cmd strict-cc nc-o drv-o))
          (ub-cc (car ub))
          (ub-fl (cdr ub))
          (cu-so (build-mock-so! ub-cc ub-fl "ext/ml/mock_libcuda.c" cu-o (sh/path-join tmp "mock_libcuda.so") "cuInit"))
-         (cb-so (build-mock-so! ub-cc ub-fl "ext/ml/mock_libcublas.c" cb-o (sh/path-join tmp "mock_libcublas.so") "cublasCreate_v2"))
+         (cb-so (build-mock-so! ub-cc ub-fl "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" cb-o (sh/path-join tmp "mock_libcublas.so") "cublasCreate_v2"))
          (nc-so (build-mock-so! ub-cc ub-fl "ext/ml/mock_libnccl.c" nc-o (sh/path-join tmp "mock_libnccl.so") "ncclSend"))
          (e2e-aln (sh/path-join tmp "c7e_ubsan_e2e.aln"))
          (e2e-o (sh/path-join tmp "c7e_ubsan_e2e.o"))

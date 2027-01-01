@@ -53,8 +53,8 @@ done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
 ./build/alien-run --lib-dir lib tests/ml/fuzz/build_mock_cuda.aln --driver tests/ml/fuzz/w3_mock_cuda_ext.aln \
   --out $O/libw3cuda.so --cc $CL -O1 -g -fsanitize=address
-./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir $O --leaf mock_libcublas_fs
-$CL -shared -fPIC -O1 -g -fsanitize=address -w -I ext/ml ext/ml/mock_libcublas.c $O/mock_libcublas_fs.o -o $O/libw3cublas.so
+# The Pure Alien DSO finds AddressSanitizer in the fuzzer process, so one build serves both
+./build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcublas.aln --out $O/libw3cublas.so
 ```
 
 ## Run

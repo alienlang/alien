@@ -1,8 +1,8 @@
-;;; Products with alpha = 0 on ext/ml/mock_libcublas.c, for m8_bug_swarm_r1_test.aln: BLAS must not read A and B then, so
+;;; Products with alpha = 0 on the Pure Alien mock cuBLAS, for m8_bug_swarm_r1_test.aln: BLAS must not read A and B then, so
 ;;; their NaN and infinities never reach C. With beta = 0 it must not read C either.
 ;;;
-;;; The enumerators are CUBLAS_OP_N = 0, CUDA_R_16F = 2 and CUBLAS_COMPUTE_32F = 68, which mock_libcublas.c asserts, and
-;;; CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99, which it ignores.
+;;; The enumerators are CUBLAS_OP_N = 0, CUDA_R_16F = 2 and CUBLAS_COMPUTE_32F = 68, shared ABI values, and
+;;; CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99, which the mock ignores.
 
 (import w18_pure_drivers.driver_kit :as k)
 

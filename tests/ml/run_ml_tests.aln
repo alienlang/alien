@@ -1636,7 +1636,7 @@
     "tests/ml/gpu/legacy_c/m13_gpu_plan_perf_legacy_c_test.aln"
     nil "xa-cli-main" "M13_GPU_PLAN_PERF_LEGACY_C_PASSED" modes gate tally))
 
-;; Builds ext/ml/<name>.c (linking freestanding mock_libcuda_fs.o / mock_libcublas_fs.o) as tmp-dir/<name>.so.
+;; Builds tmp-dir/<name>.so: cuBLAS from its Pure Alien DSO, the rest from ext/ml/<name>.c with a freestanding leaf.
 (def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
   (let* ((so (sh/path-join tmp-dir (cat name ".so")))
          (leaf (cond
@@ -1651,9 +1651,13 @@
     (if (not (fx= 0 (at rf 0)))
       (let ((_m (print (s/rstrip-nl (cat (at rf 1) (at rf 2)))))) nil)
       (let* ((extra (if (fx> (len leaf) 0) (list (sh/path-join tmp-dir (cat leaf ".o"))) nil))
-             (r (sh/exec-in-dir repo-dir nil
+             (r (if (equal name "mock_libcublas")
+                    (sh/exec-in-dir repo-dir nil
+                      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                            "--repo" repo-dir "--alien" alien "--out" so) "")
+                    (sh/exec-in-dir repo-dir nil
                   (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                                (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) "")))
+                                (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) ""))))
         (if (fx= 0 (at r 0))
           so
           (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))))

@@ -1344,9 +1344,7 @@
          (r-cbf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                    "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
          (_c2f (assert-true (cat "build mock_libcublas_fs.o failed: " (at r-cbf 2)) (fx= (at r-cbf 0) 0)))
-         (r-cb (host-cc! (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-Iext/ml" "-o" mock-cublas-so
-                                  "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o"))))
+         (r-cb (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" mock-cublas-so) ""))
          (_c2 (assert-true (cat "build mock_libcublas.so failed: " (at r-cb 2)) (fx= (at r-cb 0) 0)))
          (cuda-log (sh/path-join tmpdir "m6_mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "m6_mock_cublas.log"))

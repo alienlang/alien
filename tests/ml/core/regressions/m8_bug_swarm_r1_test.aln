@@ -4,7 +4,7 @@
 ;;;   1. C11 runtime ASan+UBSan and TSan clean execution (RtPool MT GEMM/BMM/atomics,
 ;;;      BATCH_RUN donation/rollback/NOPS 0, COPY_STRIDED neg-stride/overflow, 0 handle/blob leaks)
 ;;;   2. DT_U8 (u8) parity across rt_ops.h and ml-eval-pure (CAST/ADD/SUM/ARANGE/WHERE/GATHER)
-;;;   3. mock_libcublas.c BLAS alpha=0.0 NaN/Inf short-circuit across Sgemm/Dgemm/GemmEx
+;;;   3. mock cuBLAS BLAS alpha=0.0 NaN/Inf short-circuit across Sgemm/Dgemm/GemmEx
 ;;;   4. rt_common.h scalar parser rejection of empty/whitespace tokens
 ;;;   5. cpu_emit.aln MMA dead-lane initialization and inactive-warp guard after uniform return
 ;;;   6. cuda_ops.aln pow(0.0, NaN) == NaN (f32 and f64) across simt_sim == ptx_interp == cpu_emit
@@ -536,20 +536,19 @@
     (assert-eq (cat what ": " (at r 1) (at r 2)) 0 (at r 0))
     (at r 1)))
 
-;; Compiles ext/ml/mock_libcublas.c and runs cublas_alpha_zero_driver.aln on it, natively and under Memcheck.
+;; Builds the Pure Alien mock cuBLAS object and runs cublas_alpha_zero_driver.aln on it, natively and under Memcheck.
 (def- test-mock-cublas-alpha-zero! ((tmpdir str)) -> bool (!io !fs-ro !exec !try)
-  (print "[5/6] Testing mock_libcublas.c BLAS alpha=0.0 NaN/Inf short-circuit...")
+  (print "[5/6] Testing mock cuBLAS BLAS alpha=0.0 NaN/Inf short-circuit...")
   (let ((mock-o (sh/path-join tmpdir "mock_libcublas.o")) (leaves "tests/ml/runtime_leaves"))
     (must! "build mock_libcublas_fs.o"
       (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmpdir "--leaf" "mock_libcublas_fs"))
-    (must! "compile mock_libcublas.c"
-      (append (or (ch/cc-command) (error "FAIL: no C compiler"))
-              (list "-std=c11" "-O2" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" "-c" "ext/ml/mock_libcublas.c" "-o" mock-o)))
+    (must! "build the Pure Alien mock cuBLAS object"
+      (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out-obj" mock-o))
     (print (s/trim (must! "run cublas alpha0 driver"
       (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/core/w51_pure_drivers/native_driver.aln"
             "tests/ml/core/regressions/cublas_alpha_zero_driver.aln" "--dir" tmpdir "--want" "CUBLAS_ALPHA_ZERO_PASSED checks=21"
             "--root" leaves "--leaf" (sh/path-join leaves "w18_pure_drivers/driver_state.als")
-            "--link" mock-o "--link" (sh/path-join tmpdir "mock_libcublas_fs.o") "--tool" "memcheck")))))
+            "--link" mock-o "--link" (sh/path-join tmpdir "mock_libcublas_storage.o") "--link" (sh/path-join tmpdir "mock_libcublas_fs.o") "--tool" "memcheck")))))
   t)
 
 ;; Compiles alien_ml_rt.c with ASan+UBSan and TSan and executes the full runtime regression suite on both.

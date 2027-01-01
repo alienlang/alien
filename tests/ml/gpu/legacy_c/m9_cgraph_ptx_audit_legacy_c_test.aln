@@ -108,19 +108,19 @@
     (check-lines! (at r 1) ran t)
     (check-lines! (at r 1) not-skipped nil)))
 
-;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+;; Builds one mock driver library: cuBLAS from its Pure Alien DSO, reusing the leaf built just above, and the rest from ext/ml C.
 (def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
   (let ((so (sh/path-join tmp (cat name ".so"))))
     (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                 "--out-dir" tmp "--leaf" (cat name "_fs")))
-    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
-                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    (run! (if (equal name "mock_libcublas") (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm")))
     so))
 
 ;; Environment pairs that hand the retained suite both mock driver libraries.
 (def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
   (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
-        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas"))))
 
 
 ;; The PTX module that the Pure-Alien runtime loads under catalog key. The catalog runs in an

@@ -235,8 +235,7 @@
                   (assert-true (cat "build mock_libcuda.so: " (at r 1) (at r 2)) (fx= (at r 0) 0)))))
          (_b2 (if (sh/file-p bl-so) t
                 (let* ((_c0 (build-mock-leaf! tmpdir "mock_libcublas_fs"))
-                       (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                             "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") "")))
+                       (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" bl-so) "")))
                   (assert-true (cat "build mock_libcublas.so: " (at r 2)) (fx= (at r 0) 0))))))
     (mock-launcher! tmpdir name rt-bin cu-so bl-so
       (append (list (cat "ALIEN_ML_PLAN_CGRAPH=" cgraph) (cat "ALIEN_ML_PLAN_CUDA_ARENA=" cuda-arena))

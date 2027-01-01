@@ -172,7 +172,9 @@
                                      (append ldf (append (list "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")
                                                                "-o" (sh/path-join tmp "mock_libcuda.so") "-ldl" "-lm")
                                                          ldlibs))))
-                        (cc! "mock_libcublas.o" (list "-std=c11" "-Iext/ml" "-c" "ext/ml/mock_libcublas.c" "-o" cublas-o))))
+                        (ch/run-step! "build mock_libcublas.o"
+                                      (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                                            "--alien" alien "--alien-run" alien-run "--out-obj" cublas-o))))
          (hooks (if (and ok-mocks (compile-suites! alien tmp (suites))) (wb/compile-leaves! alien "m20_hooks" (hook-imports) tmp) nil))
          (w2f (if hooks (build-leaf-flags tmp) (cons nil nil)))
          (runtime (if hooks
@@ -183,7 +185,7 @@
     (if (null runtime) nil
       (append runtime
               (append hooks
-                      (append (list cublas-o (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")
+                      (append (list cublas-o (sh/path-join tmp "mock_libcublas_storage.o") (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")
                                     (sh/path-join tmp "rt_hopper_soc_leaves.o"))
                               (cdr w2f)))))))
 

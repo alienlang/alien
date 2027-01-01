@@ -1096,8 +1096,7 @@
       (let* ((r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                      "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
              (_c2a (assert-true (cat "build mock_libcublas_fs.o: " (at r2a 2)) (fx= (at r2a 0) 0)))
-             (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                    "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") "")))
+             (r2 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" bl-so) "")))
         (assert-true (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0)))
       t)
     (let* ((lp (sh/path-join tmpdir (cat name ".sh")))

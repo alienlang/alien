@@ -338,7 +338,7 @@
 (def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((daemon (build-daemon! tmpdir))
          (cuda-so (build-mock-so! (sh/path-join tmpdir "mock_libcuda.so") "ext/ml/mock_libcuda.c"))
-         (cublas-so (build-mock-so! (sh/path-join tmpdir "mock_libcublas.so") "ext/ml/mock_libcublas.c"))
+         (cublas-so (build-mock-so! (sh/path-join tmpdir "mock_libcublas.so") "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
          (log-path (sh/path-join tmpdir "daemon_stderr.log"))
          (launcher (build-launcher! tmpdir (car daemon) cuda-so cublas-so log-path))
          (sess (expect-ok "start mock CUDA session" (rt/rt-start launcher "cuda"))))
