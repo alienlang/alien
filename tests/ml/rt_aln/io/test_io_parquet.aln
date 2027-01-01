@@ -740,9 +740,21 @@
                   (check (equal schema again) "repeated schema calls agree from cache"))
             0))))))
 
+;; One raw client batch of the ceiling fixture, as reply words.
+(def- ceiling-batch ((st rt/RtState) (reader i64) (row str) (want str)) -> (list str) (!ffi !fs !try)
+  (s/split-ws (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) row want "0,raw"))
+                       "ceiling batch")))
+
+;; The reader returns exactly n rows in both the header and the raw tensor.
+(def- ceiling-rows ((st rt/RtState) (w (list str)) (n i64) (what str)) -> i64 !ffi
+  (check (and (fx= (word-int w 0) n) (fx= (word-int w 4) n)
+              (fx= (len (tensor-bytes st (word-int w 3))) (fx* n 4)))
+         what))
+
 ;; A group bigger than a client batch, written twice over the same path.
-;; The batch ceiling is 65,536 rows, and publishing replaces a regular file
-;; the guard confined instead of refusing to touch it.
+;; The C reader stops at the aligned 65,536-row window inside the group,
+;; not 65,536 rows after wherever the cursor starts. Publishing replaces
+;; a regular file the guard confined instead of refusing to touch it.
 (def- ceiling ((path str)) -> i64 (!ffi !fs !try)
   (let* ((st (rt/rt-state-new 1))
          (id (tensor! st (rt/DT-I32) 70000 (repeated (bytes32 (list 7) (list)) 70000 (list))))
@@ -751,16 +763,21 @@
       (must-ok (verb st "PARQUET_WRITE" args) "ceiling write")
       (must-ok (verb st "PARQUET_WRITE" args) "ceiling rewrite")
       (let* ((reader (open! st path))
-             (w (s/split-ws (must-ok (verb st "PARQUET_READ_BATCH"
-                                           (list (str reader) "0" "70000" "0,raw"))
-                                     "ceiling batch"))))
+             (w (ceiling-batch st reader "0" "70000"))
+             (unaligned (ceiling-batch st reader "1" "70000"))
+             (edge (ceiling-batch st reader "65535" "2"))
+             (next (ceiling-batch st reader "65536" "70000")))
         (progn
           (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "ceiling close")
           (let ((n (sum-checks
-                     (list (check (fx= (word-int w 0) 65536)
-                                  "a client batch returns at most 65,536 rows")
-                           (check (fx= (len (tensor-bytes st (word-int w 3))) 262144)
-                                  "the raw tensor holds exactly those rows"))
+                     (list (ceiling-rows st w 65536
+                                         "an aligned client batch returns 65,536 rows")
+                           (ceiling-rows st unaligned 65535
+                                         "an unaligned batch stops at the window border")
+                           (ceiling-rows st edge 1
+                                         "a batch on the last window row returns that row")
+                           (ceiling-rows st next 4464
+                                         "the next window returns the rest of the group"))
                      0)))
             (progn (rt/rt-state-destroy! st) n)))))))
 

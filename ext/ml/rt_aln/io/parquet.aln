@@ -169,7 +169,7 @@
   (def- PQ-GROUPS-MAX () -> i64 65536)
   ;; Rows one client batch may request.
   (def- PQ-WANT-MAX () -> i64 1048576)
-  ;; Rows one client batch may return, however many were requested.
+  ;; Rows in one aligned client-batch window inside a row group.
   (def- PQ-BATCH-ROWS () -> i64 65536)
   ;; Compressed and uncompressed page ceiling, 64 MiB.
   (def- PQ-PAGE-MAX () -> i64 67108864)
@@ -2856,7 +2856,13 @@
   (def- pq-triples ((outs any) (acc (list str))) -> (list str)
     (if (null outs) (reverse acc) (pq-triples (cdr outs) (cons (cdr (car outs)) acc))))
 
-  ;; Answer a client batch: one row group, at most 65,536 rows, the exact
+  ;; Rows left in the aligned 65,536-row window holding a group offset.
+  ;; The C reader stops at that border rather than returning 65,536 rows
+  ;; from an unaligned cursor, so clients see the same batch sizes here.
+  (def- pq-batch-window ((ws i64)) -> i64
+    (fx- (PQ-BATCH-ROWS) (fxand ws (fx- (PQ-BATCH-ROWS) 1))))
+
+  ;; Answer a client batch: one aligned window of one row group, the exact
   ;; header and triples parse-batch in parquet_rt.aln validates, and
   ;; "0 0 0" when the cursor is already at the end.
   (def- pq-client-batch! ((st rt/RtState) (reader PqReader) (row i64) (want i64) (tokens (list str)))
@@ -2873,7 +2879,8 @@
               (let* ((at (pq-group-at reader 0 0 row))
                      (g (car at))
                      (ws (fx- row (cdr at)))
-                     (n (pq-min (PQ-BATCH-ROWS) (pq-min want (fx- (pq-group-rows-at reader g) ws))))
+                     (n (pq-min (pq-batch-window ws)
+                                (pq-min want (fx- (pq-group-rows-at reader g) ws))))
                      (width (pq-dense-width projs 0)))
                 (progn
                   (pq-budget-reset! reader)
