@@ -17,8 +17,9 @@
 ;;; reload in the same process, though: after alien_lib_shutdown, loading the library again
 ;;; does not start it fresh, and alien_lib_init returns -1. DLPack accounting also lives in
 ;;; the storage leaf, so it never attaches the hosted runtime.
-;;; Last error is a per-thread index into static text. Only an unknown backend name needs memory: a
-;;; 128-byte buffer per thread, which libc free releases at thread exit, even after disposal or dlclose.
+;;; Last error is a per-thread index into fixed text. The hosted literals below go into one block
+;;; that an atomic in the leaf publishes, and an unknown backend name also needs a 128-byte buffer
+;;; per thread, which libc free releases at thread exit, even after disposal or dlclose.
 ;;; [A] Bridge policy: diagnostics are one static text per status, so the detailed DLPack
 ;;; wording of C is not reproduced. Statuses, outputs and their precedence are the contract here.
 ;;; Disposal therefore keeps that buffer's pthread key. A load that reports an unknown name uses up one
@@ -31,7 +32,8 @@
 
   (extern-c root-load "ml_bridge_root_load" () -> u64)
   (extern-c root-cas "ml_bridge_root_cas" ((old u64) (new u64)) -> u64)
-  (extern-c c-message "ml_bridge_message" ((idx i64)) -> c-ptr)
+  (extern-c diagnostics-load "ml_bridge_diagnostics_load" () -> u64)
+  (extern-c diagnostics-cas "ml_bridge_diagnostics_cas" ((old u64) (new u64)) -> u64)
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-malloc "malloc" ((size u64)) -> c-ptr)
   (extern-c c-realloc "realloc" ((ptr c-ptr) (size u64)) -> c-ptr)
@@ -64,7 +66,7 @@
   ;; token salt, 64 session pointers, at 560 a flag that is 1 once the buffer key exists, at
   ;; 568 room for the Dl_info that the first DLPack export fills, at 600 one export shape, and
   ;; at 664 the last data-stream id, which a forked child inherits so ids keep climbing.
-  ;; Both scratch areas live under the lock. Fixed diagnostics stay in read-only storage.
+  ;; Both scratch areas live under the lock. Fixed diagnostics live in their own process-wide block.
   (def- registry-size () -> i64 672)
 
   ;; Creates the index key, which has no destructor because its values are not pointers. After a fork,
@@ -107,10 +109,72 @@
              (t
               (progn (c-key-delete (ffi-read-u32 r 4)) (c-free r) (registry-for pid)))))))))
 
-  ;; Linux PIDs fit in 22 bits; reject anything outside the token's PID field.
+  ;; Linux PIDs fit in 22 bits; reject anything outside the token's PID field. The diagnostics
+  ;; go first, while the process can still allocate, because the calls that need a fixed text
+  ;; most are the ones reporting that keys or memory have run out.
   (def- registry () -> int !ffi
+    (diagnostics)
     (let ((pid (c-getpid)))
       (if (and (fx> pid 0) (fx< pid 4194304)) (registry-for pid) 0)))
+
+  ;; The fixed diagnostic text, as ordinary hosted literals. Entries 0 to 12 are indexed by the
+  ;; negated ABI status, including zero for no error. Entries 13 and 14 name an accelerator that
+  ;; is not built in, 15 is the prefix of the unknown-backend text, and 16 is the symbol whose
+  ;; address becomes the destructor of the buffer key. Keeping the words here means the storage
+  ;; leaf carries only numbers, so it links on Mach-O without a pointer table or byte arrays.
+  (def- message-text ((idx i64)) -> str
+    (cond
+      ((fx= idx 0) "")
+      ((fx= idx 1) "ERR_INVALID_ARG invalid argument")
+      ((fx= idx 2) "ERR_BUSY an in-process runtime is already live")
+      ((fx= idx 3) "ERR_CLOSED session is not live")
+      ((fx= idx 4) "ERR_TOO_LARGE output buffer is too small")
+      ((fx= idx 5) "ERR_RPC command failed")
+      ((fx= idx 6) "ERR_OOM allocation failed or tensor table is full")
+      ((fx= idx 7) "ERR_STALE_HANDLE stale handle")
+      ((fx= idx 8) "ERR_BAD_DTYPE unknown or mismatched dtype")
+      ((fx= idx 9) "ERR_UNSUPPORTED backend unavailable in this bridge")
+      ((fx= idx 10) "ERR_SESSION_POISONED session is poisoned")
+      ((fx= idx 11) "ERR_CUDA CUDA operation failed")
+      ((fx= idx 12) "ERR_INIT bridge unavailable")
+      ((fx= idx 13) "ERR_NO_VULKAN runtime was built without Vulkan support")
+      ((fx= idx 14) "ERR_NO_CUDA this bridge is built for the CPU only")
+      ((fx= idx 15) "ERR_INVALID_ARG invalid backend: ")
+      ((fx= idx 16) "free")
+      (t (error "bridge diagnostic index out of range"))))
+
+  ;; Byte offset of one message in the shared block, where each message keeps its own NUL. The
+  ;; offset of 17 is therefore the size of the whole block, so no size is spelled twice.
+  (def- message-offset ((idx i64)) -> i64
+    (if (fx= idx 0) 0 (fx+ (message-offset (fx- idx 1)) (fx+ (len (message-text (fx- idx 1))) 1))))
+
+  ;; Writes every message into a fresh zeroed block, which leaves each trailing NUL in place.
+  (def- write-messages ((buf int) (idx i64)) -> nil !ffi
+    (if (fx> idx 16) nil
+      (let ((text (message-text idx)))
+        (if (fx> (len text) 0) (ffi-write-bytes (ffi-ptr-add buf (message-offset idx)) (len text) text) nil)
+        (write-messages buf (fx+ idx 1)))))
+
+  ;; The one diagnostic block, or zero when memory for it is not available yet. A caller writes
+  ;; its copy in full before it tries to publish, so nobody can read a half-written message, and
+  ;; a child forked during that write simply makes a block of its own. The winner is never freed,
+  ;; because pointers to it have to stay good across disposal, shutdown and a failed registry.
+  (def- diagnostics () -> int !ffi
+    (let ((old (diagnostics-load)))
+      (if (not (= old 0)) old
+        (let ((buf (c-calloc 1 (message-offset 17))))
+          (if (= buf 0) 0
+            (progn
+              (write-messages buf 0)
+              (let ((winner (diagnostics-cas 0 buf)))
+                (if (= winner 0) buf (progn (c-free buf) winner)))))))))
+
+  ;; One borrowed NUL-terminated diagnostic, at the same address on every call. An index outside
+  ;; 0 to 16 fails outright rather than quietly answering with some other message.
+  (def- c-message ((idx i64)) -> int !ffi
+    (if (or (fx< idx 0) (fx> idx 16)) (error "bridge diagnostic index out of range")
+      (let ((buf (diagnostics)))
+        (if (= buf 0) 0 (ffi-ptr-add buf (message-offset idx))))))
 
   ;; Records the index of the calling thread's diagnostic without allocating or copying.
   (def- note ((r int) (idx i64)) -> nil !ffi
@@ -132,7 +196,7 @@
   ;; forked by another thread never inherits a half-made key. Message 16 is the symbol name "free".
   (def- buffer-key? ((r int)) -> bool !ffi
     (or (fx= (ffi-read-u32 r 560) 1)
-        (let ((free (c-dlsym 0 (c-message 16))))
+        (let* ((name (c-message 16)) (free (if (= name 0) 0 (c-dlsym 0 name))))
           (and (not (= free 0)) (fx= (c-key-create (ffi-ptr-add r 12) free) 0)
                (progn (ffi-atomic-store-rel-u32! r 560 1) t)))))
 
@@ -150,11 +214,11 @@
   ;; Writes the 33-byte prefix and the rejected name, and returns the index to record: 15, or the fixed
   ;; invalid-argument text when this thread has no buffer.
   (def- compose-backend ((r int) (backend int)) -> i64 !ffi
-    (let ((buf (thread-buffer r)))
-      (if (= buf 0) 1
+    (let ((buf (thread-buffer r)) (prefix (c-message 15)))
+      (if (or (= buf 0) (= prefix 0)) 1
         ;; Like C's %.64s, the cut counts bytes and may split a multi-byte UTF-8 character.
         (let ((n (c-strnlen backend 64)))
-          (c-move buf (c-message 15) 33)
+          (c-move buf prefix 33)
           (c-move (ffi-ptr-add buf 33) backend n)
           (ffi-write-u8 buf (fx+ 33 n) 0)
           15))))
@@ -329,9 +393,11 @@
       (let ((st (lookup-session r token)))
         (if (= st 0) 0 (ffi-read-i64 st 56)))))
 
-  ;; Returns a borrowed C string without allocating. Fixed texts are static, even if the registry is
-  ;; disposed or cannot be allocated. An unknown backend's text lives until its thread reports another
-  ;; one or exits; a destructor that asks after the buffer is gone gets the fixed text.
+  ;; Returns a borrowed C string. The fixed block is published once and never freed, so its texts
+  ;; stay good even if the registry is disposed or cannot be allocated; only a process that has
+  ;; never yet managed that one allocation gets NULL. An unknown backend's text lives until its
+  ;; thread reports another one or exits; a destructor that asks after the buffer is gone gets
+  ;; the fixed text.
   (def- ffi-last-error () -> int !ffi
     (let* ((r (registry)) (idx (if (= r 0) 12 (c-get-specific (ffi-read-u32 r 4)))))
       (if (= idx 15)

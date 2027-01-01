@@ -3,6 +3,7 @@
 ;;; call either on any thread, before any session or after the hosted runtime has shut down.
 ;;; They touch only atomics and, for the deleter, libc free.
 (static-i64 bridge-root 0 :atomic)
+(static-i64 bridge-diagnostics 0 :atomic)
 (static-i64 dl-live 0 :atomic)
 (static-i64 dl-detached 0 :atomic)
 (static-i64 dl-detached-bytes 0 :atomic)
@@ -17,36 +18,14 @@
 (def ml_bridge_root_cas ((old i64) (new i64)) -> i64
   (return (static-atomic-cas! bridge-root old new)))
 
-;; Constant diagnostic text as read-only statics, so the same spelling links on Mach-O.
-;; Every array ends with zero, so each entry keeps its exact message bytes.
-(static-data msg-ok (array u8 1) (0) :ro)
-(static-data msg-invalid (array u8 33) (69 82 82 95 73 78 86 65 76 73 68 95 65 82 71 32 105 110 118 97 108 105 100 32 97 114 103 117 109 101 110 116 0) :ro)
-(static-data msg-busy (array u8 47) (69 82 82 95 66 85 83 89 32 97 110 32 105 110 45 112 114 111 99 101 115 115 32 114 117 110 116 105 109 101 32 105 115 32 97 108 114 101 97 100 121 32 108 105 118 101 0) :ro)
-(static-data msg-closed (array u8 31) (69 82 82 95 67 76 79 83 69 68 32 115 101 115 115 105 111 110 32 105 115 32 110 111 116 32 108 105 118 101 0) :ro)
-(static-data msg-too-large (array u8 41) (69 82 82 95 84 79 79 95 76 65 82 71 69 32 111 117 116 112 117 116 32 98 117 102 102 101 114 32 105 115 32 116 111 111 32 115 109 97 108 108 0) :ro)
-(static-data msg-rpc (array u8 23) (69 82 82 95 82 80 67 32 99 111 109 109 97 110 100 32 102 97 105 108 101 100 0) :ro)
-(static-data msg-oom (array u8 50) (69 82 82 95 79 79 77 32 97 108 108 111 99 97 116 105 111 110 32 102 97 105 108 101 100 32 111 114 32 116 101 110 115 111 114 32 116 97 98 108 101 32 105 115 32 102 117 108 108 0) :ro)
-(static-data msg-stale (array u8 30) (69 82 82 95 83 84 65 76 69 95 72 65 78 68 76 69 32 115 116 97 108 101 32 104 97 110 100 108 101 0) :ro)
-(static-data msg-dtype (array u8 42) (69 82 82 95 66 65 68 95 68 84 89 80 69 32 117 110 107 110 111 119 110 32 111 114 32 109 105 115 109 97 116 99 104 101 100 32 100 116 121 112 101 0) :ro)
-(static-data msg-unsupported (array u8 51) (69 82 82 95 85 78 83 85 80 80 79 82 84 69 68 32 98 97 99 107 101 110 100 32 117 110 97 118 97 105 108 97 98 108 101 32 105 110 32 116 104 105 115 32 98 114 105 100 103 101 0) :ro)
-(static-data msg-poisoned (array u8 41) (69 82 82 95 83 69 83 83 73 79 78 95 80 79 73 83 79 78 69 68 32 115 101 115 115 105 111 110 32 105 115 32 112 111 105 115 111 110 101 100 0) :ro)
-(static-data msg-cuda (array u8 31) (69 82 82 95 67 85 68 65 32 67 85 68 65 32 111 112 101 114 97 116 105 111 110 32 102 97 105 108 101 100 0) :ro)
-(static-data msg-init (array u8 28) (69 82 82 95 73 78 73 84 32 98 114 105 100 103 101 32 117 110 97 118 97 105 108 97 98 108 101 0) :ro)
-(static-data msg-vulkan (array u8 55) (69 82 82 95 78 79 95 86 85 76 75 65 78 32 114 117 110 116 105 109 101 32 119 97 115 32 98 117 105 108 116 32 119 105 116 104 111 117 116 32 86 117 108 107 97 110 32 115 117 112 112 111 114 116 0) :ro)
-(static-data msg-cuda-na (array u8 50) (69 82 82 95 78 79 95 67 85 68 65 32 116 104 105 115 32 98 114 105 100 103 101 32 105 115 32 98 117 105 108 116 32 102 111 114 32 116 104 101 32 67 80 85 32 111 110 108 121 0) :ro)
-(static-data msg-backend (array u8 34) (69 82 82 95 73 78 86 65 76 73 68 95 65 82 71 32 105 110 118 97 108 105 100 32 98 97 99 107 101 110 100 58 32 0) :ro)
-(static-data sym-free (array u8 5) (102 114 101 101 0) :ro)
-(static-data messages (array u64 17) ((static-addr msg-ok) (static-addr msg-invalid) (static-addr msg-busy) (static-addr msg-closed) (static-addr msg-too-large) (static-addr msg-rpc) (static-addr msg-oom) (static-addr msg-stale) (static-addr msg-dtype) (static-addr msg-unsupported) (static-addr msg-poisoned) (static-addr msg-cuda) (static-addr msg-init) (static-addr msg-vulkan) (static-addr msg-cuda-na) (static-addr msg-backend) (static-addr sym-free)) :ro)
+;; Loads the diagnostic block the hosted bridge published, or zero before its first message.
+(def ml_bridge_diagnostics_load () -> i64
+  (return (static-atomic-load-acq bridge-diagnostics)))
 
-;; Entries 0 to 12 are indexed by the negated ABI status, including zero for no error. Entries 13 and 14
-;; name an accelerator that is not built in, 15 is the prefix of the unknown-backend text, and 16 is the
-;; symbol whose address becomes the destructor of the buffer key.
-
-;; Returns a NUL-terminated diagnostic whose lifetime is independent of the registry. The index
-;; goes straight to table-ref, as it did over the const pointer table, so an index outside 0 to
-;; 16 traps with SIGILL rather than quietly answering with some other message.
-(def ml_bridge_message ((idx i64)) -> i64
-  (return (table-ref messages idx)))
+;; Publishes the first fully written diagnostic block. A racing thread gets the winner back and
+;; frees its own copy, so every caller keeps one address per message for the life of the process.
+(def ml_bridge_diagnostics_cas ((old i64) (new i64)) -> i64
+  (return (static-atomic-cas! bridge-diagnostics old new)))
 
 ;; Views one bridge heap block as words. A pin holds refs, data and bytes in words 0 to 2, while an
 ;; exported descriptor block holds manager_ctx in word 6 and its pin in word 16, past the shape.

@@ -68,7 +68,8 @@
     so))
 
 ;; The storage leaf also has to compile for arm64 Mach-O, because the const pointer table it
-;; once used had no Mach-O form at all, and a Linux-only build can't notice that coming back.
+;; once used for diagnostics had no Mach-O form at all, and a Linux-only build can't notice
+;; that, or the byte arrays that briefly replaced it, coming back. The leaf holds numbers now.
 ;; Checking the header as well as the exit code keeps an ELF object, or an empty file a failed
 ;; write left behind, from passing as a Mach-O compile.
 (def- check-macho-storage ((wd str) (alien str) (flags (list str))) -> nil (!exec !fs-ro !io)
@@ -120,7 +121,8 @@
     (check (and (fx= (count-ml-symbols all 0) (len expected))
                 (not (member "ml_bridge_root_load" all)) (not (member "ml_bridge_root_cas" all))
                 (not (member "ml_bridge_dl_deleter" all)) (not (member "ml_bridge_dl_stat" all))
-                (not (member "ml_bridge_message" all)) (has-symbols? expected all))
+                (not (member "ml_bridge_message" all)) (not (member "ml_bridge_diagnostics_load" all))
+                (not (member "ml_bridge_diagnostics_cas" all)) (has-symbols? expected all))
       "30 core dynamic exports and one bridge lifecycle helper; storage symbols are hidden")
     (resolve-symbols lib expected)
     (print (cat "Defined dynamic symbols: " (str (len all))))
