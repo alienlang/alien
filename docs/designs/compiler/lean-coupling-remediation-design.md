@@ -1456,7 +1456,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **DELETE** (430 lines). Anchor: `tp_staging_arena_disjoint_u64` at line 414.
 
-- Target: `ext/ml/serve/as_plan_leaves.aln`.
+- Target: `ext/ml/rt_aln/engines/engine_serve_plan.als`.
 - Existing check: `tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`.
 - Checkpoints and memory guards are adjacent. For shipped TP partitioning in `lib/ml/models_mods/tp4_awq_engine.aln`,
   reconstruct full rows from rank slices, compare byte totals with an independent layout and reject

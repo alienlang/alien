@@ -3,11 +3,12 @@
 ;;; Direct Pure-Alien boundary, host-integration & adversarial unit suite for all Wave 3
 ;;; freestanding Typed Alien-S leaves (--strict-unpriv --verify-ir, 0 undefs, 0 relocs):
 ;;;   - Vulkan runtime leaves (ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln) + unaligned PTX-only host fallback
-;;;   - AlienServe FSM leaves (ext/ml/serve/as_fsm_leaves.aln); the legacy C++ as_fsm.h is retired (Wave C4 Phase 2), and
+;;;   - AlienServe FSM kernels (ext/ml/rt_aln/engines/engine_serve_fsm.als); the legacy C++ as_fsm.h is retired (Wave C4 Phase 2), and
 ;;;     the Pure-Alien FSM compiler is covered through the public C ABI by tests/ml/llm/alien_serve_host_core.aln and M40
 ;;;   - The mock CUDA and cuBLAS libraries that call such leaves, driven by the Alien and Typed Alien-S
 ;;;     drivers in w23_pure_drivers/
-;;; The leaves and the mock libraries go away at the Phase 3 cutover, and this suite goes with them. What
+;;; The Vulkan leaves and the mock libraries go away at the Phase 3 cutover, and this suite goes with them; the
+;;; FSM kernels it also checks are the production .als ones. What
 ;;; stays is checked by m15_wave3_fs_leaves_test.aln: the Vulkan SPIR-V overlay, and the vk_nospv and
 ;;; vk_chk probes of ext/ml/rt_vulkan_ops.c, which that suite now links with the retained helpers.
 (import sh :as sh)
@@ -32,12 +33,6 @@
       "  ((w c-ptr) (wn i64) (i c-ptr) (in i64) (l c-ptr) (ln i64)) -> i64)"
       "(extern-c c-spv-ifc \"spv_as_verify_interface\" ((i c-ptr) (in i64)) -> i64)"
       "(extern-c c-spv-var \"spv_as_check_var\" ((i c-ptr) (in i64) (id i64)) -> i64)"
-      "(extern-c c-fsm-rep \"as_fsm_replay\""
-      "  ((h c-ptr) (hn i64) (t c-ptr) (tn i64) (m c-ptr) (mn i64)) -> i64)"
-      "(extern-c c-fsm-cdfa \"as_fsm_compact_dfa\""
-      "  ((r c-ptr) (rn i64) (m c-ptr) (mn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c c-fsm-pdfa \"as_fsm_prune_dfa\""
-      "  ((r c-ptr) (rn i64) (w c-ptr) (wn i64) (m c-ptr) (mn i64)) -> i64)"
       "(extern-c c-fsm-pstr \"as_fsm_parse_str\""
       "  ((s c-ptr) (sn i64) (o c-ptr) (on i64) (st i64)) -> i64)"
       "(extern-c c-fsm-snum \"as_fsm_scan_num\" ((s c-ptr) (sn i64) (st i64)) -> i64)"
@@ -56,7 +51,6 @@
       "(extern-c c-vk-score \"vkops_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
       "(extern-c c-vk-ids \"vkops_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
       "(extern-c c-vk-prep \"vkops_prepare_op\" ((s c-ptr) (sn i64) (r c-ptr) (rn i64) (o c-ptr) (on i64) (no i64)) -> i64)"
-      "(extern-c c-fsm-hash \"as_fsm_hash_u64s\" ((p c-ptr) (n i64)) -> i64)"
       "(extern-c c-fsm-eps \"as_fsm_eps_closure\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (m c-ptr) (mn i64)) -> i64)"
       "(extern-c c-fsm-step \"as_fsm_step_bytes\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-fsm-ptl \"as_fsm_prune_tok_live\" ((h c-ptr) (hn i64) (w c-ptr) (wn i64) (m c-ptr) (mn i64)) -> i64)"
@@ -394,18 +388,12 @@
       "    (c-free wb) (c-free ib) (c-free lb)) t)")
     "\n"))
 
-;; AlienServe FSM exact-boundary, negative-length, 65535/65536, and S*V overflow checks.
+;; AlienServe FSM exact-boundary, negative-length, and token-mask overflow checks.
 (def- fsm-edge-driver-src () -> str
   (string-join
     (list
       "(def- test-fsm-edges! () -> bool (!io !ffi)"
       "  (let ((b (c-calloc 16 8)) (o (c-calloc 16 8)))"
-      "    (ffi-write-i64 b 0 7)"
-      "    (chk! \"hash len<8 & ==8\""
-      "      (and (= (c-fsm-hash b -8) 1469598103934665603)"
-      "           (= (c-fsm-hash 0 -1) 1469598103934665603)"
-      "           (= (c-fsm-hash b 7) 1469598103934665603)"
-      "           (not (= (c-fsm-hash b 8) 1469598103934665603))))"
       "    (ffi-write-u8 b 0 34) (ffi-write-u8 b 1 34)"
       "    (chk! \"parse_str bounds\""
       "      (and (fx= (c-fsm-pstr b -1 o 16 1) -1) (fx= (c-fsm-pstr b 0 o 16 1) -1)"
@@ -425,21 +413,6 @@
       "           (fx= (c-fsm-eint b 1 o -8) 0) (fx= (c-fsm-eint b 1 o -1) 0)"
       "           (fx= (c-fsm-eint b 1 o 7) 0) (fx= (c-fsm-eint b 1 o 8) 1)"
       "           (fx= (c-fsm-eint b 1 o 16) 1)))"
-      "    (pu16! o 0 0) (pu32! o 8 0) (pu32! b 0 1) (pu32! b 4 1) (pu32! b 8 0)"
-      "    (chk! \"replay bounds\""
-      "      (and (fx= (c-fsm-rep o 2 o 4 b -12) -1) (fx= (c-fsm-rep o 2 o 4 b -1) -1)"
-      "           (fx= (c-fsm-rep o 2 o 4 b 11) -1) (fx= (c-fsm-rep o 2 o 4 b 12) 0)"
-      "           (fx= (c-fsm-rep o 2 o 4 b 16) 0)"
-      "           (fx= (c-fsm-rep o 4 o 4 b 12) 0)"
-      "           (fx= (c-fsm-rep o 1 o 4 b 12) -1) (fx= (c-fsm-rep o -1 o 0 b 12) -1)"
-      "           (fx= (c-fsm-rep o 2 o -1 b 12) -1) (fx= (c-fsm-rep o 2 o 0 b 12) 0)))"
-      "    (pu32! b 0 0) (pu32! b 4 0) (pu32! b 8 0)"
-      "    (chk! \"replay h=0 S=V=0\" (fx= (c-fsm-rep o 0 o 0 b 12) 0))"
-      "    (pu32! b 0 4294967295) (pu32! b 4 4294967295) (pu32! b 8 0)"
-      "    (chk! \"replay S*V ovf\""
-      "      (and (fx= (c-fsm-rep o 16 o 4 b 12) -1) (fx= (c-fsm-rep o -64 o 4 b 12) -1)))"
-      "    (pu32! b 0 2147483648) (pu32! b 4 2147483648)"
-      "    (chk! \"replay 2^31^2 ovf\" (fx= (c-fsm-rep o 16 o 4 b 12) -1))"
       "    (c-memset b 0 128)"
       "    (chk! \"btm bounds\""
       "      (and (fx= (c-fsm-btm b 2 o 4 0 576460752303423488) 0)"
@@ -465,54 +438,14 @@
       "    (c-memset b 255 8) (c-memset o 255 8)"
       "    (chk! \"btm zero mask\""
       "      (and (fx= (c-fsm-btm b 4 o 8 1 1) 1) (fx= (ffi-read-i64 o 0) 0)))"
-      "    (c-free b) (c-free o))"
-      "  (let ((raw (c-calloc 65536 512)) (wk (c-calloc 16973825 4)) (rm (c-calloc 65536 2)))"
-      "    (c-memset raw 255 33554432)"
-      "    (pu16! rm 0 1)"
-      "    (chk! \"prune_dfa small\""
-      "      (and (fx= (c-fsm-pdfa raw 512 wk 1040 rm -2) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk 1040 rm 0) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk 1040 rm 1) 0)"
-      "           (fx= (c-fsm-pdfa raw -512 wk 1040 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw -1 wk 1040 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw 511 wk 1040 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk -1040 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk -1 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk 1039 rm 2) 0)"
-      "           (fx= (c-fsm-pdfa raw 512 wk 1040 rm 2) 1)))"
-      "    (pu16! rm 0 1)"
-      "    (chk! \"prune_dfa >min\" (fx= (c-fsm-pdfa raw 1024 wk 2048 rm 2) 1))"
-      "    (pu16! rm 0 1)"
-      "    (chk! \"prune_dfa 65535 ok\""
-      "      (fx= (c-fsm-pdfa raw 33553920 wk 67894264 rm 131070) 1))"
-      "    (pu16! rm 0 1)"
-      "    (chk! \"prune_dfa 65536 rej\""
-      "      (fx= (c-fsm-pdfa raw 33554432 wk 67895300 rm 131072) 0))"
-      "    (c-memset rm 255 131072)"
-      "    (chk! \"compact_dfa bounds\""
-      "      (and (fx= (c-fsm-cdfa raw 512 rm -2 wk 512) 0)"
-      "           (fx= (c-fsm-cdfa raw 512 rm -1 wk 512) 0)"
-      "           (fx= (c-fsm-cdfa raw 512 rm 0 wk -1) 0)"
-      "           (fx= (c-fsm-cdfa raw 512 rm 0 wk 0) 1)"
-      "           (fx= (c-fsm-cdfa raw -512 rm 2 wk 512) 0)"
-      "           (fx= (c-fsm-cdfa raw -1 rm 2 wk 512) 0)"
-      "           (fx= (c-fsm-cdfa raw 511 rm 2 wk 512) 0)"
-      "           (fx= (c-fsm-cdfa raw 512 rm 2 wk 512) 1)"
-      "           (fx= (c-fsm-cdfa raw 33553920 rm 131070 wk 0) 1)"
-      "           (fx= (c-fsm-cdfa raw 33554432 rm 131072 wk 0) 0)))"
-      "    (c-free raw) (c-free wk) (c-free rm)) t)")
+      "    (c-free b) (c-free o)) t)")
     "\n"))
 
-;; AlienServe FSM freestanding leaf boundary checks + entrypoint.
+;; AlienServe FSM freestanding kernel boundary checks + entrypoint.
 (def- fsm-driver-src () -> str
   (string-join
     (list
       "(def- test-fsm-leaves! () -> bool (!io !ffi)"
-      "  (let ((hbuf (c-calloc 4 8)))"
-      "    (ffi-write-i64 hbuf 0 7) (ffi-write-i64 hbuf 8 42)"
-      "    (let ((h1 (c-fsm-hash hbuf 16)))"
-      "      (ffi-write-i64 hbuf 8 43) (chk! \"fnv1a differs on change\" (not (= h1 (c-fsm-hash hbuf 16)))))"
-      "    (c-free hbuf))"
       "  (test-fsm-edges!)"
       "  (let ((csr (c-calloc 8 4)) (bs (c-calloc 1 8)) (ms (c-calloc 28 1)))"
       "    (pu32! csr 0 3) (pu32! csr 4 2) (pu32! csr 8 0) (pu32! csr 12 1) (pu32! csr 16 2) (pu32! csr 20 2)"
@@ -601,7 +534,7 @@
       "      (chk! \"dense remap[1]==1\" (fx= (ffi-read-u16 mr 14) 1))"
       "      (chk! \"dense remap[2]==DEAD\" (fx= (ffi-read-u16 mr 16) 65535)))"
       "    (c-free hn) (c-free wk) (c-free mr))"
-      "  (print \"[PASS] AlienServe FSM freestanding Typed Alien-S boundary checks (hash, eps, step, tok_live)\") t)"
+      "  (print \"[PASS] AlienServe FSM freestanding Typed Alien-S boundary checks (eps, step, tok_live)\") t)"
       "(def main () -> i64 (!io !ffi) (test-vk-leaves!) (test-vk-w6-dev!) (test-vk-w6-slots!) (test-fsm-leaves!) 0)"
       "")
     "\n"))
@@ -843,7 +776,7 @@
         (lambda (tmp)
           (let* ((vk-o (sh/path-join tmp "vulkan_spirv_leaves.o"))
                  (vkops-o (sh/path-join tmp "rt_vulkan_ops_leaves.o"))
-                 (fsm-o (sh/path-join tmp "as_fsm_leaves.o"))
+                 (fsm-o (sh/path-join tmp "as_fsm.o"))
                  (drv-aln (sh/path-join tmp "drv.aln"))
                  (drv-o (sh/path-join tmp "drv.o"))
                  (drv-exe (sh/path-join tmp "drv"))
@@ -859,8 +792,7 @@
                         r1))
                  (r2 (if (fx= (at r1b 0) 0)
                        (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                          "--src" "ext/ml/serve/as_fsm_leaves.aln"
-                                          "--quoted-def" "xa-as-fsm-leaves-src"
+                                          "--src" "ext/ml/rt_aln/engines/engine_serve_fsm.als"
                                           "--out" fsm-o "--alien" al "--verifier" vf) "")
                        r1b))
                  (_w (if (fx= (at r2 0) 0)

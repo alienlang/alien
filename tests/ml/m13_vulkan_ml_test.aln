@@ -492,8 +492,8 @@
         ;;   1) reloc_only.o: appends one non-empty SHT_RELA section header (0 undefined symbols).
         ;;   2) undef_only.o: sets the first STB_GLOBAL symbol's st_shndx to SHN_UNDEF (0 relocations).
         (checked! timer "60"
-          (list alien "--target" "x86-64-none" "-O2" "--file" "ext/ml/vlm/vlm_arena_leaves.aln"
-                "--quoted-def" "xa-vlm-arena-leaves-src" "--trap-mode" "inline"
+          (list alien "--target" "x86-64-none" "-O2" "--file" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
+                "--trap-mode" "inline"
                 "--out-obj" good-o "--emit-mir" good-mir "--verify-ir"))
         (write-bad-objects! good-o rel-o und-o)
         (write-file stub-rel
@@ -508,23 +508,23 @@
                "done\ncp \"" und-o "\" \"$o\"\ncp \"" good-mir "\" \"$m\"\n"))
         (checked! timer "30" (list "chmod" "+x" stub-rel stub-und))
         (let ((r1 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--src" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
                                      "--alien" stub-rel "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
                                      "--out" out-rel-elf) ""))
               (r2 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--src" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
                                      "--alien" stub-rel "--verifier" ver "--target" "x86-64-none" "--format" "macho64"
                                      "--out" out-rel-mac) ""))
               (r3 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--src" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
                                      "--alien" stub-und "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
                                      "--out" out-und-elf) ""))
               (r4 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--src" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
                                      "--alien" stub-und "--verifier" ver "--target" "x86-64-none" "--format" "macho64"
                                      "--out" out-und-mac) ""))
               (r5 (sh/exec-cmd (list timer "60" arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/vlm/vlm_arena_leaves.aln" "--quoted-def" "xa-vlm-arena-leaves-src"
+                                     "--src" "ext/ml/rt_aln/engines/engine_vlm_arena.als"
                                      "--alien" alien "--verifier" ver "--target" "x86-64-none" "--format" "elf64"
                                      "--out" dir-out) "")))
           (expect-leaf-reject! "reloc-only elf64" r1 out-rel-elf "non-empty relocation section refused")

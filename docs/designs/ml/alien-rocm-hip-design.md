@@ -9,7 +9,7 @@ This document specifies the standalone, **100% Pure-Alien (`.aln`) + Freestandin
 - **Zero Impact on Core Binaries:** ROCm/HIP shared libraries are linked strictly into opt-in artifacts (`build/rocm/libalien_rocm_rt.so` and `build/rocm/alien_rocm_bench`). Core `build/alien`, all 17 native tools, and `libalien_ml_rt.so` carry zero ROCm `DT_NEEDED` dependencies.
 - **Alignment with Pure-`.aln` GPU Policy:** Follows the architecture of the [Alien Pure-`.aln` GPU Stack Design](alien-pure-aln-gpu-design.md), avoiding hand-written `.cu`/`.cuh` files and checked-in binary/assembly dumps.
 
-## 2. File Inventory (10 Files Under `ext/ml/rocm/`: 9 `.aln` Files + `Makefile`)
+## 2. File Inventory (9 Files Under `ext/ml/rocm/`: 8 `.aln` Files + `Makefile`)
 
 - **Pure `--caps none` Modules (5 files):**
   - `ext/ml/rocm/rocm_abi.aln` (857 LOC): ROCm 7.0.x ABI constants, unified disjoint error codes (`0..-16`), version/architecture admission validators, and the 96-verb lexicographically sorted default-deny wire manifest with zero-allocation `O(log V)` static balanced binary decision trees.
@@ -17,14 +17,12 @@ This document specifies the standalone, **100% Pure-Alien (`.aln`) + Freestandin
   - `ext/ml/rocm/rocm_loans.aln` (957 LOC): Pure immutable 3-tree augmented AVL interval loan registry (`blocker_tree`, `async_raw_tree`, `borrowed_tree`).
   - `ext/ml/rocm/rocm_lt_cache.aln` (883 LOC): `O(1)` 256-entry `hipBLASLt` heuristic LRU cache, 16-stream workspace LRU with pinned capture-stream workspace, and 256-byte size-bucketed `HipPool` with live tracking, monotonic handle IDs, and detached zombie queue.
   - `ext/ml/rocm/rocm_kernels.aln` (723 LOC): Programmatic zero-header Wave64 HIP kernel source generators (20 kernels across 4 modules) and strict IEEE `hipRTC` flag builder.
-- **Retired Leaf Module (1 file):**
-  - `ext/ml/rocm/rocm_leaves.aln` (131 LOC) is no longer a build input. The four checks the C-ABI used are pure functions in `rocm_abi.aln`, and the file stays only until the legacy leaves are deleted.
 - **Direct FFI, Checked C-ABI & Benchmark CLI Modules (3 files):**
   - `ext/ml/rocm/rocm_drv.aln` (1,662 LOC): Direct `(extern-c ...)` bindings for `libamdhip64`, `libhiprtc`, and minimal `libhipblaslt` version probe, certified 2-tier race-free fork-safe `O(1)` warm-path singleton, sticky fatal HIP taint latch, ROCm 7.0.x version + `gfx942`/`gfx950` Wave64 admission, HSACO compilation with mandatory `localSizeBytes == 0` spill check, and zero-alloc pre-mapped `gs` scratch `kparam` launch path.
   - `ext/ml/rocm/rocm_c_abi.aln` (646 LOC): 16 checked neutral C-ABI exports (`(export-c ...)`) for `libalien_rocm_rt.so`, using the pure span/overlap/FSM validators of `rocm_abi.aln` with explicit `i64` element-capacity and HIP 32-bit grid-dimension checks.
   - `ext/ml/rocm/rocm_bench_cli.aln` (1,076 LOC): Gate B hardware poisoned-output full-element parity, `hipGraph` replay, and `hipEventElapsedTime` benchmark CLI (`build/rocm/alien_rocm_bench`).
 - **Build Manifest (1 file):**
-  - `ext/ml/rocm/Makefile` (107 LOC): Targets `lib`, `cli`, `leaves`, `check`, and `clean`.
+  - `ext/ml/rocm/Makefile` (87 LOC): Targets `lib`, `cli`, `check`, and `clean`.
 
 ## 3. ROCm 7.0 ABI Tuple & Hardware Admission
 
@@ -58,7 +56,7 @@ Any verb absent from the manifest (including empty strings, unknown verbs, and r
   - `ROCM-DISP-CONTROL (3)`: Capture lifecycle control (`CGRAPH_BEGIN`, `CGRAPH_END`).
   - `ROCM-DISP-CONTAINER (4)`: Batch/plan container verbs (`BATCH_INLINE`, `BATCH_RUN`, `PLAN_CREATE`, `PLAN_CREATE_INLINE`, `PLAN_RUN`, `EXT_MULTI`).
 - **Wave 1 vs Wave 2 Scoping:**
-  - **Wave 1 (Implementation Target):** Pure `--caps none` ABI/FP8/AVL-loan/`LtCache`/`HipPool` state-machine contracts (`rocm_abi`, `rocm_fp8`, `rocm_loans`, `rocm_lt_cache`), freestanding `rocm_leaves.o` linked into `libalien_rocm_rt.so` and `alien_rocm_bench`, and the direct HIP/`hipRTC` C-ABI driver (`rocm_drv`, `rocm_c_abi`, `rocm_bench_cli`) plus all 20 Wave64 kernels (`rocm_kernels`).
+  - **Wave 1 (Implementation Target):** Pure `--caps none` ABI/FP8/AVL-loan/`LtCache`/`HipPool` state-machine contracts (`rocm_abi`, `rocm_fp8`, `rocm_loans`, `rocm_lt_cache`), the pure span/overlap/FSM checks of `rocm_abi.aln` that the C-ABI calls, and the direct HIP/`hipRTC` C-ABI driver (`rocm_drv`, `rocm_c_abi`, `rocm_bench_cli`) plus all 20 Wave64 kernels (`rocm_kernels`).
   - **Wave 2 (Follow-On Integration):** Wiring the full 96-verb server dispatcher, loan registry, and `LtCache`/`HipPool` into the ML RPC runtime. The parallel 96-verb `rocm-verb-wired?` decision tree reports Wave 1 manifest-planned live-vs-deferred status without loosening default-deny validation (server RPC wiring is Wave 2).
 
 ## 5. FP8 OCP <-> CDNA3 FNUZ & BF16 Codecs
@@ -150,7 +148,6 @@ These acceptance criteria govern the Wave 1 implementation commit:
     - All 20 Wave64 kernel declarations (`4` AlienEmbed kernels including 1-block Wave64 `O(B)` `alien_embed_hip_validate_cu_seqlens` checking monotonicity, `[0, total_tokens]`, and `(c - a) <= max_seqlen`).
     - Kernel structural invariants: `__builtin_memcpy`, zero `reinterpret_cast`, `#if !defined(__gfx942__) && !defined(__gfx950__)`, `total_tokens`, FSM `alien_i64 base_idx`, and per-row RoPE.
     - The Section 8 `alien_embed_hip_flash_varlen_bf16` contract (caller-owned 4-byte device `err_flag`, flat grid-stride zero-fill on error, `s0`/`s1` validation before `seqlen = s1 - s0`) and the `alien_embed_hip_pool_bf16` `O(1)` per-CTA bounds check and `O(D)` row zero-fill.
-    - Legacy `rocm_leaves.aln` ELF64 `.o` generation under `--strict-unpriv`, until that file is deleted.
 - **Offline ROCm 7.0 LLVM Code-Object v5 Audit (Manual / ROCm Toolchain, Distinct from Live Hardware Gate B):**
   - Compiling all 4 emitted modules (`20` kernels) offline with ROCm 7.0 LLVM (`-fno-fast-math -ffp-contract=off -O3 -Wall -Wextra`) for both `--offload-arch=gfx942` (MI300X) and `--offload-arch=gfx950` (MI350X) must produce `40/40` `0`-warning, `0`-spill ELF64 HSACO kernels.
     The kernels must show `wavefront_size = 64`, `private_segment_fixed_size = 0`, `vgpr_spill_count = 0`, and `sgpr_spill_count = 0`, lowering 128-bit accesses to `global_load_dwordx4`/`global_store_dwordx4`.

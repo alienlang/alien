@@ -1671,13 +1671,17 @@
       (cons (cat "(v" (str i) " i64 (+ x " (str i) ")) ") binds))))
 
 ;;; Permanent 90-config shipping leaf sweep across all 13 shipping ML/AlienOS leaf files
-;;; on x86-64-none & aarch64-none x (-O1, -O2, -Os) with --verify-ir.
+;;; on x86-64-none & aarch64-none x (-O1, -O2, -Os) with --verify-ir. A case with no
+;;; quoted def is a direct .als kernel, such as the production serve plan and FSM ones.
 (def s3-ship-opt-loop (nm path qd extra tgt opts d alien) (!io !fs-rw !exec)
   (if (null opts) t
     (let* ((opt (car opts))
            (ofile (cat d "/ship_" nm "_" tgt "_" (sub opt 1 (len opt)) ".o"))
-           (base (list alien "--alien-s" "--target" tgt opt "--verify-ir"
-                       "--file" path "--quoted-def" qd "--out-obj" ofile))
+           (base (if (null qd)
+                   (list alien "--alien-s" "--target" tgt opt "--verify-ir"
+                         "--file" path "--out-obj" ofile)
+                   (list alien "--alien-s" "--target" tgt opt "--verify-ir"
+                         "--file" path "--quoted-def" qd "--out-obj" ofile)))
            (argv (if (null extra) base (append base extra))))
       (s3-run-ok (cat "shipping kernel " nm " " tgt " " opt) argv)
       (s3-ship-opt-loop nm path qd extra tgt (cdr opts) d alien))))
@@ -1707,10 +1711,10 @@
          (cases
            (list
              (list "rt_ptx_codec" "ext/ml/rt_ptx_codec_leaves.aln" "xa-ptx-codec-leaves-src" nil)
-             (list "as_plan" "ext/ml/serve/as_plan_leaves.aln" "xa-as-plan-leaves-src" nil)
+             (list "as_plan" "ext/ml/rt_aln/engines/engine_serve_plan.als" nil nil)
              (list "rt_cuda_kernels" ck-comb ck-qd nil)
              (list "w5a_cuda_plan" w5-comb w5-qd nil)
-             (list "as_fsm" "ext/ml/serve/as_fsm_leaves.aln" "xa-as-fsm-leaves-src" nil)
+             (list "as_fsm" "ext/ml/rt_aln/engines/engine_serve_fsm.als" nil nil)
              (list "rt_hybrid_tbe" ht-comb ht-qd nil)
              (list "rt_plan_multi" "ext/ml/kernels/rt_plan_multi_leaves.aln" "xa-pml-muon-src,xa-pml-port-src" '("--allow-fp-simd"))
              (list "rt_vulkan_ops" vk-comb vk-qd nil)

@@ -9,8 +9,7 @@
 ;;;   (e) rocm_loans 3-tree augmented AVL invariants & O(log n) pruning on 500+ intervals
 ;;;   (f) rocm_lt_cache 256-entry LRU, 16-stream workspace LRU + pinned capture WS, and 256B HipPool
 ;;;   (g) rocm_kernels Wave64 static_assert, all 20 kernel declarations, anti-WAR sync, NaN/-Inf, hipRTC flags
-;;;   (h) Freestanding Typed Alien-S rocm_leaves.aln ELF64 .o (--strict-unpriv, 0 relocs, 0 UND symbols)
-;;;   (i) FlashAttention causal flag, second-launch failure and every HIP call, on the Alien HIP stand-in in rocm_drivers/
+;;;   (h) FlashAttention causal flag, second-launch failure and every HIP call, on the Alien HIP stand-in in rocm_drivers/
 
 (import rocm_abi :as rabi)
 (import rocm_fp8 :as rfp8)
@@ -743,68 +742,6 @@
                     "rocm-hiprtc-flags strict IEEE flags")))
     (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
 
-;; Probes standard system paths for readelf, returning its path or nil if unavailable.
-(def- find-readelf () -> (? str) !fs-ro
-  (cond
-    ((not (null (sys-lstat "/usr/bin/readelf"))) "/usr/bin/readelf")
-    ((not (null (sys-lstat "/bin/readelf"))) "/bin/readelf")
-    ((not (null (sys-lstat "/usr/local/bin/readelf"))) "/usr/local/bin/readelf")
-    (t nil)))
-
-;; Inspects the emitted rocm_leaves.o ELF64 header, relocation table, and symbol table.
-(def- verify-leaves-obj ((tdir str)) -> i64 (!io !exec !fs-ro)
-  (let* ((obj (cat tdir "/rocm_leaves.o"))
-         (bld (sys-exec
-                (list "build/alien-run" "--lib-dir" "lib"
-                      "ext/ml/kernels/build_fs_leaf_obj.aln"
-                      "--src" "ext/ml/rocm/rocm_leaves.aln"
-                      "--quoted-def" "xa-rocm-leaves-src"
-                      "--out" obj
-                      "--alien" "build/alien"
-                      "--verifier" "build/alien-ir-verify")
-                ""))
-         (f0 (check (fx= (at bld 0) 0)
-                    (cat "build_fs_leaf_obj rocm_leaves.aln failed: " (at bld 2))))
-         (bytes (if (fx= f0 0) (read-file obj) ""))
-         (f1 (check (and (fx>= (len bytes) 64)
-                         (fx= (byte bytes 0) 127)
-                         (fx= (byte bytes 1) 69)
-                         (fx= (byte bytes 2) 76)
-                         (fx= (byte bytes 3) 70)
-                         (fx= (byte bytes 4) 2)
-                         (fx= (byte bytes 16) 1)
-                         (fx= (byte bytes 17) 0))
-                    "rocm_leaves.o ELF64 ET_REL header"))
-         (re (find-readelf))
-         (f2 (cond
-               ((not (fx= f0 0)) 0)
-               ((null re)
-                (progn (print "[SKIP] rocm_leaves.o readelf cross-check: readelf not found") 0))
-               (t
-                (let* ((rr (sys-exec (list re "-r" obj) ""))
-                       (rs (sys-exec (list re "-sW" obj) "")))
-                  (check (and (fx= (at rr 0) 0)
-                              (has? (at rr 1) "no relocations")
-                              (fx= (at rs 0) 0)
-                              (has? (at rs 1) "rocm_s_align256")
-                              (has? (at rs 1) "rocm_s_transcode_ocp_e4m3_to_fnuz")
-                              (has? (at rs 1) "rocm_s_fsm_validate_ptrs")
-                              (not (has? (at rs 1) " UND rocm_")))
-                         "rocm_leaves.o readelf 0 relocations & defined symbols"))))))
-    (fx+ f0 (fx+ f1 f2))))
-
-;; (h) Verifies freestanding Typed Alien-S rocm_leaves.aln builds a clean ELF64 .o under --strict-unpriv.
-(def- test-rocm-leaves () -> i64 (!io !exec !fs-ro !try)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-rocm-leaves-XXXXXX") ""))
-         (tdir (rstrip-nl (at mk 1))))
-    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
-      (check nil "mktemp -d failed for rocm_leaves test")
-      (let* ((tr (xa-try (lambda () (verify-leaves-obj tdir))))
-             (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
-        (if (eq (at tr 0) 'ok)
-          (at tr 1)
-          (check nil (cat "verify-leaves-obj raised: " (str (at tr 1)))))))))
-
 ;; Runs argv and returns its output; any status but 0 is an error.
 (def- must! ((what str) (argv (list str))) -> str !exec
   (let ((r (sys-exec argv "")))
@@ -860,7 +797,7 @@
                      (list "--link" (cat dir "/b/libalien_rocm_rt.so") "--link" (cat "-Wl,-rpath," dir "/b")))
   0)
 
-;; (i) Verifies that causal must be 0 or 1 (2^32 is not 0) and that a failed second launch surfaces, on a HIP stand-in.
+;; (h) Verifies that causal must be 0 or 1 (2^32 is not 0) and that a failed second launch surfaces, on a HIP stand-in.
 (def- test-flash-partial-and-causal () -> i64 (!io !exec !fs-ro !try)
   (let ((cc (ch/cc-command))
         (objcopy (objcopy-command))
@@ -881,9 +818,8 @@
          (fe (fx+ (test-loans-blocker) (test-loans-async-and-borrowed)))
          (ff (fx+ (test-lt-cache) (fx+ (test-hip-pool) (test-hip-pool-detached-zombie))))
          (fg (test-kernels))
-         (fh (test-rocm-leaves))
-         (fi (test-flash-partial-and-causal))
-         (tot (fx+ fa (fx+ fb (fx+ fc (fx+ fd (fx+ fe (fx+ ff (fx+ fg (fx+ fh fi))))))))))
+         (fh (test-flash-partial-and-causal))
+         (tot (fx+ fa (fx+ fb (fx+ fc (fx+ fd (fx+ fe (fx+ ff (fx+ fg fh)))))))))
     (if (fx= tot 0)
       (progn (print "M35_ROCM_PURE_ALN_OK") 0)
       1)))
