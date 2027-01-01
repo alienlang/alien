@@ -1,0 +1,610 @@
+;;; In-process tensor RPC for the CPU bridge: one session, one tensor store, no copied kernels.
+;;;
+;;; The bridge registry in libalien_ml_rt_exports.aln stays the only owner of sessions and
+;;; tensors, because direct uploads, DLPack imports and downloads already live there. The CPU
+;;; verb handlers in cpu/ want an RtState instead, so this adapter builds that state for the
+;;; length of one call and then destroys it. Each handle the request names becomes a borrowed
+;;; RtState slot over the bridge buffer itself, which means a kernel reads (and, for
+;;; TOPK_F32, writes) the exact bytes the direct ABI uploaded. A result buffer moves the
+;;; other way without a copy: the adapter detaches it from the transient state and adopts it
+;;; into a bridge record, so the reply handle downloads and frees like any other tensor.
+;;; Nothing can go stale between calls, because no alias survives the call that made it. A
+;;; tensor the direct ABI frees is simply absent from the next request's lookup.
+;;;
+;;; Bridge records carry an element count but no shape, while cpu.ops broadcasts and
+;;; reshapes by shape. The adapter therefore keeps the shape of every RPC result that isn't
+;;; flat in a small block on the session's extension list (slot zero at +64, which destroy
+;;; already frees), and the record's unused word at +56 points at that block, so a lookup
+;;; costs O(1) however many tensors the session holds. Direct uploads have no block and read
+;;; as flat, which is what the direct ABI promised for them. A DLPack import reads as flat
+;;; too, because its record keeps only an element count today; recording the imported shape
+;;; in that same word belongs with the import itself. Blocks whose tensor the direct
+;;; ABI freed are swept only once they could outnumber the live tensors, so a long-lived
+;;; server that frees every intermediate doesn't accumulate them and the sweep stays
+;;; amortized O(1) per result. Slot zero at +88 holds the block count; +64, +72, +80, +112
+;;; and +120 already belong to pinned blocks, Shampoo states and the line buffer.
+;;;
+;;; What runs here is every stateless CPU tensor verb the daemon's cpu/ modules implement:
+;;;   cpu.compat_tensor_quant   ALLOC, GEMM_EPI, BMM_EX, EW_CHAIN, LAYERNORM_*, the quant
+;;;                             family and friends, without FILE_READ (the admin session
+;;;                             owns confined file access, and two owners would drift)
+;;;   cpu.ops                   creation, elementwise, reductions, shape and indexing
+;;;   cpu.gemm                  GEMM, BMM, GEMV, packs and TRANSPOSE_2D, without MATMUL
+;;;                             (the daemon's MATMUL takes transpose flags where cpu.gemm's
+;;;                             takes an alpha/beta tail, so claiming it here would quietly
+;;;                             change what a client already sends)
+;;;   this module               FREE, SHAPE, GET and SLOT_INFO over the bridge table
+;;; GEMM_EPI is the case that forced this module into being: a model server uploads weights
+;;; through the direct ABI and then runs each layer by RPC on those handles. Stateful
+;;; families (plans, epochs, blobs, dynamic embeddings, thread pools, IO contexts) don't
+;;; fit a transient state, so they stay with the session-command layer rather than pretending
+;;; to work here. Control verbs (PING, SYNC, SHUTDOWN, INFO) also stay there, which is why
+;;; bridge-rpc-dispatch answers nil for a name it doesn't own.
+;;;
+;;; Handle positions come from an explicit signature per verb, never from guessing that a
+;;; number looks like a handle, because a dimension that happens to equal a live handle has
+;;; to stay a dimension. A live handle becomes its alias, a dead one becomes a handle the
+;;; transient state can't contain, and a malformed or oversized token passes through
+;;; untouched so the handler keeps its own error text and precedence. Optional operands keep
+;;; each family's spelling: "none" in the compat family, "none" or "0" where that family
+;;; allows both, and "0" for a GEMM beta input. The compat family's "h:" prefix works only
+;;; there, because cpu.ops never accepted it.
+;;;
+;;; Wiring this in takes one call from a dispatcher that already holds the registry lock and
+;;; has validated the session:
+;;;   (rpc/bridge-rpc-dispatch r st req verb args)  ; a reply line, or nil when not owned
+;;; The caller keeps framing, so line caps, large raw lines and reply overflow keep the
+;;; contract libalien_ml_rt_exports.aln already implements and tests. bridge-rpc-call and
+;;; bridge-rpc-line are the standalone forms for tests: they take the lock, refuse a closed
+;;; session with -3, and parse one bounded V1 line, but they don't replace that framing.
+;;; Kernels run under the registry lock, exactly as the CPU bridge's typed kernels do, and
+;;; no foreign code runs under it. That's also why FREE refuses an imported tensor: its
+;;; deleter belongs outside the lock, where the direct ABI already runs it. Results are
+;;; ordinary bridge tensors before the reply is formatted, so a session layer that tracks
+;;; epochs by watching the table sees them; one that records creations as they happen has to
+;;; record the handles in this reply too.
+(module bridge.libalien_ml_rt_rpc_dispatch
+  (import bridge.libalien_ml_rt_exports :as b)
+  (import cpu.rt_iface :as rt)
+  (import cpu.ops :as ops)
+  (import cpu.gemm :as gemm)
+  (import cpu.compat_tensor_quant :as tq)
+  (import str :as s)
+  (export bridge-rpc-dispatch bridge-rpc-call bridge-rpc-line bridge-rpc-owned?
+          bridge-rpc-verb-names)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((ptr c-ptr)) -> void)
+
+  ;; Largest handle either table can hold, 2^60 - 1. A larger token is the handler's to judge.
+  (def- MAX-HANDLE () -> i64 1152921504606846975)
+  ;; The dead handle a stale reference becomes. RtState blocks end below 2^59, so this can't
+  ;; name an alias however the transient state's block was seeded.
+  (def- DEAD-HANDLE () -> str "1152921504606846975")
+  ;; Arguments one request may carry, matching the daemon's 256 tokens with its header.
+  (def- MAX-ARGS () -> i64 253)
+  ;; Extension-block kind for a shape. Pinned buffers use 1; a distinctive value here keeps a
+  ;; sibling that claims the next small integer from colliding with these blocks.
+  (def- SHAPE-KIND () -> i64 7241919)
+  ;; Shape block layout: successor, unused payload, kind and handle, as every extension block
+  ;; has them, then the rank at +32 and up to eight dimensions from +40.
+  (def- SHAPE-BYTES () -> i64 104)
+
+  ;; ---- Replies ----
+
+  ;; Copies text with ? in place of control bytes, so an echoed argument can't split the line.
+  (def- mask-controls ((x str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (let ((c (byte x i)))
+        (mask-controls x (fx+ i 1) n
+          (strbuf-push-byte! out (if (or (fx< c 32) (fx= c 127)) 63 c))))))
+
+  ;; One error line, cut where the daemon cuts it. A dead tensor keeps the code V1 clients
+  ;; match on, as io.wire_reply_v1 does for the socket.
+  (def- err-line ((req int) (code str) (msg str)) -> str
+    (let* ((stale (and (equal code "ERR_NOT_FOUND") (s/starts-with msg "invalid tensor handle")))
+           (line (cat "ERR " (str req) " 0 " (if stale "ERR_STALE_HANDLE" code) " "
+                      (if stale "stale handle" (mask-controls msg 0 (len msg) (strbuf-new (len msg)))))))
+      (cat (if (fx> (len line) 1022) (sub line 0 1022) line) "\n")))
+
+  ;; One success line. An empty payload stays bare, because some clients compare the whole line.
+  (def- ok-line ((req int) (payload str)) -> str
+    (if (equal payload "") (cat "OK " (str req) "\n") (cat "OK " (str req) " " payload "\n")))
+
+  ;; A handler's error as a reply line.
+  (def- handler-err ((req int) (r (pair sym any))) -> str
+    (err-line req (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))))
+
+  ;; Space-joined handles, built in one pass.
+  (def- join-handles ((xs (list int)) (acc str)) -> str
+    (if (null xs) acc
+      (join-handles (cdr xs) (cat acc (if (equal acc "") "" " ") (str (car xs))))))
+
+  ;; ---- Tokens ----
+
+  ;; An integer already checked to fit a fixnum, as one.
+  (def- as-i64 ((x any)) -> i64 (fx+ x 0))
+
+  ;; Scans digits into (code . value): 0 when the value fits a u64, 1 for a malformed token
+  ;; and 2 past a u64. The accumulator stops growing once the value is over, so a token with
+  ;; thousands of digits costs linear time and no large integer.
+  (def- digits ((x str) (i i64) (n i64) (acc int) (over bool)) -> (pair i64 int)
+    (if (fx>= i n) (cons (if over 2 0) acc)
+      (let ((c (byte x i)))
+        (if (or (fx< c 48) (fx> c 57)) (cons 1 0)
+          (let ((next (if over acc (+ (* acc 10) (fx- c 48)))))
+            (digits x (fx+ i 1) n next (or over (> next 18446744073709551615))))))))
+
+  ;; An unsigned decimal token as (code . value), with an empty token malformed.
+  (def- uint-token ((x str)) -> (pair i64 int)
+    (if (fx= (len x) 0) (cons 1 0) (digits x 0 (len x) 0 nil)))
+
+  ;; The handle a token names under one family's grammar, or nil when the handler should
+  ;; judge the token itself. Only values a table could hold are worth a lookup.
+  (def- handle-value ((tok str) (prefixed bool)) -> (? int)
+    (let* ((text (if (and prefixed (s/starts-with tok "h:")) (sub tok 2 (len tok)) tok))
+           (parsed (uint-token text)))
+      (if (and (fx= (car parsed) 0) (<= (cdr parsed) (MAX-HANDLE))) (cdr parsed) nil)))
+
+  ;; ---- Shape blocks ----
+
+  ;; Dimensions from a shape block, in order.
+  (def- block-dims ((node int) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i n) (reverse acc)
+      (block-dims node (fx+ i 1) n (cons (ffi-read-i64-fx node (fx+ 40 (fx* i 8))) acc))))
+
+  ;; The shape of one validated bridge record. A block that doesn't describe this handle, this
+  ;; rank or this element count isn't trusted, and the tensor reads as flat instead.
+  (def- record-shape ((st int) (off i64)) -> (list i64) !ffi
+    (let* ((n (ffi-read-i64-fx st (fx+ off 16))) (node (ffi-read-ptr st (fx+ off 56))))
+      (if (or (= node 0) (not (fx= (ffi-read-i64-fx node 16) (SHAPE-KIND)))
+              (not (fx= (ffi-read-i64-fx node 24) (ffi-read-i64-fx st off))))
+        (list n)
+        (let ((rank (ffi-read-i64-fx node 32)))
+          (if (or (fx< rank 0) (fx> rank 8)) (list n)
+            (let ((dims (block-dims node 0 rank nil)))
+              (if (fx= (rt/shape-numel dims) n) dims (list n))))))))
+
+  ;; Writes dimensions into a fresh shape block.
+  (def- write-dims ((node int) (dims (list i64)) (i i64)) -> nil !ffi
+    (if (null dims) nil
+      (progn (ffi-write-i64 node (fx+ 40 (fx* i 8)) (car dims))
+             (write-dims node (cdr dims) (fx+ i 1)))))
+
+  ;; True when a shape says nothing a flat record doesn't already say.
+  (def- flat? ((dims (list i64)) (n i64)) -> bool
+    (and (fx= (length dims) 1) (fx= (car dims) n)))
+
+  ;; Drops shape blocks whose tensor is gone, returning how many stay. Pinned buffers share
+  ;; the list and keep their places, so only this module's kind is ever unlinked.
+  (def- sweep-shapes ((st int) (node int) (prev int) (kept i64)) -> i64 !ffi
+    (if (= node 0) kept
+      (let* ((next (ffi-read-ptr node 0))
+             (off (if (fx= (ffi-read-i64-fx node 16) (SHAPE-KIND))
+                    (b/bridge-lookup-tensor st (ffi-read-i64-fx node 24)) -1)))
+        (cond
+          ((fx< off 0) (sweep-shapes st next node kept))
+          ((and (fx> off 0) (= (ffi-read-ptr st (fx+ off 56)) node))
+           (sweep-shapes st next node (fx+ kept 1)))
+          (t (if (= prev 0) (ffi-write-ptr st 64 next) (ffi-write-ptr prev 0 next))
+             (c-free node)
+             (sweep-shapes st next prev kept))))))
+
+  ;; Sweeps only once dead blocks could outnumber live tensors by a comfortable margin. Each
+  ;; sweep then retires at least as many blocks as it walks past live ones, which keeps the
+  ;; cost amortized O(1) per result instead of O(live tensors) per request.
+  (def- maybe-sweep ((st int)) -> nil !ffi
+    (let ((blocks (ffi-read-i64-fx st 88)) (live (ffi-read-i64-fx st 24)))
+      (if (fx<= blocks (fx+ (fx* live 2) 64)) nil
+        (progn (ffi-write-i64 st 88 (sweep-shapes st (ffi-read-ptr st 64) 0 0)) nil))))
+
+  ;; A shape block for a result, or zero when the shape is flat. The block isn't linked yet,
+  ;; because the tensor it describes doesn't exist until the buffer is adopted.
+  (def- shape-block ((st int) (dims (list i64)) (n i64)) -> (pair bool int) !ffi
+    (if (flat? dims n) (cons t 0)
+      (progn (maybe-sweep st)
+        (let ((node (c-calloc 1 (SHAPE-BYTES))))
+          (if (= node 0) (cons nil 0)
+            (progn (ffi-write-i64 node 16 (SHAPE-KIND))
+                   (ffi-write-i64 node 32 (length dims))
+                   (write-dims node dims 0)
+                   (cons t node)))))))
+
+  ;; Hangs a finished shape block on the session and points the record at it. Destroy frees
+  ;; the list without knowing what these blocks mean, which is the extension contract.
+  (def- link-shape ((st int) (off i64) (h int) (node int)) -> nil !ffi
+    (if (= node 0) nil
+      (progn (ffi-write-i64 node 24 h)
+             (ffi-write-ptr node 0 (ffi-read-ptr st 64))
+             (ffi-write-ptr st 64 node)
+             (ffi-write-i64 st 88 (fx+ (ffi-read-i64-fx st 88) 1))
+             (ffi-write-ptr st (fx+ off 56) node)
+             nil)))
+
+  ;; ---- Signatures ----
+  ;; One code per handle argument: p is required at p, 100+p may be "none", 200+p may be
+  ;; "none" or "0", 300+p may be "0", and -(p+1) runs from p to the end. Positions past the
+  ;; request are skipped, since arity belongs to the handler.
+
+  ;; Handle positions of every cpu.ops verb, grouped by the shape of its argument list.
+  (def- ops-signature ((verb str)) -> (? (list i64))
+    (case verb
+      (("ZEROS" "ONES" "FULL" "FILL" "ARANGE" "LINSPACE" "EYE" "RAND" "RANDN" "FILL_RAND") nil)
+      (("CLONE" "NEG" "ABS" "EXP" "LOG" "SQRT" "RSQRT" "SIN" "COS" "TANH" "RELU" "SIGMOID"
+        "SILU" "GELU" "ADD_SCALAR" "SUB_SCALAR" "MUL_SCALAR" "DIV_SCALAR" "POW_SCALAR"
+        "MAXIMUM_SCALAR" "MINIMUM_SCALAR" "EQ_SCALAR" "NE_SCALAR" "LT_SCALAR" "LE_SCALAR"
+        "GT_SCALAR" "GE_SCALAR" "SUM" "PROD" "MAX" "MIN" "MEAN" "ARGMAX" "ARGMIN" "VAR" "NORM"
+        "RESHAPE" "TRANSPOSE" "PERMUTE" "SLICE" "SPLIT" "COPY_STRIDED" "CLAMP") '(0))
+      (("ADD" "SUB" "MUL" "DIV" "POW" "MAXIMUM" "MINIMUM" "EQ" "NE" "LT" "LE" "GT" "GE"
+        "CONCAT2" "EMBEDDING" "GATHER") '(0 1))
+      (("CAST" "EW_UNARY" "REDUCE_AXIS") '(1))
+      ("EW_BINARY" '(1 2))
+      (("WHERE") '(0 1 2))
+      ("EW_TERNARY" '(1 2 3))
+      (("INDEX_SELECT" "GATHER_AXIS") '(0 2))
+      ("SCATTER_ADD" '(2 3))
+      ("SCATTER_ADD_AXIS" '(0 2 3))
+      (("CAT" "CONCAT" "STACK") '(-2))
+      (else nil)))
+
+  ;; Handle positions of the compat family, from its documented argument orders.
+  (def- compat-signature ((verb str)) -> (? (list i64))
+    (case verb
+      ("ALLOC" nil)
+      (("EW_CHAIN" "ARGSORT" "UNIQUE_CONSECUTIVE") '(0))
+      (("GEMV_ROWS" "BMM_EX" "BUCKETIZE") '(0 1))
+      ("GEMM_EPI" '(1 2 103 104))
+      ("TOPK_F32" '(0 4))
+      ("LAYERNORM_FWD" '(0 1 102))
+      ("LAYERNORM_BWD" '(0 1 2))
+      (("QUANT_PACK_W" "QUANT_PACK_S" "QD_QUANTIZE" "QD_PACK_W" "QD_PACK_S") '(1))
+      (("QGEMM" "QGATHER") '(1 2 3))
+      ("QUANT_MATMUL" '(1 2 3 204 205))
+      (else nil)))
+
+  ;; Handle positions of cpu.gemm. The beta input sits at a fixed place in each verb's tail,
+  ;; and a request without that tail simply doesn't reach it.
+  (def- gemm-signature ((verb str)) -> (? (list i64))
+    (case verb
+      (("GEMM" "CPU_GEMM_F32" "CPU_GEMM_F64") '(0 1 309))
+      ("BMM" '(0 1 310))
+      ("GEMV" '(0 1 307))
+      ("CPU_GEMM_PACK" '(0))
+      ("CPU_GEMM_PACKED" '(0 1 308))
+      ("TRANSPOSE_2D" '(0))
+      (else nil)))
+
+  ;; Which family owns a verb: 1 for cpu.ops, 2 for cpu.gemm, 3 for the compat family, and
+  ;; 0 for a name this module doesn't run. MATMUL and FILE_READ stay with their other owners.
+  (def- family ((verb str)) -> i64
+    (cond
+      ((not (fx= (ops/verb-tag verb) 0)) 1)
+      ((and (not (fx= (gemm/verb-tag verb) 0)) (not (equal verb "MATMUL"))) 2)
+      ((and (member verb (tq/compat-tq-verb-names)) (not (equal verb "FILE_READ"))) 3)
+      (t 0)))
+
+  ;; The signature of a verb in its family. An empty list is a real answer here, because the
+  ;; family already proved the name is owned.
+  (def- signature ((kind i64) (verb str)) -> (list i64)
+    (cond ((fx= kind 1) (ops-signature verb))
+          ((fx= kind 2) (gemm-signature verb))
+          (t (compat-signature verb))))
+
+  ;; ---- Aliasing one request ----
+
+  ;; Concrete codes for one request: a variadic tail becomes its positions, and a position
+  ;; the request doesn't reach drops out before any lookup happens.
+  (def- expand ((codes (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (null codes) (reverse acc)
+      (let ((code (car codes)))
+        (cond
+          ((fx< code 0) (expand-tail (fx- 0 (fx+ code 1)) n acc))
+          ((fx< (fxmod code 100) n) (expand (cdr codes) n (cons code acc)))
+          (t (expand (cdr codes) n acc))))))
+
+  ;; Required positions from p to the end of the request.
+  (def- expand-tail ((p i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= p n) (reverse acc) (expand-tail (fx+ p 1) n (cons p acc))))
+
+  ;; True when a token stands for an absent operand under its code.
+  (def- absent? ((code i64) (tok str)) -> bool
+    (cond ((fx< code 100) nil)
+          ((fx< code 200) (equal tok "none"))
+          ((fx< code 300) (or (equal tok "none") (equal tok "0")))
+          (t (equal tok "0"))))
+
+  ;; The alias already made for a bridge handle, or zero. A request names at most 253
+  ;; arguments, so this list stays short and a hash table would only add allocation.
+  (def- alias-of ((pairs (list (pair int i64))) (h int)) -> i64
+    (cond ((null pairs) 0)
+          ((= (caar pairs) h) (cdar pairs))
+          (t (alias-of (cdr pairs) h))))
+
+  ;; The bridge handle behind an alias, or zero.
+  (def- bridge-of ((pairs (list (pair int i64))) (alias i64)) -> int
+    (cond ((null pairs) 0)
+          ((fx= (cdar pairs) alias) (caar pairs))
+          (t (bridge-of (cdr pairs) alias))))
+
+  ;; One borrowed RtState slot over a bridge buffer. The transient state never frees borrowed
+  ;; memory, so destroying it can't reach a tensor the session still owns.
+  (def- alias! ((st int) (state rt/RtState) (off i64)) -> (pair sym any) !ffi
+    (rt/rt-tensor-alloc-borrowed! state (ffi-read-i64-fx st (fx+ off 24)) (record-shape st off)
+                                  (ffi-read-ptr st (fx+ off 8))))
+
+  ;; Rewrites one handle argument, returning the token and the updated alias pairs, or the
+  ;; error that stopped the request. Only an allocation failure stops it: every other refusal
+  ;; belongs to the handler, with the handler's own text.
+  (def- rewrite-one ((st int) (state rt/RtState) (code i64) (tok str) (prefixed bool)
+                     (pairs (list (pair int i64)))) -> (pair sym any) !ffi
+    (let ((h (if (absent? code tok) nil (handle-value tok prefixed))))
+      (cond
+        ((null h) (rt/ok-val (cons tok pairs)))
+        ((not (fx= (alias-of pairs h) 0)) (rt/ok-val (cons (str (alias-of pairs h)) pairs)))
+        (t (let ((off (b/bridge-lookup-tensor st h)))
+             (if (fx= off 0) (rt/ok-val (cons (DEAD-HANDLE) pairs))
+               (let ((made (alias! st state off)))
+                 (if (eq (car made) 'err) made
+                   (let ((alias (rt/tensorslot-handle (cdr made))))
+                     (rt/ok-val (cons (str alias) (cons (cons h alias) pairs))))))))))))
+
+  ;; Rewrites every argument in order, keeping non-handle tokens byte for byte. Codes arrive
+  ;; in position order, so one walk consumes them beside the arguments.
+  (def- rewrite ((st int) (state rt/RtState) (codes (list i64)) (args (list str)) (p i64)
+                 (prefixed bool) (pairs (list (pair int i64))) (acc (list str))) -> (pair sym any) !ffi
+    (cond
+      ((null args) (rt/ok-val (cons (reverse acc) pairs)))
+      ((or (null codes) (fx> (fxmod (car codes) 100) p))
+       (rewrite st state codes (cdr args) (fx+ p 1) prefixed pairs (cons (car args) acc)))
+      (t
+       (let ((one (rewrite-one st state (car codes) (car args) prefixed pairs)))
+         (if (eq (car one) 'err) one
+           (rewrite st state (cdr codes) (cdr args) (fx+ p 1) prefixed (cdr (cdr one))
+                    (cons (car (cdr one)) acc)))))))
+
+  ;; ---- Adopting results ----
+
+  ;; Moves one transient result into the bridge table without copying its bytes. Reserving an
+  ;; empty bridge tensor first is what makes this safe: the slot, the generation and the live
+  ;; count come from the bridge itself, and nothing after the detach can fail.
+  (def- adopt! ((r int) (st int) (state rt/RtState) (slot rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((n (rt/tensorslot-numel slot)) (block (shape-block st (rt/tensorslot-shape slot) n)))
+      (if (not (car block)) (rt/err-val "ERR_OOM" "shape block allocation failed")
+        (let ((made (b/bridge-new-tensor r st (rt/tensorslot-dtype slot) 0)))
+          (if (= (car made) 0)
+            (progn (if (= (cdr block) 0) nil (c-free (cdr block)))
+                   (rt/err-val "ERR_OOM" "tensor table is full"))
+            (let* ((h (cdr made)) (off (b/bridge-lookup-tensor st h))
+                   (data (rt/tensorslot-host-ptr slot)) (bytes (rt/tensorslot-nbytes slot)))
+              (rt/rt-tensor-detach! state (rt/tensorslot-handle slot))
+              (c-free (car made))
+              (ffi-write-ptr st (fx+ off 8) data)
+              (ffi-write-i64 st (fx+ off 16) n)
+              (ffi-write-i64 st 32 (fx+ (ffi-read-i64-fx st 32) bytes))
+              (link-shape st off h (cdr block))
+              (rt/ok-val h)))))))
+
+  ;; Adopts every result, or rolls the earlier ones back when a later one can't be adopted.
+  ;; A borrowed result is an input coming back, so it maps to the handle the caller sent and
+  ;; stays out of the rollback list: this call didn't make it, and a later failure isn't a
+  ;; reason to free the caller's tensor.
+  (def- adopt-all! ((r int) (st int) (state rt/RtState) (pairs (list (pair int i64)))
+                    (hs (list i64)) (acc (list int)) (mine (list int))) -> (pair sym any) !ffi
+    (if (null hs) (rt/ok-val (reverse acc))
+      (let ((found (rt/rt-tensor-get state (car hs))))
+        (cond
+          ((eq (car found) 'err)
+           (rollback! st mine (rt/err-val "ERR_INTERNAL" "verb result is not a live tensor")))
+          ((rt/tensorslot-borrowed (cdr found))
+           (let ((h (bridge-of pairs (car hs))))
+             (if (= h 0) (rollback! st mine (rt/err-val "ERR_INTERNAL" "verb returned a foreign tensor"))
+               (adopt-all! r st state pairs (cdr hs) (cons h acc) mine))))
+          (t (let ((made (adopt! r st state (cdr found))))
+               (if (eq (car made) 'err) (rollback! st mine made)
+                 (adopt-all! r st state pairs (cdr hs) (cons (cdr made) acc)
+                             (cons (cdr made) mine)))))))))
+
+  ;; Drops results this call already adopted, then hands back the failure. Their shape blocks
+  ;; stay for the next sweep, since a dead block names a generation nobody can reuse.
+  (def- rollback! ((st int) (hs (list int)) (failure (pair sym any))) -> (pair sym any) !ffi
+    (if (null hs) failure
+      (progn (b/bridge-drop-owned st (car hs)) (rollback! st (cdr hs) failure))))
+
+  ;; Result handles from a handler's value: an integer, cpu.gemm's decimal text, or SPLIT's list.
+  (def- result-handles ((value any)) -> (? (list i64))
+    (cond ((fixnump value) (list value))
+          ((stringp value) (let ((parsed (uint-token value)))
+                             (if (and (fx= (car parsed) 0) (fixnump (cdr parsed)))
+                               (list (as-i64 (cdr parsed))) nil)))
+          ((or (null value) (pairp value)) (handle-list value nil))
+          (t nil)))
+
+  ;; A proper list of fixnum handles, or nil.
+  (def- handle-list ((xs any) (acc (list i64))) -> (? (list i64))
+    (cond ((null xs) (reverse acc))
+          ((not (pairp xs)) nil)
+          ((fixnump (car xs)) (handle-list (cdr xs) (cons (car xs) acc)))
+          (t nil)))
+
+  ;; Calls the family that owns the verb. No handler is ever a value, and !ffi is the only effect.
+  (def- run-family ((kind i64) (state rt/RtState) (verb str) (args (list str)))
+    -> (pair sym any) !ffi
+    (cond ((fx= kind 1) (ops/dispatch-tag state (ops/verb-tag verb) args))
+          ((fx= kind 2) (gemm/dispatch-tag state (gemm/verb-tag verb) args))
+          (t (tq/compat-tq-call state verb args))))
+
+  ;; One tensor verb on a transient state: alias the inputs, run the real handler, adopt the
+  ;; results. The state is destroyed by the caller whatever happens here.
+  (def- run-on ((r int) (st int) (state rt/RtState) (req int) (kind i64) (verb str)
+                (args (list str))) -> str !ffi
+    (let ((ready (rewrite st state (expand (signature kind verb) (length args) nil) args 0
+                          (fx= kind 3) nil nil)))
+      (if (eq (car ready) 'err) (handler-err req ready)
+        (let ((result (run-family kind state verb (car (cdr ready)))))
+          (if (eq (car result) 'err) (handler-err req result)
+            (let ((hs (result-handles (cdr result))))
+              (if (null hs) (err-line req "ERR_INTERNAL" "verb result has no tensor handle")
+                (let ((adopted (adopt-all! r st state (cdr (cdr ready)) hs nil nil)))
+                  (if (eq (car adopted) 'err) (handler-err req adopted)
+                    (ok-line req (join-handles (cdr adopted) "")))))))))))
+
+  ;; Builds the transient state for one call and always destroys it. Borrowed inputs survive
+  ;; that destroy by construction, and adopted results have already left it.
+  (def- run-verb ((r int) (st int) (req int) (kind i64) (verb str) (args (list str))) -> str !ffi
+    (let ((state (rt/rt-state-new 1)))
+      (unwind-protect (run-on r st state req kind verb args) (rt/rt-state-destroy! state))))
+
+  ;; ---- The bridge table's own verbs ----
+
+  ;; One handle argument for a table verb, as (ok . offset) or the reply's error. A value past
+  ;; the fixnum range can't live here, so it's stale rather than malformed.
+  (def- table-handle ((st int) (tok str) (bad str)) -> (pair sym any) !ffi
+    (let ((parsed (uint-token tok)))
+      (cond ((not (fx= (car parsed) 0)) (rt/err-val "ERR_PARSE" bad))
+            ((> (cdr parsed) (MAX-HANDLE)) (rt/err-val "ERR_STALE_HANDLE" "stale handle"))
+            (t (let ((off (b/bridge-lookup-tensor st (cdr parsed))))
+                 (if (fx= off 0) (rt/err-val "ERR_STALE_HANDLE" "stale handle")
+                   (rt/ok-val off)))))))
+
+  ;; Dimensions as one token, with a scalar named rather than left empty.
+  (def- shape-text ((dims (list i64)) (acc str)) -> str
+    (cond ((null dims) (if (equal acc "") "scalar" acc))
+          (t (shape-text (cdr dims) (cat acc (if (equal acc "") "" ",") (str (car dims)))))))
+
+  ;; FREE, SHAPE and GET, which each take one handle. GET keeps the daemon's four fields.
+  (def- table-one ((st int) (req int) (verb str) (args (list str))) -> str !ffi
+    (if (not (fx= (length args) 1))
+      (err-line req "ERR_PARSE" (cat verb " expects 1 handle"))
+      (let ((found (table-handle st (car args) (cat verb " expects 1 handle"))))
+        (if (eq (car found) 'err) (handler-err req found)
+          (let ((off (cdr found)))
+            (cond
+              ((equal verb "SHAPE") (ok-line req (shape-text (record-shape st off) "")))
+              ((equal verb "GET")
+               (let ((dt (ffi-read-i64-fx st (fx+ off 24))) (n (ffi-read-i64-fx st (fx+ off 16))))
+                 (ok-line req (cat (str (ffi-read-i64-fx st off)) " " (str dt) " " (str n) " "
+                                   (str (fx* n (b/bridge-dtype-size dt)))))))
+              ((fx= (ffi-read-i64-fx st (fx+ off 48)) 1)
+               (err-line req "ERR_UNSUPPORTED"
+                         "FREE of an imported tensor belongs to the direct ABI, which runs its deleter outside the lock"))
+              (t (b/bridge-drop-owned st (ffi-read-i64-fx st off)) (ok-line req ""))))))))
+
+  ;; SLOT_INFO fields in order, stopping at the first refusal so a bad token late in the list
+  ;; can't leak a partial answer for the handles before it.
+  (def- slot-fields ((st int) (toks (list str)) (acc str)) -> (pair sym any) !ffi
+    (if (null toks) (rt/ok-val acc)
+      (let ((found (table-handle st (car toks) "SLOT_INFO: bad handle")))
+        (if (eq (car found) 'err) found
+          (let ((off (cdr found)))
+            (slot-fields st (cdr toks)
+              (cat acc (if (equal acc "") "" " ")
+                   (rt/dtype-to-str (ffi-read-i64-fx st (fx+ off 24))) ":"
+                   (str (ffi-read-i64-fx st (fx+ off 16))))))))))
+
+  ;; SLOT_INFO handle [handle ...], at most sixteen, with the count checked first as in C.
+  (def- slot-info ((st int) (req int) (args (list str))) -> str !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 1) (fx> n 16)) (err-line req "ERR_PARSE" "SLOT_INFO expects 1..16 handles")
+        (let ((fields (slot-fields st args "")))
+          (if (eq (car fields) 'err) (handler-err req fields) (ok-line req (cdr fields)))))))
+
+  ;; ---- Entry points ----
+
+  ;; True when this module runs the verb. Control, session and stateful names answer nil here.
+  (def bridge-rpc-owned? ((verb str)) -> bool
+    (or (member verb '("FREE" "SHAPE" "GET" "SLOT_INFO")) (not (fx= (family verb) 0))))
+
+  ;; Runs one tensor verb for a session the caller has validated, with the registry lock held.
+  ;; Nil means another layer owns the name, which is what lets a session-command dispatcher
+  ;; and this one chain in either order without shadowing each other.
+  (def bridge-rpc-dispatch ((r int) (st int) (req int) (verb str) (args (list str)))
+    -> (? str) !ffi
+    (let ((kind (family verb)))
+      (cond
+        ((member verb '("FREE" "SHAPE" "GET")) (table-one st req verb args))
+        ((equal verb "SLOT_INFO") (slot-info st req args))
+        ((fx= kind 0) nil)
+        ((fx> (length args) (MAX-ARGS)) (err-line req "ERR_PARSE" "too many command tokens"))
+        (t (run-verb r st req kind verb args)))))
+
+  ;; The standalone call: lock the registry, refuse a session that isn't live, and answer one
+  ;; verb. The status is 0 with a reply line, -3 for a closed or unknown session, and -12 when
+  ;; the bridge itself is unavailable. An unowned name keeps the bridge's own refusal text.
+  (def bridge-rpc-call ((token int) (req int) (verb str) (args (list str)))
+    -> (pair i64 str) !ffi
+    (let ((r (b/bridge-registry)))
+      (if (= r 0) (cons -12 "")
+        (progn (b/bridge-lock r)
+          (unwind-protect
+            (let ((st (b/bridge-lookup-session r token)))
+              (if (not (b/bridge-usable? st nil)) (cons (b/bridge-status r -3) "")
+                (progn (b/bridge-status r 0)
+                  (let ((reply (bridge-rpc-dispatch r st req verb args)))
+                    (cons 0 (if (null reply)
+                              (err-line req "ERR_UNSUPPORTED" "verb unavailable in this bridge")
+                              reply))))))
+            (b/bridge-unlock r))))))
+
+  ;; Splits one line on spaces and tabs, stopping once token cap+1 starts so a huge line never
+  ;; becomes a huge list.
+  (def- tokenize ((x str) (i i64) (n i64) (left i64) (acc (list str))) -> (pair bool (list str))
+    (let ((start (skip-blank x i n)))
+      (cond ((fx>= start n) (cons t (reverse acc)))
+            ((fx<= left 0) (cons nil nil))
+            (t (let ((end (scan-token x start n)))
+                 (tokenize x end n (fx- left 1) (cons (sub x start end) acc)))))))
+
+  ;; First index at or after i that isn't a space or tab.
+  (def- skip-blank ((x str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte x i) 32) (fx= (byte x i) 9))) (skip-blank x (fx+ i 1) n) i))
+
+  ;; End of the token that starts at i.
+  (def- scan-token ((x str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (or (fx= (byte x i) 32) (fx= (byte x i) 9)))) (scan-token x (fx+ i 1) n) i))
+
+  ;; True when a line carries a byte the framing refuses.
+  (def- framing-byte? ((x str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((c (byte x i)))
+           (or (fx= c 0) (fx= c 13) (fx= c 10) (framing-byte? x (fx+ i 1) n)))))
+
+  ;; One bounded V1 line, for tests and standalone callers. Production framing stays with the
+  ;; core bridge, which already owns large raw lines, auto-framing and reply overflow; this
+  ;; form requires the V1 header and refuses what it can't parse rather than guessing.
+  (def bridge-rpc-line ((token int) (line str)) -> (pair i64 str) !ffi
+    (let* ((n (len line))
+           (text (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) (sub line 0 (fx- n 1)) line)))
+      (cond
+        ((fx> n 16777216) (cons 0 (err-line 0 "ERR_PARSE" "line exceeds max bytes")))
+        ((framing-byte? text 0 (len text))
+         (cons 0 (err-line 0 "ERR_PARSE" "control byte not allowed")))
+        (t (let* ((split (tokenize text 0 (len text) 256 nil)) (toks (cdr split)))
+             (cond
+               ((not (car split)) (cons 0 (err-line 0 "ERR_PARSE" "too many command tokens")))
+               ((or (fx< (length toks) 3) (not (equal (car toks) "V1")))
+                (cons 0 (err-line 0 "ERR_PARSE" "expected V1 <req_id> <VERB>")))
+               (t (let ((req (uint-token (cadr toks))))
+                    (if (not (fx= (car req) 0))
+                      (cons 0 (err-line 0 "ERR_PARSE" "invalid req_id"))
+                      (bridge-rpc-call token (cdr req) (nth 2 toks) (cdr (cdr (cdr toks)))))))))))))
+
+  ;; Names in one tag family, read from the family's own table so this list can't drift from it.
+  (def- tag-names ((kind i64) (tag i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= tag end) acc
+      (let ((name (if (fx= kind 1) (ops/tag-name tag) (gemm/tag-name tag))))
+        (tag-names kind (fx+ tag 1) end
+          (if (or (null name) (equal name "MATMUL")) acc (cons name acc))))))
+
+  ;; Every verb this module runs, sorted. The test pins the count and calls the families, which
+  ;; catches a handler that landed without a signature here.
+  (def bridge-rpc-verb-names () -> (list str)
+    (s/sort-strings
+      (append '("FREE" "SHAPE" "GET" "SLOT_INFO")
+        (append (tag-names 1 640 768 nil)
+          (append (tag-names 2 1152 1280 nil)
+            (drop-name (tq/compat-tq-verb-names) nil))))))
+
+  ;; The compat names without FILE_READ, which the admin session owns.
+  (def- drop-name ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (drop-name (cdr xs) (if (equal (car xs) "FILE_READ") acc (cons (car xs) acc))))))

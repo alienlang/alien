@@ -39,9 +39,30 @@
   (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536"))
         ((equal mode "os") '("-Os")) (t '("-O2"))))
 
+;; The test entry point: the real CPU bridge plus the tensor RPC adapter, exposed under a
+;; test-only name so the exact ML symbol surface below still judges the production exports.
+;; Production wiring calls bridge-rpc-dispatch from inside the core framing instead.
+(def- rpc-entry () -> str
+  (cat "(module bridge_rpc_test_entry\n"
+    "  (import bridge.libalien_ml_rt_cpu_exports)\n"
+    "  (import bridge.libalien_ml_rt_rpc_dispatch :as rpc)\n"
+    "  ;; One V1 line through the adapter, in the shape alien_ml_ffi_rpc already uses.\n"
+    "  (def- line ((token int) (cmd int) (n int) (dst int) (cap int) (out int)) -> i64 !ffi\n"
+    "    (let ((r (rpc/bridge-rpc-line token (ffi-read-str cmd n))))\n"
+    "      (if (fx< (car r) 0) (car r)\n"
+    "        (let ((m (len (cdr r))))\n"
+    "          (if (> m cap) -4\n"
+    "            (progn (ffi-write-bytes dst m (cdr r)) (ffi-write-u64 out 0 m) 0))))))\n"
+    "  ;; How many verbs the adapter runs, so a handler without a signature shows up here.\n"
+    "  (def- verb-count () -> i64 (length (rpc/bridge-rpc-verb-names)))\n"
+    "  (export-c \"bridge_rpc_test_line\" line ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)\n"
+    "  (export-c \"bridge_rpc_test_verb_count\" verb-count () -> i32))\n"))
+
 ;; Compile the hidden storage leaf, then the CPU entry point that imports the core bridge.
-(def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str !exec
-  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so")))
+(def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str (!exec !fs)
+  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so"))
+         (entry (sh/path-join wd "bridge_rpc_test_entry.aln")))
+    (write-file entry (rpc-entry))
     (checked-output
       (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c" "--hidden"
             "--out-obj" (sh/path-join wd "ml_bridge_storage.o") "--file" (cat base "storage.aln")))
@@ -60,7 +81,7 @@
               "--lib-dir" "ext/ml/rt_aln/dist" "--link-shared" so "--soname" "libalien_ml_rt.so"
               "--link-dir" wd "--link-lib" ":ml_bridge_storage.o" "--link-lib" ":ml_bridge_cpu_storage.o"
               "--link-lib" ":ml_bridge_dw_sret.o" "--link-lib" "dl"
-              "--link-lib" "pthread" "--link-lib" "m" "--file" (cat base "cpu_exports.aln")))))
+              "--link-lib" "pthread" "--link-lib" "m" "--file" entry))))
     so))
 
 ;; Look up one exact exported name.
@@ -2089,6 +2110,235 @@
                 (fx= (ffi-read-i64-fx arg 48) 0) (fx= (ffi-read-i64-fx arg 56) 0))
       "a fresh pthread can read Shampoo statistics without attaching the runtime")))
 
+
+;; ---- Tensor RPC over the bridge table ----
+;; The adapter isn't wired into alien_ml_ffi_rpc yet, so these calls enter through the
+;; test-only symbol beside the real exports. Everything else is production code: the direct
+;; ABI uploads and downloads, the cpu/ handlers compute, and the bridge owns every tensor.
+
+;; One adapter line, returning its status and reply.
+(def- rpc-line ((lib int) (st int) (buf int) (line str)) -> (pair i64 str) !ffi
+  (let ((cmd (at-off buf 32768)) (dst (at-off buf 40960)) (cell (at-off buf 8192)))
+    (ffi-write-bytes cmd (len line) line)
+    (ffi-write-u64 cell 0 0)
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                (lookup lib "bridge_rpc_test_line") st cmd (len line) dst 4096 cell)))
+      (cons rc (if (fx< rc 0) "" (ffi-read-str dst (ffi-read-u64 cell 0)))))))
+
+;; The reply to one adapter line, failing the suite on a transport status.
+(def- rpc-reply ((lib int) (st int) (buf int) (line str)) -> str !ffi
+  (let ((r (rpc-line lib st buf line)))
+    (if (fx= (car r) 0) (cdr r)
+      (error (cat "rpc adapter status " (str (car r)) " for " line)))))
+
+;; Tokens of an OK reply after its header.
+(def- ok-tokens ((reply str)) -> (list str)
+  (let ((toks (s/split-ws reply)))
+    (if (and (fx>= (length toks) 2) (equal (car toks) "OK")) (cdr (cdr toks))
+      (error (cat "expected an OK reply, got " reply)))))
+
+;; The one handle an OK reply carries.
+(def- ok-handle ((reply str)) -> int
+  (let ((toks (ok-tokens reply)))
+    (if (fx= (length toks) 1) (s/parse-uint (car toks))
+      (error (cat "expected one handle, got " reply)))))
+
+;; One verb as a framed line, answering its result handle.
+(def- rpc-op ((lib int) (st int) (buf int) (cmd str)) -> int !ffi
+  (ok-handle (rpc-reply lib st buf (cat "V1 1 " cmd))))
+
+;; True when a reply is one exact error code.
+(def- err-code? ((reply str) (code str)) -> bool
+  (let ((toks (s/split-ws reply)))
+    (and (fx>= (length toks) 4) (equal (car toks) "ERR") (equal (nth 3 toks) code))))
+
+;; Exact f32 readback through the direct ABI, bit for bit at these small values.
+(def- f32s-exact? ((lib int) (st int) (h int) (buf int) (xs (list f64))) -> bool !ffi
+  (and (fx= (download lib st h buf) (fx* (len xs) 4)) (f32s-are? buf xs 0)))
+
+;; Downloaded f32 values, compared exactly.
+(def- f32s-are? ((buf int) (xs (list f64)) (i i64)) -> bool !ffi
+  (or (null xs)
+      (and (f64= (ffi-read-f32 (at-off buf 16384) (fx* i 4)) (car xs))
+           (f32s-are? buf (cdr xs) (fx+ i 1)))))
+
+;; Frees one tensor through the direct ABI.
+(def- free-handle ((lib int) (st int) (h int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> i32) (lookup lib "alien_ml_ffi_free") st h))
+
+;; The model-server flow that forced the adapter: weights and a batch go up through the
+;; direct ABI, GEMM_EPI runs each layer by RPC on those exact handles, intermediates die
+;; through the direct ABI, and the last result downloads from the same table.
+(def- check-rpc-serve ((lib int) (buf int)) -> nil (!ffi !io)
+  (let* ((st (open-cpu lib))
+         (x (f32-tensor lib st buf '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (w (f32-tensor lib st buf '(1.0 0.0 0.0 1.0 1.0 1.0)))
+         (bias (f32-tensor lib st buf '(10.0 -20.0)))
+         (y (rpc-op lib st buf
+              (cat "GEMM_EPI relu " (str x) " " (str w) " " (str bias) " none 2 2 3 0 0"))))
+    (check (and (f32s-exact? lib st y buf '(14.0 0.0 20.0 0.0))
+                (equal (rpc-reply lib st buf (cat "V1 7 SHAPE " (str y))) "OK 7 2,2\n")
+                (equal (rpc-reply lib st buf (cat "V1 7 SLOT_INFO " (str y) " " (str x)))
+                       "OK 7 f32:4 f32:6\n")
+                (equal (rpc-reply lib st buf (cat "V1 7 GET " (str y)))
+                       (cat "OK 7 " (str y) " 0 4 16\n")))
+      "direct upload, RPC GEMM_EPI, exact readback, and the shape the kernel chose")
+    (check (stats? lib st buf 4 72) "an adopted result counts its handles and bytes once")
+    (free-handle lib st x)
+    (let* ((w2 (f32-tensor lib st buf '(2.0 1.0)))
+           (z (rpc-op lib st buf
+                (cat "GEMM_EPI none " (str y) " " (str w2) " none none 2 1 2 0 0"))))
+      (check (and (f32s-exact? lib st z buf '(28.0 40.0))
+                  (equal (rpc-reply lib st buf (cat "V1 2 SHAPE " (str z))) "OK 2 2,1\n")
+                  (err-code? (rpc-reply lib st buf (cat "V1 2 SHAPE " (str x)))
+                             "ERR_STALE_HANDLE"))
+        "the next layer reads the previous RPC result, and a freed input is stale at once"))
+    ;; The compat family's h: prefix works there and nowhere else, and a dimension that
+    ;; happens to equal a live handle stays a dimension.
+    (check (and (> (rpc-op lib st buf
+                     (cat "GEMM_EPI none h:" (str y) " h:" (str w) " none none 2 2 2 0 0")) 0)
+                (err-code? (rpc-reply lib st buf (cat "V1 3 CLONE h:" (str y))) "ERR_INVALID_ARG")
+                (err-code? (rpc-reply lib st buf
+                             (cat "V1 3 GEMM_EPI none " (str y) " " (str w) " none none "
+                                  (str y) " 2 2 0 0"))
+                           "SHAPE_MISMATCH"))
+      "handle grammar stays with its family, and dimensions aren't handles")
+    (check-rpc-churn lib st buf y w)
+    (check (fx= (destroy lib st) 0) "the serve session destroys with its shape blocks")))
+
+;; Two hundred layers whose results the direct ABI frees. Shape blocks for dead tensors are
+;; swept as they accumulate, so a long-lived server doesn't grow one block per request.
+(def- rpc-churn ((lib int) (st int) (buf int) (x int) (w int) (left i64)) -> bool !ffi
+  (if (fx<= left 0) t
+    (let ((y (rpc-op lib st buf
+               (cat "GEMM_EPI none " (str x) " " (str w) " none none 2 2 2 0 0"))))
+      (and (fx= (free-handle lib st y) 0) (rpc-churn lib st buf x w (fx- left 1))))))
+
+;; Runs the churn and checks that the table came back to where it started.
+(def- check-rpc-churn ((lib int) (st int) (buf int) (x int) (w int)) -> nil (!ffi !io)
+  (let ((before (stats-count lib st buf)))
+    (check (and (rpc-churn lib st buf x w 200) (fx= (stats-count lib st buf) before))
+      "two hundred freed intermediates leave the table where it started")))
+
+;; Creation, shape that survives between calls, broadcasting, several results at once, an
+;; in-place kernel output, and the bf16 batched product the cutover gate names.
+(def- check-rpc-tensors ((lib int) (buf int)) -> nil (!ffi !io)
+  (let* ((st (open-cpu lib))
+         (zero (rpc-op lib st buf "ALLOC f32 4"))
+         (filled (rpc-op lib st buf "FILL f32 4 2.5"))
+         (empty (rpc-op lib st buf "ALLOC f32 0"))
+         (matrix (rpc-op lib st buf "FULL f32 2,3 1.0"))
+         (row (f32-tensor lib st buf '(10.0 20.0 30.0)))
+         (sum (rpc-op lib st buf (cat "ADD " (str matrix) " " (str row)))))
+    (check (and (f32s-exact? lib st zero buf '(0.0 0.0 0.0 0.0))
+                (f32s-exact? lib st filled buf '(2.5 2.5 2.5 2.5))
+                (equal (rpc-reply lib st buf (cat "V1 4 SHAPE " (str empty))) "OK 4 0\n")
+                (fx= (download lib st empty buf) 0)
+                (f32s-exact? lib st sum buf '(11.0 21.0 31.0 11.0 21.0 31.0))
+                (equal (rpc-reply lib st buf (cat "V1 4 SHAPE " (str sum))) "OK 4 2,3\n"))
+      "ALLOC and FILL, an empty tensor, and a shape that broadcasts on the next call")
+    (let* ((flat (rpc-op lib st buf (cat "RESHAPE " (str sum) " 3,2")))
+           (pieces (ok-tokens (rpc-reply lib st buf (cat "V1 5 SPLIT " (str sum) " 0 1"))))
+           (total (rpc-op lib st buf (cat "SUM " (str sum))))
+           (twice (rpc-op lib st buf (cat "ADD " (str row) " " (str row))))
+           (cat2 (rpc-op lib st buf (cat "CAT 0 " (str sum) " " (str sum)))))
+      (check (and (equal (rpc-reply lib st buf (cat "V1 5 SHAPE " (str flat))) "OK 5 3,2\n")
+                  (fx= (length pieces) 2)
+                  (f32s-exact? lib st (s/parse-uint (cadr pieces)) buf '(11.0 21.0 31.0))
+                  (f32s-exact? lib st total buf '(126.0))
+                  (equal (rpc-reply lib st buf (cat "V1 5 SHAPE " (str total))) "OK 5 scalar\n")
+                  (f32s-exact? lib st twice buf '(20.0 40.0 60.0))
+                  (equal (rpc-reply lib st buf (cat "V1 5 SHAPE " (str cat2))) "OK 5 4,3\n"))
+        "RESHAPE, SPLIT's several results, a reduction, a repeated handle and CAT"))
+    (check-rpc-kernels lib st buf)
+    (check (fx= (destroy lib st) 0) "the tensor session destroys")))
+
+;; Kernels that reach the bridge buffers themselves: TOPK_F32 writes the caller's indices in
+;; place, a GEMM beta input comes from the table, and BMM_EX takes bf16 uploads.
+(def- check-rpc-kernels ((lib int) (st int) (buf int)) -> nil (!ffi !io)
+  (let* ((scores (f32-tensor lib st buf '(1.0 9.0 4.0 7.0)))
+         (idx (zero-tensor lib st buf 4 2))
+         (vals (rpc-op lib st buf (cat "TOPK_F32 " (str scores) " 1 4 2 " (str idx)))))
+    (check (and (f32s-exact? lib st vals buf '(9.0 7.0))
+                (fx= (download lib st idx buf) 16)
+                (= (ffi-read-i64 (at-off buf 16384) 0) 1)
+                (= (ffi-read-i64 (at-off buf 16384) 8) 3))
+      "TOPK_F32 writes its indices into the bridge buffer the caller uploaded"))
+  (let* ((a (f32-tensor lib st buf '(1.0 2.0 3.0 4.0)))
+         (ident (f32-tensor lib st buf '(1.0 0.0 0.0 1.0)))
+         (c (f32-tensor lib st buf '(10.0 20.0 30.0 40.0)))
+         (g (rpc-op lib st buf
+              (cat "GEMM " (str a) " " (str ident) " 2 2 2 0 0 1.0 1.0 " (str c))))
+         (none-c (rpc-op lib st buf (cat "GEMM " (str a) " " (str ident) " 2 2 2 0 0 2.0 0.0 0"))))
+    (check (and (f32s-exact? lib st g buf '(11.0 22.0 33.0 44.0))
+                (f32s-exact? lib st none-c buf '(2.0 4.0 6.0 8.0)))
+      "a GEMM beta input resolves from the table, and 0 still means none"))
+  (let* ((a (int-tensor lib st buf 8 '(16256 16384 16448 16512)))
+         (ident (int-tensor lib st buf 8 '(16256 0 0 16256)))
+         (y (rpc-op lib st buf (cat "BMM_EX " (str a) " " (str ident) " 1 2 2 2 0 0 f32"))))
+    (check (and (f32s-exact? lib st y buf '(1.0 2.0 3.0 4.0))
+                (equal (rpc-reply lib st buf (cat "V1 6 SHAPE " (str y))) "OK 6 1,2,2\n"))
+      "BMM_EX runs on bf16 handles the direct ABI uploaded")))
+
+;; Refusals: malformed lines, arity, unknown and unowned names, dead and foreign handles,
+;; FREE's two edges, and a session that SHUTDOWN has already closed.
+(def- check-rpc-refusals ((lib int) (buf int)) -> nil (!ffi !io)
+  (let* ((st (open-cpu lib)) (other (open-cpu lib))
+         (x (f32-tensor lib st buf '(1.0 2.0)))
+         (foreign (f32-tensor lib other buf '(3.0 4.0))))
+    (check (and (err-code? (rpc-reply lib st buf "GEMM_EPI none 1 2") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf "V1 nope SHAPE 1") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf "") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf "V1 1 GEMM_EPI none 1") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf "V1 1 ALLOC f32 -1") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf "V1 1 FROBNICATE 1") "ERR_UNSUPPORTED")
+                (err-code? (rpc-reply lib st buf "V1 1 MATMUL 1 2") "ERR_UNSUPPORTED")
+                (err-code? (rpc-reply lib st buf "V1 1 FILE_READ /tmp/x 0 f32 1") "ERR_UNSUPPORTED")
+                (err-code? (rpc-reply lib st buf "V1 1 PING") "ERR_UNSUPPORTED"))
+      "malformed lines and arity parse-fail, while unowned names stay unsupported")
+    (check (and (err-code? (rpc-reply lib st buf "V1 1 CLONE 999999") "ERR_STALE_HANDLE")
+                (err-code? (rpc-reply lib st buf (cat "V1 1 CLONE " (str foreign)))
+                           "ERR_STALE_HANDLE")
+                (err-code? (rpc-reply lib st buf "V1 1 CLONE nope") "ERR_INVALID_ARG")
+                (err-code? (rpc-reply lib st buf "V1 1 SHAPE 18446744073709551615")
+                           "ERR_STALE_HANDLE")
+                (err-code? (rpc-reply lib st buf "V1 1 SHAPE 18446744073709551616") "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf (cat "V1 1 GEMM_EPI none " (str x) " "
+                                                      (str foreign) " none none 1 1 2 0 0"))
+                           "ERR_STALE_HANDLE"))
+      "dead, foreign and oversized handles refuse without touching memory")
+    ;; An imported buffer computes like any other, but its deleter belongs outside the lock.
+    (put-f32s (at-off buf 50000) '(5.0 6.0) 0)
+    (let ((borrowed (borrow-f32 lib st buf (at-off buf 50000) 2)))
+      (check (and (f32s-exact? lib st (rpc-op lib st buf (cat "CLONE " (str borrowed)))
+                               buf '(5.0 6.0))
+                  (err-code? (rpc-reply lib st buf (cat "V1 8 FREE " (str borrowed)))
+                             "ERR_UNSUPPORTED")
+                  (fx= (free-handle lib st borrowed) 0))
+        "FREE refuses an import, and the direct ABI still ends it"))
+    (check (and (equal (rpc-reply lib st buf (cat "V1 8 FREE " (str x))) "OK 8\n")
+                (err-code? (rpc-reply lib st buf (cat "V1 8 FREE " (str x))) "ERR_STALE_HANDLE")
+                (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                       (lookup lib "alien_ml_ffi_download") st x (at-off buf 16384) 8
+                       (at-off buf 8192))
+                     -7))
+      "RPC FREE revokes the handle for both surfaces")
+    (let ((rpc (lookup lib "alien_ml_ffi_rpc")))
+      (check (and (fx= (rpc-call rpc st "V1 9 SHUTDOWN" buf 64) 1)
+                  (fx= (car (rpc-line lib st buf "V1 9 ALLOC f32 1")) -3)
+                  (fx= (car (rpc-line lib 0 buf "V1 9 ALLOC f32 1")) -3)
+                  (fx= (destroy lib st) 0) (fx= (destroy lib other) 0))
+        "a closed or unknown session answers -3, exactly as the core dispatcher does"))))
+
+;; Every family the adapter claims, counted from the handlers' own tables.
+(def- check-rpc-dispatch ((lib int) (buf int)) -> nil (!ffi !io)
+  (check (fx= (call-c-fn (c-fn () -> i32) (lookup lib "bridge_rpc_test_verb_count")) 113)
+    "the adapter runs 113 tensor verbs and no session or stateful name")
+  (check-rpc-serve lib buf)
+  (check-rpc-tensors lib buf)
+  (check-rpc-refusals lib buf))
+
+
 ;; Open with RTLD_NOW so missing imports cannot pass silently.
 (def- open-library ((path str)) -> int !ffi
   (let ((lib (c-open path 2)))
@@ -2375,8 +2625,9 @@
     (check-collectives lib st buf)
     (check-dw lib buf path)
     (check-r2-perf lib buf)
+    (check-rpc-dispatch lib buf)
     (check-destroy-clears-error lib)
-  (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
+    (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose")) 0))
       "destroy cleans tensors and extension blocks, then disposal succeeds")))
 
