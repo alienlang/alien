@@ -22,6 +22,8 @@
 (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
 (extern-c c-exit "_exit" ((code i32)) -> void)
 (extern-c c-usleep "usleep" ((n u32)) -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
 
 ;; Fail immediately, because the next call would otherwise run on a bad handle.
 (def- check ((ok bool) (label str)) -> nil !io
@@ -2174,14 +2176,18 @@
 (def- dw-put-u64s ((p int) (xs (list int))) -> nil !ffi
   (if (null xs) nil (progn (ffi-write-u64 p 0 (car xs)) (dw-put-u64s (ffi-ptr-add p 8) (cdr xs)))))
 
-;; Opens the shard for a session, answering the status.
-(def- dw-open ((lib int) (st int) (buf int) (path str)) -> i64 !ffi
+;; Opens the shard for a session with a chosen output pointer, answering the status.
+(def- dw-open-out ((lib int) (st int) (buf int) (path str) (out int)) -> i64 !ffi
   (let ((text (at-off buf 3072)))
     (ffi-write-bytes text (len path) path)
     (ffi-write-u8 text (len path) 0)
     (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32)
                (lookup lib "alien_ml_ffi_dw_open") st text (at-off buf 2048)
-               (at-off buf 2304) 2 (at-off buf 2432) 4 (at-off buf 2560))))
+               (at-off buf 2304) 2 (at-off buf 2432) 4 out)))
+
+;; Opens the shard for a session, answering the status.
+(def- dw-open ((lib int) (st int) (buf int) (path str)) -> i64 !ffi
+  (dw-open-out lib st buf path (at-off buf 2560)))
 
 ;; Polls next_batch until a batch or a terminal status, since a worker owns the timing.
 (def- dw-next ((lib int) (st int) (id int) (buf int) (tries i64)) -> i64 !ffi
@@ -2189,6 +2195,11 @@
               (lookup lib "alien_ml_ffi_dw_next_batch") st id (at-off buf 2688) 6 (at-off buf 2816))))
     (if (and (fx= rc 2) (fx> tries 0))
       (progn (c-usleep 1000) (dw-next lib st id buf (fx- tries 1))) rc)))
+
+;; One next_batch call with a chosen output pointer and no polling.
+(def- dw-next-out ((lib int) (st int) (id int) (buf int) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+             (lookup lib "alien_ml_ffi_dw_next_batch") st id (at-off buf 2688) 6 out))
 
 ;; Six targets in column order, each at exactly its configured capacity.
 (def- dw-targets! ((lib int) (st int) (buf int)) -> nil !ffi
@@ -2252,7 +2263,47 @@
       (dw-config! buf)
       (check (and (fx= (dw-open lib other buf path) 0) (fx= (destroy lib other) 0))
         "destroy stops and joins a live worker, so it can't outlive its session"))
+    (check-dw-out lib buf path)
     (check-dw-fork lib buf path)))
+
+
+;; A read-only page as the output, on every path that doesn't land a stream or
+;; a batch. C writes through that pointer only on success, so closed and
+;; stale sessions, a missing shard, a stale id and end of file all have to
+;; answer with their status instead of faulting on a page they had no
+;; business touching. NULL outputs refuse cleanly too. This is the check
+;; that would have caught the adapter echoing the engine's prior value back
+;; through the pointer on every refusal.
+(def- check-dw-out ((lib int) (buf int) (path str)) -> nil (!ffi !io)
+  (dw-config! buf)
+  (let* ((page (c-mmap 0 4096 1 34 -1 0)) (st (open-cpu lib)))
+    (check (and (not (= page 0)) (not (= page 18446744073709551615)))
+      "the read-only output page maps")
+    (check (and (fx= (dw-open-out lib 0 buf path page) -3)
+                (fx= (dw-open-out lib st buf (cat path ".missing") page) -5)
+                (fx= (dw-open-out lib st buf path 0) -1))
+      "a closed session, a missing shard and a NULL output open nothing and touch nothing")
+    (check (and (fx= (dw-open lib st buf path) 0) (fx= (dw-open-out lib st buf path page) -2))
+      "a busy second open leaves the read-only output alone")
+    (let ((id (ffi-read-u64 (at-off buf 2560) 0)))
+      (dw-targets! lib st buf)
+      (check (and (fx= (dw-next-out lib st (+ id 99) buf page) -7)
+                  (fx= (dw-next-out lib 0 id buf page) -3)
+                  (fx= (dw-next-out lib st id buf 0) -1))
+        "a stale id, a closed session and a NULL output consume no batch")
+      (check (and (fx= (dw-next lib st id buf 20000) 0)
+                  (fx= (dw-next lib st id buf 20000) 0)
+                  (fx= (dw-next lib st id buf 20000) 3))
+        "the stream still runs to end of file after those refusals")
+      (check (fx= (dw-next-out lib st id buf page) 3)
+        "end of file answers on a read-only output instead of writing it")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (lookup lib "alien_ml_ffi_dw_close") st id) 0)
+                  (fx= (dw-next-out lib st id buf page) -7)
+                  (fx= (destroy lib st) 0)
+                  (fx= (dw-next-out lib st id buf page) -3)
+                  (fx= (dw-open-out lib st buf path page) -3)
+                  (fx= (c-munmap page 4096) 0))
+        "a closed stream and a destroyed session both refuse before the output"))))
 
 ;; A child inherits neither registry. Its parent's token is stale there, a
 ;; fresh session and stream work, the id keeps climbing, and the parent's

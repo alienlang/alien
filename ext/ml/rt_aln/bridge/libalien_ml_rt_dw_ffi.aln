@@ -249,12 +249,18 @@
       (let* ((entry (ffi-read-ptr (dwdriver-st drv) 88)) (out (ffi-ptr-add entry 120))
              (rc (dw/dw-stream-acquire native compute out)))
         (values drv rc (if (fx= rc 0) (slab-of out) (api/make-dwslab 0 0 0 0 nil)))))
+    ;; Release runs through the entry's own slab area, which acquire already
+    ;; filled with this very lease. A fresh buffer per batch would let an
+    ;; allocation failure read as a release failure, and the engine quite
+    ;; rightly poisons a session whose release fails, so a transient lack of
+    ;; 272 bytes would kill a healthy session and leak its lease besides.
     (def dw-driver-stream-release ((drv DwDriver) (native int) (slab api/DwSlab))
         -> (values DwDriver i64) !ffi
-      (let ((buf (c-calloc 1 272)))
-        (if (= buf 0) (values drv -5)
-          (progn (put-slab buf slab)
-                 (let ((rc (dw/dw-stream-release native buf))) (c-free buf) (values drv rc))))))
+      (let ((entry (if (= (dwdriver-st drv) 0) 0 (ffi-read-ptr (dwdriver-st drv) 88))))
+        (if (= entry 0) (values drv -5)
+          (let ((buf (ffi-ptr-add entry 120)))
+            (put-slab buf slab)
+            (values drv (dw/dw-stream-release native buf))))))
     (def dw-driver-stream-destroy ((drv DwDriver) (native int)) -> (values DwDriver i64) !ffi
       (values drv (dw/dw-stream-destroy native)))
     (def dw-driver-stream-force-teardown ((drv DwDriver) (native int)) -> DwDriver !ffi
@@ -283,7 +289,12 @@
                            (nth 12 xs)))))
 
   ;; Opens and starts one regular-file stream for a session. Arrays are
-  ;; read only once the config check has bounded their counts.
+  ;; read only once the config check has bounded their counts. The caller's
+  ;; out pointer isn't read at all, and it's written only on success, since
+  ;; the engine echoes its prior value on every refusal and C never touches
+  ;; the pointer there. Writing that echo back would fault on a read-only
+  ;; page where C simply returns the status. A present pointer therefore
+  ;; reaches the engine as a placeholder, which is all its null check needs.
   (def bridge-dw-open ((token int) (path int) (c int) (rows int) (nrows int)
                        (norm int) (nnorm int) (out int)) -> i64 !ffi
     (with-registry r -12
@@ -295,23 +306,26 @@
                        (if (= path 0) nil (ffi-read-str path (c-strnlen path 4096))) cfg
                        (cond ((= rows 0) nil) (sound (u64-list rows 0 nrows nil)) (t (list 0))) nrows
                        (cond ((= norm 0) nil) (sound (f64-list norm 0 nnorm nil)) (t (list 0))) nnorm
-                       (if (= out 0) nil (ffi-read-u64 out 0)))))
+                       (if (= out 0) nil 0))))
         (write-state r st (api/dwopenresult-state answer))
-        (if (or (= out 0) (null (api/dwopenresult-out-stream answer))) nil
+        (if (or (not (fx= (api/dwopenresult-status answer) 0)) (= out 0)
+                (null (api/dwopenresult-out-stream answer))) nil
           (ffi-write-u64 out 0 (api/dwopenresult-out-stream answer)))
         (note-status r (api/dwopenresult-status answer)))))
 
-  ;; Polls one batch into six session tensors, in column order.
+  ;; Polls one batch into six session tensors, in column order. As with open,
+  ;; the batch output is never read and it's written only for a batch that
+  ;; landed, so AGAIN, end of file and every refusal leave a read-only or
+  ;; stale output pointer exactly as C leaves it.
   (def bridge-dw-next-batch ((token int) (id int) (targets int) (n int) (out int)) -> i64 !ffi
     (with-registry r -12
       (let* ((st (b/bridge-lookup-session r token))
              (answer (ctx/dw-ffi-next-batch (read-state r st token) (make-dwdriver r st 0) token id
                        (cond ((= targets 0) nil) ((= n 6) (u64-list targets 0 6 nil)) (t (list 0))) n
-                       (if (= out 0) nil
-                         (api/make-dwbatch (ffi-read-u64 out 0) (ffi-read-u64 out 8))))))
+                       (if (= out 0) nil (api/make-dwbatch 0 0)))))
         (write-state r st (api/dwnextresult-state answer))
         (let ((batch (api/dwnextresult-out answer)))
-          (if (or (= out 0) (null batch)) nil
+          (if (or (not (fx= (api/dwnextresult-status answer) 0)) (= out 0) (null batch)) nil
             (progn (ffi-write-u64 out 0 (api/dwbatch-sequence batch))
                    (ffi-write-u64 out 8 (api/dwbatch-sparse-ids batch)))))
         (note-status r (api/dwnextresult-status answer)))))
