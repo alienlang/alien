@@ -16,7 +16,7 @@
           dec-from-triple dec-from-int dec-from-f64 dec-zero dec-one dec-parse dec-parse-exact dec-to-sci dec-to-eng
           dec-to-plain dec-format dec-to-f64 dec-to-int dec-to-integral dec-adjusted dec-zero-p dec-neg-p
           dec-is-integer dec-copy-neg dec-copy-abs dec-neg dec-abs dec-plus dec-add dec-sub dec-mul dec-div
-          dec-div-int dec-rem dec-fma dec-compare dec-eq dec-lt dec-min dec-max dec-quantize dec-quantize-exp
+          dec-div-int dec-rem dec-fma dec-compare dec-eq dec-lt dec-min dec-max dec-quantize dec-quantize-exp dec-rescale-exact
           dec-round-places dec-normalize dec-same-quantum dec-sqrt dec-exp dec-ln dec-log10 dec-pow)
   ;; The decimal value (sign, coefficient, exponent, digit count).
   (type Dec c/Dec)
@@ -151,6 +151,13 @@
   (def dec-quantize ((ctx c/DecCtx) (d c/Dec) (q c/Dec)) -> (r/Result c/Dec str) (c/dec-quantize ctx d q))
   ;; d at exponent e with rounding rnd.
   (def dec-quantize-exp ((ctx c/DecCtx) (d c/Dec) (e int) (rnd c/Rounding)) -> (r/Result c/Dec str) (c/dec-quantize-exp ctx d e rnd))
+  ;; Require both the requested exponent and the original value, even in a clamped context.
+  (def dec-rescale-exact ((ctx c/DecCtx) (d c/Dec) (e int)) -> (r/Result c/Dec str)
+    (match (c/dec-quantize-exp ctx d e (c/RDown))
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok q) (cond ((not (= (c/dec-ex q) e)) (r/Err "decimal: rescale: exponent clamped"))
+                  ((not (c/dec-eq d q)) (r/Err "decimal: rescale: inexact"))
+                  (t (r/Ok q))))))
   ;; d rounded to places fractional digits (fixed point).
   (def dec-round-places ((ctx c/DecCtx) (d c/Dec) (places int)) -> (r/Result c/Dec str) (c/dec-round-places ctx d places))
   ;; Python normalize().
