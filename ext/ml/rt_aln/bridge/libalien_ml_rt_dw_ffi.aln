@@ -1,0 +1,338 @@
+;;; The session data-stream entry points of libalien_ml_rt.so.
+;;;
+;;; submods_dw_ctx already owns every decision these calls make, in the C
+;;; order, behind its driver trait. This module is that driver for a CPU
+;;; session, plus the C decoding around it. The standalone stream module
+;;; owns the worker and its slabs, the core bridge owns the registry and
+;;; the tensors, and nothing here restates a check either one makes.
+;;;
+;;; A session's stream lives in one foreign block at st+88, in slot zero
+;;; which never holds a tensor, with its poison flag at st+96. The block
+;;; holds the id, the native stream, the lease flag, the six capacities
+;;; and dtypes, and the leased slab exactly as the engine returned it, so
+;;; a close can retry the very lease a failed release kept. Each call
+;;; rebuilds the engine's state from that block and the registry's last
+;;; id under the registry lock, then writes it back, which keeps the
+;;; state where every thread and the garbage collector can agree on it.
+;;; A forked child gets fresh registries for its own pid on both sides,
+;;; so inherited sessions and streams read as stale instead of joining
+;;; threads that don't exist there, while stream ids keep climbing.
+(module bridge.libalien_ml_rt_dw_ffi
+  (import bridge.libalien_ml_rt_exports :as b)
+  (import bridge.libalien_ml_rt_dw_exports :as dw)
+  (import submods_dw_ctx :as ctx)
+  (import submods_dw_ctx_api :as api)
+  (export bridge-dw-open bridge-dw-next-batch bridge-dw-close bridge-dw-destroy)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((size u64)) -> c-ptr)
+  (extern-c c-free "free" ((ptr c-ptr)) -> void)
+  (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-strnlen "strnlen" ((ptr c-ptr) (n u64)) -> u64)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+
+  ;; Runs a body with the registry held, always unlocking on a managed trap.
+  ;; The engine's entry mutex is this lock, so a worker can't outlive the
+  ;; session that owns it and no two calls can share a stream.
+  (defmacro with-registry (r fallback &rest body)
+    `(let ((,r (b/bridge-registry)))
+       (if (= ,r 0) ,fallback
+         (progn (b/bridge-lock ,r)
+           (unwind-protect (progn ,@body) (b/bridge-unlock ,r))))))
+
+  ;; One call's driver: the registry, the entered session or zero, and the
+  ;; narrowed normalization buffer an open allocated.
+  (struct DwDriver (r int) (st int) (norm int))
+
+  ;; Words and list entries in one pass each. Counts here have already
+  ;; passed the config check, so no list grows for a refused shape.
+  (def- u64-list ((p int) (i int) (n int) (acc (list int))) -> (list int) !ffi
+    (if (>= i n) (reverse acc) (u64-list p (+ i 1) n (cons (ffi-read-u64 p (* i 8)) acc))))
+  (def- f64-list ((p int) (i int) (n int) (acc (list f64))) -> (list f64) !ffi
+    (if (>= i n) (reverse acc) (f64-list p (+ i 1) n (cons (ffi-read-f64 p (* i 8)) acc))))
+  (def- put-u64s ((p int) (off int) (xs (list int))) -> nil !ffi
+    (if (null xs) nil (progn (ffi-write-u64 p off (car xs)) (put-u64s p (+ off 8) (cdr xs)))))
+  (def- put-i64s ((p int) (off i64) (xs (list i64))) -> nil !ffi
+    (if (null xs) nil (progn (ffi-write-i64 p off (car xs)) (put-i64s p (fx+ off 8) (cdr xs)))))
+  (def- put-u32s ((p int) (off int) (xs (list i64))) -> nil !ffi
+    (if (null xs) nil (progn (ffi-write-i32 p off (car xs)) (put-u32s p (+ off 4) (cdr xs)))))
+  (def- i64-list ((p int) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i n) (reverse acc) (i64-list p (fx+ i 1) n (cons (ffi-read-i64 p (fx* i 8)) acc))))
+
+  ;; The slab arguments at their 24-byte strides, in column order.
+  (def- slab-args ((p int) (i i64) (acc (list api/DwSlabArg))) -> (list api/DwSlabArg) !ffi
+    (if (fx>= i 6) (reverse acc)
+      (let ((arg (fx+ 120 (fx* i 24))))
+        (slab-args p (fx+ i 1)
+          (cons (api/make-dwslabarg (ffi-read-u64 p arg) (ffi-read-i64 p (fx+ arg 8))
+                                   (ffi-read-i32 p (fx+ arg 16)) (ffi-read-u32 p (fx+ arg 20))) acc)))))
+
+  ;; One leased slab as the engine holds it.
+  (def- slab-of ((p int)) -> api/DwSlab !ffi
+    (api/make-dwslab (ffi-read-u64 p 0) (ffi-read-u64 p 8) (ffi-read-u64 p 16)
+                     (ffi-read-i32 p 264) (slab-args p 0 nil)))
+
+  ;; Writes slab arguments back at their strides, mirrors included.
+  (def- put-slab-args ((p int) (xs (list api/DwSlabArg)) (i i64)) -> nil !ffi
+    (if (null xs) nil
+      (let ((arg (fx+ 120 (fx* i 24))) (x (car xs)))
+        (ffi-write-u64 p (fx+ 24 (fx* i 8)) (api/dwslabarg-ptr x))
+        (ffi-write-u64 p arg (api/dwslabarg-ptr x))
+        (ffi-write-i64 p (fx+ arg 8) (api/dwslabarg-numel x))
+        (ffi-write-i32 p (fx+ arg 16) (api/dwslabarg-dtype x))
+        (ffi-write-i32 p (fx+ arg 20) (api/dwslabarg-flags x))
+        (put-slab-args p (cdr xs) (fx+ i 1)))))
+
+  ;; A slab in foreign memory. Release matches by sequence and base, so a
+  ;; faithful copy releases the lease and a stale one still doesn't.
+  (def- put-slab ((p int) (slab api/DwSlab)) -> nil !ffi
+    (ffi-memset p 0 272)
+    (ffi-write-u64 p 0 (api/dwslab-base slab))
+    (ffi-write-u64 p 8 (api/dwslab-bytes slab))
+    (ffi-write-u64 p 16 (api/dwslab-sequence slab))
+    (put-slab-args p (api/dwslab-args slab) 0)
+    (ffi-write-i32 p 264 (api/dwslab-backend slab))
+    nil)
+
+  ;; The engine's state for one session, rebuilt from its block. Other
+  ;; sessions can't be named by these calls, and their blocks stay put.
+  (def- read-state ((r int) (st int) (token int)) -> api/DwSessionState !ffi
+    (let ((entry (if (= st 0) 0 (ffi-read-ptr st 88))))
+      (api/make-dwsessionstate (b/bridge-dw-last-id r)
+        (if (or (= entry 0) (= (ffi-read-u64 entry 0) 0)) nil
+          (list (api/make-dwstreamslot token (ffi-read-u64 entry 0) (ffi-read-ptr entry 8) nil
+                  (u64-list (ffi-ptr-add entry 24) 0 6 nil)
+                  (i64-list (ffi-ptr-add entry 72) 0 6 nil)
+                  (fx= (ffi-read-i64 entry 16) 1)
+                  (slab-of (ffi-ptr-add entry 120)) nil)))
+        "")))
+
+  ;; Writes the engine's answer back where the next call will find it.
+  (def- write-state ((r int) (st int) (state api/DwSessionState)) -> nil !ffi
+    (b/bridge-dw-set-last-id r (api/dwsessionstate-last-id state))
+    (let ((slots (api/dwsessionstate-slots state)) (entry (if (= st 0) 0 (ffi-read-ptr st 88))))
+      (if (or (= entry 0) (null slots)) nil
+        (let ((slot (car slots)))
+          (ffi-write-u64 entry 0 (api/dwstreamslot-id slot))
+          (ffi-write-ptr entry 8 (api/dwstreamslot-native slot))
+          (ffi-write-i64 entry 16 (if (api/dwstreamslot-leased slot) 1 0))
+          (put-u64s entry 24 (api/dwstreamslot-caps slot))
+          (put-i64s entry 72 (api/dwstreamslot-dtypes slot))
+          (put-slab (ffi-ptr-add entry 120) (api/dwstreamslot-slab slot))))))
+
+  ;; A session snapshot. CPU fields are the only ones that can be true here,
+  ;; since no driver is probed and no CUDA, Metal or Vulkan session exists.
+  (def- session-info ((st int)) -> api/DwSessionInfo !ffi
+    (api/make-dwsessioninfo (fx= (ffi-read-i64 st 8) 1) (fx= (ffi-read-i64 st 96) 1)
+                            nil nil nil nil 0 nil nil 0 nil nil nil nil nil nil nil nil nil 0 0 0))
+
+  ;; One tensor as the engine peeks at it. Tensors here are owned or
+  ;; DLPack-imported host buffers, and only the imported flag can refuse.
+  (def- tensor-info ((st int) (h int)) -> (? api/DwTensorInfo) !ffi
+    (let ((off (if (or (= st 0) (= h 0)) 0 (b/bridge-lookup-tensor st h))))
+      (if (fx= off 0) nil
+        (let ((dt (ffi-read-i64 st (fx+ off 24))) (n (ffi-read-i64 st (fx+ off 16))))
+          (api/make-dwtensorinfo off (fx* n (b/bridge-dtype-size dt)) dt
+            nil nil nil nil nil nil nil (fx= (ffi-read-i64 st (fx+ off 48)) 1)
+            (ffi-read-ptr st (fx+ off 8)) 0)))))
+
+  ;; The native stream config at its natural offsets, with its arrays in
+  ;; buffers this call owns. The stream copies every array it keeps.
+  (def- native-config ((drv DwDriver) (c api/DwStreamConfig)) -> (list int) !ffi
+    (let* ((cfg (c-calloc 1 104)) (rows (api/dwstreamconfig-table-rows c))
+           (mean (api/dwstreamconfig-mean-f32-bits c)) (inv (api/dwstreamconfig-inv-std-f32-bits c))
+           (row-buf (if (null rows) 0 (c-malloc (* (len rows) 8))))
+           (norm (dwdriver-norm drv)))
+      (if (or (= cfg 0) (and (not (null rows)) (= row-buf 0)))
+        (progn (if (= cfg 0) nil (c-free cfg)) (if (= row-buf 0) nil (c-free row-buf)) nil)
+        (progn
+          (ffi-write-i32 cfg 0 (api/dwstreamconfig-batch-size c))
+          (ffi-write-i32 cfg 4 (api/dwstreamconfig-d-dense c))
+          (ffi-write-i32 cfg 8 (api/dwstreamconfig-n-tables c))
+          (ffi-write-i32 cfg 12 (api/dwstreamconfig-n-uhm-seqs c))
+          (ffi-write-i32 cfg 16 (api/dwstreamconfig-uhm-max-len c))
+          (ffi-write-i32 cfg 20 (api/dwstreamconfig-n-task-labels c))
+          (ffi-write-i32 cfg 24 (api/dwstreamconfig-backend c))
+          (ffi-write-i32 cfg 28 (api/dwstreamconfig-repeat c))
+          (ffi-write-i32 cfg 32 (api/dwstreamconfig-sparse-offset-dtype c))
+          (ffi-write-u64 cfg 40 (api/dwstreamconfig-max-sparse-ids c))
+          (ffi-write-u64 cfg 48 (api/dwstreamconfig-max-uhm-ids c))
+          (ffi-write-u64 cfg 56 (api/dwstreamconfig-max-frame-bytes c))
+          (if (= row-buf 0) nil (put-u64s row-buf 0 rows))
+          (ffi-write-ptr cfg 64 row-buf)
+          (ffi-write-u64 cfg 72 (api/dwstreamconfig-hash-seed c))
+          (if (or (= norm 0) (null mean)) nil
+            (progn (put-u32s norm 0 mean)
+                   (put-u32s norm (* (len mean) 4) inv)
+                   (ffi-write-ptr cfg 80 norm)
+                   (ffi-write-ptr cfg 88 (ffi-ptr-add norm (* (len mean) 4)))))
+          (list cfg row-buf)))))
+
+  ;; The external runtime for a CPU session. CUDA, capture and dense-cache
+  ;; effects are empty because none of that state exists in this bridge,
+  ;; and the engine only reaches them on a CUDA snapshot anyway.
+  (impl (api/DwSessionDriver DwDriver !ffi)
+    (def dw-driver-session ((drv DwDriver) (_handle int)) -> (values DwDriver (? api/DwSessionInfo)) !ffi
+      (values drv (if (= (dwdriver-st drv) 0) nil (session-info (dwdriver-st drv)))))
+    (def dw-driver-enter ((drv DwDriver) (_handle int) (_failed bool)) -> DwDriver !ffi drv)
+    (def dw-driver-leave ((drv DwDriver) (_handle int) (_rc i64)) -> DwDriver !ffi drv)
+    (def dw-driver-abort-capture ((drv DwDriver) (_handle int)) -> DwDriver !ffi drv)
+    (def dw-driver-aux-force-join ((drv DwDriver) (_handle int)) -> DwDriver !ffi drv)
+    (def dw-driver-set-poisoned ((drv DwDriver) (_handle int)) -> DwDriver !ffi
+      (if (= (dwdriver-st drv) 0) drv (progn (ffi-write-i64 (dwdriver-st drv) 96 1) drv)))
+    (def dw-driver-tensor ((drv DwDriver) (_handle int) (tensor int))
+        -> (values DwDriver (? api/DwTensorInfo)) !ffi
+      (values drv (tensor-info (dwdriver-st drv) tensor)))
+    (def dw-driver-invalidate-dense ((drv DwDriver) (_handle int)) -> DwDriver !ffi drv)
+    (def dw-driver-stamp-tensor ((drv DwDriver) (_handle int) (_t int) (_e int)) -> DwDriver !ffi drv)
+    (def dw-driver-cuda-copy ((drv DwDriver) (_h int) (_d int) (_s int) (_n int) (_st int))
+        -> (values DwDriver bool) !ffi
+      (values drv nil))
+    (def dw-driver-cpu-copy ((drv DwDriver) (_handle int) (tensor int) (src int) (n int))
+        -> (values DwDriver i64 str) !ffi
+      (let ((info (tensor-info (dwdriver-st drv) tensor)))
+        (if (or (null info) (< n 0) (> n (api/dwtensorinfo-nbytes info))
+                (and (> n 0) (or (= src 0) (= (api/dwtensorinfo-host-ptr info) 0))))
+          (values drv -5 "ERR_IO ALDW batch view out of bounds")
+          (progn (if (> n 0) (c-move (api/dwtensorinfo-host-ptr info) src n) 0)
+                 (values drv 0 "")))))
+    (def dw-driver-alloc-entry ((drv DwDriver)) -> (values DwDriver bool) !ffi
+      (let ((entry (c-calloc 1 392)))
+        (if (= entry 0) (values drv nil)
+          (progn (ffi-write-ptr (dwdriver-st drv) 88 entry) (values drv t)))))
+    (def dw-driver-free-entry ((drv DwDriver)) -> DwDriver !ffi
+      (let ((st (dwdriver-st drv)))
+        (if (= st 0) drv
+          (let ((entry (ffi-read-ptr st 88)))
+            (if (= entry 0) drv (progn (ffi-write-ptr st 88 0) (c-free entry) drv))))))
+    (def dw-driver-alloc-norm ((drv DwDriver) (count int)) -> (values DwDriver bool) !ffi
+      (let ((buf (c-malloc (* count 4))))
+        (values (dwdriver-with-norm drv buf) (not (= buf 0)))))
+    (def dw-driver-free-norm ((drv DwDriver)) -> DwDriver !ffi
+      (if (= (dwdriver-norm drv) 0) drv
+        (progn (c-free (dwdriver-norm drv)) (dwdriver-with-norm drv 0))))
+    (def dw-driver-source-file-open ((drv DwDriver) (path str)) -> (values DwDriver int bool) !ffi
+      (let* ((vtable (c-calloc 1 32)) (text (c-calloc 1 (fx+ (len path) 1))))
+        (if (or (= vtable 0) (= text 0))
+          (progn (if (= vtable 0) nil (c-free vtable)) (if (= text 0) nil (c-free text))
+                 (values drv 0 t))
+          (progn
+            (ffi-write-bytes text (len path) path)
+            (dw/dw-source-file-open vtable text)
+            (let ((nomem (fx= (ffi-read-i32 (c-errno) 0) 12)) (ok (not (= (ffi-read-ptr vtable 0) 0))))
+              (c-free text)
+              (if ok (values drv vtable nil)
+                (progn (c-free vtable) (values drv 0 nomem))))))))
+    (def dw-driver-source-close ((drv DwDriver) (source int)) -> DwDriver !ffi
+      (if (= source 0) drv
+        (progn
+          (if (= (ffi-read-ptr source 16) 0) nil
+            (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr source 16) (ffi-read-ptr source 24)))
+          (c-free source)
+          drv)))
+    (def dw-driver-stream-create ((drv DwDriver) (source int) (c api/DwStreamConfig))
+        -> (values DwDriver i64 int) !ffi
+      (let ((built (native-config drv c)))
+        (if (null built) (values drv -5 0)
+          (let* ((cfg (car built)) (rc (dw/dw-stream-create (ffi-ptr-add cfg 96) source cfg))
+                 (native (ffi-read-ptr cfg 96)))
+            (if (= (nth 1 built) 0) nil (c-free (nth 1 built)))
+            (c-free cfg)
+            ;; A created stream consumed the vtable copy, so only its buffer goes.
+            (if (fx= rc 0) (c-free source) nil)
+            (values drv rc native)))))
+    (def dw-driver-stream-start ((drv DwDriver) (native int)) -> (values DwDriver i64) !ffi
+      (values drv (dw/dw-stream-start native)))
+    (def dw-driver-stream-acquire ((drv DwDriver) (native int) (compute int))
+        -> (values DwDriver i64 api/DwSlab) !ffi
+      (let* ((entry (ffi-read-ptr (dwdriver-st drv) 88)) (out (ffi-ptr-add entry 120))
+             (rc (dw/dw-stream-acquire native compute out)))
+        (values drv rc (if (fx= rc 0) (slab-of out) (api/make-dwslab 0 0 0 0 nil)))))
+    (def dw-driver-stream-release ((drv DwDriver) (native int) (slab api/DwSlab))
+        -> (values DwDriver i64) !ffi
+      (let ((buf (c-calloc 1 272)))
+        (if (= buf 0) (values drv -5)
+          (progn (put-slab buf slab)
+                 (let ((rc (dw/dw-stream-release native buf))) (c-free buf) (values drv rc))))))
+    (def dw-driver-stream-destroy ((drv DwDriver) (native int)) -> (values DwDriver i64) !ffi
+      (values drv (dw/dw-stream-destroy native)))
+    (def dw-driver-stream-force-teardown ((drv DwDriver) (native int)) -> DwDriver !ffi
+      (dw/dw-stream-force-teardown native) drv)
+    (def dw-driver-stream-trylock ((drv DwDriver) (native int)) -> (values DwDriver bool) !ffi
+      (values drv (dw/dw-stream-trylock native)))
+    (def dw-driver-stream-unlock ((drv DwDriver) (native int)) -> DwDriver !ffi
+      (dw/dw-stream-unlock native) drv)
+    (def dw-driver-stream-fds ((drv DwDriver) (native int)) -> (values DwDriver api/DwStreamFds) !ffi
+      (let ((fds (dw/dw-stream-fds native)))
+        (values drv (api/make-dwstreamfds (car fds) (nth 1 fds) (nth 2 fds)))))
+    (def dw-driver-close-fd ((drv DwDriver) (fd i64)) -> DwDriver !ffi
+      (if (fx>= fd 0) (c-close fd) 0) drv))
+
+  ;; Records one status in this thread's diagnostic. Positive polling
+  ;; statuses aren't failures, so they clear it instead of indexing by it.
+  (def- note-status ((r int) (rc i64)) -> i64 !ffi
+    (b/bridge-status r (if (fx> rc 0) 0 rc)) rc)
+
+  ;; The thirteen config words, or nil for a missing config.
+  (def- config-of ((c int)) -> (? api/DwConfig) !ffi
+    (if (= c 0) nil
+      (let ((xs (u64-list c 0 13 nil)))
+        (api/make-dwconfig (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                           (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                           (nth 12 xs)))))
+
+  ;; Opens and starts one regular-file stream for a session. Arrays are
+  ;; read only once the config check has bounded their counts.
+  (def bridge-dw-open ((token int) (path int) (c int) (rows int) (nrows int)
+                       (norm int) (nnorm int) (out int)) -> i64 !ffi
+    (with-registry r -12
+      (let* ((st (b/bridge-lookup-session r token))
+             (cfg (config-of c))
+             (sound (and (not (null cfg))
+                         (fx= (api/dwcfgout-status (api/dw-session-config-check cfg nrows nnorm)) 0)))
+             (answer (ctx/dw-ffi-open (read-state r st token) (make-dwdriver r st 0) token
+                       (if (= path 0) nil (ffi-read-str path (c-strnlen path 4096))) cfg
+                       (cond ((= rows 0) nil) (sound (u64-list rows 0 nrows nil)) (t (list 0))) nrows
+                       (cond ((= norm 0) nil) (sound (f64-list norm 0 nnorm nil)) (t (list 0))) nnorm
+                       (if (= out 0) nil (ffi-read-u64 out 0)))))
+        (write-state r st (api/dwopenresult-state answer))
+        (if (or (= out 0) (null (api/dwopenresult-out-stream answer))) nil
+          (ffi-write-u64 out 0 (api/dwopenresult-out-stream answer)))
+        (note-status r (api/dwopenresult-status answer)))))
+
+  ;; Polls one batch into six session tensors, in column order.
+  (def bridge-dw-next-batch ((token int) (id int) (targets int) (n int) (out int)) -> i64 !ffi
+    (with-registry r -12
+      (let* ((st (b/bridge-lookup-session r token))
+             (answer (ctx/dw-ffi-next-batch (read-state r st token) (make-dwdriver r st 0) token id
+                       (cond ((= targets 0) nil) ((= n 6) (u64-list targets 0 6 nil)) (t (list 0))) n
+                       (if (= out 0) nil
+                         (api/make-dwbatch (ffi-read-u64 out 0) (ffi-read-u64 out 8))))))
+        (write-state r st (api/dwnextresult-state answer))
+        (let ((batch (api/dwnextresult-out answer)))
+          (if (or (= out 0) (null batch)) nil
+            (progn (ffi-write-u64 out 0 (api/dwbatch-sequence batch))
+                   (ffi-write-u64 out 8 (api/dwbatch-sparse-ids batch)))))
+        (note-status r (api/dwnextresult-status answer)))))
+
+  ;; Stops and drains a session's stream before returning.
+  (def bridge-dw-close ((token int) (id int)) -> i64 !ffi
+    (with-registry r -12
+      (let* ((st (b/bridge-lookup-session r token))
+             (answer (ctx/dw-ffi-close (read-state r st token) (make-dwdriver r st 0) token id)))
+        (write-state r st (api/dwcallresult-state answer))
+        (note-status r (api/dwcallresult-status answer)))))
+
+  ;; Destroys a session whole: its stream first, under the same lock, then
+  ;; the core teardown, and imported deleters only after the lock comes off.
+  (def bridge-dw-destroy ((token int)) -> i64 !ffi
+    (let ((done (with-registry r -12
+                  (let ((st (b/bridge-lookup-session r token)))
+                    (if (= st 0) (b/bridge-status r -3)
+                      (let ((answer (ctx/dw-ffi-destroy-session-stream
+                                      (read-state r st token) (make-dwdriver r st 0) token)))
+                        (write-state r st (api/dwcallresult-state answer))
+                        (b/bridge-destroy-entered r st token)))))))
+      (if (and (fixnump done) (fx< done 0)) done
+        (progn (b/bridge-finish-destroy done) 0)))))

@@ -17,7 +17,9 @@
 ;;; context on the first close.
 (module bridge.libalien_ml_rt_dw_exports
   (import submods_dw_stream_wire :as w)
-  (export dw-bridge-dispose dw-bridge-live?)
+  (export dw-bridge-dispose dw-bridge-live? dw-source-file-open dw-stream-create dw-stream-start
+          dw-stream-acquire dw-stream-release dw-stream-destroy dw-stream-force-teardown
+          dw-stream-trylock dw-stream-unlock dw-stream-fds)
 
   ;; Foreign binding names carry a dw- prefix, because sibling bridge modules share one entry.
   (extern-c dw-root-load "ml_dw_root_load" () -> u64)
@@ -851,6 +853,61 @@
         (if (> take 0) (dw-c-move out (ffi-ptr-add ids (* (- have take) 8)) (* take 8)) 0)
         (if (< take max-len) (dw-c-set (ffi-ptr-add out (* take 8)) 0 (* (- max-len take) 8)) 0)
         nil)))
+
+  ;; ---- What the session bridge needs ----
+  ;; The session driver calls the same entry points the C ABI does, with the
+  ;; vtable and slab in foreign memory it owns. Nothing here restates a check.
+
+  ;; Opens a regular file into a 32-byte vtable, all zero with errno set on failure.
+  (def dw-source-file-open ((out int) (path int)) -> i64 !ffi (fill-file out 0 path))
+
+  ;; Creates a stream from a vtable and a native config, clearing the output first.
+  (def dw-stream-create ((out int) (src int) (c int)) -> i64 !ffi (stream-create out src c))
+
+  ;; Starts a created stream's worker.
+  (def dw-stream-start ((st int)) -> i64 !ffi (stream-start st))
+
+  ;; Polls for one batch into a 272-byte slab.
+  (def dw-stream-acquire ((st int) (compute int) (out int)) -> i64 !ffi (stream-acquire st compute out))
+
+  ;; Releases a leased slab by its sequence and base.
+  (def dw-stream-release ((st int) (slab int)) -> i64 !ffi (stream-release st slab))
+
+  ;; Stops and joins a stream with no held lease.
+  (def dw-stream-destroy ((st int)) -> i64 !ffi (stream-destroy st))
+
+  ;; The destroy fallback when a lease can't be released: stop through the pipe,
+  ;; join the worker, close the source and free, lease or not. A worker may not
+  ;; outlive its session just because its last batch wouldn't go back.
+  (def dw-stream-force-teardown ((node int)) -> nil !ffi
+    (let ((st (lookup 8 node)))
+      (if (= st 0) nil
+        (progn
+          (qlock st)
+          (ffi-write-i64 st 24 1)
+          (if (fx>= (ffi-read-i64-fx st 72) 0)
+            (progn (dw-c-close (ffi-read-i64-fx st 72)) (ffi-write-i64 st 72 -1)) nil)
+          (qwake st)
+          (qunlock st)
+          (destroy-body st)
+          nil))))
+
+  ;; Tries a stream's queue mutex without waiting, for a fork prepare handler.
+  (def dw-stream-trylock ((node int)) -> bool !ffi
+    (let ((st (lookup 8 node)))
+      (and (not (= st 0)) (fx= (dw-c-mutex-trylock (ffi-ptr-add st 416)) 0))))
+
+  ;; Releases a queue mutex the try-lock took.
+  (def dw-stream-unlock ((node int)) -> nil !ffi
+    (let ((st (lookup 8 node))) (if (= st 0) nil (qunlock st))))
+
+  ;; A stream's source and cancellation descriptors, or -1s when it's gone.
+  (def dw-stream-fds ((node int)) -> (list i64) !ffi
+    (let ((st (lookup 8 node)))
+      (if (= st 0) '(-1 -1 -1)
+        (let ((ctx (ffi-read-ptr st 160)))
+          (list (if (= ctx 0) -1 (ffi-read-i64-fx ctx 16))
+                (ffi-read-i64-fx st 64) (ffi-read-i64-fx st 72))))))
 
   (export-c "ml_dw_source_file_fill" fill-file ((out c-ptr) (n i64) (path c-ptr)) -> i32)
   (export-c "ml_dw_source_fd_fill" fill-fd ((out c-ptr) (n i64) (fd i32)) -> i32)

@@ -1127,7 +1127,6 @@
       (let ((r (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=ext/ml/build/pure-lib/libalien_ml_rt.so")))
         (check "ml-lib-pure returns a non-zero status when its build fails, and says why"
           (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "alien_ml_dw_dense_ref")
-               (s/contains (at r 2) "90 of the 93 symbols")
                (not (sh/file-p (sh/path-join root "ext/ml/build/pure-lib/libalien_ml_rt.so"))))))))
   (let* ((root (sh/path-join tmp "make-guard-linkdir")) (real (sh/path-join root "real-build"))
          (daemon (sh/path-join real "alien-ml-rt")))

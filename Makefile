@@ -1566,11 +1566,8 @@ ml-cpu-leaves: $(ML_CPU_LEAVES_OBJS)
 # The builder makes native ELF for x86-64 and AArch64 Linux only, and an explicit build request on any
 # other host fails there rather than quietly producing something else. ALIEN_CC, not CC, selects the
 # native driver that links the Alien objects; no C source is compiled.
-# ml-lib-pure (and so ml-runtime-pure) is supposed to fail today, and it fails closed. The bridge in
-# ext/ml/rt_aln/bridge/ defines 90 of the 93 symbols the builder's version script and DW aliases
-# require; the three session data-stream entry points are what's left, so until they land the ELF
-# audit refuses and publishes nothing. That's the cutover gate doing its job, not a broken target
-# to work around by shrinking the export list.
+# The bridge defines the whole 93-symbol contract, so the ELF audit is a real gate now rather
+# than an expected failure. Shrinking the export list was never the fix, and it still isn't.
 ML_PURE_RT_DAEMON ?= $(ML_RT_BUILD)/alien-ml-rt-pure
 ML_PURE_RT_LIB ?= $(ML_RT_BUILD)/pure-lib/libalien_ml_rt.so
 ML_PURE_RT_DIR ?= $(ML_RT_BUILD)/pure
@@ -1675,14 +1672,7 @@ ml-rt-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
 	$(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_DAEMON" --kind daemon
 ml-lib-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
 	@set -eu; $(ML_PURE_RT_LIB_SET); $(ML_PURE_PATH_SH); ml_pure_path ML_PURE_RT_LIB "$$ML_PURE_RT_LIB"; \
-	$(SCRIPT_CACHE_SH); rc=0; $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_LIB" --kind shared || rc=$$?; \
-	if [ "$$rc" != 0 ]; then \
-		printf '%s\n' \
-			"NOTE: ml-lib-pure can't publish yet. The bridge in ext/ml/rt_aln/bridge/ defines 90 of the 93 symbols the version script and DW aliases require, so the three session data-stream exports are still pending." \
-			"Until those exports land, the ELF audit refusing with exactly those names is the expected outcome, and the builder publishes nothing." \
-			"Shrinking the export list to make this target green isn't the fix, and a diagnostic above that isn't about missing symbols is still a real failure." >&2; \
-		exit "$$rc"; \
-	fi
+	$(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_LIB" --kind shared
 ml-runtime-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
 	@set -eu; $(ML_PURE_RT_DIR_SET); $(ML_PURE_PATH_SH); ml_pure_path ML_PURE_RT_DIR "$$ML_PURE_RT_DIR" root; \
 	$(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --build . "$$ML_PURE_RT_DIR"

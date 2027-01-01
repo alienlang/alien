@@ -25,6 +25,7 @@
 (module bridge.libalien_ml_rt_cpu_exports
   (import bridge.libalien_ml_rt_exports :as b)
   (import bridge.libalien_ml_rt_dw_exports :as dw)
+  (import bridge.libalien_ml_rt_dw_ffi :as dwffi)
   (import bridge.libalien_ml_rt_ops_collectives :as col)
   (import cuda_ffi_ops_bridge :as ops)
   (import dist_nccl_core :as dist)
@@ -2470,4 +2471,8 @@
   (export-c "alien_ml_ffi_nccl_alltoallv" ffi-nccl-alltoallv ((st c-ptr) (pg i32) (in-h u64) (out-h u64) (world i32) (send c-ptr) (recv c-ptr) (slot i32) (flags u32)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_nccl_comm_wait" ffi-nccl-comm-wait ((st c-ptr) (pg i32) (slot i32)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_nccl_comm_sync" ffi-nccl-comm-sync ((st c-ptr) (pg i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_dw_open" dwffi/bridge-dw-open ((st c-ptr) (path c-ptr) (c c-ptr) (rows c-ptr) (nrows u64) (norm c-ptr) (nnorm u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_dw_next_batch" dwffi/bridge-dw-next-batch ((st c-ptr) (id u64) (targets c-ptr) (n u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_dw_close" dwffi/bridge-dw-close ((st c-ptr) (id u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_destroy" dwffi/bridge-dw-destroy ((st c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_bridge_dispose" ffi-bridge-dispose () -> i32 :on-error -12))

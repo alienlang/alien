@@ -21,6 +21,7 @@
 (extern-c c-fork "fork" () -> i32)
 (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
 (extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-usleep "usleep" ((n u32)) -> i32)
 
 ;; Fail immediately, because the next call would otherwise run on a bad handle.
 (def- check ((ok bool) (label str)) -> nil !io
@@ -74,7 +75,7 @@
     "ffi_free" "ffi_gpu_create" "ffi_gpu_is_cuda" "ffi_last_error" "ffi_live_state"
     "ffi_session_id" "ffi_stats" "ffi_upload"))
 
-;; The 59 symbols this entry point adds, data streams and collectives included.
+;; The 62 symbols this entry point adds, data streams and collectives included.
 (def- cpu-names () -> (list str)
   '("ffi_adam_clippy_step" "ffi_adam_clippy_v3_step" "ffi_cgraph_begin" "ffi_cgraph_end"
     "ffi_cgraph_free" "ffi_cgraph_launch_ex" "ffi_cgraph_launch_fast" "ffi_download_async"
@@ -89,7 +90,8 @@
     "test_shampoo_reg_stats" "ffi_nccl_alltoall" "ffi_nccl_alltoallv" "ffi_nccl_comm_sync"
     "ffi_nccl_comm_wait" "dw_dense_ref" "dw_hash_ref" "dw_source_fd_open" "dw_source_file_open"
     "dw_source_mem_open" "dw_stream_acquire_gpu_batch" "dw_stream_create" "dw_stream_destroy"
-    "dw_stream_release_gpu_batch" "dw_stream_start" "dw_uhm_ref"))
+    "dw_stream_release_gpu_batch" "dw_stream_start" "dw_uhm_ref"
+    "ffi_dw_close" "ffi_dw_next_batch" "ffi_dw_open"))
 
 ;; Defined dynamic symbol names from POSIX nm output.
 (def- collect-symbols ((lines (list str)) (acc (list str))) -> (list str)
@@ -118,25 +120,24 @@
 
 ;; The builder aliases the eleven alien_ml_dw_* spellings here to rt_dw_* and localizes the
 ;; originals, which this unscripted library can't do. So the gap against the gate is those
-;; eleven aliases plus the three session data-stream entry points nobody defines yet.
+;; eleven aliases, and nothing else. The session entry points are here now.
 (def- check-contract ((all (list str))) -> nil (!io !fs-ro !try)
   (match (gate/required-exports ".")
     ((res/Err msg) (error (cat "so contract gate: " msg)))
     ((res/Ok names)
      (let* ((gap (missing names all nil)) (extra (missing (filter-ml all nil) names nil)))
-       (check (and (fx= (len names) 93) (fx= (len gap) 14) (fx= (len extra) 11)
-                   (member "alien_ml_ffi_dw_open" gap) (member "alien_ml_ffi_dw_next_batch" gap)
-                   (member "alien_ml_ffi_dw_close" gap) (member "rt_dw_stream_create" gap)
-                   (member "alien_ml_dw_stream_create" extra))
-         "contract gate: 90 of 93 defined, eleven awaiting the builder's aliases and three still to come")))))
+       (check (and (fx= (len names) 93) (fx= (len gap) 11) (fx= (len extra) 11)
+                   (member "rt_dw_stream_create" gap) (member "alien_ml_dw_stream_create" extra)
+                   (not (member "alien_ml_ffi_dw_open" gap)))
+         "contract gate: all 93 defined, eleven of them awaiting the builder's aliases")))))
 
 ;; Exact dynamic surface, hidden storage, and every CPU symbol resolvable.
 (def- check-symbols ((nm str) (so str) (lib int)) -> nil (!ffi !io !exec !fs-ro !try)
   (let ((all (collect-symbols (s/split-lines (checked-output (list nm "-D" "--defined-only" "-P" so))) nil)))
-    (check (and (fx= (len (cpu-names)) 59) (fx= (len (core-names)) 31)
+    (check (and (fx= (len (cpu-names)) 62) (fx= (len (core-names)) 31)
                 (exact-ml? all (append (core-names) (cpu-names)))
                 (not (member "ml_bridge_root_load" all)) (not (member "ml_bridge_dl_deleter" all)))
-      "90 ML dynamic exports and no leaked storage or internal symbol")
+      "93 ML dynamic exports and no leaked storage or internal symbol")
     (check-contract all)
     (resolve-all lib (cpu-names))
     (print (cat "Defined dynamic symbols: " (str (len all))))
@@ -2135,8 +2136,150 @@
                        (lookup lib "alien_ml_ffi_nccl_comm_sync") st -1) 0))
       "a split mismatch refuses, and local wait and sync are empty")))
 
+;; One ALDW frame in the fixed shape the standalone suite uses: two rows, two
+;; dense columns, two tables, one history of three and one label.
+(def- dw-words32 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (dw-words32 (cdr xs) (strbuf-push-u32! o (car xs)))))
+(def- dw-words64 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (dw-words64 (cdr xs) (strbuf-push-u64! o (car xs)))))
+(def- dw-u32s ((xs (list int))) -> str (dw-words32 xs (strbuf-new 64)))
+(def- dw-u64s ((xs (list int))) -> str (dw-words64 xs (strbuf-new 64)))
+(def- dw-frame ((k i64)) -> str
+  (let* ((cols (list (dw-u32s (list (f64->f32-bits (f64 k)) (f64->f32-bits 2.0)
+                                    (f64->f32-bits -3.0) (f64->f32-bits 1000000.0)))
+                     (dw-u32s (list 0 2 3 3 5))
+                     (dw-u64s (list (fx+ 100 k) 18446744073709551615 7 123456789012345 5))
+                     (dw-u32s (list 4 1))
+                     (dw-u64s (list 11 12 13 14 (fx+ 1000 k)))
+                     (dw-u32s (list (f64->f32-bits (f64 k)) (f64->f32-bits 0.25)))
+                     (dw-u32s (list (f64->f32-bits 1.0) (f64->f32-bits 2.0)))))
+         (sizes (list (len (nth 0 cols)) (len (nth 1 cols)) (len (nth 2 cols)) (len (nth 3 cols)) (len (nth 4 cols)) (len (nth 5 cols)) (len (nth 6 cols))))
+         (offs (dw-offsets sizes 120 nil))
+         (total (fx+ 120 (dw-sum sizes))))
+    (cat (dw-u32s (list 1464093761 1 120 16777216 2 2 2 1 3 1))
+         (cat (dw-u64s (list 5 5 total)) (cat (dw-u64s offs) (string-join cols ""))))))
+(def- dw-sum ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (dw-sum (cdr xs)))))
+(def- dw-offsets ((xs (list i64)) (at i64) (acc (list int))) -> (list int)
+  (if (null xs) (reverse acc) (dw-offsets (cdr xs) (fx+ at (car xs)) (cons at acc))))
+
+;; The FFI config for that shape, with its rows and normalization beside it.
+(def- dw-config! ((buf int)) -> nil !ffi
+  (let ((c (at-off buf 2048)) (rows (at-off buf 2304)) (norm (at-off buf 2432)))
+    (ffi-memset c 0 512)
+    (dw-put-u64s c '(2 2 2 1 3 1 0 0 2 8 8 4096 42))
+    (dw-put-u64s rows '(17 5))
+    (ffi-write-f64 norm 0 0.0) (ffi-write-f64 norm 8 1.0)
+    (ffi-write-f64 norm 16 1.0) (ffi-write-f64 norm 24 0.5)
+    nil))
+(def- dw-put-u64s ((p int) (xs (list int))) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-u64 p 0 (car xs)) (dw-put-u64s (ffi-ptr-add p 8) (cdr xs)))))
+
+;; Opens the shard for a session, answering the status.
+(def- dw-open ((lib int) (st int) (buf int) (path str)) -> i64 !ffi
+  (let ((text (at-off buf 3072)))
+    (ffi-write-bytes text (len path) path)
+    (ffi-write-u8 text (len path) 0)
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32)
+               (lookup lib "alien_ml_ffi_dw_open") st text (at-off buf 2048)
+               (at-off buf 2304) 2 (at-off buf 2432) 4 (at-off buf 2560))))
+
+;; Polls next_batch until a batch or a terminal status, since a worker owns the timing.
+(def- dw-next ((lib int) (st int) (id int) (buf int) (tries i64)) -> i64 !ffi
+  (let ((rc (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+              (lookup lib "alien_ml_ffi_dw_next_batch") st id (at-off buf 2688) 6 (at-off buf 2816))))
+    (if (and (fx= rc 2) (fx> tries 0))
+      (progn (c-usleep 1000) (dw-next lib st id buf (fx- tries 1))) rc)))
+
+;; Six targets in column order, each at exactly its configured capacity.
+(def- dw-targets! ((lib int) (st int) (buf int)) -> nil !ffi
+  (dw-put-u64s (at-off buf 2688)
+    (list (zero-tensor lib st buf 8 4) (zero-tensor lib st buf 2 5) (zero-tensor lib st buf 4 8)
+          (zero-tensor lib st buf 4 6) (zero-tensor lib st buf 0 2) (zero-tensor lib st buf 0 2))))
+
+;; The session streams end to end: refusals that consume nothing, real
+;; batches, end of file, close after shutdown, destroy with a live worker,
+;; and a forked child that starts fresh while ids keep climbing.
+(def- check-dw ((lib int) (buf int) (path str)) -> nil (!ffi !io)
+  (dw-config! buf)
+  (let* ((st (open-cpu lib)) (out (at-off buf 2560)) (batch (at-off buf 2816)))
+    (ffi-write-u64 out 0 777)
+    (check (and (fx= (dw-open lib st buf (cat path ".missing")) -5) (= (ffi-read-u64 out 0) 777))
+      "a missing shard is an I/O failure, and the id output stays untouched")
+    (ffi-write-u64 (at-off buf 2048) 0 0)
+    (let ((bad (dw-open lib st buf path)))
+      (dw-config! buf)
+      (check (and (fx= bad -1) (fx= (dw-open lib st buf path) 0))
+        "an invalid config refuses before any file I/O, then the stream opens"))
+    (let ((id (ffi-read-u64 out 0)))
+      (dw-targets! lib st buf)
+      (check (and (> id 0) (fx= (dw-open lib st buf path) -2))
+        "a session holds one stream, so a second open is busy")
+      (check (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                    (lookup lib "alien_ml_ffi_dw_next_batch") st (+ id 99) (at-off buf 2688) 6 batch) -7)
+        "a stale stream id wins over every other next_batch check")
+      (let ((first (ffi-read-u64 (at-off buf 2688) 0)))
+        (ffi-write-u64 (at-off buf 2688) 8 first)
+        (let ((dup (dw-next lib st id buf 0)))
+          (dw-targets! lib st buf)
+          (check (fx= dup -8) "a duplicate target refuses on its dtype, without consuming a batch")))
+      (ffi-write-u64 batch 0 555) (ffi-write-u64 batch 8 666)
+      (check (and (fx= (dw-next lib st id buf 20000) 0)
+                  (= (ffi-read-u64 batch 0) 0) (= (ffi-read-u64 batch 8) 5)
+                  (tensor-near? lib st (ffi-read-u64 (at-off buf 2688) 32) buf '(0.0 0.25))
+                  (tensor-near? lib st (ffi-read-u64 (at-off buf 2688) 40) buf '(1.0 2.0)))
+        "the first batch lands in the session tensors, labels and weights exact")
+      (check (and (fx= (dw-next lib st id buf 20000) 0)
+                  (= (ffi-read-u64 batch 0) 1)
+                  (tensor-near? lib st (ffi-read-u64 (at-off buf 2688) 32) buf '(1.0 0.25)))
+        "the second batch follows on the other slab")
+      (ffi-write-u64 batch 0 555) (ffi-write-u64 batch 8 666)
+      (check (and (fx= (dw-next lib st id buf 20000) 3)
+                  (= (ffi-read-u64 batch 0) 555) (= (ffi-read-u64 batch 8) 666))
+        "end of file touches neither the batch output nor the targets")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (lookup lib "alien_ml_ffi_dw_close") st id) 0)
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (lookup lib "alien_ml_ffi_dw_close") st id) -7))
+        "close drains the stream, and its id is stale afterwards")
+      (dw-config! buf)
+      (check (and (fx= (dw-open lib st buf path) 0) (= (ffi-read-u64 out 0) (+ id 1)))
+        "ids are never reused, even for the same session and shard")
+      (let ((live (ffi-read-u64 out 0)) (rpc (lookup lib "alien_ml_ffi_rpc")))
+        (check (and (fx= (rpc-call rpc st "V1 3 SHUTDOWN" buf 64) 1)
+                    (fx= (call-c-fn (c-fn (c-ptr u64) -> i32)
+                           (lookup lib "alien_ml_ffi_dw_close") st live) 0)
+                    (fx= (destroy lib st) 0))
+          "close still works after SHUTDOWN, and destroy follows cleanly")))
+    (let ((other (open-cpu lib)))
+      (dw-config! buf)
+      (check (and (fx= (dw-open lib other buf path) 0) (fx= (destroy lib other) 0))
+        "destroy stops and joins a live worker, so it can't outlive its session"))
+    (check-dw-fork lib buf path)))
+
+;; A child inherits neither registry. Its parent's token is stale there, a
+;; fresh session and stream work, the id keeps climbing, and the parent's
+;; stream is still its own afterwards.
+(def- check-dw-fork ((lib int) (buf int) (path str)) -> nil (!ffi !io)
+  (let* ((st (open-cpu lib)) (_cfg (dw-config! buf))
+         (opened (dw-open lib st buf path)) (id (ffi-read-u64 (at-off buf 2560) 0))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (let* ((stale (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                      (lookup lib "alien_ml_ffi_dw_next_batch") st id (at-off buf 2688) 6 (at-off buf 2816)))
+             (fresh (open-cpu lib)))
+        (dw-config! buf)
+        (let ((rc (if (= fresh 0) -99 (dw-open lib fresh buf path))))
+          (c-exit (if (and (fx= stale -3) (fx= rc 0)
+                           (= (ffi-read-u64 (at-off buf 2560) 0) (+ id 1))
+                           (fx= (destroy lib fresh) 0)) 0 1))))
+      (let ((wst (at-off buf 4096)))
+        (ffi-write-i32 wst 0 0)
+        (let ((wp (c-waitpid pid wst 0)))
+          (dw-targets! lib st buf)
+          (check (and (fx= opened 0) (fx= wp pid) (fx= (ffi-read-i32 wst 0) 0)
+                      (fx= (dw-next lib st id buf 20000) 0) (fx= (destroy lib st) 0))
+            "a forked child starts fresh with climbing ids, and the parent's stream still runs"))))))
+
 ;; Exercise the whole CPU surface, then destroy state before runtime shutdown.
-(def- exercise ((lib int) (buf int)) -> nil (!ffi !io !fs-ro)
+(def- exercise ((lib int) (buf int) (path str)) -> nil (!ffi !io !fs-ro)
   (check-dw-dispose lib buf)
   (let ((st (open-cpu lib)))
     (check (not (= st 0)) "CPU session")
@@ -2164,6 +2307,7 @@
     (check-r5 lib st buf)
     (check-r6 lib st buf)
     (check-collectives lib st buf)
+    (check-dw lib buf path)
     (check-r2-perf lib buf)
     (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose")) 0))
@@ -2171,7 +2315,8 @@
 
 ;; Build and run in a private directory, leaving no generated source behind.
 (def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str)))
-  -> nil (!ffi !exec !fs-ro !io !try)
+  -> nil (!ffi !exec !fs !fs-ro !io !try)
+  (write-file (sh/path-join wd "shard.aldw") (cat (dw-frame 0) (dw-frame 1)))
   (let* ((so (build-bridge wd alien target flags)) (worker-so (sh/path-join wd "worker.so")))
     (checked-output (cons alien (append flags
       (list "--lib" "--caps" "all" "--lib-prefix" "p1_cpu_worker_" "--lib-dir" "lib"
@@ -2179,7 +2324,7 @@
             "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"
             "--file" "tests/ml/rt_aln/p1_bridge_so_cpu_test.aln"))))
     (let* ((lib (open-library so)) (worker (open-library worker-so)) (buf (scratch)))
-      (unwind-protect (progn (check-symbols nm so lib) (exercise lib buf)
+      (unwind-protect (progn (check-symbols nm so lib) (exercise lib buf (sh/path-join wd "shard.aldw"))
                              (check-fresh-thread-stats lib worker buf)) (c-free buf))
     (check (and (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_lib_thread_detach")) 0)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_lib_shutdown")) 0)
@@ -2190,7 +2335,7 @@
       "shutdown succeeds after the fresh diagnostic thread, and dlclose follows"))))
 
 ;; Run from the repository root; the outer suite supplies the hosted compiler and mode.
-(def main () -> i64 (!ffi !io !fs-ro !exec !try)
+(def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
   (let* ((arch (s/trim (checked-output '("uname" "-m"))))
          (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (nm (sh/which "nm")) (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))

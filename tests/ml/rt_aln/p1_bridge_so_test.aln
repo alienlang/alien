@@ -47,6 +47,8 @@
       (cat "(module core_bridge_entry\n"
            "  (import bridge.libalien_ml_rt_exports :as b)\n"
            "  (def- dispose () -> i64 !ffi (b/bridge-dispose))\n"
+           "  (def- destroy ((st int)) -> i64 !ffi (b/bridge-destroy st))\n"
+           "  (export-c \"alien_ml_ffi_destroy\" destroy ((st c-ptr)) -> i32 :on-error -12)\n"
            "  (export-c \"alien_ml_bridge_dispose\" dispose () -> i32 :on-error -12))\n"))
     (checked-output
       (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c" "--hidden"

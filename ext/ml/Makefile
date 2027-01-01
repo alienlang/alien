@@ -23,8 +23,7 @@ cpu-leaves:
 # adapters, and the SDK adapters in turn need nothing from them: each side stays buildable on its own
 # once the legacy runtime is deleted. ML_PURE_RT_DAEMON, ML_PURE_RT_LIB and ML_PURE_RT_DIR on the
 # command line reach the top level as they would there, and their paths count from the repository root.
-# lib-pure is supposed to fail closed for now, because the bridge doesn't define the full 93-symbol contract the
-# builder requires yet. The top-level Makefile has the reason nobody should shrink it.
+# The bridge defines the full 93-symbol contract, so all three targets build for real.
 #
 # rt-pure-tools comes first for all four wrappers, as an order-only prerequisite they share. Each
 # wrapper is its own recursive make, and a recursive make can't see what a sibling has already built,

@@ -46,9 +46,10 @@
 
   ;; Registry: lock, index key, pid, buffer key, session id, tensor generation, singleton pointer,
   ;; token salt, 64 session pointers, at 560 a flag that is 1 once the buffer key exists, at
-  ;; 568 room for the Dl_info that the first DLPack export fills, and at 600 one export shape.
+  ;; 568 room for the Dl_info that the first DLPack export fills, at 600 one export shape, and
+  ;; at 664 the last data-stream id, which a forked child inherits so ids keep climbing.
   ;; Both scratch areas live under the lock. Fixed diagnostics stay in read-only storage.
-  (def- registry-size () -> i64 664)
+  (def- registry-size () -> i64 672)
 
   ;; Creates the index key, which has no destructor because its values are not pointers. After a fork,
   ;; old is the parent's registry: the child keeps using its buffer key, so the surviving thread's
@@ -65,6 +66,7 @@
            (ffi-write-i64 r 40 (fxand salt 137438953471))
            (ffi-write-i64 r 24 (fxand salt 1099511627775)))
          (ffi-write-i32 r 8 pid)
+         (if (= old 0) nil (ffi-write-u64 r 664 (ffi-read-u64 old 664)))
          (if (or (= old 0) (fx= (ffi-read-u32 old 560) 0)) nil
            (progn (ffi-write-i32 r 12 (ffi-read-u32 old 12)) (ffi-write-i32 r 560 1)))
          r))))
@@ -336,15 +338,18 @@
 
   ;; Revokes the token and returns the session to finish, or a negative status. Heap addresses
   ;; are positive, so the caller can tell the two apart without allocating a pair.
+  (def- destroy-entered ((r int) (st int) (token int)) -> int !ffi
+    (ffi-write-ptr r (find-entry r token 48) 0)
+    (if (= st (ffi-read-ptr r 32)) (ffi-write-ptr r 32 0) nil)
+    (free-tensors st 1 (ffi-read-i64 st 40))
+    (free-extension-blocks (ffi-read-ptr st 64))
+    (free-extension-blocks (ffi-read-ptr st 72))
+    (let ((lb (ffi-read-ptr st 112))) (if (= lb 0) nil (c-free lb)))
+    st)
+
+  ;; The same teardown with the session entered here, for a core-only library.
   (def- destroy-locked ((token int)) -> int !ffi
-    (with-session (r st token t)
-      (ffi-write-ptr r (find-entry r token 48) 0)
-      (if (= st (ffi-read-ptr r 32)) (ffi-write-ptr r 32 0) nil)
-      (free-tensors st 1 (ffi-read-i64 st 40))
-      (free-extension-blocks (ffi-read-ptr st 64))
-      (free-extension-blocks (ffi-read-ptr st 72))
-      (let ((lb (ffi-read-ptr st 112))) (if (= lb 0) nil (c-free lb)))
-      st))
+    (with-session (r st token t) (destroy-entered r st token)))
 
   ;; Destroys a session, then hands its imported tensors back outside the lock. A deleter that
   ;; the caller has since cleared never runs, which matches the C trampoline.
@@ -1069,16 +1074,31 @@
   ;; The core half of disposal, once the entry point has cleared both registries.
   (def bridge-dispose () -> i64 !ffi (ffi-bridge-dispose))
 
+  ;; The last data-stream id this process issued, and its replacement after a call.
+  ;; It lives in the registry because sessions come and go under it, while ids may not.
+  (def bridge-dw-last-id ((r int)) -> int !ffi (ffi-read-u64 r 664))
+  (def bridge-dw-set-last-id ((r int) (id int)) -> nil !ffi (ffi-write-u64 r 664 id) nil)
+
+  ;; Revokes and empties a session the caller already entered under the lock, once
+  ;; its stream is gone. The returned session still needs its deleters run outside.
+  (def bridge-destroy-entered ((r int) (st int) (token int)) -> int !ffi (destroy-entered r st token))
+
+  ;; Runs a destroyed session's imported deleters, then frees the session itself.
+  (def bridge-finish-destroy ((st int)) -> nil !ffi (finish-destroy st 1 (ffi-read-i64 st 40)))
+
+  ;; The whole core destroy, for a library with no data streams beside it.
+  (def bridge-destroy ((token int)) -> i64 !ffi (ffi-destroy token))
+
   (export bridge-registry bridge-lock bridge-unlock bridge-lookup-session bridge-usable?
           bridge-session-at bridge-status bridge-fail-outside bridge-lookup-tensor bridge-dtype-size
           bridge-upload-checked bridge-download bridge-new-tensor bridge-drop-owned
           bridge-next-generation bridge-exec-mode bridge-ensure-line
-          bridge-dispose-blocked? bridge-dispose)
+          bridge-dispose-blocked? bridge-dispose bridge-dw-last-id bridge-dw-set-last-id
+          bridge-destroy-entered bridge-finish-destroy bridge-destroy)
 
   (export-c "alien_ml_ffi_abi_version" abi-version () -> u32)
   (export-c "alien_ml_ffi_create" ffi-create ((backend c-ptr) (threads i32)) -> c-ptr)
   (export-c "alien_ml_ffi_gpu_create" ffi-gpu-create ((backend c-ptr) (device i32) (threads i32)) -> c-ptr)
-  (export-c "alien_ml_ffi_destroy" ffi-destroy ((st c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_session_id" ffi-session-id ((st c-ptr)) -> u64)
   (export-c "alien_ml_ffi_live_state" ffi-live-state () -> c-ptr)
   (export-c "alien_ml_ffi_gpu_is_cuda" ffi-gpu-is-cuda ((st c-ptr)) -> i32 :on-error -12)
