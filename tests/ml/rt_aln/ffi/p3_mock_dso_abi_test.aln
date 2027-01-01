@@ -24,8 +24,9 @@
 ;;; real header would. Without libffi.so.8 that section reports a skip and the rest still runs.
 ;;;
 ;;; Covered: the exact dynamic symbol surface of both DSOs and both variants, the mbx_ helpers
-;;; and state cells checked against live state, device and context queries, allocation with its
-;;; fault counters, copies and memsets at every width,
+;;; run for real (a logged probe, a dispatched vector kernel and 160-byte host work, immediate
+;;; and captured) with their state cells checked against live state, device and context
+;;; queries, allocation with its fault counters, copies and memsets at every width,
 ;;; deferred DMA and orphaned copies, module loading and a real emulated kernel, the atomic
 ;;; table assignment and batched copy, capture rules and graph replay including a captured
 ;;; GEMM that crosses between the two DSOs, events, tensor maps, logs, sanitizer poison
@@ -1456,6 +1457,56 @@
 ;; The state cell one mbx_ accessor hands back.
 (def- mbx-cell ((lib int) (name str)) -> int !ffi
   (call-c-fn (c-fn () -> c-ptr) (sym lib name)))
+;; Host work for mbx_mock_enqueue_host. The context names an output block at +0 and carries a
+;; marker in its last eight bytes, so a run only reports the marker when all 160 bytes arrived.
+(def- mbx-host-cb ((ctx int)) -> i64 !ffi
+  (let ((out (rd ctx 0)))
+    (ffi-write-i64 out 0 (+ (ffi-read-i64 out 0) 1))
+    (ffi-write-i64 out 8 (ffi-read-i64 ctx 152))
+    0))
+;; One 160-byte host-work context pointing at out, with marker in the final word.
+(def- mbx-host-ctx! ((ctx int) (out int) (marker i64)) -> nil !ffi
+  (ffi-memset ctx 0 160)
+  (ffi-write-ptr ctx 0 out)
+  (ffi-write-i64 ctx 152 marker)
+  nil)
+;; A real vector add through mbx_mock_dispatch_kernel. The node mirrors the snapshot
+;; cuLaunchKernel builds: kind and function, a 1x1x1 grid of 32 threads, the parameter count
+;; at +40 and the flat parameters at +48. A no-op dispatch leaves the zeroes in place.
+(def- mbx-dispatch! ((lib int) (p int)) -> i64 (!ffi !io)
+  (ffi-write-ptr p 0 0)
+  (let* ((rc (call! lib "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0))
+         (m (rd p 0)) (f (func! lib p m "alien_vec_add_f32"))
+         (a (+ p 3072)) (b (+ p 3136)) (out (+ p 3200)) (n (+ p 6144)))
+    (f32s! a '(3.0 5.0 7.0 11.0) 0)
+    (f32s! b '(100.0 200.0 300.0 400.0) 0)
+    (f32s! out '(0.0 0.0 0.0 0.0 99.0) 0)
+    (ffi-memset n 0 520)
+    (ffi-write-i32 n 0 1)
+    (ffi-write-ptr n 8 f)
+    (ffi-write-i32 n 16 1) (ffi-write-i32 n 20 1) (ffi-write-i32 n 24 1)
+    (ffi-write-i32 n 28 32) (ffi-write-i32 n 32 1) (ffi-write-i32 n 36 1)
+    (ffi-write-i32 n 40 4)
+    (ffi-write-ptr n 48 a) (ffi-write-ptr n 56 b) (ffi-write-ptr n 64 out)
+    (ffi-write-i32 n 72 4)
+    (call-c-fn (c-fn (c-ptr c-ptr) -> void) (sym lib "mbx_mock_dispatch_kernel") f n)
+    (let ((x (check! "mbx dispatched vector kernel" '(0 (103.0 205.0 307.0 411.0 99.0))
+               (list rc (f32-list out 0 5 nil)))))
+      (+ x (check! "mbx module unload" 0 (call! lib "cuModuleUnload" (c-ptr) m))))))
+;; Valid host work at the 160-byte ceiling runs at once on a stream that isn't capturing. The
+;; refusals come after it, against the same context, and must not run the callback again: a
+;; null function, and one byte past the ceiling with the real callback.
+(def- mbx-host! ((lib int) (p int) (s int)) -> i64 (!ffi !io)
+  (let ((ctx (+ p 4096)) (out (+ p 4352))
+        (cb (ffi-callback mbx-host-cb ((c c-ptr)) -> void)))
+    (ffi-memset out 0 16)
+    (mbx-host-ctx! ctx out 123456789)
+    (check! "mbx host work at 160 bytes" '(0 1 123456789 1 1 1)
+      (list (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) s cb ctx 160)
+            (ffi-read-i64 out 0) (ffi-read-i64 out 8)
+            (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) s 0 ctx 160)
+            (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) s cb ctx 161)
+            (ffi-read-i64 out 0)))))
 ;; The mbx_ helpers and cells in their own DSO, so its state starts clear. The stream cell at
 ;; state+8 anchors the offsets: it keeps the first stream while a second, blocking stream
 ;; captures, where the capturing-stream word at +16 holds that second stream instead. The
@@ -1473,21 +1524,28 @@
          (c (check! "mbx cell offsets" '(16 28 36)
               (list (- capture stream) (- invalid stream) (- fault stream)))))
     (ffi-memset buf 0 64)
+    ;; logs! reads this probe back out of cuda.log, so a no-op logger can't pass unnoticed.
     (call-c-fn (c-fn (c-ptr) -> void) (sym lib "mbx_mock_log_call") (cstr! p 512 "mbxProbe"))
     (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (sym lib "mbx_mock_memset_exec") buf 305419896 4 2)
-    (call-c-fn (c-fn (c-ptr c-ptr) -> void) (sym lib "mbx_mock_dispatch_kernel") 0 0)
-    (let ((d (check! "mbx helpers" '(0 305419896 305419896 0 90 90 0 1 1 0 0)
+    ;; Widths outside {1,2,4} have no defined fill, and the word loop would write past a
+    ;; short range, so both canaries must come back untouched.
+    (ffi-memset (+ buf 48) 90 16)
+    (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (sym lib "mbx_mock_memset_exec") (+ buf 48) 305419896 3 2)
+    (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (sym lib "mbx_mock_memset_exec") (+ buf 56) 305419896 8 1)
+    (let ((d (check! "mbx helpers" '(0 305419896 305419896 0 90 90 0 90 90 90 0 0)
                (list (call! lib "mbx_mock_memset_async" (u64 u32 u32 u64 c-ptr) (+ buf 16) 90 1 5 first)
                      (ffi-read-u32 buf 0) (ffi-read-u32 buf 4) (ffi-read-u32 buf 8)
                      (ffi-read-u8 buf 16) (ffi-read-u8 buf 20) (ffi-read-u8 buf 21)
-                     (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) first 0 buf 8)
-                     (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) first buf buf 161)
+                     (ffi-read-u8 buf 48) (ffi-read-u8 buf 54) (ffi-read-u8 buf 56)
                      (call! lib "mbx_mock_capturing" (c-ptr) first)
                      (call! lib "mbx_mock_legacy_conflict" ())))))
-      (+ a b c d (mbx-capture! lib p stream capture invalid fault buf first blocking)))))
+      (+ a b c d (mbx-dispatch! lib p) (mbx-host! lib p first)
+         (mbx-capture! lib p stream capture invalid fault buf first blocking)))))
 ;; Captures on the blocking stream, which separates every cell from its neighbours. A violation
-;; invalidates the first graph, the second graph replays a captured memset, and a sticky
-;; context fault comes last in this DSO because nothing can clear it.
+;; invalidates the first graph, and the second graph replays a captured memset beside 160-byte
+;; host work whose context gets repointed at a decoy before the launch, so only the snapshot
+;; the node took can reach the real output. A sticky context fault comes last in this DSO
+;; because nothing can clear it.
 (def- mbx-capture! ((lib int) (p int) (stream int) (capture int) (invalid int) (fault int) (buf int) (first int) (blocking int)) -> i64 (!ffi !io)
   (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
   (let* ((graph (rd capture 0))
@@ -1504,18 +1562,29 @@
               (list (call! lib "cuStreamEndCapture" (c-ptr c-ptr) blocking p) (rd capture 0)
                     (ffi-read-i32 invalid 0) (call! lib "mbx_mock_capturing" (c-ptr) blocking)
                     (call! lib "mbx_mock_legacy_conflict" ())))))
+    (ffi-memset (+ p 4384) 0 48)
+    (mbx-host-ctx! (+ p 4096) (+ p 4384) 987654321)
     (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
     (let* ((replay (rd capture 0))
-           (d (check! "mbx captured memset waits" '(0 0)
+           (d (check! "mbx captured work waits" '(0 0 0 0)
                 (list (call! lib "mbx_mock_memset_async" (u64 u32 u32 u64 c-ptr) (+ buf 32) 65 1 4 blocking)
-                      (ffi-read-u8 buf 32))))
-           (e (check! "mbx capture cell is the returned graph" (list 0 replay 0)
-                (list (call! lib "cuStreamEndCapture" (c-ptr c-ptr) blocking p) (rd p 0) (rd capture 0))))
+                      (ffi-read-u8 buf 32)
+                      (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) blocking
+                        (ffi-callback mbx-host-cb ((c c-ptr)) -> void) (+ p 4096) 160)
+                      (ffi-read-i64 (+ p 4384) 0))))
+           ;; The decoy repoint happens before the capture even ends, and the two launches
+           ;; below must still count twice into the snapshotted output.
+           (e (progn (mbx-host-ctx! (+ p 4096) (+ p 4416) -7)
+                (check! "mbx capture cell is the returned graph" (list 0 replay 0)
+                  (list (call! lib "cuStreamEndCapture" (c-ptr c-ptr) blocking p) (rd p 0) (rd capture 0)))))
            (inst (call! lib "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p replay 0))
            (graph-exec (rd p 0))
-           (f (check! "mbx graph replay" '(0 0 65 65 0 0 0)
+           (f (check! "mbx graph replay" '(0 0 0 65 65 0 2 987654321 0 0 0)
                 (list inst (call! lib "cuGraphLaunch" (c-ptr c-ptr) graph-exec first)
+                      (call! lib "cuGraphLaunch" (c-ptr c-ptr) graph-exec first)
                       (ffi-read-u8 buf 32) (ffi-read-u8 buf 35) (ffi-read-u8 buf 36)
+                      (ffi-read-i64 (+ p 4384) 0) (ffi-read-i64 (+ p 4384) 8)
+                      (ffi-read-i64 (+ p 4416) 0)
                       (call! lib "cuGraphExecDestroy" (c-ptr) graph-exec)
                       (call! lib "cuGraphDestroy" (c-ptr) replay))))
            (g (sticky! lib p first))
@@ -1530,8 +1599,9 @@
   (let ((cuda (read-file (sh/path-join tmp "cuda.log")))
         (events (read-file (sh/path-join tmp "events.log")))
         (blas (read-file (sh/path-join tmp "cublas.log"))))
-    (+ (check! "cuda log" '(t t t t)
+    (+ (check! "cuda log" '(t t t t t)
          (list (s/contains cuda "cuInit\n") (s/contains cuda "cuLaunchKernel\n")
+               (s/contains cuda "mbxProbe\n")
                (s/contains cuda "cuGraphInstantiateWithFlags\n") (s/contains cuda "cuMemHostAlloc\n")))
        (check! "event log ids advance" '(t t t t)
          (list (s/contains events "CREATE 1\n") (s/contains events "CREATE 2\n")

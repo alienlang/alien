@@ -433,11 +433,13 @@
      (ffi-write-i32 (+ dst i) 0 val)
      (memset-words dst pattern val elem nbytes (+ i 4)))))
 ;; Runs a memset now. A zero count or a null destination is nothing to do here, because the
-;; callers have already decided which of those is an error. The wider fills check the whole
-;; range for sanitizer poison first, since the C loops were instrumented and this one isn't.
+;; callers have already decided which of those is an error. Only 1-, 2- and 4-byte elements
+;; exist in the driver ABI, and the word loop would write past a short range at any other
+;; width, so those write nothing. The wider fills check the whole range for sanitizer poison
+;; first, since the C loops were instrumented and this one isn't.
 (def- memset-exec ((st int) (dst int) (val i64) (elem i64) (cnt int)) -> nil !ffi
   (cond
-    ((or (= cnt 0) (= dst 0)) nil)
+    ((or (= cnt 0) (= dst 0) (not (or (fx= elem 1) (fx= elem 2) (fx= elem 4)))) nil)
     ((fx= elem 1) (c-memset dst (fxand val 255) cnt) nil)
     ((asan-store-ok? st dst (* cnt elem))
      (let ((unit
