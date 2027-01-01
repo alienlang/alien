@@ -187,7 +187,7 @@
 (def- runtime-build () -> bool (!fs-ro !exec)
   (let ((r (sh/exec-env (list (cons "ALIEN_STAGE0_JOBS" "2") (cons "OMP_NUM_THREADS" "2")
                               (cons "ALIEN_PAR_WORKERS" "2") (cons "VERIFY_JOBS" "2"))
-                        (list "make" "-j2" "ML_RT_PACK_PTX=1" "ml-runtime") "")))
+                        (list "make" "-j2" "ML_RT_CUTOVER=0" "ML_RT_PACK_PTX=1" "ml-runtime") "")))
     (if (not (fx= (at r 0) 0)) (error (cat "ml-runtime failed: " (at r 1) (at r 2))) nil)
     (if (not (and (sh/exec-p "ext/ml/build/alien-ml-rt") (sh/file-p "ext/ml/build/libalien_ml_rt.so")))
       (error "missing ML runtime artifact") nil)

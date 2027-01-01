@@ -1375,18 +1375,18 @@
              (equal (read-file lib) "legacy library\n") (equal li (ino lib))
              (not (sh/file-p (sh/path-join current "alien-ml-rt"))))))))
 
-;; The opt-in cutover, against the real rules and the stamp stand-in above. The default and an
-;; explicit 0 still ask for the legacy C source in a fixture that hasn't got one, which is the
-;; cheapest honest proof that opting out changed no rule, while 1 asks the builder every time
-;; and lets its stamp say what's current.
+;; The cutover default, against the real rules and the stamp stand-in above. An explicit 0
+;; and the Darwin default still ask for the legacy C source in a fixture that hasn't got one,
+;; which is the cheapest honest proof that the rollback changed no rule. The Linux default
+;; needs no legacy file at all, and it asks the builder every time so the stamp decides.
 (def- make-cutover-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
   (let* ((root (sh/path-join tmp "make-cutover"))
          (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
          (lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
     (guard-fixture root)
     (put-file root "bridge-src" "A\n")
-    (check "the default and ML_RT_CUTOVER=0 keep the legacy rules and run no pure builder"
-      (and (guard-refused? (guard-make make root "ml-runtime" "HOST_OS=Linux") root "alien_ml_rt.c")
+    (check "ML_RT_CUTOVER=0 and the Darwin default keep the legacy rules and run no pure builder"
+      (and (guard-refused? (guard-make make root "ml-runtime" "HOST_OS=Darwin") root "alien_ml_rt.c")
            (guard-refused? (guard-make make root "ml-runtime" "ML_RT_CUTOVER=0") root "alien_ml_rt.c")
            (not (sh/file-p daemon))))
     (put-file root "ext/ml/build/alien-ml-rt" "old daemon\n")
@@ -1403,8 +1403,8 @@
              "needs a Linux host")
            (guard-refused? (guard-make2 make root "ml-runtime" "ML_RT_CUTOVER=1" "ML_RT_BUILD=out/custom") root
              "publishes the fixed ext/ml/build defaults")))
-    (let ((r (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1")))
-      (check "ML_RT_CUTOVER=1 publishes both defaults through the canonical builder"
+    (let ((r (guard-make make root "ml-runtime" "HOST_OS=Linux")))
+      (check "the Linux default publishes both defaults through the canonical builder, with no legacy files"
         (and (fx= (at r 0) 0) (s/contains (read-file (sh/path-join root "builder-ran")) "--canonical\n")
              (equal (read-file daemon) "pure A\n") (equal (read-file lib) "pure A\n")
              (equal (read-file (cat daemon ".pure.sha256")) "A")

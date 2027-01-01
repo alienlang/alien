@@ -113,11 +113,12 @@
 (def- p10-shader-cli () -> str "ext/ml/kernels/emit_shaders_cli.aln")
 
 ;; Use a fresh output directory so an incremental build cannot hide a generator. Ignore parent make overrides.
+;; These plans audit the legacy shader graph, so they name the legacy route rather than taking the pure default.
 (def- p10-runtime-plan ((st any) (tmp str) (mk str) (label str) (opts (list str)) (need (list str)) (omit (list str))) -> any (!io !exec)
   (let* ((env (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKEFILES" nil)
                     (cons "ML_GEN_PTX" nil) (cons "ML_HSOC_GEN_PTX" nil) (cons "ML_RT_PACK_PTX" nil)
                     (cons "ML_GEN_MSL" nil) (cons "ML_GEN_SPIRV" nil)))
-         (r (sh/exec-env env (append (list mk "-j2" "-n" "ml-runtime" (cat "ML_RT_BUILD=" tmp "/rt")) opts) ""))
+         (r (sh/exec-env env (append (list mk "-j2" "-n" "ml-runtime" "ML_RT_CUTOVER=0" (cat "ML_RT_BUILD=" tmp "/rt")) opts) ""))
          (missing (first-missing (at r 1) need))
          (unexpected (p10-first-present (at r 1) omit)))
     (p10-check st label (and (fx= (at r 0) 0) (equal missing "") (equal unexpected ""))

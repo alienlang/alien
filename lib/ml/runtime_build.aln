@@ -96,6 +96,12 @@
     (let ((u (sh/which "uname")))
       (and (not (null u)) (s/contains (at (sh/exec-cmd (list (str u) "-s") "") 1) "Darwin"))))
 
+  ;; True only when the host kernel reports Linux, which is the one host the Pure Alien
+  ;; builder makes a native daemon for. An unknown host isn't enough.
+  (def- linux-host-p () -> bool (!fs-ro !exec)
+    (let ((u (sh/which "uname")))
+      (and (not (null u)) (equal (s/trim (at (sh/exec-cmd (list (str u) "-s") "") 1)) "Linux"))))
+
   ;; True iff flag is a compiler preprocessor flag (-D* / -I*), the only overlay flags a -c compile may receive.
   (def- cpp-flag-p ((flag str)) -> bool
     (or (s/starts-with flag "-D") (s/starts-with flag "-I")))
@@ -865,10 +871,10 @@
 
   ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
   ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.
-  (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str)) -> (pair sym any) (!fs-ro !exec)
+  (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str) (canonical bool)) -> (pair sym any) (!fs-ro !exec)
     (let* ((r (sh/exec-cmd (append (list ar "--lib-dir" (sh/path-join root "lib")
                                 "--lib-dir" (sh/path-join root "ext/ml/rt_aln") cli)
-                                (if (equal mode "canonical") (list "--canonical" root "daemon")
+                                (if canonical (list "--canonical" root "daemon")
                                   (list "--repo" root "--out" out "--kind" "daemon"))) ""))
            (prefix (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": Pure-Alien builder ")))
       (cond
@@ -897,15 +903,18 @@
       (cond
         ((and (equal mode "canonical") (not checkout))
          (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=canonical needs a checkout directory: " arg)))
-        ((and (equal mode "auto") (null ar)) (legacy-build-daemon arg nil))
+        ;; Auto and the unset default keep an old or partial checkout buildable. Once the
+        ;; entry point and tools are here, a builder failure is an error rather than a C fallback.
+        ((and (or (equal mode "auto") (equal mode "default")) (null ar)) (legacy-build-daemon arg nil))
         ((not available) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": missing Pure-Alien entry point or builder: " entry "; refusing silent C fallback")))
         ((null ar) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": alien-run not found; refusing silent C fallback")))
         ((and (not checkout) (or (equal arg "") (s/ends-with arg "/") (sh/dir-p arg)))
          (cons 'err (cat "rt-build-daemon: invalid Pure-Alien daemon output path: " arg)))
-        (t (let ((out (cond ((equal mode "canonical") (sh/path-join root "ext/ml/build/alien-ml-rt"))
-                            (checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
-                            (t (sh/path-join root (cat arg "-pure"))))))
-             (run-pure-builder root cli out ar mode))))))
+        (t (let* ((canonical (or (equal mode "canonical") (and (equal mode "default") checkout)))
+                  (out (cond (canonical (sh/path-join root "ext/ml/build/alien-ml-rt"))
+                             (checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
+                             (t (sh/path-join root (cat arg "-pure"))))))
+             (run-pure-builder root cli out ar mode canonical))))))
 
   ;; POSIX single-quoted form of text for embedding in an sh script. Single quotes stop every
   ;; shell expansion, so a checkout path holding a literal $, backticks, spaces or double quotes

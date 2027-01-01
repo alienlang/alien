@@ -73,7 +73,7 @@
   (let ((mk (tool "make")))
     (if (fx= (len mk) 0)
       (tk/skip! "make ml-runtime" "make not found (checking the existing ext/ml/build artifacts)")
-      (let ((r (sh/exec-cmd (list mk "-o" "build/alien-run" "-j2" "ml-runtime"
+      (let ((r (sh/exec-cmd (list mk "-o" "build/alien-run" "-j2" "ml-runtime" "ML_RT_CUTOVER=0"
                                   "ML_GEN_PTX=1" "ML_HSOC_GEN_PTX=1" "ML_RT_PACK_PTX=1") "")))
         (if (fx= (at r 0) 0) t (tk/fail! (cat "make ml-runtime failed:\n" (at r 1) (at r 2))))))))
 

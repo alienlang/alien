@@ -275,9 +275,10 @@
       (and (s/starts-with bad "err: ALIEN_ML_PURE_RT must be unset") (s/contains other "got \"2\"")))
     (check "mode 1 refuses a missing Pure-Alien entry point without falling back"
       (and (s/contains missing "missing Pure-Alien entry point") (s/contains missing "refusing silent C fallback")))
-    (check "mode 0 and auto retain legacy sanitizer selection"
+    (check "mode 0, auto and the unset default retain legacy sanitizer selection"
       (and (s/starts-with (build self cwd env "0" "--build-asan" root) "no-sanitizer: ")
-           (s/starts-with (build self cwd env "auto" "--build-asan" root) "no-sanitizer: ")))
+           (s/starts-with (build self cwd env "auto" "--build-asan" root) "no-sanitizer: ")
+           (s/starts-with (build self cwd env nil "--build-asan" root) "no-sanitizer: ")))
     (check "mode 1 refuses ASan without falling back"
       (s/contains (build self cwd env "1" "--build-asan" root) "refusing the legacy C build"))
     (check "canonical mode refuses a missing entry point and ASan on its own name"
@@ -318,27 +319,30 @@
     (run! (list "ln" "-s" (sh/path-join bin (driver-name)) (sh/path-join tools (driver-name))))
     nil))
 
-;; Mode 1 and auto propagate actual builder failures, even though the legacy inputs are here.
+;; Mode 1, auto and the unset default propagate builder failures, even with legacy inputs here.
 (def- builder-error-tests ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs-ro !exec)
   (let* ((env (cons (cons "ALIEN_BIN" "/nonexistent/alien")
                    (cdr (cdr (clean-env (cat bin ":/usr/bin:/bin") (driver-name))))))
          (one (build self cwd env "1" "--build" root))
-         (auto (build self cwd env "auto" "--build" root)))
-    (check "actual builder failure is an error in mode 1 and auto, not a C fallback"
+         (auto (build self cwd env "auto" "--build" root))
+         (dflt (build self cwd env nil "--build" root)))
+    (check "actual builder failure is an error in mode 1, auto and the default, not a C fallback"
       (and (s/starts-with one "err: rt-build-daemon: ALIEN_ML_PURE_RT=1: Pure-Alien builder failed")
            (s/starts-with auto "err: rt-build-daemon: ALIEN_ML_PURE_RT=auto: Pure-Alien builder failed")
+           (s/starts-with dflt "err: rt-build-daemon: ALIEN_ML_PURE_RT=default: Pure-Alien builder failed")
            (not (sh/file-p (sh/path-join root "ext/ml/build/alien-ml-rt-native")))))))
 
-;; Each default case selects the legacy cache while Pure-Alien is available, and the
-;; unchanged inode shows that no fresh compile, pure or legacy, replaced the daemon.
+;; Each default case takes the Pure Alien output even while a valid legacy cache sits at
+;; the requested path. That cache keeps its inode, so the rollback stays whole.
 (def- default-test ((self str) (root str) (bin str) (env (list any)) (mode (? str)) (name str)) -> nil (!io !fs-ro !exec)
   (let ((out (sh/path-join root name)))
     (seed-legacy! self root env mode bin "." out (cat out ".rt_src.sha256"))
-    (let* ((before (ino out)) (result (build self root env mode "--build" out)))
-      (check (cat name " selects and runs the legacy daemon rather than auto-selecting Pure-Alien")
-        (and (equal result (ok-line out)) (equal (run! (list out)) "Legacy fixture\n")
-             (equal before (ino out))
-             (sh/file-p (cat out ".rt_src.sha256")) (not (sh/file-p (cat out "-pure"))))))))
+    (let* ((before (ino out)) (pure (cat out "-pure")) (result (build self root env mode "--build" out)))
+      (check (cat name " selects and runs the Pure-Alien daemon beside the legacy cache")
+        (and (equal result (ok-line pure)) (equal (run! (list pure)) "Pure Alien fixture\n")
+             (pure-stamp-ok? pure) (equal before (ino out))
+             (equal (run! (list out)) "Legacy fixture\n")
+             (sh/file-p (cat out ".rt_src.sha256")))))))
 
 ;; Both modes get the exact same caller argument, including a space.
 (def- explicit-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
@@ -737,15 +741,15 @@
       (and (s/contains (build self cwd env "canonical" "--build" explicit)
              "ALIEN_ML_PURE_RT=canonical needs a checkout directory")
            (not (sh/file-p explicit)) (not (sh/file-p (cat explicit "-pure"))) (not (sh/file-p out))))
-    (check "canonical mode publishes and launches the default Pure-Alien daemon"
-      (and (equal (build self cwd env "canonical" "--build" root) (ok-line out))
+    (check "the unset default publishes and launches the canonical Pure-Alien daemon"
+      (and (equal (build self cwd env nil "--build" root) (ok-line out))
            (pure-stamp-ok? out) (equal (run! (list out)) "Pure Alien fixture\n")))
     (let ((before (ino out)) (stamp (read-file (cat out ".pure.sha256"))))
-      (check "a canonical rerun keeps the inode and stamp"
+      (check "a canonical rerun of the default keeps the inode and stamp"
         (and (equal (build self cwd env "canonical" "--build" root) (ok-line out))
              (equal before (ino out)) (equal stamp (read-file (cat out ".pure.sha256"))))))))
 
-;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
+;; Auto and the default fall back when the entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (sys-unlink (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
   (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
@@ -755,8 +759,9 @@
          (sidecar (rb/repo-sidecar-path bdir nil phash)))
     (seed-legacy! self cwd env "auto" bin root out sidecar)
     (let ((before (ino out)))
-      (check "auto with no Pure-Alien entry selects and runs the keyed legacy daemon"
+      (check "auto and the default with no Pure-Alien entry run the keyed legacy daemon"
         (and (equal (build self cwd env "auto" "--build" root) (ok-line out))
+             (equal (build self cwd env nil "--build" root) (ok-line out))
              (equal before (ino out)) (equal (run! (list out)) "Legacy fixture\n"))))))
 
 ;; A daemon wrapper must exec the exact path the builder returned, whatever the checkout is

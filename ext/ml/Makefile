@@ -1,5 +1,8 @@
-# Standalone host checks; no CUDA SDK or GPU needed.
-.DEFAULT_GOAL := test-host
+# On Linux a bare make builds the Pure Alien pair, which needs no legacy C source, leaf object,
+# CUDA SDK or GPU. test-host remains the named legacy route below, and Darwin keeps it as the
+# default until the Pure Alien builder has a route there.
+ML_HOST_OS := $(shell uname -s 2>/dev/null || echo unknown)
+.DEFAULT_GOAL := $(if $(filter Linux,$(ML_HOST_OS)),runtime-pure,test-host)
 .DELETE_ON_ERROR:
 .PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions test-host cpu-leaves sdk-adapters sdk-config-changed rt-pure lib-pure runtime-pure test-rt-aln-pure rt-pure-tools
 
@@ -14,7 +17,7 @@ CPU_LEAF_DEFS := -DALIEN_ML_HAVE_RT_OPS_LEAVES
 CPU_LEAF_OBJS := build/rt_ops_plan_leaves.o
 
 cpu-leaves:
-	@$(MAKE) --no-print-directory -C ../.. ml-cpu-leaves
+	@$(MAKE) --no-print-directory -C ../.. ML_RT_CUTOVER=0 ml-cpu-leaves
 
 # The Pure Alien runtime of rt_aln/, through the one set of rules in the top-level Makefile, so the
 # builder invocation and its output names exist in exactly one place. These build beside the default
@@ -48,6 +51,9 @@ runtime-pure: | rt-pure-tools
 test-rt-aln-pure: | rt-pure-tools
 	@$(MAKE) --no-print-directory -C ../.. test-ml-rt-aln-pure
 
+# The legacy host suites, named on purpose. Their recipes compile the C library, leaf builders and
+# CUDA/cuBLAS mocks directly, so deleting those files has to delete or convert this route in the
+# same wave. Nothing here is a prerequisite of runtime-pure, sdk-adapters or the root default.
 test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.

@@ -1299,12 +1299,13 @@ default names alone. Each recipe checks its output first and refuses an empty va
 directory, a `..` segment, a symlink in any prefix of the path, or any path whose lexical or canonical
 form lands on a legacy artifact. Normalization only ever says no here. The builder still gets the caller's spelling intact, because
 resolving a path for it would hide exactly the links its own `lstat` and `O_NOFOLLOW` checks exist to catch.
-`ALIEN_ML_PURE_RT` still selects the C daemon when it's unset, empty or `0`.
+The unset library default now follows the Makefile on Linux, and `0` names the legacy rollback.
 
 Moving the defaults is the second move, and it's step 3 below rather than a build cleanup anyone can do on the way
-past. It needs the pair to link with all `93` exports, the daemon to serve the backends the C daemon serves, a
-Darwin route (the builder makes native ELF for Linux only, while CI builds `ml-runtime` on macOS too), and the
-gates in step 2 on the exact tree being switched. The SDK adapters don't wait for any of that: `make -C ext/ml
+past. The Linux default now links the pair with all `93` exports through that switch, while Darwin keeps the legacy
+default because the builder makes native ELF for Linux only and CI builds `ml-runtime` on macOS too. That split
+doesn't retire the gates in step 2: the soak, hardware rows and deletion waves still have to prove the exact tree,
+and the legacy suites that audit packed PTX, relocated builds or C sanitizers name the rollback until they move. The SDK adapters don't wait for any of that: `make -C ext/ml
 sdk-adapters` already links each adapter with its Typed Alien-S helpers and the shader overlay the emitters write,
 and nothing else in `ext/ml/` takes part, so deleting the C runtime can't take them with it.
 

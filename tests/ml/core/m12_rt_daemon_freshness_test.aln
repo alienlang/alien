@@ -2033,7 +2033,8 @@
 
 ;; Closed allowlist of exact Make variable overrides needed by packed-build auditors (pins build dir to ext/ml/build).
 (def- safe-make-kv-p ((sv str)) -> bool
-  (or (equal sv "ML_GEN_PTX=1")
+  (or (equal sv "ML_RT_CUTOVER=0")
+      (equal sv "ML_GEN_PTX=1")
       (equal sv "ML_HSOC_GEN_PTX=1")
       (equal sv "ML_RT_PACK_PTX=1")))
 

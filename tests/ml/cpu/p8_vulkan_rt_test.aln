@@ -161,7 +161,7 @@
          (missing (sh/path-join tmp "no-icd.json"))
          (no-icd (list (cons "VK_DRIVER_FILES" missing) (cons "VK_ICD_FILENAMES" missing)
                    (cons "ALIEN_ML_DEVICE_ID" ""))))
-    (run! 300 (list make-bin "-j2" "ml-runtime" (cat "CC=" cc) (cat "ML_RT_BUILD=" dir) (cat "ML_RT_CFLAGS=" flags)) nil)
+    (run! 300 (list make-bin "-j2" "ml-runtime" "ML_RT_CUTOVER=0" (cat "CC=" cc) (cat "ML_RT_BUILD=" dir) (cat "ML_RT_CFLAGS=" flags)) nil)
     (run! 120 (list "build/alien-run" "--lib-dir" "lib" "tests/ml/fixtures/rt_ffi_abi_check.aln" cc) nil)
     (run! 60 (list "build/alien" "--target" (ch/host-target) "-O2" "--strict-types" "--verify-ir" "--lib-dir" "lib"
                 "--file" "tests/ml/fixtures/p8_vulkan_ffi_driver.aln" "--out-obj" (cat probe ".o")) nil)

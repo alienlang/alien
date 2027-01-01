@@ -48,7 +48,7 @@
 (def- audit-runtime-exports! () -> bool (!io !fs-ro !exec)
   (chk! "make -j4 ml-runtime ML_RT_PACK_PTX=1"
         (ch/run-step! "make -j4 ml-runtime ML_RT_PACK_PTX=1"
-                      (list "make" "-j4" "ml-runtime" "ML_RT_PACK_PTX=1")))
+                      (list "make" "-j4" "ml-runtime" "ML_RT_CUTOVER=0" "ML_RT_PACK_PTX=1")))
   (let ((is-mac (is-darwin-host?))
         (so "ext/ml/build/libalien_ml_rt.so")
         (dylib "ext/ml/build/libalien_ml_rt.dylib")

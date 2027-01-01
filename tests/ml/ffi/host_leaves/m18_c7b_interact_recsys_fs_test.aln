@@ -1050,7 +1050,7 @@
 
 (def- gate2-bootstrap-and-binary-audit! ((tmp str) (ml-build str)) -> (vec str) (!io !fs !fs-ro !exec !try)
   (let* ((mk-b (cat "ML_RT_BUILD=" ml-build))
-         (mk1 (sh/exec-cmd (append (cons "make" (make-jobs-args)) (list "ml-runtime" "ML_RT_PACK_PTX=1" mk-b)) ""))
+         (mk1 (sh/exec-cmd (append (cons "make" (make-jobs-args)) (list "ml-runtime" "ML_RT_CUTOVER=0" "ML_RT_PACK_PTX=1" mk-b)) ""))
          (_m1 (chk! (cat "bootstrap make ml-runtime failed: " (at mk1 2)) (fx= (at mk1 0) 0)))
          (rs-tgt (sh/path-join ml-build "alien-recsys-e2e"))
          (mk2 (sh/exec-cmd (list "make" mk-b rs-tgt (sh/path-join ml-build "rt_c7b_recsys_e2e_leaves.o")

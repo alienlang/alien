@@ -1545,10 +1545,9 @@ ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 # Builds only the freestanding W1C CPU leaf object (ext/ml/build/rt_ops_plan_leaves.o) for direct compiles of alien_ml_rt{,_lib}.c.
 ml-cpu-leaves: $(ML_CPU_LEAVES_OBJS)
 
-# The Pure Alien runtime of ext/ml/rt_aln/, beside the default rather than instead of it. Switching
-# ml-runtime or the library default waits for the parity, memory, performance and hardware gates of
-# docs/designs/ml/ext-ml-pure-alien-rt.md, and for a shared library that defines the whole ABI and a
-# daemon that serves every backend. Until then these targets must not overwrite a default artifact,
+# The Pure Alien runtime of ext/ml/rt_aln/. On Linux ml-runtime publishes it at the default paths
+# through the canonical rules below, while these side targets keep their own names for a pair or an
+# explicit output. They still must not overwrite a default artifact,
 # so the daemon takes the -pure name that lib/ml/runtime_build.aln already publishes for a checkout,
 # and the shared library keeps its SONAME in a folder of its own. The defaults alone don't prove
 # that, because all three outputs can be overridden, so ML_PURE_PATH_SH below checks each one.
@@ -1646,7 +1645,7 @@ ml_pure_one() { \
 		ml_pure_leg_lex=$$(ml_pure_lex "$$ml_pure_legacy") || return 1; \
 		ml_pure_leg=$$(ml_pure_rp "$$ml_pure_legacy") || return 1; \
 		if [ "$$ml_pure_lex_out" = "$$ml_pure_leg_lex" ] || [ "$$ml_pure_out" = "$$ml_pure_leg" ]; then \
-			printf 'ERROR: %s points to the legacy default artifact %s (given: %s); refusing to overwrite it with the Pure Alien runtime\n' \
+			printf 'ERROR: %s points to the default artifact %s (given: %s); refusing to overwrite it with the Pure Alien runtime\n' \
 				"$$1" "$$ml_pure_legacy" "$$2" >&2; return 1; \
 		fi; \
 	done; \
