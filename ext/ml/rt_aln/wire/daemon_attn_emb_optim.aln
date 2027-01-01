@@ -31,12 +31,12 @@
 ;;; invent semantics a client can't have meant. It answers ERR_UNSUPPORTED and names the
 ;;; defined optimizer steps instead of pretending to run one.
 ;;;
-;;; Two setup verbs sit outside this group, so the handlers' own refusals matter until those
-;;; groups land. PAGED_ATTN accepts only KV_POOL_ALLOC slots and refuses a plain tensor of
-;;; the same shape, and ADAMW_MULTI_STEP needs a writable f32[64] optimizer state of the
-;;; kind OPTIM_STATE_NEW creates. Neither verb fakes success without its setup, and neither
-;;; needs a change here when the setup verb arrives, because the state already lives in
-;;; ordinary runtime slots.
+;;; One setup verb still sits outside this group. PAGED_ATTN accepts only KV_POOL_ALLOC
+;;; slots, which wire.daemon_runtime serves, and it refuses a plain tensor of the same
+;;; shape. ADAMW_MULTI_STEP needs a writable f32[64] optimizer state of the kind
+;;; OPTIM_STATE_NEW creates, and that verb isn't routed yet. Neither verb fakes success
+;;; without its setup, and neither needs a change here when a setup verb arrives, because
+;;; the state already lives in ordinary runtime slots.
 ;;;
 ;;; A nil result means this module doesn't own the name, which is what lets cli_entry try
 ;;; cpu.static_dispatch next and keep its ERR_UNSUPPORTED list for names that still have no

@@ -462,7 +462,7 @@
 ;; Inline batches and plans, then decode in every ending. The hundred-operation batch and
 ;; the three-hundred-KV decode are the rows a 256-token splitter would have refused, and
 ;; the wrong-width plan has to fail before it runs rather than after a replay.
-(def- inline-checks ((fd i64)) -> (list str) (!net !try)
+(def- inline-program-checks ((fd i64)) -> (list str) (!net !try)
   (let* ((a (ok-tok "inline source" (rpc fd "V1 20 ARANGE f32 1 5") 2))
          (b (ok-tok "BATCH_INLINE"
               (rpc fd (cat "V1 21 BATCH_INLINE DONATE 0;OUTPUTS 1 1;NOPS 2;EW_UNARY relu h:" a ";CAST i32 r:0")) 2)))
@@ -596,7 +596,7 @@
     (unwind-protect
       (let ((fd (connect-sock (nth 1 parts))))
         (device-checks fd)
-        (shm-checks fd (nth 2 parts) (inline-checks fd))
+        (shm-checks fd (nth 2 parts) (inline-program-checks fd))
         (unix-close fd)
         (let ((w (xa-try (lambda () (proc-wait proc)))))
           (check "ring quit exit zero" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))

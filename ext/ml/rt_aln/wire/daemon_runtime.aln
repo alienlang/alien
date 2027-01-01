@@ -14,8 +14,9 @@
 ;;; staging on a CPU daemon and were never device verbs. KV_POOL_ALLOC and KV_POOL_APPLY come from
 ;;; cpu.compat_paged_fused_emb instead. The C daemon makes both of them CPU-only, their metadata
 ;;; lives in the tensor's own shape words, and neither one needs that module's session directory,
-;;; so routing the pair here needs no new session to open or tear down. The rest of that family
-;;; stays with the CPU and IO session, which binds the directory and unmaps its files. SLOT_INFO
+;;; so routing the pair here needs no new session to open or tear down. That family's
+;;; attention and embedding verbs run through wire.daemon_attn_emb_optim, while its file
+;;; and mapping verbs still wait for a session that binds their directory. SLOT_INFO
 ;;; had no owner anywhere, so this module implements it from the C daemon: one to sixteen
 ;;; handles, answered with
 ;;; dtype:numel pairs, and a handle that doesn't parse or doesn't live refuses the whole request.

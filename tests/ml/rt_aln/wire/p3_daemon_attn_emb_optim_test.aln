@@ -11,11 +11,10 @@
 ;;; - OPTIM_STEP stays a loud ERR_UNSUPPORTED, unowned names decline with nil, and a poisoned
 ;;;   session refuses even a well-formed owned verb before any kernel runs.
 ;;;
-;;; PAGED_ATTN and ADAMW_MULTI_STEP need setup verbs from other groups, so the fixtures create
-;;; their KV pools and optimizer state through the family entry points directly. That's the
-;;; honest edge of this suite: it proves the handlers and this routing, while the pool and
-;;; state verbs reach the socket with their own groups. The live socket itself is covered by
-;;; p3_verb_dispatch_parity_test, whose sweep pins these names' exact wire replies.
+;;; PAGED_ATTN and ADAMW_MULTI_STEP need setup from outside this group, so the fixtures create
+;;; their KV pools and optimizer state through the family entry points directly. The daemon
+;;; runtime suite runs the pool pair and paged attention together over one socket, while the
+;;; optimizer state verbs aren't routed yet. The live parity sweep pins the exact wire replies.
 ;;;
 ;;; Run from the repository root:
 ;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
