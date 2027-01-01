@@ -34,6 +34,7 @@
 (import abi_thunks :as th)
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 
 (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
@@ -338,16 +339,18 @@
     (expect name (list (at r 0) (fx>= (string-find (at r 1) "CHILD_OK" 0) 0) (at r 2)) (list 0 t ""))))
 ;; The same child under Memcheck, when this host has it. Definite and indirect leaks count as
 ;; errors beside invalid reads, and the summary line has to say zero, so a quiet exit from a
-;; Valgrind that never really ran can't pass for a clean one.
-(def- valgrind-child! ((name str) (env any) (args (list str))) -> bool (!io !fs-ro !exec)
+;; Valgrind that never really ran can't pass for a clean one. Uses the repository's canonical
+;; valgrind_support helper (which clears DEBUGINFOD_URLS and carries the narrow ld.so
+;; handle_preload_list/dl_main suppression anchored on ld-linux*.so*).
+(def- valgrind-child! ((name str) (dir str) (env any) (args (list str))) -> bool (!io !fs !fs-ro !exec)
   (let ((vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] Memcheck child: valgrind not found") t)
-      (let ((r (sh/exec-timeout 600 (cons (cons "DEBUGINFOD_URLS" "") env)
-                 (append (list vg "--tool=memcheck" "--leak-check=full" "--show-leak-kinds=all"
-                               "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
-                               (car (sys-argv)))
-                         args) "")))
+      (let* ((vg-args (append (list "--tool=memcheck" "--leak-check=full" "--show-leak-kinds=all"
+                                    "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                    (car (sys-argv)))
+                              args))
+             (r (sh/exec-timeout 600 env (vgs/valgrind-argv vg dir vg-args) "")))
         (expect name
           (list (at r 0) (fx>= (string-find (at r 1) "CHILD_OK" 0) 0)
                 (fx>= (string-find (at r 2) "ERROR SUMMARY: 0 errors" 0) 0))
@@ -948,14 +951,52 @@
                                           (cons "CC" cc)))
                         (list run "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda"
                               "ext/ml/diffusion/build_cupti_gate.aln" out) "")))))
-      (if make (sh/rm-rf (sh/path-join "ext/ml/diffusion" rel-dir)) t)
-      (expect "gate build with a named verifier" (list (at r 0) (at r 2)) (list 0 "")))
-    (expect "named-verifier gate loads" (not (= (c-dlopen out 2) 0)) t)
-    (let ((argv (read-file alien-log)) (ran (read-file verifier-log)))
-      (expect "compiler got --verify-ir" (fx>= (string-find argv "--verify-ir\n" 0) 0) t)
-      (expect "compiler got the named verifier"
-        (fx>= (string-find argv (cat "--ir-verify-bin\n" want-verifier "\n") 0) 0) t)
-      (expect "the named verifier actually ran" (fx>= (string-find ran "--strict-unpriv\n" 0) 0) t))))
+      (if make
+        (let* ((abs-lib (sh/path-join (or (sh/cwd) ".") "lib"))
+               (lib-copy (sh/path-join work "lib-copy"))
+               (make-cmd (lambda ((c str) (lc str)) -> (list str)
+                           (list make "-C" "ext/ml/diffusion" (cat "ALIEN=" wrapper)
+                                 (cat "ALIEN_RUN=" run) (cat "ALIEN_LIB=" lc)
+                                 (cat "ALIEN_IR_VERIFY=" abs-verifier) (cat "CC=" c)
+                                 (cat "BUILD_DIR=" build) (cat "HOST_BUILD_DIR=" host) out))))
+          (expect "gate build with a named verifier" (list (at r 0) (at r 2)) (list 0 ""))
+          (expect "named-verifier gate loads" (not (= (c-dlopen out 2) 0)) t)
+          (let ((argv (read-file alien-log)) (ran (read-file verifier-log)))
+            (expect "compiler got --verify-ir" (fx>= (string-find argv "--verify-ir\n" 0) 0) t)
+            (expect "compiler got the named verifier"
+              (fx>= (string-find argv (cat "--ir-verify-bin\n" want-verifier "\n") 0) 0) t)
+            (expect "the named verifier actually ran" (fx>= (string-find ran "--strict-unpriv\n" 0) 0) t))
+          ;; Establish a clean warm baseline using the exact tool spelling shared by all three
+          ;; rebuild legs so each leg isolates exactly one changed input.
+          (let ((r-base (sh/exec-timeout 600 env (make-cmd cc abs-lib) "")))
+            (expect "warm baseline build succeeds" (at r-base 0) 0))
+          ;; Leg 1: switching ALIEN_LIB to a copied tree must force a rebuild (stamp change).
+          (let ((r-cp (sh/exec-timeout 120 env (list "cp" "-a" abs-lib lib-copy) "")))
+            (expect "copy lib for ALIEN_LIB leg" (at r-cp 0) 0))
+          (write-file alien-log "")
+          (let ((r-al (sh/exec-timeout 600 env (make-cmd cc lib-copy) "")))
+            (expect "ALIEN_LIB swap rebuilds gate"
+              (list (at r-al 0) (fx> (len (read-file alien-log)) 0)) (list 0 t)))
+          ;; Leg 2: editing a transitive thunk import (elf.aln) in ALIEN_LIB must force a rebuild.
+          (let ((elf-copy (sh/path-join lib-copy "binary_mods/elf.aln")))
+            (write-file alien-log "")
+            (write-file elf-copy (cat (read-file elf-copy) "\n;; rebuild touch\n"))
+            (let ((r-elf (sh/exec-timeout 600 env (make-cmd cc lib-copy) "")))
+              (expect "editing transitive elf.aln forces rebuild"
+                (list (at r-elf 0) (fx> (len (read-file alien-log)) 0)) (list 0 t))))
+          ;; Leg 3 (last so its failure never poisons an earlier stamp): changing CC to false must
+          ;; force a rebuild and fail instead of exiting 0 warm.
+          (let ((r-cc (sh/exec-timeout 600 env (make-cmd "false" lib-copy) "")))
+            (expect "CC=false forces rebuild and fails" (not (= (at r-cc 0) 0)) t))
+          (sh/rm-rf (sh/path-join "ext/ml/diffusion" rel-dir)))
+        (progn
+          (expect "gate build with a named verifier" (list (at r 0) (at r 2)) (list 0 ""))
+          (expect "named-verifier gate loads" (not (= (c-dlopen out 2) 0)) t)
+          (let ((argv (read-file alien-log)) (ran (read-file verifier-log)))
+            (expect "compiler got --verify-ir" (fx>= (string-find argv "--verify-ir\n" 0) 0) t)
+            (expect "compiler got the named verifier"
+              (fx>= (string-find argv (cat "--ir-verify-bin\n" want-verifier "\n") 0) 0) t)
+            (expect "the named verifier actually ran" (fx>= (string-find ran "--strict-unpriv\n" 0) 0) t)))))))
 
 ;; Builds the gate objects for both ELF targets and runs the wrapper command the module header
 ;; documents, so neither AArch64 IR verification nor that command can rot unnoticed.
@@ -1072,6 +1113,7 @@
                   (cons "AD_CUPTI_GATE_POLICY" nil))
             (list "unload" gate hook linked))
           (valgrind-child! "Memcheck: the gate reads only its own copy of the loader name"
+            dir
             (list (cons "LD_PRELOAD" hook) (cons "AD_CUPTI_GATE_LIBRARY" nil)
                   (cons "AD_CUPTI_GATE_POLICY" nil))
             (list "unload" gate hook linked)))))
