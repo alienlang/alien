@@ -12,11 +12,11 @@
 ;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and RESET_PEAK. The same session owns the blob table,
 ;;; so it also answers UPLOAD, UPLOAD_INLINE, DOWNLOAD and DOWNLOAD_INLINE, which are host-side
 ;;; staging on a CPU daemon and were never device verbs. KV_POOL_ALLOC and KV_POOL_APPLY come from
-;;; cpu.compat_paged_fused_emb instead. The C daemon makes both of them CPU-only, their metadata
-;;; lives in the tensor's own shape words, and neither one needs that module's session directory,
-;;; so routing the pair here needs no new session to open or tear down. That family's
-;;; attention and embedding verbs run through wire.daemon_attn_emb_optim, while its file
-;;; and mapping verbs still wait for a session that binds their directory. SLOT_INFO
+;;; cpu.compat_paged_fused_emb instead, with TBE_MMAP_OPEN and TBE_MMAP_CLOSE beside them.
+;;; The C daemon makes the pools CPU-only, and a mapping needs a bound directory before
+;;; any client path can be judged, so this session opens that family's session in the
+;;; daemon directory with the FILE_READ roots and unmaps everything at close. That family's
+;;; attention and embedding verbs run through wire.daemon_attn_emb_optim. SLOT_INFO
 ;;; had no owner anywhere, so this module implements it from the C daemon: one to sixteen
 ;;; handles, answered with
 ;;; dtype:numel pairs, and a handle that doesn't parse or doesn't live refuses the whole request.
@@ -57,6 +57,7 @@
           daemon-runtime-dispatch! daemon-runtime-reply daemon-runtime-verb? daemon-runtime-shm)
   (import cpu.rt_iface :as rt)
   (import cpu.compat_paged_fused_emb :as pfe)
+  (import cpu.compat_hybrid_optim :as ho)
   (import cpu.static_dispatch :as cpud)
   (import engine_ext_multi :as ext)
   (import io.safetensors :as st)
@@ -69,6 +70,10 @@
 
   (type Reply (pair sym any))
 
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-realpath "realpath" ((path c-str) (buf c-ptr)) -> c-ptr)
+
   ;; The process-wide runtime session: the admin session, plus the state it was opened over.
   ;; The caller keeps the state and destroys it after daemon-runtime-close!.
   (struct DaemonRuntime (st rt/RtState) (admin admin/AdminSession) (ring shm/ShmLoop))
@@ -78,10 +83,10 @@
   (def- unrouted? ((verb str)) -> bool
     (or (equal verb "ALLOC") (s/starts-with verb "SHM_")))
 
-  ;; The CPU-only KV pool pair. Naming both here, rather than asking the family what it owns,
-  ;; keeps its file and mapping verbs out until a session binds their directory.
+  ;; The CPU-only KV pools and table mappings. Naming them here, rather than asking the
+  ;; family what it owns, keeps its quantized file packer out until a client needs it.
   (def- kv-pool-verb? ((verb str)) -> bool
-    (or (equal verb "KV_POOL_ALLOC") (equal verb "KV_POOL_APPLY")))
+    (member verb '("KV_POOL_ALLOC" "KV_POOL_APPLY" "TBE_MMAP_OPEN" "TBE_MMAP_CLOSE")))
 
   ;; True when this module answers verb. The entry point asks before it tries the CPU table,
   ;; so an admin name can never be shadowed by a CPU handler that happens to share it.
@@ -107,6 +112,16 @@
               ((eq (car done) 'ok) nil)
               (t done)))))
 
+  ;; Canonical spelling of the session directory, or the name as given. A configured
+  ;; TMPDIR may carry a ".." component, and the mapping session pins each component with
+  ;; O_NOFOLLOW, so it needs the directory itself rather than one spelling of it.
+  (def- canonical-dir ((dir str)) -> str !ffi
+    (let ((buf (c-malloc 4096)))
+      (if (= buf 0) dir
+        (let* ((got (c-realpath dir buf)) (out (if (= got 0) nil (ffi-read-cstr buf 4096))))
+          (c-free buf)
+          (if (and (stringp out) (s/starts-with out "/")) out dir)))))
+
   ;; Opens the admin session in the daemon session directory. Blobs live there, and FILE_READ
   ;; reads below that directory, /tmp and the roots the entry point collected from an absolute
   ;; TMPDIR and ALIEN_ML_PATH_ROOTS; the admin module's path guard still judges every path.
@@ -123,19 +138,26 @@
              (let ((bad (apply-pool-cap! (cdr made) pool-cap)))
                (if (not (null bad))
                  (progn (admin/admin-close! (cdr made)) bad)
-                 (let ((loop (shm/shm-loop-new (admin/admin-dir-fd (cdr made)) dir)))
-                   (if (null loop)
-                     (progn (admin/admin-close! (cdr made))
-                            (rt/err-val "ERR_OOM" "FFI handle table is full"))
-                     (rt/ok-val (make-daemonruntime st (cdr made) loop)))))))))))
+                 (let ((bound (pfe/compat-pfe-open! st (canonical-dir dir) roots)))
+                   (if (not (eq (car bound) 'ok))
+                     (progn (admin/admin-close! (cdr made)) bound)
+                     (let ((loop (shm/shm-loop-new (admin/admin-dir-fd (cdr made)) dir)))
+                       (if (null loop)
+                         (progn (pfe/compat-pfe-teardown! st) (admin/admin-close! (cdr made))
+                                (rt/err-val "ERR_OOM" "FFI handle table is full"))
+                         (rt/ok-val (make-daemonruntime st (cdr made) loop)))))))))))))
 
-  ;; Closes the ring, then removes blobs and ends the admin session. The ring goes first
-  ;; because it borrows the directory descriptor the admin session is about to close, and
-  ;; its close marks the header so a parked client wakes instead of hanging. Closing twice
-  ;; is harmless, as in both modules.
+  ;; Closes the ring, unmaps table files and forgets the optimizer guard accumulators,
+  ;; then removes blobs and ends the admin session. The ring goes first because it borrows
+  ;; the directory descriptor the admin session is about to close, and its close marks the
+  ;; header so a parked client wakes instead of hanging. Mappings go before the state can
+  ;; be destroyed, even when the session is poisoned. Closing twice is harmless throughout.
   (def daemon-runtime-close! ((r DaemonRuntime)) -> Reply !ffi
     (shm/shm-loop-destroy! (daemonruntime-ring r))
-    (admin/admin-close! (daemonruntime-admin r)))
+    (let ((maps (pfe/compat-pfe-teardown! (daemonruntime-st r))))
+      (ho/compat-ho-close-all! (daemonruntime-st r))
+      (let ((done (admin/admin-close! (daemonruntime-admin r))))
+        (if (eq (car maps) 'err) maps done))))
 
   ;; ---- SLOT_INFO ----
 

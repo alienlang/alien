@@ -419,6 +419,34 @@
     (cat "ERR " (str (fx+ id 2)) " 0 ERR_PARSE command too many tokens"))
   (fx+ id 3))
 
+;; Optimizer state, guards, mappings and the safetensors spelling answer with handler
+;; lines, not unknown verb. State and flag flows run for real, while the file verbs pin
+;; their exact refusals here and do their file work in the runtime suite.
+(def- check-ext-group ((fd i64) (id i64)) -> i64 (!net !try)
+  (let* ((st (ok-tok "OPTIM_STATE_NEW" (rpc-id fd id "OPTIM_STATE_NEW 8 2 0.5 2000") 2))
+         (flag (ok-tok "ALLOC flag" (rpc-id fd (fx+ id 1) "ALLOC i32 1") 2)))
+    (expect-line "OPTIM_STATE_READ" (rpc-id fd (fx+ id 2) (cat "OPTIM_STATE_READ " st))
+      (cat "OK " (str (fx+ id 2)) " 0 0 1 0 8 0 0 0"))
+    (expect-line "GRAD_FINITE_INIT" (rpc-id fd (fx+ id 3) (cat "GRAD_FINITE_INIT " flag))
+      (cat "OK " (str (fx+ id 3))))
+    (expect-line "GRAD_FINITE_POLL_ASYNC" (rpc-id fd (fx+ id 4) (cat "GRAD_FINITE_POLL_ASYNC " flag))
+      (cat "OK " (str (fx+ id 4)) " 1 none"))
+    (expect-line "GRAD_FINITE_INFO" (rpc-id fd (fx+ id 5) "GRAD_FINITE_INFO")
+      (cat "OK " (str (fx+ id 5)) " inits=1 checks=0 adamw=0 adagrad=0 advances=0 scale_sets=0 dry=0 polls=1 poll_ready=0 poll_pending=0 poll_waits=0 module=0 pinned=0"))
+    (expect-line "TBE_MMAP_OPEN arity" (rpc-id fd (fx+ id 6) "TBE_MMAP_OPEN")
+      (cat "ERR " (str (fx+ id 6)) " 0 ERR_PARSE TBE_MMAP_OPEN expects 3 or 4 args: <path> <dtype> <numel> [writable=0|1]"))
+    (expect-line "TBE_MMAP_CLOSE stale" (rpc-id fd (fx+ id 7) "TBE_MMAP_CLOSE 1")
+      (cat "ERR " (str (fx+ id 7)) " 0 ERR_STALE_HANDLE stale TBE mmap handle"))
+    (expect-line "SAFETENSORS_STAT" (rpc-id fd (fx+ id 8) "SAFETENSORS_STAT")
+      (cat "OK " (str (fx+ id 8)) " open_files=0 open_writers=0 tensors_loaded=0 bytes_loaded=0 load_ms=0.000 load_gbps=0.000 bytes_saved=0 pinned_bytes=0"))
+    (expect-line "SAFETENSORS_OPEN arity" (rpc-id fd (fx+ id 9) "SAFETENSORS_OPEN")
+      (cat "ERR " (str (fx+ id 9)) " 0 ERR_PARSE ST_OPEN: expected 1 arguments"))
+    (expect-line "ST_LOAD_QUANT_W4 arity" (rpc-id fd (fx+ id 10) "ST_LOAD_QUANT_W4")
+      (cat "ERR " (str (fx+ id 10)) " 0 ERR_PARSE SAFETENSORS_LOAD_QUANT_W4 expects a file id"))
+    (expect-line "SAFETENSORS_NOPE" (rpc-id fd (fx+ id 11) "SAFETENSORS_NOPE")
+      (cat "ERR " (str (fx+ id 11)) " 0 ERR_PARSE unknown SAFETENSORS verb"))
+    (free-each fd (list flag st) (fx+ id 12))))
+
 ;; Spawn one daemon and run every pinned request against it. On success the daemon removes
 ;; its own session folder. After a failure past READY, the unwind-protect kills and reaps
 ;; the daemon while that folder stays until a later daemon start in the same temporary root
@@ -479,7 +507,8 @@
         ;; Probe the 99 listed names, pin ADD and SUB values, and finish with the fallback samples.
         (let* ((after-sweep (sweep-unported fd folder 41)) (after-add (check-add-sub fd after-sweep))
                (after-g4 (check-group4 fd after-add)) (after-group (check-attn-group fd after-g4))
-               (next (check-multi-token-cap fd after-group)))
+               (after-ext (check-ext-group fd after-group))
+               (next (check-multi-token-cap fd after-ext)))
           (expect-line "NO_SUCH_VERB"
             (rpc-id fd next "NO_SUCH_VERB x")
             (cat "ERR " (str next) " 0 ERR_PARSE unknown verb"))

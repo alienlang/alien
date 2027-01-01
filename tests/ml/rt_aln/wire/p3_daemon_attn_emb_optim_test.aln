@@ -2,7 +2,7 @@
 ;;;
 ;;; The family suites already pin each handler in depth, so this file proves the join and
 ;;; doesn't copy their tables:
-;;; - All 21 claimed names are distinct, none belongs to cpu.static_dispatch, and each one
+;;; - All 36 claimed names are distinct, none belongs to cpu.static_dispatch, and each one
 ;;;   answers its exact zero-argument error without leaking a tensor or poisoning the state.
 ;;;   A name routed to a family that disowns it fails here by name.
 ;;; - Every wired verb runs once with values worked out by hand and read back from the tensors
@@ -11,10 +11,10 @@
 ;;; - OPTIM_STEP stays a loud ERR_UNSUPPORTED, unowned names decline with nil, and a poisoned
 ;;;   session refuses even a well-formed owned verb before any kernel runs.
 ;;;
-;;; PAGED_ATTN and ADAMW_MULTI_STEP need setup from outside this group, so the fixtures create
-;;; their KV pools and optimizer state through the family entry points directly. The daemon
-;;; runtime suite runs the pool pair and paged attention together over one socket, while the
-;;; optimizer state verbs aren't routed yet. The live parity sweep pins the exact wire replies.
+;;; PAGED_ATTN needs a pool from outside this group, so the fixture creates one through the
+;;; family entry point directly. Optimizer state and guard setup go through the adapter,
+;;; because a multi-tensor step that only works with state built behind the wire wouldn't
+;;; prove the socket flow. The daemon runtime suite runs those flows live as well.
 ;;;
 ;;; Run from the repository root:
 ;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
@@ -27,6 +27,7 @@
 (import cpu.compat_paged_fused_emb :as pfe)
 (import cpu.compat_hybrid_optim :as ho)
 (import wire.daemon_attn_emb_optim :as a)
+(import str :as s)
 
 ;; Raises with the failed check's name.
 (def- check ((label str) (yes bool)) -> bool
@@ -136,6 +137,21 @@
     (cons "LAYERNORM_BWD" "ERR_PARSE bad LAYERNORM_BWD args")
     (cons "ADAMW_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
     (cons "ADAMW_AMP_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
+    (cons "OPTIM_STATE_NEW" "ERR_PARSE expected init_scale growth_factor backoff_factor growth_interval")
+    (cons "OPTIM_STATE_READ" "ERR_PARSE optimizer state expects one handle")
+    (cons "OPTIM_STATE_SET" "ERR_PARSE expected state lr|scale value or state step n beta1 beta2")
+    (cons "OPTIM_STATE_DUMP" "ERR_PARSE optimizer state expects one handle")
+    (cons "OPTIM_STATE_RESTORE" "ERR_PARSE invalid optimizer checkpoint field count")
+    (cons "GRAD_FINITE_INIT" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_FINITE_CHECK" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_FINITE_POLL_ASYNC" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_FINITE_POLL_READ" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_FINITE_POLL_WAIT" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_FINITE_INFO" "OK inits=0 checks=0 adamw=0 adagrad=0 advances=0 scale_sets=0 dry=0 polls=0 poll_ready=0 poll_pending=0 poll_waits=0 module=0 pinned=0")
+    (cons "GRAD_GUARD_STEP_ADVANCE" "ERR_PARSE optim guard wrong argument count")
+    (cons "GRAD_GUARD_SCALE_SET" "ERR_PARSE optim guard wrong argument count")
+    (cons "ADAMW_STEP_GUARDED" "ERR_PARSE optim guard wrong argument count")
+    (cons "ROWWISE_ADAGRAD_GUARDED" "ERR_PARSE optim guard wrong argument count")
     (cons "OPTIM_STEP" "ERR_UNSUPPORTED OPTIM_STEP has no defined wire form; use OPTIM_ADAM_STEP, OPTIM_SGD_STEP or ADAMW_MULTI_STEP")
     (cons "OPTIM_ADAM_STEP" "ERR_INVALID_ARG Adam expects p g m v lr beta1 beta2 eps wd step [vmax]")
     (cons "OPTIM_SGD_STEP" "ERR_INVALID_ARG SGD expects p g velocity lr momentum dampening wd nesterov step")
@@ -178,12 +194,12 @@
 ;; Pins the inventory, the whole zero-argument sweep and the handoff.
 (def- test-routing ((st rt/RtState)) -> i64 !ffi
   (let ((names (a/daemon-attn-emb-optim-verb-names)))
-    (check "21 verbs" (fx= (length names) 21))
+    (check "36 verbs" (fx= (length names) 36))
     (no-dups names (map))
     (check "sweep table covers the inventory" (equal names (table-names (sweep-table) nil)))
     (sweep st (sweep-table))
     (check "sweep left no poison" (not (rt/rt-poisoned? st)))
-    (declines st (list "SHUTDOWN" "PING" "ADD" "TBE_FWD" "KV_POOL_ALLOC" "OPTIM_STATE_NEW"
+    (declines st (list "SHUTDOWN" "PING" "ADD" "TBE_FWD" "KV_POOL_ALLOC" "TBE_MMAP_OPEN" "HYBRID_TBE_FWD"
                        "SAMPLE_GREEDY" "KERNEL_LAUNCH" "DIST_INIT" "NO_SUCH_VERB" "argsort"))
     0))
 
@@ -353,9 +369,9 @@
 ;; ---- Optimizers and sampling ----
 
 ;; The multi-tensor steps with exact f32 and BF16 bits, then the refusals that must not
-;; update anything. The state comes from the family directly, as the header explains.
+;; update anything. The state comes from OPTIM_STATE_NEW through the adapter.
 (def- test-multi ((st rt/RtState)) -> i64 !ffi
-  (let* ((id (str (need "OPTIM_STATE_NEW" (ho/compat-ho-call st "OPTIM_STATE_NEW" (list "1" "2" "0.5" "7")))))
+  (let* ((id (str (ok st "OPTIM_STATE_NEW" (list "1" "2" "0.5" "7"))))
          (w (tensor st 0 (list 1) (list 3.0))) (g (tensor st 0 (list 1) (list 1.0)))
          (m (tensor st 0 (list 1) (list 2.0))) (v (tensor st 0 (list 1) (list 4.0)))
          (ag (tensor st 8 (list 1) nil)) (model (tensor st 8 (list 1) nil))
@@ -455,6 +471,57 @@
       (equal (i64s st (rt/tensorslot-handle step) 1) (list 8)))
     0))
 
+;; Optimizer state through the adapter, then a finite flag that skips one guarded step and
+;; lets the next one run. The checkpoint goes back through RESTORE unchanged, since state a
+;; client can read but not put back wouldn't carry training across processes.
+(def- test-state-guard ((st rt/RtState)) -> i64 !ffi
+  (let* ((id (str (ok st "OPTIM_STATE_NEW" (list "8" "2" "0.5" "2000"))))
+         (dump (ok st "OPTIM_STATE_DUMP" (list id)))
+         (flag (tensor st 2 (list 1) (list 0))) (bad (tensor st 0 (list 2) (list 1.0 0.0)))
+         (w (tensor st 0 (list 2) (list 2.0 3.0))) (g (tensor st 0 (list 2) (list 1.0 -1.0)))
+         (m (tensor st 0 (list 2) nil)) (v (tensor st 0 (list 2) nil))
+         (ctl (tensor st 1 (list 3) (list 0.0 1.0 1.0))) (inv (tensor st 0 (list 1) nil))
+         (sum (tensor st 0 (list 1) nil))
+         (adam (list (h w) (h g) (h m) (h v) (h flag) "1" "0" "0" "0.5" "0" "1")))
+    (check "new state read" (equal (ok st "OPTIM_STATE_READ" (list id)) "0 0 1 0 8 0 0 0"))
+    (ok st "OPTIM_STATE_SET" (list id "step" "3" "0.5" "0.25"))
+    (check "set step moved it" (equal (ok st "OPTIM_STATE_READ" (list id)) "0 0 1 3 8 0 0 0"))
+    (ok st "OPTIM_STATE_RESTORE" (cons id (s/split-ws dump)))
+    (check "restore brought the dump back"
+      (equal (ok st "OPTIM_STATE_READ" (list id)) "0 0 1 0 8 0 0 0"))
+    (expect-err st "OPTIM_STATE_READ plain tensor" "OPTIM_STATE_READ" (list (h w)) "ERR_INVALID_ARG")
+    (expect-err st "OPTIM_STATE_RESTORE short checkpoint" "OPTIM_STATE_RESTORE" (list id "0") "ERR_PARSE")
+    (ffi-write-i32 (rt/tensorslot-host-ptr bad) 4 2139095040)
+    (ok st "GRAD_FINITE_INIT" (list (h flag)))
+    (ok st "GRAD_FINITE_CHECK" (list (h bad) (h flag)))
+    (check "infinity set the flag" (fx= (ffi-read-u32 (rt/tensorslot-host-ptr flag) 0) 1))
+    (check "first poll ticket" (equal (ok st "GRAD_FINITE_POLL_ASYNC" (list (h flag))) "1 none"))
+    (check "poll wait verdict" (equal (ok st "GRAD_FINITE_POLL_WAIT" (list "1")) "1"))
+    (check "poll read verdict" (equal (ok st "GRAD_FINITE_POLL_READ" (list "1")) "1"))
+    (check "unknown ticket expired" (equal (ok st "GRAD_FINITE_POLL_READ" (list "99")) "expired"))
+    (ok st "ADAMW_STEP_GUARDED" adam)
+    (check "guarded step skipped the bad gradient"
+      (near? (f32s st (rt/tensorslot-handle w) 2) (list 2.0 3.0)))
+    (ok st "GRAD_FINITE_INIT" (list (h flag)))
+    (ok st "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h ctl) "0.5" "0.25"))
+    (ok st "GRAD_GUARD_SCALE_SET" (list (h inv) "0.25"))
+    (check "advance and scale lanes"
+      (and (fx= (ffi-read-u32 (rt/tensorslot-host-ptr ctl) 4) 1072693248)
+           (near? (f32s st (rt/tensorslot-handle inv) 1) (list 0.25))))
+    (ok st "ADAMW_STEP_GUARDED" adam)
+    (check "clean flag let AdamW run"
+      (near? (f32s st (rt/tensorslot-handle w) 2) (list 1.3333333 3.6666667)))
+    (ok st "ROWWISE_ADAGRAD_GUARDED" (list (h w) (h g) (h sum) (h flag) "1" "2" "1" "0" "1"))
+    (check "guarded rowwise sum of mean squares"
+      (near? (f32s st (rt/tensorslot-handle sum) 1) (list 1.0)))
+    (check "guard telemetry counted the flow"
+      (s/contains (ok st "GRAD_FINITE_INFO" nil) "checks=1"))
+    (expect-err st "GRAD_FINITE_INIT f32 flag" "GRAD_FINITE_INIT" (list (h w)) "BAD_DTYPE")
+    (expect-err st "GRAD_GUARD_SCALE_SET zero" "GRAD_GUARD_SCALE_SET" (list (h inv) "0") "BAD_ARG")
+    (expect-err st "GRAD_FINITE_POLL_WAIT junk ticket" "GRAD_FINITE_POLL_WAIT" (list "1x") "ERR_PARSE")
+    (ho/compat-ho-close-all! st)
+    0))
+
 ;; Poison wins over a well-formed owned verb, and unowned names still decline.
 (def- test-poison ((st rt/RtState)) -> i64 !ffi
   (let ((x (tensor st 2 (list 3) (list 1 1 2))))
@@ -477,7 +544,8 @@
     (test-ordering-norm st)
     (test-multi st)
     (test-optim-sample st)
+      (test-state-guard st)
     (test-poison st)
     (rt/rt-state-destroy! st)
-    (print "[PASS] p3_daemon_attn_emb_optim: 20 verbs wired with exact values and refusals, OPTIM_STEP refused")
+    (print "[PASS] p3_daemon_attn_emb_optim: 35 verbs wired with exact values and refusals, OPTIM_STEP refused")
     0))

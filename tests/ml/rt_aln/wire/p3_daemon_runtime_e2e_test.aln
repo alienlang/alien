@@ -1452,6 +1452,7 @@
         (expect-ok "ping" fd cell "PING" "PONG")
         (inline-checks fd cell folder)
         (transfer-blob-checks fd cell folder tmp)
+        (state-mapping-checks fd cell tmp)
         (let* ((k (kv-checks fd cell)) (toks (ok-toks "leftover download" fd cell (cat "DOWNLOAD " k))))
           (check "leftover blob present" (not (null (sys-lstat (nth 3 toks)))))
           (expect-ok "shutdown" fd cell "SHUTDOWN" "BYE")
@@ -1505,20 +1506,18 @@
         (check "full folder emptied by close" (or (null left) (and (not (integerp left)) (fx= (len left) 0)))))
       t)))
 
-;; A truncated mapping, a CUDA state and a poisoned one. The daemon can't create a mapping
-;; yet, so the mapping comes from cpu.compat_paged_fused_emb directly and the download still
-;; goes through the admin session that serves the socket.
+;; A truncated mapping, a CUDA state and a poisoned one. The runtime session creates the
+;; mapping itself now, and its close unmaps what's left even after the poison below.
 (def- direct-checks ((tmp str)) -> bool (!actors !ffi !fs !fs-ro !exec !try)
   (let ((dir (sh/path-join tmp "direct")))
     (check "direct dir" (sh/mkdir-p dir))
     (let* ((st (rt/rt-state-new 1)) (made (dr/daemon-runtime-open st dir nil 0)))
       (check "direct runtime" (eq (car made) 'ok))
       (let ((run (cdr made)) (small (sh/path-join dir "small.bin")) (large (sh/path-join dir "large.bin")))
-        (check "pfe open" (eq (car (pfe/compat-pfe-open! st dir nil)) 'ok))
         (write-file small (pattern 512))
         (write-file large (pattern 4096))
-        (let* ((a (pfe/compat-pfe-call st "TBE_MMAP_OPEN" (list small "u8" "512")))
-               (b (pfe/compat-pfe-call st "TBE_MMAP_OPEN" (list large "u8" "4096"))))
+        (let* ((a (dr/daemon-runtime-dispatch! run 0 1 "TBE_MMAP_OPEN" (list small "u8" "512") ""))
+               (b (dr/daemon-runtime-dispatch! run 0 1 "TBE_MMAP_OPEN" (list large "u8" "4096") "")))
           (check "mappings open" (and (eq (car a) 'ok) (eq (car b) 'ok)))
           (same "mapped inline before truncate"
                 (direct-text (dr/daemon-runtime-dispatch! run 0 1 "DOWNLOAD_INLINE" (list (str (cdr a))) ""))
@@ -1556,7 +1555,6 @@
         (same "poisoned kv"
               (direct-text (dr/daemon-runtime-dispatch! run 0 9 "KV_POOL_ALLOC" nil ""))
               "ERR_SESSION_POISONED session is poisoned")
-        (pfe/compat-pfe-teardown! st)
         (dr/daemon-runtime-close! run)
         (rt/rt-state-destroy! st)
         t))))

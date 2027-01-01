@@ -25,7 +25,7 @@
 ;;; Supported verb families:
 ;;; PING, VERSION, INFO, QUIT, SHUTDOWN, SYNC (OK no-op on CPU)
 ;;; cpu.static_dispatch verbs via cpu.static_dispatch (RESHAPE is here)
-;;; 14 io.safetensors verbs via io.safetensors (ST_TEARDOWN takes no args)
+;;; io.safetensors verbs under both spellings, W4 loaders included
 ;;; GGUF_* (8) via io.gguf, CKPT_SAVE/VERIFY/LOAD/MANIFEST via io.checkpoint
 ;;; ALLOC, FREE, GET, MATMUL core verbs
 ;;; Admin, transfers, KV pools, SLOT_INFO and EXT_MULTI through wire.daemon_runtime
@@ -52,6 +52,7 @@
 (import io.checkpoint :as ckpt)
 (import io.gguf :as gg)
 (import io.safetensors :as st)
+(import io.safetensors_w4 :as w4)
 (import io.wire_reply_v1 :as v1)
 (import submods_daemon_cli :as d)
 (import io.compat_arrow_ckpt_bulk :as compat)
@@ -111,7 +112,7 @@
     " --version | --help\n"
     "Pure Alien UDS READY daemon, CPU backend only.\n"
     "Supported: PING, VERSION, INFO, QUIT, SHUTDOWN, SYNC,\n"
-    " cpu.static_dispatch verbs (incl. RESHAPE), 14 io.safetensors verbs,\n"
+    " cpu.static_dispatch verbs (incl. RESHAPE), safetensors and W4 verbs,\n"
     " GGUF_* (8), CKPT_* (4), ALLOC, FREE, GET, MATMUL,\n"
     " EPOCH_*, BLOB_*, BATCH_RUN, PLAN_*, FILE_READ, SET_*, CU_POOL_*,\n"
     " RESET_PEAK, UPLOAD, UPLOAD_INLINE, DOWNLOAD, DOWNLOAD_INLINE,\n"
@@ -387,20 +388,31 @@
     (rt/err-val "ERR_PARSE" "MATMUL expects a b")
     (cpud/cpu-dispatch-verb st "CPU_MT_GEMM_F32" args)))
 
-;; The 14 io.safetensors verbs through the exported typed entry point.
-;; The per-verb handlers are private, so dispatch goes via safetensors-call!.
-;; Names are listed statically to keep hot dispatch free of dynamic dispatch.
+;; The io.safetensors verbs through the exported typed entry point, under both
+;; spellings. C clients send SAFETENSORS_*, so those names map onto the ST_* handler
+;; in the same context, which means a file opened under either spelling loads under
+;; the other. ST_TEARDOWN has no C spelling, so its alias stays unknown rather than
+;; invented, and an unknown SAFETENSORS_* name keeps the C refusal. The W4 loaders
+;; read through that same context for the same reason.
 (def st-dispatch ((ctx int) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
-  (cond
-    ((equal verb "ST_TEARDOWN")
-      (if (not (fx= (length args) 0))
-        (rt/err-val "ERR_PARSE" "ST_TEARDOWN takes no args")
-        (st/safetensors-teardown! ctx st)))
-    ((member verb (list "ST_OPEN" "ST_OPEN_INDEX" "ST_CLOSE" "ST_LIST" "ST_INFO"
-          "ST_LOAD" "ST_LOAD_INTO" "ST_LOAD_SLICE_INTO" "ST_SAVE_BEGIN"
-          "ST_SAVE_ADD" "ST_SAVE_COMMIT" "ST_SAVE_ABORT" "ST_STAT"))
-      (st/safetensors-call! ctx st verb args))
-    (t (rt/err-val "ERR_PARSE" "unknown verb"))))
+  (let ((name (if (s/starts-with verb "SAFETENSORS_") (cat "ST_" (sub verb 12 (len verb))) verb)))
+    (cond
+      ((equal verb "ST_TEARDOWN")
+        (if (not (fx= (length args) 0))
+          (rt/err-val "ERR_PARSE" "ST_TEARDOWN takes no args")
+          (st/safetensors-teardown! ctx st)))
+      ((equal name "ST_LOAD_QUANT_W4")
+        (w4/w4-load! (lambda ((state rt/RtState) (v str) (xs (list str))) -> (pair sym any)
+                       (st/safetensors-call! ctx state v xs)) st args))
+      ((equal name "ST_LOAD_QUANT_W4_SLICE")
+        (w4/w4-load-slice! (lambda ((state rt/RtState) (v str) (xs (list str))) -> (pair sym any)
+                             (st/safetensors-call! ctx state v xs)) st args))
+      ((member name (list "ST_OPEN" "ST_OPEN_INDEX" "ST_CLOSE" "ST_LIST" "ST_INFO"
+            "ST_LOAD" "ST_LOAD_INTO" "ST_LOAD_SLICE_INTO" "ST_SAVE_BEGIN"
+            "ST_SAVE_ADD" "ST_SAVE_COMMIT" "ST_SAVE_ABORT" "ST_STAT"))
+        (st/safetensors-call! ctx st name args))
+      ((s/starts-with verb "SAFETENSORS_") (rt/err-val "ERR_PARSE" "unknown SAFETENSORS verb"))
+      (t (rt/err-val "ERR_PARSE" "unknown verb")))))
 
 ;; GGUF verbs. Every name has a direct handler.
 (def gg-dispatch ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
@@ -545,7 +557,7 @@
     ((equal verb "FREE") (core-free st args))
     ((equal verb "GET") (core-get st args))
     ((equal verb "MATMUL") (core-matmul st args))
-    ((s/starts-with verb "ST_") (st-dispatch ctx st verb args))
+    ((or (s/starts-with verb "ST_") (s/starts-with verb "SAFETENSORS_")) (st-dispatch ctx st verb args))
     ((s/starts-with verb "GGUF_") (gg-dispatch st verb args))
     ((s/starts-with verb "CKPT_") (ck-dispatch st verb args))
     (t

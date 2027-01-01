@@ -1,7 +1,7 @@
 ;;; ext/ml/rt_aln/wire/daemon_attn_emb_optim.aln -- Attention, embedding, RecSys, norm, optimizer and sampling verbs for the CPU daemon
 ;;;
-;;; The Pure Alien daemon used to answer ERR_UNSUPPORTED for all 21 names below, even though
-;;; landed CPU families already implemented 20 of them with their argument orders, bounds,
+;;; The Pure Alien daemon used to answer ERR_UNSUPPORTED or unknown verb for the names below,
+;;; even though landed CPU families already implemented all but one with their argument orders, bounds,
 ;;; dtype checks and error codes. This module is only the join between wire.cli_entry and
 ;;; those families. It owns no kernel and no argument parser, because a second copy of a
 ;;; handler's checks here could only drift from the handler itself.
@@ -11,7 +11,10 @@
 ;;;                                JAGGED_TO_PADDED, PADDED_TO_JAGGED, HSTU_ATTN_FWD, HSTU_ATTN_BWD
 ;;;   cpu.compat_tensor_quant      ARGSORT, TOPK_F32, BUCKETIZE, UNIQUE_CONSECUTIVE,
 ;;;                                LAYERNORM_FWD, LAYERNORM_BWD
-;;;   cpu.compat_hybrid_optim      ADAMW_MULTI_STEP, ADAMW_AMP_MULTI_STEP
+;;;   cpu.compat_hybrid_optim      ADAMW_MULTI_STEP, ADAMW_AMP_MULTI_STEP, the five
+;;;                                OPTIM_STATE_* verbs, the six GRAD_FINITE_* verbs,
+;;;                                GRAD_GUARD_STEP_ADVANCE, GRAD_GUARD_SCALE_SET and the
+;;;                                two guarded steps
 ;;;   cpu.optim_sched              OPTIM_ADAM_STEP, OPTIM_SGD_STEP
 ;;;   cpu.sampling                 SAMPLE_TOPK_TOPP
 ;;;
@@ -31,12 +34,12 @@
 ;;; invent semantics a client can't have meant. It answers ERR_UNSUPPORTED and names the
 ;;; defined optimizer steps instead of pretending to run one.
 ;;;
-;;; One setup verb still sits outside this group. PAGED_ATTN accepts only KV_POOL_ALLOC
-;;; slots, which wire.daemon_runtime serves, and it refuses a plain tensor of the same
-;;; shape. ADAMW_MULTI_STEP needs a writable f32[64] optimizer state of the kind
-;;; OPTIM_STATE_NEW creates, and that verb isn't routed yet. Neither verb fakes success
-;;; without its setup, and neither needs a change here when a setup verb arrives, because
-;;; the state already lives in ordinary runtime slots.
+;;; The setup lives beside the verbs that need it now. PAGED_ATTN accepts only
+;;; KV_POOL_ALLOC slots, which wire.daemon_runtime serves, and it refuses a plain tensor
+;;; of the same shape. ADAMW_MULTI_STEP needs the writable f32[64] state OPTIM_STATE_NEW
+;;; creates here, and the guard verbs share the accumulators the runtime session closes.
+;;; HYBRID_TBE_* and PLAN_DECODE_GREEDY stay with their own providers, since the hybrid
+;;; tables need a resident cache and decode needs the plan store.
 ;;;
 ;;; A nil result means this module doesn't own the name, which is what lets cli_entry try
 ;;; cpu.static_dispatch next and keep its ERR_UNSUPPORTED list for names that still have no
@@ -60,6 +63,11 @@
           "ROWWISE_ADAGRAD_PARAM" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD"
           "HSTU_ATTN_BWD" "ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
           "LAYERNORM_FWD" "LAYERNORM_BWD" "ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP"
+          "OPTIM_STATE_NEW" "OPTIM_STATE_READ" "OPTIM_STATE_SET" "OPTIM_STATE_DUMP"
+          "OPTIM_STATE_RESTORE" "GRAD_FINITE_INIT" "GRAD_FINITE_CHECK"
+          "GRAD_FINITE_POLL_ASYNC" "GRAD_FINITE_POLL_READ" "GRAD_FINITE_POLL_WAIT"
+          "GRAD_FINITE_INFO" "GRAD_GUARD_STEP_ADVANCE" "GRAD_GUARD_SCALE_SET"
+          "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED"
           "OPTIM_STEP" "OPTIM_ADAM_STEP" "OPTIM_SGD_STEP" "SAMPLE_TOPK_TOPP"))
 
   ;; Family of an owned name, or 0 when this module doesn't own it. One case keeps the
@@ -71,7 +79,11 @@
         "HSTU_ATTN_BWD") 1)
       (("ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE" "LAYERNORM_FWD"
         "LAYERNORM_BWD") 2)
-      (("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP") 3)
+      (("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "OPTIM_STATE_NEW" "OPTIM_STATE_READ"
+        "OPTIM_STATE_SET" "OPTIM_STATE_DUMP" "OPTIM_STATE_RESTORE" "GRAD_FINITE_INIT"
+        "GRAD_FINITE_CHECK" "GRAD_FINITE_POLL_ASYNC" "GRAD_FINITE_POLL_READ"
+        "GRAD_FINITE_POLL_WAIT" "GRAD_FINITE_INFO" "GRAD_GUARD_STEP_ADVANCE"
+        "GRAD_GUARD_SCALE_SET" "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED") 3)
       ("OPTIM_STEP" 4)
       (("OPTIM_ADAM_STEP" "OPTIM_SGD_STEP") 5)
       ("SAMPLE_TOPK_TOPP" 6)
