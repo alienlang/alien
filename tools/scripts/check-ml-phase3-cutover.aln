@@ -145,8 +145,9 @@
            "simd_v512_rl.als simd_v512_sampling.als simd_v512_signal.als simd_v512_sparse.als simd_v512_ssm.als "
            "simd_v512_tbe.als simd_v512_topk.als simd_v512_vision.als simd_v512_vnni_q4.als"))
     (cons "ext/ml/rt_aln/cpu/simd/v128"
-      (cat "simd_v128_conv.als simd_v128_diffusion.als simd_v128_fp8_w8a8.als simd_v128_layout.als "
-           "simd_v128_lora.als simd_v128_loss.als simd_v128_metrics.als simd_v128_ml.als simd_v128_moe.als "
+      (cat "simd_v128_conv.als simd_v128_diffusion.als simd_v128_fp8_w8a8.als simd_v128_kmeans.als "
+           "simd_v128_layout.als simd_v128_lora.als simd_v128_loss.als simd_v128_metrics.als simd_v128_ml.als "
+           "simd_v128_moe.als simd_v128_optim.als "
            "simd_v128_pool.als simd_v128_quant.als simd_v128_quant_fp4.als simd_v128_recsys.als "
            "simd_v128_sampling.als simd_v128_sparse.als simd_v128_stats.als simd_v128_tbe.als simd_v128_topk.als "
            "simd_v128_vision.als"))
@@ -155,7 +156,7 @@
            "simd_v256_kmeans.als simd_v256_kv_cache.als simd_v256_layout.als simd_v256_lora.als simd_v256_loss.als "
            "simd_v256_ml.als simd_v256_moe.als simd_v256_optim.als simd_v256_pool.als simd_v256_quant.als "
            "simd_v256_quant_cast.als simd_v256_recsys.als simd_v256_rl.als simd_v256_sampling.als "
-           "simd_v256_signal.als simd_v256_sparse.als simd_v256_stats.als simd_v256_tbe.als simd_v256_topk.als "
+           "simd_v256_signal.als simd_v256_sparse.als simd_v256_ssm.als simd_v256_stats.als simd_v256_tbe.als simd_v256_topk.als "
            "simd_v256_vision.als simd_v256_vnni_q4.als"))
     (cons "ext/ml/rt_aln/cuda"
       (cat "ad_cupti_gate_pure.aln cuda_core_vision.aln cuda_core_vision_ctx.aln cuda_core_vision_lt.aln "
@@ -245,7 +246,7 @@
            "engine_diffusion_ops.aln engine_diffusion_plan.aln engine_diffusion_weights.aln engine_dw_gpu.aln "
            "engine_dw_gpu_gate.als engine_dw_gpu_ops.aln engine_dw_gpu_plan.aln engine_ext_multi.aln engine_fsm.aln "
            "engine_moe_plan.als engine_recsys_e2e.aln engine_recsys_e2e_ckpt.aln engine_recsys_e2e_config.aln "
-           "engine_recsys_e2e_cuda.aln engine_recsys_e2e_shard.aln engine_rocm.aln engine_rocm_abi.aln "
+           "engine_recsys_e2e_cuda.aln engine_recsys_e2e_main.aln engine_recsys_e2e_shard.aln engine_rocm.aln engine_rocm_abi.aln "
            "engine_serve.aln engine_serve_fsm.als engine_serve_plan.als engine_train_arena.als engine_train_moe.aln "
            "engine_train_moe_eng_moe.aln engine_train_moe_moe.aln engine_train_moe_ops.aln engine_train_moe_plan.aln "
            "engine_train_moe_train.aln engine_vlm_arena.als engine_vlm_embed.aln engine_vlm_embed_core.aln "
@@ -270,17 +271,19 @@
            "submods_kernel_load_host.aln submods_media_serve.aln submods_registry.aln submods_vk_core.aln "
            "submods_vk_drv.aln submods_vk_metal.aln"))
     (cons "ext/ml/rt_aln/submods_gpu_dispatch"
-      (cat "dist_nccl_dispatch.aln gpu_dispatch_core.aln gpu_dispatch_execute.aln gpu_dispatch_metal.aln "
-           "gpu_dispatch_plan.aln gpu_dispatch_vk.aln"))
+      (cat "dist_nccl_dispatch.aln gpu_bootstrap.aln gpu_dispatch_core.aln gpu_dispatch_execute.aln "
+           "gpu_dispatch_metal.aln gpu_dispatch_plan.aln gpu_dispatch_vk.aln"))
     (cons "ext/ml/rt_aln/wire"
-      (cat "cache_dir.aln cli_entry.aln core_admin_verbs.aln core_verbs.aln daemon_cpu_io_verbs.aln "
-           "daemon_dispatch_chain.aln daemon_info_telemetry.aln daemon_plan_replay.aln daemon_runtime.aln "
-           "daemon_shm_loop.aln elem_verbs.aln shm_ring.aln socket_io.aln transport.aln verb_registry.aln"))))
+      (cat "cache_dir.aln cli_cuda_host_kernels.aln cli_cuda_live_streams.aln cli_cuda_session_dispatch.aln "
+           "cli_entry.aln core_admin_verbs.aln core_verbs.aln daemon_attn_emb_optim.aln daemon_cpu_io_verbs.aln "
+           "daemon_dispatch_chain.aln daemon_info_telemetry.aln daemon_plan_kernel_shm.aln daemon_plan_replay.aln "
+           "daemon_runtime.aln daemon_shm_loop.aln dist_cpu_hook.aln elem_verbs.aln session_dir.aln shm_ring.aln "
+           "socket_io.aln transport.aln verb_registry.aln"))))
 
 (def- rt-aln-groups () -> (list (pair str str))
   (append (rt-aln-groups-a) (rt-aln-groups-b)))
 
-;; Exact paths of the 511 files of the Pure Alien runtime manifest.
+;; Exact paths of the 526 files of the Pure Alien runtime manifest.
 (def- rt-aln-files () -> (list str) (manifest-paths (rt-aln-groups) "" nil))
 
 ;; Frozen emitter paths, grouped only to keep the inventory readable. Never derive it from the tree being checked.
@@ -1458,21 +1461,118 @@
            (if (equal kind (cond ((equal (at k 1) "") "file") ((emitter-p (at k 0)) "emitter") (t "module"))) (cons k acc) acc))
          nil srcs))
 
+;; Typed Alien-S sources whose address policy the caller selects, as #(path x86-64 selector AArch64 selector extra flag).
+;; Typed Alien-S can't ask which architecture it's building for, so these files hold no leaves until a selector
+;; names one. The gate builds both targets with their matching selectors, since checking only the host would
+;; leave the other address policy unverified. A source without its selector gets the plain check instead, which
+;; keeps fixture stubs honest and still refuses a real file that lost its selectors.
+(def- alien-s-selectors () -> (list (tuple str str str str))
+  (list
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_audio.als" "v128-audio-x64" "v128-audio-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_bf16.als" "v128-bf16-x64" "v128-bf16-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_elem.als" "v128-elem-x64" "v128-elem-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_fft.als" "v128-fft-kernels,v128-fft-x64" "v128-fft-kernels,v128-fft-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_gnn.als" "v128-gnn-x64" "v128-gnn-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_quant_cast.als" "v128-qcast-x64" "v128-qcast-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_signal.als" "v128-sig-x64" "v128-sig-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/simd_v128_vnni_q4.als" "v128-vnni-q4-kernels,v128-vnni-q4-x64"
+         "v128-vnni-q4-kernels,v128-vnni-q4-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_diffusion.als" "v128-diff-common-src,v128-diff-tbi-x64-src"
+         "v128-diff-common-src,v128-diff-tbi-a64-src" "--allow-static-mut")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_fp8_w8a8.als" "v128-fp8-w8a8-x64" "v128-fp8-w8a8-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_kmeans.als" "v128-kmeans-x64" "v128-kmeans-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_layout.als" "v128-layout-x64" "v128-layout-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_loss.als" "v128-loss-x64" "v128-loss-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_metrics.als" "v128-metrics-x64" "v128-metrics-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_moe.als" "v128-moe-x64" "v128-moe-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_optim.als" "v128-optim-x64" "v128-optim-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant.als" "v128-quant-x64" "v128-quant-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als" "v128-quant-fp4-x64" "v128-quant-fp4-a64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_recsys.als" "recsys-x86-64" "recsys-aarch64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_sparse.als" "sparse-kernels,sparse-x86-64"
+         "sparse-kernels,sparse-aarch64" "")
+    (vec "ext/ml/rt_aln/cpu/simd/v128/simd_v128_stats.als" "v128-stats-x64" "v128-stats-a64" "")))
+
+;; Hook sources that form one module with their policy, as #(path policy extern leaves). Their real builders in
+;; build_interpose.aln and build_gate_z.aln join the pair and name the same imports.
+(def- alien-s-joined () -> (list (tuple str str str))
+  (list
+    (vec "ext/ml/diffusion/ad_malloc_interpose.als" "ext/ml/rt_aln/engines/engine_diffusion_interpose.als"
+         "dlsym:2,dladdr:2,strlen:1,ad_errno_at:0,ad_call:7,ad_tls:0,ad_pool_at:0,ad_name:1")
+    (vec "ext/ml/dw_gpu/dw_gate_z_preload.als" "ext/ml/rt_aln/engines/engine_dw_gpu_gate.als"
+         (cat "dlsym:2,dlopen:2,dladdr:2,dw_call:7,dw_tls:0,dw_errno_at:0,dw_name:1,dw_boot_at:0,dw_bufs_at:0,"
+              "dw_on_request_at:0,dw_on_complete_at:0,dw_on_call_at:0"))))
+
+;; The selector row of rel, or nil.
+(def- alien-s-selector ((rel str) (rows (list (tuple str str str str)))) -> (? (tuple str str str str))
+  (cond ((null rows) nil) ((equal (at (car rows) 0) rel) (car rows)) (t (alien-s-selector rel (cdr rows)))))
+
+;; The joined-module row of rel, or nil.
+(def- alien-s-join ((rel str) (rows (list (tuple str str str)))) -> (? (tuple str str str))
+  (cond ((null rows) nil) ((equal (at (car rows) 0) rel) (car rows)) (t (alien-s-join rel (cdr rows)))))
+
+;; Permissions a standalone Typed Alien-S source needs. The bridge storage leaves own static state and call C,
+;; which is why the runtime builder gives them both flags.
+(def- alien-s-flags ((rel str)) -> (list str)
+  (if (or (alien-s-aln-p rel)
+          (member rel (list "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_storage.als"
+                            "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als")))
+    (list "--allow-static-mut" "--allow-extern-c")
+    nil))
+
+;; One job that compiles a Typed Alien-S source the way its real builder does.
+(def- alien-s-spec ((tree str) (tmp str) (alien-bin str) (rel str))
+  -> (tuple str (list str) (? (list (pair str str))) str (? i64)) (!fs !fs-ro !try)
+  (let* ((out (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".o")))
+         (src (or (read-or-nil tree rel) ""))
+         (sel (alien-s-selector rel (alien-s-selectors)))
+         (join (alien-s-join rel (alien-s-joined)))
+         (policy (if (null join) nil (read-or-nil tree (at join 1)))))
+    (cond
+      ((and (not (null sel)) (s/contains src (car (s/split-char (at sel 1) 44))))
+       (vec rel
+            (append (list "sh" "-c"
+                          (cat "a=$1; f=$2; o=$3; x=$4; y=$5; shift 5; "
+                               "\"$a\" --alien-s --allow-fp-simd --file \"$f\" --out-obj \"$o.x64\" "
+                               "--target x86-64-linux --quoted-def \"$x\" \"$@\" && "
+                               "\"$a\" --alien-s --allow-fp-simd --file \"$f\" --out-obj \"$o.a64\" "
+                               "--target aarch64-linux --quoted-def \"$y\" \"$@\"")
+                          "sh" alien-bin (sh/path-join tree rel) out (at sel 1) (at sel 2))
+                    (if (equal (at sel 3) "") nil (list (at sel 3))))
+            nil tree nil))
+      ((and (not (null join)) (stringp policy))
+       (let ((w (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".joined.als"))))
+         (sh/write-atomic w (cat policy src) 420)
+         (vec rel
+              (list alien-bin "--alien-s" "--allow-fp-simd" "--file" w "--out-obj" out
+                    "--allow-static-mut" "--allow-extern-leaf" (at join 2))
+              nil tree nil)))
+      (t
+       (vec rel
+            (append (list alien-bin "--alien-s" "--allow-fp-simd" "--file" (sh/path-join tree rel) "--out-obj" out)
+                    (alien-s-flags rel))
+            nil tree nil)))))
+
+;; Jobs for the Typed Alien-S sources among rels. Plain recursion, because a job may write a joined module.
+(def- alien-s-specs ((tree str) (tmp str) (alien-bin str) (rels (list str))
+                     (acc (list (tuple str (list str) (? (list (pair str str))) str (? i64)))))
+  -> (list (tuple str (list str) (? (list (pair str str))) str (? i64))) (!fs !fs-ro !try)
+  (if (null rels)
+    acc
+    (let ((rel (car rels)))
+      (alien-s-specs tree tmp alien-bin (cdr rels)
+        (if (and (s/starts-with rel "ext/ml/")
+                 (or (s/ends-with (string-downcase rel) ".als") (alien-s-aln-p rel)))
+          (cons (alien-s-spec tree tmp alien-bin rel) acc)
+          acc)))))
+
 ;; Checks every kept Alien source with the compiler, Typed Alien-S sources included.
 (def- alien-errs ((tree str) (tmp str) (alien-bin str) (rels (list str)) (srcs (list KeptSrc)))
   -> (list str) (!io !fs !fs-ro !exec !actors !try)
   (let ((cmd (cons alien-bin (kept-lib-dirs tree alien-bin srcs))))
     (append (group-errs tree tmp cmd (pick-srcs srcs "emitter") nil)
       (append (group-errs tree tmp cmd (pick-srcs srcs "module") (pick-srcs srcs "file"))
-        (run-specs "ALIEN-CHECK"
-          (foldl (lambda ((acc (list (tuple str (list str) (? (list (pair str str))) str (? i64)))) (rel str))
-                         -> (list (tuple str (list str) (? (list (pair str str))) str (? i64)))
-                   (if (not (and (s/starts-with rel "ext/ml/") (or (s/ends-with (string-downcase rel) ".als") (alien-s-aln-p rel))))
-                     acc
-                     (cons (vec rel (append (list alien-bin "--alien-s" "--allow-fp-simd" "--file" (sh/path-join tree rel) "--out-obj"
-                                                  (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".o")))
-                                            (if (alien-s-aln-p rel) (list "--allow-static-mut" "--allow-extern-c") nil)) nil tree nil) acc)))
-                 nil rels))))))
+        (run-specs "ALIEN-CHECK" (alien-s-specs tree tmp alien-bin rels nil))))))
 
 ;; Words that may stand before another word in C or Objective-C, apart from type names.
 (def- c-words () -> (list str)
