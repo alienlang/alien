@@ -29,7 +29,7 @@
 ;;; Cosine returns similarity along the last axis (default eps = 1e-8).
 
 (module cpu.optim_sched
-  (export register-optim-sched-verbs!)
+  (export register-optim-sched-verbs! optim-sched-call)
   (import cpu.rt_iface :as rt)
   (import ml.math_pure :as math)
   (import raster_math :as decimal)
@@ -839,4 +839,33 @@
            (reg (rt/verb-register! reg "LOSS_BCE_LOGITS_BWD" h-bce-bwd))
            (reg (rt/verb-register! reg "LOSS_KL_DIV_FWD" h-kl-fwd))
            (reg (rt/verb-register! reg "LOSS_KL_DIV_BWD" h-kl-bwd)))
-      (rt/verb-register! reg "LOSS_COSINE_SIM_FWD" h-cosine-fwd))))
+      (rt/verb-register! reg "LOSS_COSINE_SIM_FWD" h-cosine-fwd)))
+
+  ;; Runs one verb through a direct call, so a static dispatcher needs no registry and no !dyn.
+  ;; Poison wins over every other check except SHUTDOWN, exactly as verb-dispatch has it, and a
+  ;; name this module doesn't own is ERR_UNKNOWN_VERB so the caller can try the next family.
+  (def optim-sched-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+      (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
+      (case verb
+        ("OPTIM_SGD_STEP" (h-sgd st args))
+        ("OPTIM_ADAM_STEP" (h-adam st args))
+        ("OPTIM_ADAMW_STEP" (h-adamw st args))
+        ("OPTIM_ADAGRAD_STEP" (h-adagrad st args))
+        ("OPTIM_RMSPROP_STEP" (h-rmsprop st args))
+        ("OPTIM_MUON_STEP" (h-muon st args))
+        ("GRAD_CLIP_NORM" (h-clip-norm st args))
+        ("GRAD_CLIP_VALUE" (h-clip-value st args))
+        ("LR_WARMUP_COSINE" (h-lr-cosine st args))
+        ("LR_WARMUP_LINEAR" (h-lr-linear st args))
+        ("LR_WSD" (h-lr-wsd st args))
+        ("LOSS_MSE_FWD" (h-mse-fwd st args))
+        ("LOSS_MSE_BWD" (h-mse-bwd st args))
+        ("LOSS_HUBER_FWD" (h-huber-fwd st args))
+        ("LOSS_HUBER_BWD" (h-huber-bwd st args))
+        ("LOSS_BCE_LOGITS_FWD" (h-bce-fwd st args))
+        ("LOSS_BCE_LOGITS_BWD" (h-bce-bwd st args))
+        ("LOSS_KL_DIV_FWD" (h-kl-fwd st args))
+        ("LOSS_KL_DIV_BWD" (h-kl-bwd st args))
+        ("LOSS_COSINE_SIM_FWD" (h-cosine-fwd st args))
+        (else (rt/err-val "ERR_UNKNOWN_VERB" verb))))))

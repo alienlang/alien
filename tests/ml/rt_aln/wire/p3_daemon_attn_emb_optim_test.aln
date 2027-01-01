@@ -1,0 +1,484 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_attn_emb_optim_test.aln -- Attention, embedding, RecSys, norm, optimizer and sampling verbs at the daemon seam
+;;;
+;;; The family suites already pin each handler in depth, so this file proves the join and
+;;; doesn't copy their tables:
+;;; - All 21 claimed names are distinct, none belongs to cpu.static_dispatch, and each one
+;;;   answers its exact zero-argument error without leaking a tensor or poisoning the state.
+;;;   A name routed to a family that disowns it fails here by name.
+;;; - Every wired verb runs once with values worked out by hand and read back from the tensors
+;;;   it wrote, plus at least one bounds, dtype or malformed-argument refusal with its exact
+;;;   code. Rejected in-place steps also have to leave their weights untouched.
+;;; - OPTIM_STEP stays a loud ERR_UNSUPPORTED, unowned names decline with nil, and a poisoned
+;;;   session refuses even a well-formed owned verb before any kernel runs.
+;;;
+;;; PAGED_ATTN and ADAMW_MULTI_STEP need setup verbs from other groups, so the fixtures create
+;;; their KV pools and optimizer state through the family entry points directly. That's the
+;;; honest edge of this suite: it proves the handlers and this routing, while the pool and
+;;; state verbs reach the socket with their own groups. The live socket itself is covered by
+;;; p3_verb_dispatch_parity_test, whose sweep pins these names' exact wire replies.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_attn_emb_optim_test.aln \
+;;;     --link-exe /tmp/p3_daemon_attn_emb_optim_test --link-lib dl --link-lib pthread --link-lib m \
+;;;     && /tmp/p3_daemon_attn_emb_optim_test
+
+(import cpu.rt_iface :as rt)
+(import cpu.static_dispatch :as cpud)
+(import cpu.compat_paged_fused_emb :as pfe)
+(import cpu.compat_hybrid_optim :as ho)
+(import wire.daemon_attn_emb_optim :as a)
+
+;; Raises with the failed check's name.
+(def- check ((label str) (yes bool)) -> bool
+  (if yes t (error (cat "p3_daemon_attn_emb_optim: " label))))
+
+;; Live tensors, from the state header, so a refusal can't leave one behind.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; Value of an owned request that must succeed.
+(def- ok ((st rt/RtState) (verb str) (args (list str))) -> any !ffi
+  (let ((r (a/daemon-attn-emb-optim-dispatch st verb args)))
+    (cond
+      ((null r) (error (cat verb ": no family claimed it")))
+      ((eq (car r) 'ok) (cdr r))
+      (t (error (cat verb ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))))
+
+;; Runs a request that must fail with one exact code and leave no tensor behind.
+(def- expect-err ((st rt/RtState) (label str) (verb str) (args (list str)) (want str)) -> bool !ffi
+  (let* ((before (live st)) (r (a/daemon-attn-emb-optim-dispatch st verb args))
+         (got (cond ((null r) "NIL") ((eq (car r) 'ok) (cat "OK " (str (cdr r))))
+                    (t (rt/rterr-code (cdr r))))))
+    (check (cat label ": expected " want " got " got) (equal got want))
+    (check (cat label ": a tensor is left behind") (fx= (live st) before))))
+
+;; Unwraps a runtime or family result outside the adapter.
+(def- need ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Writes elements by dtype code. Only the dtypes the fixtures use appear here.
+(def- seed! ((p i64) (dt i64) (xs (list any)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (case dt
+        (0 (ffi-write-f32 p (fx* i 4) (car xs)))
+        (1 (ffi-write-f64 p (fx* i 8) (car xs)))
+        (2 (ffi-write-i32 p (fx* i 4) (car xs)))
+        (4 (ffi-write-i64 p (fx* i 8) (car xs)))
+        (else (ffi-write-u16 p (fx* i 2) (car xs))))
+      (seed! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocates a tensor and fills its first elements.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64)) (xs (list any))) -> rt/TensorSlot !ffi
+  (let ((slot (need "alloc" (rt/rt-tensor-alloc! st dt shape nil))))
+    (if (null xs) 0 (seed! (rt/tensorslot-host-ptr slot) dt xs 0))
+    slot))
+
+;; Handle of a slot as a wire token.
+(def- h ((slot rt/TensorSlot)) -> str (str (rt/tensorslot-handle slot)))
+
+;; Live slot behind a handle a verb returned.
+(def- slot-of ((st rt/RtState) (handle any)) -> rt/TensorSlot !ffi
+  (need "slot" (rt/rt-tensor-get st handle)))
+
+;; f32 elements of a handle, as f64 values.
+(def- f32s ((st rt/RtState) (handle any) (n i64)) -> (list f64) !ffi
+  (f32s-loop (rt/tensorslot-host-ptr (slot-of st handle)) 0 n nil))
+
+;; Collects f32 elements in order.
+(def- f32s-loop ((p i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc) (f32s-loop p (fx+ i 1) n (cons (ffi-read-f32 p (fx* i 4)) acc))))
+
+;; i32 elements of a handle.
+(def- i32s ((st rt/RtState) (handle any) (n i64)) -> (list i64) !ffi
+  (i32s-loop (rt/tensorslot-host-ptr (slot-of st handle)) 0 n nil))
+
+;; Collects i32 elements in order.
+(def- i32s-loop ((p i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc) (i32s-loop p (fx+ i 1) n (cons (ffi-read-i32 p (fx* i 4)) acc))))
+
+;; i64 elements of a handle.
+(def- i64s ((st rt/RtState) (handle any) (n i64)) -> (list i64) !ffi
+  (i64s-loop (rt/tensorslot-host-ptr (slot-of st handle)) 0 n nil))
+
+;; Collects i64 elements in order.
+(def- i64s-loop ((p i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc) (i64s-loop p (fx+ i 1) n (cons (ffi-read-i64-fx p (fx* i 8)) acc))))
+
+;; Whether two f64 lists agree within a tolerance that still catches a swapped element.
+(def- near? ((xs (list f64)) (ys (list f64))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (and (f64< (if (f64< (f64- (car xs) (car ys)) 0.0) (f64- (car ys) (car xs)) (f64- (car xs) (car ys))) 0.00001)
+            (near? (cdr xs) (cdr ys))))))
+
+;; ---- Routing ----
+
+;; The exact zero-argument reply of every claimed name, as (verb . "CODE message").
+(def- sweep-table () -> (list (pair str str))
+  (list
+    (cons "PAGED_ATTN" "BAD_ARGS bad PAGED_ATTN args")
+    (cons "EMBEDDING_BAG" "ERR_PARSE bad EMBEDDING_BAG args")
+    (cons "EMBEDDING_BAG_BWD" "ERR_PARSE bad EMBEDDING_BAG_BWD args")
+    (cons "ROWWISE_ADAGRAD_STATE" "ERR_PARSE bad ROWWISE_ADAGRAD_STATE args")
+    (cons "ROWWISE_ADAGRAD_PARAM" "ERR_PARSE bad ROWWISE_ADAGRAD_PARAM args")
+    (cons "JAGGED_TO_PADDED" "ERR_PARSE bad JAGGED_TO_PADDED args")
+    (cons "PADDED_TO_JAGGED" "ERR_PARSE bad PADDED_TO_JAGGED args")
+    (cons "HSTU_ATTN_FWD" "ERR_PARSE bad HSTU_ATTN_FWD args")
+    (cons "HSTU_ATTN_BWD" "ERR_PARSE bad HSTU_ATTN_BWD args")
+    (cons "ARGSORT" "ERR_PARSE bad ARGSORT args")
+    (cons "TOPK_F32" "ERR_PARSE bad TOPK_F32 args")
+    (cons "BUCKETIZE" "ERR_PARSE bad BUCKETIZE args")
+    (cons "UNIQUE_CONSECUTIVE" "ERR_PARSE bad UNIQUE_CONSECUTIVE args")
+    (cons "LAYERNORM_FWD" "ERR_PARSE bad LAYERNORM_FWD args")
+    (cons "LAYERNORM_BWD" "ERR_PARSE bad LAYERNORM_BWD args")
+    (cons "ADAMW_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
+    (cons "ADAMW_AMP_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
+    (cons "OPTIM_STEP" "ERR_UNSUPPORTED OPTIM_STEP has no defined wire form; use OPTIM_ADAM_STEP, OPTIM_SGD_STEP or ADAMW_MULTI_STEP")
+    (cons "OPTIM_ADAM_STEP" "ERR_INVALID_ARG Adam expects p g m v lr beta1 beta2 eps wd step [vmax]")
+    (cons "OPTIM_SGD_STEP" "ERR_INVALID_ARG SGD expects p g velocity lr momentum dampening wd nesterov step")
+    (cons "SAMPLE_TOPK_TOPP" "ERR_INVALID_ARG missing arg: B")))
+
+;; Refuses a repeated name, since the routing case would otherwise pick one family silently.
+(def- no-dups ((xs (list str)) (seen (map str bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((map-has seen (car xs)) (error (cat "verb claimed twice: " (car xs))))
+    (t (no-dups (cdr xs) (map-put seen (car xs) t)))))
+
+;; Names of the sweep table, in order.
+(def- table-names ((rows (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (table-names (cdr rows) (cons (car (car rows)) acc))))
+
+;; Calls each listed name with no arguments and pins its exact reply. The static table has to
+;; disown every name too, which is what makes trying this group first in cli_entry safe.
+(def- sweep ((st rt/RtState) (rows (list (pair str str)))) -> i64 !ffi
+  (if (null rows)
+    0
+    (let* ((verb (car (car rows))) (before (live st))
+           (r (a/daemon-attn-emb-optim-dispatch st verb nil))
+           (got (cond ((null r) "NIL") ((eq (car r) 'ok) (cat "OK " (str (cdr r))))
+                      (t (cat (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+      (check (cat verb " zero arguments: expected " (cdr (car rows)) " got " got)
+             (equal got (cdr (car rows))))
+      (check (cat verb " leaked a tensor") (fx= (live st) before))
+      (check (cat verb " also belongs to cpu.static_dispatch") (fx= (cpud/cpu-verb-tag verb) 0))
+      (sweep st (cdr rows)))))
+
+;; Names this group must decline, so cli_entry still reaches the static table and its lists.
+(def- declines ((st rt/RtState) (xs (list str))) -> bool !ffi
+  (if (null xs)
+    t
+    (progn (check (cat (car xs) " declined")
+                  (null (a/daemon-attn-emb-optim-dispatch st (car xs) nil)))
+           (declines st (cdr xs)))))
+
+;; Pins the inventory, the whole zero-argument sweep and the handoff.
+(def- test-routing ((st rt/RtState)) -> i64 !ffi
+  (let ((names (a/daemon-attn-emb-optim-verb-names)))
+    (check "21 verbs" (fx= (length names) 21))
+    (no-dups names (map))
+    (check "sweep table covers the inventory" (equal names (table-names (sweep-table) nil)))
+    (sweep st (sweep-table))
+    (check "sweep left no poison" (not (rt/rt-poisoned? st)))
+    (declines st (list "SHUTDOWN" "PING" "ADD" "TBE_FWD" "KV_POOL_ALLOC" "OPTIM_STATE_NEW"
+                       "SAMPLE_GREEDY" "KERNEL_LAUNCH" "DIST_INIT" "NO_SUCH_VERB" "argsort"))
+    0))
+
+;; ---- Attention, embeddings and layouts ----
+
+;; Paged attention over a real pool, plus the plain-tensor and out-of-bounds block refusals.
+;; A zero query scores both positions equally, so the output is the mean of the two V rows.
+(def- test-paged ((st rt/RtState)) -> i64 !ffi
+  (let* ((k (need "KV_POOL_ALLOC k" (pfe/compat-pfe-call st "KV_POOL_ALLOC" (list "f32" "1" "1" "2" "2"))))
+         (v (need "KV_POOL_ALLOC v" (pfe/compat-pfe-call st "KV_POOL_ALLOC" (list "f32" "1" "1" "2" "2"))))
+         (q (tensor st 0 (list 2) (list 0.0 0.0)))
+         (bt (tensor st 2 (list 1) (list 0))) (bad-bt (tensor st 2 (list 1) (list 1)))
+         (ql (tensor st 2 (list 1) (list 1))) (sl (tensor st 2 (list 1) (list 2)))
+         (plain (tensor st 0 (list 1 1 2 2) nil)))
+    (seed! (rt/tensorslot-host-ptr (slot-of st v)) 0 (list 1.0 3.0 3.0 5.0) 0)
+    (seed! (rt/tensorslot-host-ptr (slot-of st k)) 0 (list 9.0 -7.0 2.0 11.0) 0)
+    (check "PAGED_ATTN uniform weights"
+      (near? (f32s st (ok st "PAGED_ATTN" (list (h q) (str k) (str v) (h bt) (h ql) (h sl) "1" "1" "1" "1" "0" "1")) 2)
+             (list 2.0 4.0)))
+    (expect-err st "PAGED_ATTN plain tensor is not a pool" "PAGED_ATTN"
+      (list (h q) (h plain) (str v) (h bt) (h ql) (h sl) "1" "1" "1" "1" "0" "1") "BAD_ARGS")
+    (expect-err st "PAGED_ATTN block past the pool" "PAGED_ATTN"
+      (list (h q) (str k) (str v) (h bad-bt) (h ql) (h sl) "1" "1" "1" "1" "0" "1") "BAD_ARGS")
+    (expect-err st "PAGED_ATTN i32 query" "PAGED_ATTN"
+      (list (h bt) (str k) (str v) (h bt) (h ql) (h sl) "1" "1" "1" "1" "0" "1") "BAD_DTYPE")
+    (expect-err st "PAGED_ATTN heads overflow" "PAGED_ATTN"
+      (list (h q) (str k) (str v) (h bt) (h ql) (h sl) "1" "576460752303423488" "1" "1" "0" "1") "OVERFLOW")
+    0))
+
+;; Bag pooling and scatter in both modes, the two Adagrad halves, and their refusals.
+(def- test-embedding ((st rt/RtState)) -> i64 !ffi
+  (let* ((table (tensor st 0 (list 3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (vals (tensor st 4 (list 3) (list 0 2 1))) (oob (tensor st 4 (list 3) (list 0 3 1)))
+         (off (tensor st 2 (list 3) (list 0 2 3))) (back (tensor st 2 (list 3) (list 0 3 2)))
+         (grad (tensor st 0 (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (bag (lambda ((x str) (vs str) (os str) (mode str)) (list x vs os "none" "3" "2" "2" mode)))
+         (w (tensor st 0 (list 2 2) (list 10.0 20.0 7.0 8.0)))
+         (g (tensor st 0 (list 2 2) (list 3.0 4.0 0.0 0.0)))
+         (sum (tensor st 0 (list 2) (list 1.0 5.0))) (ready (tensor st 0 (list 2) (list 16.0 5.0)))
+         (i32t (tensor st 2 (list 2) (list 1 2))))
+    (check "EMBEDDING_BAG sum"
+      (near? (f32s st (ok st "EMBEDDING_BAG" (bag (h table) (h vals) (h off) "0")) 4) (list 6.0 8.0 3.0 4.0)))
+    (check "EMBEDDING_BAG mean"
+      (near? (f32s st (ok st "EMBEDDING_BAG" (bag (h table) (h vals) (h off) "1")) 4) (list 3.0 4.0 3.0 4.0)))
+    (check "EMBEDDING_BAG_BWD scatter"
+      (near? (f32s st (ok st "EMBEDDING_BAG_BWD" (bag (h grad) (h vals) (h off) "0")) 6)
+             (list 1.0 2.0 3.0 4.0 1.0 2.0)))
+    (check "EMBEDDING_BAG_BWD mean divides the larger bag"
+      (near? (f32s st (ok st "EMBEDDING_BAG_BWD" (bag (h grad) (h vals) (h off) "1")) 6)
+             (list 0.5 1.0 3.0 4.0 0.5 1.0)))
+    (expect-err st "EMBEDDING_BAG row past the table" "EMBEDDING_BAG"
+      (bag (h table) (h oob) (h off) "0") "OOB")
+    (expect-err st "EMBEDDING_BAG_BWD offsets go backwards" "EMBEDDING_BAG_BWD"
+      (bag (h grad) (h vals) (h back) "0") "OOB")
+    (expect-err st "EMBEDDING_BAG bad mode" "EMBEDDING_BAG" (bag (h table) (h vals) (h off) "2") "ERR_PARSE")
+    ;; Row 0 gains the mean of 9 and 16, and the zero-gradient row keeps its sum exactly.
+    (check "ROWWISE_ADAGRAD_STATE"
+      (near? (f32s st (ok st "ROWWISE_ADAGRAD_STATE" (list (h w) (h g) (h sum) "2" "2" "0")) 2)
+             (list 13.5 5.0)))
+    ;; With sum 16 the denominator is 4, so lr 0.5 moves row 0 by an eighth of its gradient.
+    (check "ROWWISE_ADAGRAD_PARAM"
+      (near? (f32s st (ok st "ROWWISE_ADAGRAD_PARAM" (list (h w) (h g) (h ready) "2" "2" "0.5" "0" "0")) 4)
+             (list 9.625 19.5 7.0 8.0)))
+    (expect-err st "ROWWISE_ADAGRAD_STATE more rows than the tensors hold" "ROWWISE_ADAGRAD_STATE"
+      (list (h w) (h g) (h sum) "3" "2" "0") "BAD_ARG")
+    (expect-err st "ROWWISE_ADAGRAD_PARAM i32 sums" "ROWWISE_ADAGRAD_PARAM"
+      (list (h w) (h g) (h i32t) "2" "2" "1" "0" "1") "BAD_ARG")
+    (expect-err st "ROWWISE_ADAGRAD_PARAM missing eps" "ROWWISE_ADAGRAD_PARAM"
+      (list (h w) (h g) (h sum) "2" "2" "1" "0") "ERR_PARSE")
+    0))
+
+;; Both layout directions with truncation and padding, then HSTU forward and backward.
+;; The HSTU bias masks everything off the diagonal, and the family suite pins the same
+;; hand-worked values, so a swapped Q, K or V can't pass here either.
+(def- test-layout-hstu ((st rt/RtState)) -> i64 !ffi
+  (let* ((x (tensor st 2 (list 8) (list 1 2 3 4 5 6 7 8)))
+         (off (tensor st 4 (list 4) (list 0 1 1 4))) (past (tensor st 2 (list 4) (list 0 1 1 5)))
+         (pad (ok st "JAGGED_TO_PADDED" (list "i32" (h x) (h off) "3" "2" "2" "-1")))
+         (inf (bits->f64 9218868437227405312)) (low (f64- 0.0 inf))
+         (q (tensor st 0 (list 2) (list 1.0 2.0))) (k (tensor st 0 (list 2) (list 1.0 0.5)))
+         (v (tensor st 0 (list 2) (list 2.0 -3.0))) (dout (tensor st 0 (list 2) (list 1.0 1.0)))
+         (seq (tensor st 2 (list 2) (list 0 2))) (bias (tensor st 0 (list 3) (list low 0.0 low)))
+         (fwd (list (h q) (h k) (h v) (h seq) (h bias) "1" "2" "1" "1" "2" "1" "1" "2" "0")))
+    (check "JAGGED_TO_PADDED" (equal (i32s st pad 12)
+                                     (list 1 2 -1 -1 -1 -1 -1 -1 3 4 5 6)))
+    (check "PADDED_TO_JAGGED truncates and zeroes"
+      (equal (i32s st (ok st "PADDED_TO_JAGGED" (list (str pad) (h off) "3" "2" "2" "4")) 8)
+             (list 1 2 3 4 5 6 0 0)))
+    (expect-err st "JAGGED_TO_PADDED offsets past the rows" "JAGGED_TO_PADDED"
+      (list "i32" (h x) (h past) "3" "2" "2" "0") "OOB")
+    (expect-err st "JAGGED_TO_PADDED dtype token disagrees with the tensor" "JAGGED_TO_PADDED"
+      (list "i64" (h x) (h off) "3" "2" "2" "0") "BAD_ARG")
+    (expect-err st "PADDED_TO_JAGGED total below the offsets" "PADDED_TO_JAGGED"
+      (list (str pad) (h off) "3" "2" "2" "3") "OOB")
+    (check "HSTU_ATTN_FWD masked off the diagonal"
+      (near? (f32s st (ok st "HSTU_ATTN_FWD" fwd) 2) (list 1.46211716 -2.19317574)))
+    (check "HSTU_ATTN_BWD packs dQ, dK, dV and dBias"
+      (near? (f32s st (ok st "HSTU_ATTN_BWD" (cons (h dout) fwd)) 9)
+             (list 1.85534102 -1.39150577 1.85534102 -5.56602307 0.731058579 0.731058579
+                   0.0 -0.927670512 0.0)))
+    (expect-err st "HSTU_ATTN_FWD bias code without a bias" "HSTU_ATTN_FWD"
+      (list (h q) (h k) (h v) (h seq) "none" "1" "2" "1" "1" "2" "1" "1" "2" "0") "BAD_ARG")
+    (expect-err st "HSTU_ATTN_FWD i32 keys" "HSTU_ATTN_FWD"
+      (list (h q) (h seq) (h v) (h seq) "none" "1" "2" "1" "1" "2" "0" "1" "2" "0") "BAD_DTYPE")
+    (expect-err st "HSTU_ATTN_BWD short dout" "HSTU_ATTN_BWD"
+      (cons (h bias) (list (h q) (h k) (h v) (h seq) "none" "1" "2" "1" "1" "2" "0" "1" "2" "0"))
+      "BAD_SHAPE")
+    0))
+
+;; ---- Ordering and norm ----
+
+;; Stable ordering with NaN on top, top-k ties, bucket edges, runs, and LayerNorm by hand.
+(def- test-ordering-norm ((st rt/RtState)) -> i64 !ffi
+  (let* ((nan (f32-bits->f64 2143289344))
+         (x (tensor st 0 (list 6) (list 3.0 nan 1.0 1.0 -0.0 0.0)))
+         (idx (tensor st 4 (list 4) (list 9 9 9 9)))
+         (edge (tensor st 0 (list 4) (list 0.0 1.0 1.0 3.0)))
+         (runs (tensor st 2 (list 7) (list 2 2 1 1 1 2 -5)))
+         (half (tensor st 8 (list 4) nil)) (f64t (tensor st 1 (list 4) (list 0.0 1.0 2.0 3.0)))
+         (two (tensor st 0 (list 2) (list 1.0 3.0))) (w2 (tensor st 0 (list 2) (list 2.0 4.0)))
+         (b2 (tensor st 0 (list 2) (list 10.0 20.0))) (flat (tensor st 0 (list 2) (list 7.0 7.0)))
+         (dy (tensor st 0 (list 2) (list 1.0 3.0))) (w3 (tensor st 0 (list 3) (list 1.0 1.0 1.0))))
+    (check "ARGSORT stable, NaN last"
+      (equal (i64s st (ok st "ARGSORT" (list (h x) "1" "6" "1" "0")) 6) (list 4 5 2 3 0 1)))
+    (check "ARGSORT descending"
+      (equal (i64s st (ok st "ARGSORT" (list (h x) "1" "6" "1" "1")) 6) (list 1 0 2 3 4 5)))
+    (let ((vals (f32s st (ok st "TOPK_F32" (list (h x) "1" "6" "4" (h idx))) 4)))
+      (check "TOPK_F32 values" (and (not (f64= (car vals) (car vals)))
+                                    (near? (cdr vals) (list 3.0 1.0 1.0))))
+      (check "TOPK_F32 ties keep the lower index first"
+        (equal (i64s st (rt/tensorslot-handle idx) 4) (list 1 0 2 3))))
+    (check "BUCKETIZE left edges"
+      (equal (i64s st (ok st "BUCKETIZE" (list (h edge) (h edge) "0")) 4) (list 0 1 1 3)))
+    (check "BUCKETIZE right edges"
+      (equal (i64s st (ok st "BUCKETIZE" (list (h edge) (h edge) "1")) 4) (list 1 3 3 4)))
+    (let ((uniq (ok st "UNIQUE_CONSECUTIVE" (list (h runs)))))
+      (check "UNIQUE_CONSECUTIVE" (and (fx= (rt/tensorslot-numel (slot-of st uniq)) 4)
+                                       (equal (i32s st uniq 4) (list 2 1 2 -5)))))
+    (expect-err st "ARGSORT bf16" "ARGSORT" (list (h half) "1" "4" "1" "0") "BAD_ARG")
+    (expect-err st "ARGSORT axis past the tensor" "ARGSORT" (list (h x) "1" "7" "1" "0") "BAD_ARG")
+    (expect-err st "ARGSORT huge outer" "ARGSORT"
+      (list (h x) "1152921504606846976" "6" "1" "0") "BAD_ARG")
+    (expect-err st "TOPK_F32 K past N" "TOPK_F32" (list (h x) "1" "6" "7" (h idx)) "ERR_INVALID_ARG")
+    (expect-err st "TOPK_F32 indices alias the scores" "TOPK_F32"
+      (list (h x) "1" "6" "2" (h x)) "BAD_DTYPE")
+    (expect-err st "BUCKETIZE f64 bounds" "BUCKETIZE" (list (h x) (h f64t) "0") "BAD_ARG")
+    (expect-err st "UNIQUE_CONSECUTIVE bf16" "UNIQUE_CONSECUTIVE" (list (h half)) "BAD_ARG")
+    ;; Mean 2 and variance 1, so the normalized row is (-1 1) before weight and bias.
+    (check "LAYERNORM_FWD"
+      (near? (f32s st (ok st "LAYERNORM_FWD" (list (h two) (h w2) (h b2) "1" "2" "0")) 2)
+             (list 8.0 24.0)))
+    (check "LAYERNORM_FWD without bias"
+      (near? (f32s st (ok st "LAYERNORM_FWD" (list (h two) (h w2) "none" "1" "2" "0")) 2)
+             (list -2.0 4.0)))
+    ;; A constant row has zero variance, so eps carries the whole denominator.
+    (check "LAYERNORM_BWD constant row"
+      (near? (f32s st (ok st "LAYERNORM_BWD" (list (h dy) (h flat) (h w2) "1" "2" "0.25" "1")) 6)
+             (list -10.0 10.0 0.0 0.0 1.0 3.0)))
+    (expect-err st "LAYERNORM_FWD weight of the wrong width" "LAYERNORM_FWD"
+      (list (h two) (h w3) "none" "1" "2" "0") "SHAPE_MISMATCH")
+    (expect-err st "LAYERNORM_FWD negative eps" "LAYERNORM_FWD"
+      (list (h two) (h w2) "none" "1" "2" "-1") "ERR_INVALID_ARG")
+    (expect-err st "LAYERNORM_BWD zero width" "LAYERNORM_BWD"
+      (list (h dy) (h flat) (h w2) "1" "0" "0" "1") "ERR_INVALID_ARG")
+    0))
+
+;; ---- Optimizers and sampling ----
+
+;; The multi-tensor steps with exact f32 and BF16 bits, then the refusals that must not
+;; update anything. The state comes from the family directly, as the header explains.
+(def- test-multi ((st rt/RtState)) -> i64 !ffi
+  (let* ((id (str (need "OPTIM_STATE_NEW" (ho/compat-ho-call st "OPTIM_STATE_NEW" (list "1" "2" "0.5" "7")))))
+         (w (tensor st 0 (list 1) (list 3.0))) (g (tensor st 0 (list 1) (list 1.0)))
+         (m (tensor st 0 (list 1) (list 2.0))) (v (tensor st 0 (list 1) (list 4.0)))
+         (ag (tensor st 8 (list 1) nil)) (model (tensor st 8 (list 1) nil))
+         (head (list id "1" "0.75" "0.875" "1" "0.125"))
+         (fp (list (h w) (h g) (h m) (h v))) (amp (list (h w) (h ag) (h m) (h v) (h model)))
+         (bits (lambda ((s rt/TensorSlot)) (ffi-read-u32 (rt/tensorslot-host-ptr s) 0))))
+    (check "ADAMW_MULTI_STEP empty reply"
+      (equal (ok st "ADAMW_MULTI_STEP" (append head (list "8" "1") fp)) ""))
+    (check "ADAMW_MULTI_STEP weight, zeroed grad and both moments"
+      (equal (list (bits w) (bits g) (bits m) (bits v)) (list 1072564363 0 1072431104 1081024512)))
+    (ffi-write-u16 (rt/tensorslot-host-ptr ag) 0 16256)
+    (check "ADAMW_AMP_MULTI_STEP empty reply"
+      (equal (ok st "ADAMW_AMP_MULTI_STEP" (append head (list "72" "1") amp)) ""))
+    (check "ADAMW_AMP_MULTI_STEP moments, BF16 model copy and zeroed grad"
+      (equal (list (bits w) (bits m) (bits v) (ffi-read-u16 (rt/tensorslot-host-ptr model) 0)
+                   (ffi-read-u16 (rt/tensorslot-host-ptr ag) 0))
+             (list 1065868079 1071149124 1079861964 16264 0)))
+    (expect-err st "ADAMW_MULTI_STEP norm flag without a fresh norm" "ADAMW_MULTI_STEP"
+      (append head (list "1" "1") fp) "ERR_INVALID_ARG")
+    (expect-err st "ADAMW_MULTI_STEP unknown flag" "ADAMW_MULTI_STEP"
+      (append head (list "16" "1") fp) "ERR_PARSE")
+    (expect-err st "ADAMW_MULTI_STEP repeated tuple" "ADAMW_MULTI_STEP"
+      (append head (list "0" "2") fp fp) "ERR_INVALID_ARG")
+    (expect-err st "ADAMW_MULTI_STEP huge tuple count" "ADAMW_MULTI_STEP"
+      (append head (list "0" "1152921504606846975") fp) "ERR_PARSE")
+    (expect-err st "ADAMW_AMP_MULTI_STEP f32 gradient" "ADAMW_AMP_MULTI_STEP"
+      (append head (list "0" "1") fp (list (h model))) "ERR_INVALID_ARG")
+    (check "rejected multi steps never updated the weight" (fx= (bits w) 1065868079))
+    (ho/compat-ho-close-all! st)
+    0))
+
+;; Single-tensor Adam and SGD in place, sampling with and without a draw, and the refusal
+;; that has no wire form at all.
+(def- test-optim-sample ((st rt/RtState)) -> i64 !ffi
+  (let* ((p (tensor st 0 (list 2) (list 10.0 20.0))) (g (tensor st 0 (list 2) (list 1.0 -2.0)))
+         (m (tensor st 0 (list 2) nil)) (v (tensor st 0 (list 2) nil))
+         (wide (tensor st 0 (list 3) nil)) (f64t (tensor st 1 (list 2) nil))
+         (logits (tensor st 0 (list 2 3) (list 1.0 3.0 2.0 0.0 1.0 5.0)))
+         (out (tensor st 4 (list 2) (list 9 9))) (step (tensor st 4 (list 1) (list 7))))
+    ;; Betas of 0 make the moments the gradient and its square, and eps 1 keeps the
+    ;; denominators at 2 and 3, so the first element moves by exactly a half.
+    (check "OPTIM_ADAM_STEP returns the parameter"
+      (fx= (ok st "OPTIM_ADAM_STEP" (list (h p) (h g) (h m) (h v) "1" "0" "0" "1" "0" "1"))
+           (rt/tensorslot-handle p)))
+    (check "OPTIM_ADAM_STEP moments"
+      (and (near? (f32s st (rt/tensorslot-handle m) 2) (list 1.0 -2.0))
+           (near? (f32s st (rt/tensorslot-handle v) 2) (list 1.0 4.0))))
+    (check "OPTIM_ADAM_STEP weight"
+      (near? (f32s st (rt/tensorslot-handle p) 2) (list 9.5 20.6666667)))
+    (expect-err st "OPTIM_ADAM_STEP beta of 1" "OPTIM_ADAM_STEP"
+      (list (h p) (h g) (h m) (h v) "1" "1" "0" "1" "0" "1") "ERR_INVALID_ARG")
+    (expect-err st "OPTIM_ADAM_STEP wider gradient" "OPTIM_ADAM_STEP"
+      (list (h p) (h wide) (h m) (h v) "1" "0" "0" "1" "0" "1") "ERR_SHAPE")
+    (expect-err st "OPTIM_ADAM_STEP f64 gradient" "OPTIM_ADAM_STEP"
+      (list (h p) (h f64t) (h m) (h v) "1" "0" "0" "1" "0" "1") "ERR_DTYPE")
+    (expect-err st "OPTIM_ADAM_STEP aliased moments" "OPTIM_ADAM_STEP"
+      (list (h p) (h g) (h m) (h m) "1" "0" "0" "1" "0" "1") "ERR_INVALID_ARG")
+    (seed! (rt/tensorslot-host-ptr p) 0 (list 10.0 20.0) 0)
+    (check "OPTIM_SGD_STEP without momentum"
+      (progn (ok st "OPTIM_SGD_STEP" (list (h p) (h g) "0" "0.5" "0" "0" "0" "0" "1"))
+             (near? (f32s st (rt/tensorslot-handle p) 2) (list 9.5 21.0))))
+    ;; The first momentum step ignores dampening, so velocity becomes the gradient itself.
+    (check "OPTIM_SGD_STEP momentum"
+      (progn (ok st "OPTIM_SGD_STEP" (list (h p) (h g) (h m) "0.5" "0.9" "0" "0" "0" "1"))
+             (and (near? (f32s st (rt/tensorslot-handle m) 2) (list 1.0 -2.0))
+                  (near? (f32s st (rt/tensorslot-handle p) 2) (list 9.0 22.0)))))
+    (expect-err st "OPTIM_SGD_STEP momentum without state" "OPTIM_SGD_STEP"
+      (list (h p) (h g) "0" "0.5" "0.9" "0" "0" "0" "1") "ERR_INVALID_ARG")
+    (expect-err st "OPTIM_SGD_STEP step of 0" "OPTIM_SGD_STEP"
+      (list (h p) (h g) "0" "0.5" "0" "0" "0" "0" "0") "ERR_INVALID_ARG")
+    (expect-err st "OPTIM_STEP has no wire form" "OPTIM_STEP"
+      (list (h p) (h g) "0.5") "ERR_UNSUPPORTED")
+    ;; A nonpositive temperature is greedy: no draw happens and the step doesn't move.
+    (check "SAMPLE_TOPK_TOPP greedy temperature"
+      (progn (ok st "SAMPLE_TOPK_TOPP"
+               (list (h logits) (h out) (h step) "2" "3" "0" "1" "0" "1" "1"))
+             (and (equal (i64s st (rt/tensorslot-handle out) 2) (list 1 2))
+                  (equal (i64s st (rt/tensorslot-handle step) 1) (list 7)))))
+    ;; Top-k of 1 leaves the draw one candidate per row, and the shared step advances once.
+    (check "SAMPLE_TOPK_TOPP top-k of 1 advances the step"
+      (progn (seed! (rt/tensorslot-host-ptr out) 4 (list 9 9) 0)
+             (ok st "SAMPLE_TOPK_TOPP"
+               (list (h logits) (h out) (h step) "2" "3" "1" "1" "1" "42" "1"))
+             (and (equal (i64s st (rt/tensorslot-handle out) 2) (list 1 2))
+                  (equal (i64s st (rt/tensorslot-handle step) 1) (list 8)))))
+    (expect-err st "SAMPLE_TOPK_TOPP rows past the logits" "SAMPLE_TOPK_TOPP"
+      (list (h logits) (h out) (h step) "3" "3" "1" "1" "1" "42" "1") "ERR_SHAPE")
+    (expect-err st "SAMPLE_TOPK_TOPP huge batch" "SAMPLE_TOPK_TOPP"
+      (list (h logits) (h out) (h step) "1152921504606846975" "3" "1" "1" "1" "42" "1") "ERR_SHAPE")
+    (expect-err st "SAMPLE_TOPK_TOPP output aliases the logits" "SAMPLE_TOPK_TOPP"
+      (list (h logits) (h logits) (h step) "2" "3" "1" "1" "1" "42" "1") "ERR_DTYPE")
+    (expect-err st "SAMPLE_TOPK_TOPP negative top-p" "SAMPLE_TOPK_TOPP"
+      (list (h logits) (h out) (h step) "2" "3" "1" "-0.5" "1" "42" "1") "ERR_INVALID_ARG")
+    (expect-err st "SAMPLE_TOPK_TOPP trailing junk" "SAMPLE_TOPK_TOPP"
+      (list (h logits) (h out) (h step) "2" "3" "1" "1" "1" "42" "1" "junk") "ERR_INVALID_ARG")
+    (check "refused sampling left the step alone"
+      (equal (i64s st (rt/tensorslot-handle step) 1) (list 8)))
+    0))
+
+;; Poison wins over a well-formed owned verb, and unowned names still decline.
+(def- test-poison ((st rt/RtState)) -> i64 !ffi
+  (let ((x (tensor st 2 (list 3) (list 1 1 2))))
+    (rt/rt-set-poisoned! st)
+    (expect-err st "poisoned UNIQUE_CONSECUTIVE" "UNIQUE_CONSECUTIVE" (list (h x))
+      "ERR_SESSION_POISONED")
+    (expect-err st "poisoned OPTIM_STEP reports poison first" "OPTIM_STEP" nil
+      "ERR_SESSION_POISONED")
+    (check "poisoned state still declines unowned names"
+      (null (a/daemon-attn-emb-optim-dispatch st "ADD" nil)))
+    0))
+
+;; Entry point. Poison runs last, since nothing after it could use the session.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (let ((st (rt/rt-state-new 1)))
+    (test-routing st)
+    (test-paged st)
+    (test-embedding st)
+    (test-layout-hstu st)
+    (test-ordering-norm st)
+    (test-multi st)
+    (test-optim-sample st)
+    (test-poison st)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] p3_daemon_attn_emb_optim: 20 verbs wired with exact values and refusals, OPTIM_STEP refused")
+    0))

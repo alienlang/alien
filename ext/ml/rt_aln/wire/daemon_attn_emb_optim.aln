@@ -1,0 +1,97 @@
+;;; ext/ml/rt_aln/wire/daemon_attn_emb_optim.aln -- Attention, embedding, RecSys, norm, optimizer and sampling verbs for the CPU daemon
+;;;
+;;; The Pure Alien daemon used to answer ERR_UNSUPPORTED for all 21 names below, even though
+;;; landed CPU families already implemented 20 of them with their argument orders, bounds,
+;;; dtype checks and error codes. This module is only the join between wire.cli_entry and
+;;; those families. It owns no kernel and no argument parser, because a second copy of a
+;;; handler's checks here could only drift from the handler itself.
+;;;
+;;;   cpu.compat_paged_fused_emb   PAGED_ATTN, EMBEDDING_BAG, EMBEDDING_BAG_BWD,
+;;;                                ROWWISE_ADAGRAD_STATE, ROWWISE_ADAGRAD_PARAM,
+;;;                                JAGGED_TO_PADDED, PADDED_TO_JAGGED, HSTU_ATTN_FWD, HSTU_ATTN_BWD
+;;;   cpu.compat_tensor_quant      ARGSORT, TOPK_F32, BUCKETIZE, UNIQUE_CONSECUTIVE,
+;;;                                LAYERNORM_FWD, LAYERNORM_BWD
+;;;   cpu.compat_hybrid_optim      ADAMW_MULTI_STEP, ADAMW_AMP_MULTI_STEP
+;;;   cpu.optim_sched              OPTIM_ADAM_STEP, OPTIM_SGD_STEP
+;;;   cpu.sampling                 SAMPLE_TOPK_TOPP
+;;;
+;;; Most names keep the legacy daemon's exact wire form, including PAGED_ATTN, which the
+;;; legacy runtime made CPU-only in the first place, and the multi-tensor AdamW steps, whose
+;;; state is the canonical f32[64] image. SAMPLE_TOPK_TOPP had only a device handler in the
+;;; legacy daemon, but its work isn't device work: cpu.sampling implements the same
+;;; "logits out step B V top_k top_p temperature seed advance [probs ids]" form on the host,
+;;; with a Philox draw per row and the shared step advance, plus optional min_p and logprobs.
+;;; OPTIM_ADAM_STEP and OPTIM_SGD_STEP likewise have defined host wire forms in
+;;; cpu.optim_sched, even though the legacy daemon didn't serve those spellings.
+;;;
+;;; OPTIM_STEP is the one refusal, and it's a refusal because nothing defines the name.
+;;; Neither the legacy daemon nor any Pure Alien family has a handler, an argument order or
+;;; a client for it; the legacy OPTIM_MULTI_ADAMW and OPTIM_MULTI_SGD are different verbs
+;;; over registered device lists, so treating OPTIM_STEP as an alias for any of them would
+;;; invent semantics a client can't have meant. It answers ERR_UNSUPPORTED and names the
+;;; defined optimizer steps instead of pretending to run one.
+;;;
+;;; Two setup verbs sit outside this group, so the handlers' own refusals matter until those
+;;; groups land. PAGED_ATTN accepts only KV_POOL_ALLOC slots and refuses a plain tensor of
+;;; the same shape, and ADAMW_MULTI_STEP needs a writable f32[64] optimizer state of the
+;;; kind OPTIM_STATE_NEW creates. Neither verb fakes success without its setup, and neither
+;;; needs a change here when the setup verb arrives, because the state already lives in
+;;; ordinary runtime slots.
+;;;
+;;; A nil result means this module doesn't own the name, which is what lets cli_entry try
+;;; cpu.static_dispatch next and keep its ERR_UNSUPPORTED list for names that still have no
+;;; handler. Poison wins over every owned name before any handler runs, so a caller that
+;;; doesn't gate poison itself still can't reach a kernel on a broken session. cli_entry
+;;; gates it earlier as well, and the second check changes nothing there.
+
+(module wire.daemon_attn_emb_optim
+  (export daemon-attn-emb-optim-dispatch daemon-attn-emb-optim-verb-names)
+  (import cpu.rt_iface :as rt)
+  (import cpu.compat_paged_fused_emb :as pfe)
+  (import cpu.compat_tensor_quant :as tq)
+  (import cpu.compat_hybrid_optim :as ho)
+  (import cpu.optim_sched :as optim)
+  (import cpu.sampling :as sampling)
+
+  ;; Every name this module claims, in the order the header groups them. The test pins the
+  ;; count, calls each name, and checks that cpu.static_dispatch owns none of them.
+  (def daemon-attn-emb-optim-verb-names () -> (list str)
+    (list "PAGED_ATTN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE"
+          "ROWWISE_ADAGRAD_PARAM" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD"
+          "HSTU_ATTN_BWD" "ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
+          "LAYERNORM_FWD" "LAYERNORM_BWD" "ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP"
+          "OPTIM_STEP" "OPTIM_ADAM_STEP" "OPTIM_SGD_STEP" "SAMPLE_TOPK_TOPP"))
+
+  ;; Family of an owned name, or 0 when this module doesn't own it. One case keeps the
+  ;; routing table in a single place, beside the name list above.
+  (def- family-of ((verb str)) -> i64
+    (case verb
+      (("PAGED_ATTN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE"
+        "ROWWISE_ADAGRAD_PARAM" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD"
+        "HSTU_ATTN_BWD") 1)
+      (("ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE" "LAYERNORM_FWD"
+        "LAYERNORM_BWD") 2)
+      (("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP") 3)
+      ("OPTIM_STEP" 4)
+      (("OPTIM_ADAM_STEP" "OPTIM_SGD_STEP") 5)
+      ("SAMPLE_TOPK_TOPP" 6)
+      (else 0)))
+
+  ;; Runs one owned verb, or answers nil so the caller can try the next family. Each family
+  ;; keeps its exact checks and error codes, and OPTIM_STEP stays a loud refusal for the
+  ;; reason in the header.
+  (def daemon-attn-emb-optim-dispatch ((st rt/RtState) (verb str) (args (list str)))
+    -> (? (pair sym any)) !ffi
+    (let ((family (family-of verb)))
+      (cond
+        ((fx= family 0) nil)
+        ((rt/rt-poisoned? st)
+         (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+        (t (case family
+             (1 (pfe/compat-pfe-call st verb args))
+             (2 (tq/compat-tq-call st verb args))
+             (3 (ho/compat-ho-call st verb args))
+             (4 (rt/err-val "ERR_UNSUPPORTED"
+                  "OPTIM_STEP has no defined wire form; use OPTIM_ADAM_STEP, OPTIM_SGD_STEP or ADAMW_MULTI_STEP"))
+             (5 (optim/optim-sched-call st verb args))
+             (else (sampling/sampling-call st verb args))))))))

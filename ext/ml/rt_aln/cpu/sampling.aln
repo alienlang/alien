@@ -30,7 +30,7 @@
   (import ml.math_pure :as math)
   (import ml.philox :as philox)
   (import macros :as m)
-  (export register-sampling-verbs!)
+  (export register-sampling-verbs! sampling-call)
 
   ;; Report a bad scalar or incompatible set of arguments through the wire contract.
   (def- invalid ((msg str)) -> (pair sym any)
@@ -756,4 +756,19 @@
            (r4 (rt/verb-register! r3 "SAMPLE_REP_PENALTY" repetition))
            (r5 (rt/verb-register! r4 "SAMPLE_TOPK_TOPP" topk-topp))
            (r6 (rt/verb-register! r5 "SAMPLE_GRAMMAR_MASK" grammar-mask)))
-      (rt/verb-register! r6 "SAMPLE_BEAM_STEP" beam-step))))
+      (rt/verb-register! r6 "SAMPLE_BEAM_STEP" beam-step)))
+
+  ;; Runs one verb through a direct call, so a static dispatcher needs no registry and no !dyn.
+  ;; Poison wins over every other check except SHUTDOWN, exactly as verb-dispatch has it, and a
+  ;; name this module doesn't own is ERR_UNKNOWN_VERB so the caller can try the next family.
+  (def sampling-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+      (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
+      (case verb
+        (("SAMPLE_GREEDY" "SAMPLE_ARGMAX") (greedy st args))
+        ("SAMPLE_TEMPERATURE" (temperature st args))
+        ("SAMPLE_REP_PENALTY" (repetition st args))
+        ("SAMPLE_TOPK_TOPP" (topk-topp st args))
+        ("SAMPLE_GRAMMAR_MASK" (grammar-mask st args))
+        ("SAMPLE_BEAM_STEP" (beam-step st args))
+        (else (rt/err-val "ERR_UNKNOWN_VERB" verb))))))

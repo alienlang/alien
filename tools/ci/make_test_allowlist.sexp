@@ -1821,6 +1821,7 @@
       "tests/ml/rt_aln/wire/p1_socket_io_test.aln"
       "tests/ml/rt_aln/wire/p1_transport_test.aln"
       "tests/ml/rt_aln/wire/p3_client_verb_typos_test.aln"
+      "tests/ml/rt_aln/wire/p3_daemon_attn_emb_optim_test.aln"
       "tests/ml/rt_aln/wire/p3_daemon_contract_repl_test.aln"
       "tests/ml/rt_aln/wire/p3_daemon_cpu_io_verbs_test.aln"
       "tests/ml/rt_aln/wire/p3_daemon_dispatch_chain_test.aln"

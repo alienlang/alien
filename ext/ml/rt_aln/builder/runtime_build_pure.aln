@@ -33,7 +33,7 @@
     (or (alien-source-p name) (equal name "TOPIC-FOLDERS")
         (member name '("ml" "gpu" "devtools" "acr_mods" "acr_tls_mods" "acr_web_mods"
                        "algorithms_mods" "audit_mods" "binary_mods" "net_mods" "pki_mods"
-                       "ptx_mods" "secret_mods" "time_mods"))))
+                       "ptx_mods" "secret_mods" "time_mods" "graphics_mods"))))
 
   ;; Read entry metadata without following symlinks.
   (def- mode-kind ((path str)) -> i64 !fs-ro

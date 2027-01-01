@@ -10,7 +10,9 @@
 ;;; Token contract: at most 253 space/tab tokens after the V1 header (256 total)
 ;;; for standard verbs (including CKPT_LOAD), and up to 4096 total tokens for
 ;;; CKPT_SAVE so 300+ tensor manifests fit while an 8M-token line still fails at
-;;; once in bounded memory with ERR_PARSE. SLOT_INFO keeps the C handler's own
+;;; once in bounded memory with ERR_PARSE. ADAMW_MULTI_STEP and
+;;; ADAMW_AMP_MULTI_STEP keep the C table of 4109 tokens after the header, since
+;;; 512 operand tuples don't fit the standard cap. SLOT_INFO keeps the C handler's own
 ;;; table of 17 handles, so a longer list gets its arity error instead. Inline
 ;;; batches and plans keep their tail unsplit, as EXT_MULTI does, and
 ;;; PLAN_DECODE_GREEDY gets the C table of 8205 arguments.
@@ -56,6 +58,7 @@
 (import wire.daemon_plan_kernel_shm :as pks)
 (import wire.daemon_runtime :as dr)
 (import wire.daemon_shm_loop :as shm)
+(import wire.daemon_attn_emb_optim :as attn)
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
@@ -236,11 +239,24 @@
     (cons 'err (cons (cdr parsed) "too many command tokens"))
     (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3) ""))))
 
+;; The multi-tensor AdamW steps, with the token table C gives them: 4109 tokens
+;; after the header, which is 4112 in all, and its own refusal past that. The
+;; standard cap would refuse a valid 512-tuple step before the handler saw it.
+(def- parse-multi-step ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
+  (if (fx> (total-toks-cap line 4112) 4112)
+    (cons 'err (cons (cdr parsed) "command too many tokens"))
+    (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3) ""))))
+
+;; True for the two verbs that get the wider token table above.
+(def- multi-step-verb? ((verb str)) -> bool
+  (or (equal verb "ADAMW_MULTI_STEP") (equal verb "ADAMW_AMP_MULTI_STEP")))
+
 ;; Every verb whose arguments the entry point splits, under the token cap that
 ;; verb gets. EXT_MULTI never reaches this helper.
 (def- parse-capped ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
   (cond
     ((equal verb "SLOT_INFO") (parse-slot-info line parsed))
+    ((multi-step-verb? verb) (parse-multi-step line parsed verb))
     ((and (not (equal verb "CKPT_SAVE")) (fx> (total-toks-cap line 256) 256))
       (cons 'err (cons (cdr parsed) "too many command tokens")))
     ((equal verb "CKPT_SAVE") (parse-ckpt line parsed verb))
@@ -273,9 +289,9 @@
 ;; unsplit tail for EXT_MULTI and the inline programs, and is empty otherwise.
 ;; Err value is a message string, or (req . message) for bad verbs.
 ;; Over 253 args fails at once with too many command tokens, not a huge list.
-;; CKPT_SAVE lifts the cap to 4096 so 300-tensor checkpoints round-trip like C,
-;; enforced while scanning so 4097 words returns ERR_PARSE without building
-;; a large list.
+;; CKPT_SAVE and the multi-tensor AdamW steps lift the cap like C, so 300-tensor
+;; checkpoints and 512-tuple steps round-trip, enforced while scanning so an
+;; overlong line returns ERR_PARSE without building a large list.
 (def parse-request ((line str)) -> (pair sym any)
   (let ((hdr (header3 line)))
     (if (or (null hdr) (not (equal (nth 0 hdr) "V1")))
@@ -492,12 +508,10 @@
         "CAST" "COPY_STRIDED" "CONCAT2" "GEMV_ROWS" "REDUCE_AXIS"
         "GATHER" "SCATTER_ADD" "QUANT_PACK_W" "QUANT_PACK_S" "QUANT_MATMUL"
         "QD_PACK_W" "QD_PACK_S" "QD_QUANTIZE" "QGATHER"
-        "PAGED_ATTN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM"
-        "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "TOPK_F32" "BUCKETIZE"
-        "UNIQUE_CONSECUTIVE" "HSTU_ATTN_FWD" "HSTU_ATTN_BWD" "INTERACT_DOT_FWD" "INTERACT_DOT_BWD"
+        "INTERACT_DOT_FWD" "INTERACT_DOT_BWD"
         "CUDA_VEC_BIN" "CUDA_VEC_BCAST" "CUDA_VEC_UNARY" "CUDA_TRIL_MASK" "CUDA_COPY_STRIDED_F32"
-        "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_SOFTMAX_ROW_F32" "GEMM_EPI" "LAYERNORM_FWD"
-        "LAYERNORM_BWD" "FILL" "FILL_RAND" "ARANGE"
+        "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_SOFTMAX_ROW_F32" "GEMM_EPI"
+        "FILL" "FILL_RAND" "ARANGE"
         "DIST_ALLREDUCE" "DIST_BROADCAST" "DIST_ALL_TO_ALL_V" "DIST_ALLTOALLV_QUANT"
         "DIST_INIT" "DIST_ALLREDUCE_SLICE" "DIST_ALLGATHER" "DIST_REDUCESCATTER" "DIST_BARRIER"
         "DIST_DESTROY" "DIST_SEND" "DIST_P2P_AR_FREE" "DIST_SENDRECV" "KERNEL_LOAD"
@@ -507,7 +521,7 @@
         "ADAMW_AMP_MULTI_STEP"
         "FP8_LT_PREPARE" "FP8_LT_GEMM" "FP8_QUANT_BF16" "FP8_RESIDUAL_RMSNORM_BF16"
         "FP8_SWIGLU_BF16" "DYN_EMB_CREATE" "DYN_EMB_DESTROY" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT"
-        "DYN_EMB_EVICT" "OPTIM_STEP" "OPTIM_ADAM_STEP" "OPTIM_SGD_STEP" "SAMPLE_TOPK_TOPP"
+        "DYN_EMB_EVICT"
         "PAGED_ATTN_DECODE"
 ))))
 
@@ -518,7 +532,9 @@
 
 ;; Core verbs. IO and implemented CPU families are tried first; the unported
 ;; C list is consulted only when the CPU dispatcher reports an unknown verb,
-;; so TBE_FWD and other implemented verbs reach the CPU path.
+;; so TBE_FWD and other implemented verbs reach the CPU path. The attention
+;; and optimizer group owns no cpu.static_dispatch name, so trying it before
+;; the static table can't shadow a verb that already worked.
 (def dispatch-core ((st rt/RtState) (ctx int) (dir str) (sock str) (verb str) (args (list str))) -> (pair sym any) (!actors !ffi !try !fs !fs-ro !io)
   (cond
     ((equal verb "PING") (rt/ok-val "PONG"))
@@ -533,14 +549,17 @@
     ((s/starts-with verb "GGUF_") (gg-dispatch st verb args))
     ((s/starts-with verb "CKPT_") (ck-dispatch st verb args))
     (t
-      (let ((r (cpud/cpu-dispatch-verb st verb args)) (fp8 (fp8-refusal verb args)))
-        (cond
-          ((and (cpu-miss? r) (group4-cpu-verb? verb)) (tq/compat-tq-call st verb args))
-          ((and (cpu-miss? r) (not (null fp8))) fp8)
-          ((and (cpu-miss? r) (unported-verb? verb))
-            (rt/err-val "ERR_UNSUPPORTED" (cat verb " not supported on CPU")))
-          ((cpu-miss? r) (rt/err-val "ERR_PARSE" "unknown verb"))
-          (t r))))))
+      (let ((owned (attn/daemon-attn-emb-optim-dispatch st verb args)))
+        (if (not (null owned))
+          owned
+          (let ((r (cpud/cpu-dispatch-verb st verb args)) (fp8 (fp8-refusal verb args)))
+            (cond
+              ((and (cpu-miss? r) (group4-cpu-verb? verb)) (tq/compat-tq-call st verb args))
+              ((and (cpu-miss? r) (not (null fp8))) fp8)
+              ((and (cpu-miss? r) (unported-verb? verb))
+                (rt/err-val "ERR_UNSUPPORTED" (cat verb " not supported on CPU")))
+              ((cpu-miss? r) (rt/err-val "ERR_PARSE" "unknown verb"))
+              (t r))))))))
 
 ;; Last libc error. EINTR is 4.
 (def- read-errno () -> i64 !ffi

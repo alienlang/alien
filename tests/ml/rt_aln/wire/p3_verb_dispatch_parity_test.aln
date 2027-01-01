@@ -173,19 +173,19 @@
 (cons "QD_PACK_S" "BAD_ARGS bad QD_PACK_S args")
 (cons "QD_QUANTIZE" "BAD_ARGS bad QD_QUANTIZE args")
 (cons "QGATHER" "BAD_ARGS bad QGATHER args")
-(cons "PAGED_ATTN" nil)
-(cons "EMBEDDING_BAG" nil)
-(cons "EMBEDDING_BAG_BWD" nil)
-(cons "ROWWISE_ADAGRAD_STATE" nil)
-(cons "ROWWISE_ADAGRAD_PARAM" nil)
-(cons "JAGGED_TO_PADDED" nil)
-(cons "PADDED_TO_JAGGED" nil)
-(cons "ARGSORT" nil)
-(cons "TOPK_F32" nil)
-(cons "BUCKETIZE" nil)
-(cons "UNIQUE_CONSECUTIVE" nil)
-(cons "HSTU_ATTN_FWD" nil)
-(cons "HSTU_ATTN_BWD" nil)
+(cons "PAGED_ATTN" "BAD_ARGS bad PAGED_ATTN args")
+(cons "EMBEDDING_BAG" "ERR_PARSE bad EMBEDDING_BAG args")
+(cons "EMBEDDING_BAG_BWD" "ERR_PARSE bad EMBEDDING_BAG_BWD args")
+(cons "ROWWISE_ADAGRAD_STATE" "ERR_PARSE bad ROWWISE_ADAGRAD_STATE args")
+(cons "ROWWISE_ADAGRAD_PARAM" "ERR_PARSE bad ROWWISE_ADAGRAD_PARAM args")
+(cons "JAGGED_TO_PADDED" "ERR_PARSE bad JAGGED_TO_PADDED args")
+(cons "PADDED_TO_JAGGED" "ERR_PARSE bad PADDED_TO_JAGGED args")
+(cons "ARGSORT" "ERR_PARSE bad ARGSORT args")
+(cons "TOPK_F32" "ERR_PARSE bad TOPK_F32 args")
+(cons "BUCKETIZE" "ERR_PARSE bad BUCKETIZE args")
+(cons "UNIQUE_CONSECUTIVE" "ERR_PARSE bad UNIQUE_CONSECUTIVE args")
+(cons "HSTU_ATTN_FWD" "ERR_PARSE bad HSTU_ATTN_FWD args")
+(cons "HSTU_ATTN_BWD" "ERR_PARSE bad HSTU_ATTN_BWD args")
 (cons "CUDA_VEC_BIN" nil)
 (cons "CUDA_VEC_BCAST" nil)
 (cons "CUDA_VEC_UNARY" nil)
@@ -195,8 +195,8 @@
 (cons "CUDA_REDUCE_ROW_F32" nil)
 (cons "CUDA_SOFTMAX_ROW_F32" nil)
 (cons "GEMM_EPI" "ERR_PARSE bad GEMM_EPI args")
-(cons "LAYERNORM_FWD" nil)
-(cons "LAYERNORM_BWD" nil)
+(cons "LAYERNORM_FWD" "ERR_PARSE bad LAYERNORM_FWD args")
+(cons "LAYERNORM_BWD" "ERR_PARSE bad LAYERNORM_BWD args")
 (cons "BATCH_INLINE" "ERR_PARSE batch blob too short")
 (cons "DIST_ALLREDUCE" nil)
 (cons "DIST_BROADCAST" nil)
@@ -226,17 +226,17 @@
 (cons "UPLOAD_INLINE" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
 (cons "DOWNLOAD" "ERR_PARSE DOWNLOAD expects handle")
 (cons "DOWNLOAD_INLINE" "ERR_PARSE DOWNLOAD_INLINE expects handle")
-(cons "ADAMW_MULTI_STEP" nil)
-(cons "ADAMW_AMP_MULTI_STEP" nil)
+(cons "ADAMW_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
+(cons "ADAMW_AMP_MULTI_STEP" "ERR_PARSE incomplete multi-step header")
 (cons "FP8_LT_PREPARE" "ERR_NO_CUDA FP8_LT requires CUDA session")
 (cons "FP8_LT_GEMM" "ERR_PARSE bad FP8_LT_GEMM args")
 (cons "FP8_QUANT_BF16" "ERR_PARSE bad FP8_QUANT_BF16 args")
 (cons "FP8_RESIDUAL_RMSNORM_BF16" "ERR_PARSE bad FP8_RESIDUAL_RMSNORM_BF16 args")
 (cons "FP8_SWIGLU_BF16" "ERR_PARSE bad FP8_SWIGLU_BF16 args")
-(cons "OPTIM_STEP" nil)
-(cons "OPTIM_ADAM_STEP" nil)
-(cons "OPTIM_SGD_STEP" nil)
-(cons "SAMPLE_TOPK_TOPP" nil)))
+(cons "OPTIM_STEP" "ERR_UNSUPPORTED OPTIM_STEP has no defined wire form; use OPTIM_ADAM_STEP, OPTIM_SGD_STEP or ADAMW_MULTI_STEP")
+(cons "OPTIM_ADAM_STEP" "ERR_INVALID_ARG Adam expects p g m v lr beta1 beta2 eps wd step [vmax]")
+(cons "OPTIM_SGD_STEP" "ERR_INVALID_ARG SGD expects p g velocity lr momentum dampening wd nesterov step")
+(cons "SAMPLE_TOPK_TOPP" "ERR_INVALID_ARG missing arg: B")))
 
 ;; Reject a duplicated snapshot name before probing anything. Counts alone can't do this,
 ;; because a duplicate that replaces another name leaves both counts exactly where they were.
@@ -358,6 +358,67 @@
       (check (cat "live handle for " (car calls)) (and (stringp h) (not (equal h "0"))))
       (group4-each fd (cdr calls) (fx+ id 1)))))
 
+;; Run three newly wired verbs for real over the socket, because an arity error alone can't
+;; tell a working handler from a stub that refuses everything. INDEX_SELECT bounds pin the
+;; values the way check-add-sub does: a constant run
+;; compacts to one element, the largest top-k value fits a table of 5 and not one of 4, and
+;; the sampled token fits a table of 4 and not one of 3. Returns the next request id.
+(def- check-attn-group ((fd i64) (id i64)) -> i64 (!net !try)
+  (let* ((runs (ok-tok "FULL i32 5 7" (rpc-id fd id "FULL i32 5 7") 2))
+         (uniq (ok-tok "UNIQUE_CONSECUTIVE" (rpc-id fd (fx+ id 1) (cat "UNIQUE_CONSECUTIVE " runs)) 2))
+         (_uniq (expect-line "GET UNIQUE_CONSECUTIVE result"
+                  (rpc-id fd (fx+ id 2) (cat "GET " uniq))
+                  (cat "OK " (str (fx+ id 2)) " " uniq " 2 1 4")))
+         (x (ok-tok "ARANGE f32 1 5" (rpc-id fd (fx+ id 3) "ARANGE f32 1 5") 2))
+         (idx (ok-tok "ALLOC TOPK_F32 indices" (rpc-id fd (fx+ id 4) "ALLOC i64 2") 2))
+         (vals (ok-tok "TOPK_F32" (rpc-id fd (fx+ id 5) (cat "TOPK_F32 " x " 1 4 2 " idx)) 2))
+         (_vals (expect-line "GET TOPK_F32 result"
+                  (rpc-id fd (fx+ id 6) (cat "GET " vals))
+                  (cat "OK " (str (fx+ id 6)) " " vals " 0 2 8")))
+         (ivals (ok-tok "CAST i64 TOPK_F32 values" (rpc-id fd (fx+ id 7) (cat "CAST i64 " vals)) 2))
+         (flat (ok-tok "RESHAPE TOPK_F32 values" (rpc-id fd (fx+ id 8) (cat "RESHAPE " ivals " 2")) 2))
+         (t5 (ok-tok "ONES f32 5" (rpc-id fd (fx+ id 9) "ONES f32 5") 2))
+         (t4 (ok-tok "ONES f32 4" (rpc-id fd (fx+ id 10) "ONES f32 4") 2))
+         (sel (ok-tok "INDEX_SELECT TOPK_F32 values in 5"
+                (rpc-id fd (fx+ id 11) (cat "INDEX_SELECT " t5 " 0 " flat)) 2))
+         (_topk-oob (expect-line "INDEX_SELECT TOPK_F32 values in 4"
+                      (rpc-id fd (fx+ id 12) (cat "INDEX_SELECT " t4 " 0 " flat))
+                      (cat "ERR " (str (fx+ id 12)) " 0 OOB index_select index out of bounds")))
+         (out (ok-tok "ALLOC SAMPLE_TOPK_TOPP out" (rpc-id fd (fx+ id 13) "ALLOC i64 1") 2))
+         (step (ok-tok "ALLOC SAMPLE_TOPK_TOPP step" (rpc-id fd (fx+ id 14) "ALLOC i64 1") 2))
+         (_sample (expect-line "SAMPLE_TOPK_TOPP top-k of 1"
+                    (rpc-id fd (fx+ id 15)
+                      (cat "SAMPLE_TOPK_TOPP " x " " out " " step " 1 4 1 1 1 42 1"))
+                    (cat "OK " (str (fx+ id 15)) " 0")))
+         (picked (ok-tok "INDEX_SELECT sampled token in 4"
+                   (rpc-id fd (fx+ id 16) (cat "INDEX_SELECT " t4 " 0 " out)) 2))
+         (t3 (ok-tok "ONES f32 3" (rpc-id fd (fx+ id 17) "ONES f32 3") 2))
+         (_sample-oob (expect-line "INDEX_SELECT sampled token in 3"
+                        (rpc-id fd (fx+ id 18) (cat "INDEX_SELECT " t3 " 0 " out))
+                        (cat "ERR " (str (fx+ id 18)) " 0 OOB index_select index out of bounds"))))
+    (free-each fd (list t3 picked step out sel t4 t5 flat ivals vals idx x uniq runs) (fx+ id 19))))
+
+
+;; n copies of " 0", so a request can carry an exact token count.
+(def- zeros ((n i64) (acc str)) -> str
+  (if (fx= n 0) acc (zeros (fx- n 1) (cat acc " 0"))))
+
+;; The multi-tensor steps get the wider C token table, and only they do. A 300-token
+;; ADAMW_MULTI_STEP has to reach its handler, whose own refusal names the arguments, while
+;; the same count on ARGSORT dies at the standard cap. Past 4112 tokens in all, the multi
+;; step dies at its own cap with the C message. Returns the next request id.
+(def- check-multi-token-cap ((fd i64) (id i64)) -> i64 (!net !try)
+  (expect-line "ADAMW_MULTI_STEP past the standard token cap reaches the handler"
+    (rpc-id fd id (cat "ADAMW_MULTI_STEP" (zeros 300 "")))
+    (cat "ERR " (str id) " 0 ERR_PARSE invalid multi-step arguments"))
+  (expect-line "ARGSORT keeps the standard token cap"
+    (rpc-id fd (fx+ id 1) (cat "ARGSORT" (zeros 300 "")))
+    (cat "ERR " (str (fx+ id 1)) " 0 ERR_PARSE too many command tokens"))
+  (expect-line "ADAMW_AMP_MULTI_STEP past its own token cap"
+    (rpc-id fd (fx+ id 2) (cat "ADAMW_AMP_MULTI_STEP" (zeros 4110 "")))
+    (cat "ERR " (str (fx+ id 2)) " 0 ERR_PARSE command too many tokens"))
+  (fx+ id 3))
+
 ;; Spawn one daemon and run every pinned request against it. On success the daemon removes
 ;; its own session folder. After a failure past READY, the unwind-protect kills and reaps
 ;; the daemon while that folder stays until a later daemon start in the same temporary root
@@ -416,7 +477,9 @@
         (expect-line "GGUF_OPEN arity" (rpc fd "V1 39 GGUF_OPEN") "ERR 39 0 ERR_INVALID_ARG GGUF_OPEN path")
         (expect-line "CKPT_MANIFEST arity" (rpc fd "V1 40 CKPT_MANIFEST") "ERR 40 0 ERR_INVALID_ARG expected a checkpoint path")
         ;; Probe the 99 listed names, pin ADD and SUB values, and finish with the fallback samples.
-        (let* ((after-sweep (sweep-unported fd folder 41)) (next (check-group4 fd (check-add-sub fd after-sweep))))
+        (let* ((after-sweep (sweep-unported fd folder 41)) (after-add (check-add-sub fd after-sweep))
+               (after-g4 (check-group4 fd after-add)) (after-group (check-attn-group fd after-g4))
+               (next (check-multi-token-cap fd after-group)))
           (expect-line "NO_SUCH_VERB"
             (rpc-id fd next "NO_SUCH_VERB x")
             (cat "ERR " (str next) " 0 ERR_PARSE unknown verb"))
