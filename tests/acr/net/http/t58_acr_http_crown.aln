@@ -481,27 +481,73 @@
   (if (<= n 0)
     acc
     (let ((got (recv-match
-                 ((list 'peer-report pid t0 t1 tag err stale serr) (list pid t0 t1 tag err stale serr))
+                 ((list 'peer-report pid t0 t1 tag err ret stale serr) (list pid t0 t1 tag err ret stale serr))
                  ((:after timeout-ms) 'TIMEOUT))))
       (await-stoppers (- n 1) timeout-ms (cons got acc)))))
 
-;; Count reports that never arrived.
-(def- count-timeouts (xs) !io
+;; Count reports that never arrived. Tail-recursive, effect-free.
+(def- count-timeouts (xs acc)
   (if (null xs)
-    0
-    (+ (if (eq (car xs) 'TIMEOUT) 1 0) (count-timeouts (cdr xs)))))
+    acc
+    (count-timeouts (cdr xs) (+ acc (if (eq (car xs) 'TIMEOUT) 1 0)))))
 
-;; The first peer evidence that means the stop did not complete cleanly: a timeout, a stop error, or a
-;; stale-notice error, rendered with the peer's own error text. nil when every peer is clean.
-;; Report layout: (pid t0 t1 stop-tag stop-err stale-tag stale-err).
-(def- peer-evidence (reps) !io
-  (if (null reps)
-    nil
-    (let ((x (car reps)))
-      (cond ((eq x 'TIMEOUT) "peer did not finish")
-            ((not (eq (nth 3 x) 'ok)) (cat "peer stop raised: " (nth 4 x)))
-            ((not (eq (nth 5 x) 'ok)) (cat "peer stale check raised: " (nth 6 x)))
-            (t (peer-evidence (cdr reps)))))))
+;; Count reports that actually arrived (never a TIMEOUT placeholder). Tail-recursive, effect-free.
+(def- count-replies (xs acc)
+  (if (null xs)
+    acc
+    (count-replies (cdr xs) (+ acc (if (eq (car xs) 'TIMEOUT) 0 1)))))
+
+;; Single peer failure text, or nil when this peer is clean. Report layout:
+;; (pid t0 t1 stop-tag stop-err stop-ret stale-tag stale-err). Timeouts yield nil here; the caller
+;; counts them separately so they can never hide a captured raise or stale error.
+(def- peer-one-failure (x)
+  (cond ((eq x 'TIMEOUT) nil)
+        ((not (eq (nth 3 x) 'ok)) (cat "peer stop raised: " (nth 4 x)))
+        ((null (nth 5 x)) (cat "peer stop returned nil/false (pid " (str (nth 0 x)) ")"))
+        ((not (eq (nth 6 x) 'ok)) (cat "peer stale check raised: " (nth 7 x)))
+        (t nil)))
+
+;; Collect every peer failure string (timeouts excluded; counted by the caller). Tail-recursive, effect-free.
+(def- peer-failures (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((f (peer-one-failure (car xs))))
+      (peer-failures (cdr xs) (if (null f) acc (cons f acc))))))
+
+;; Join strings with sep (nil accumulator means nothing joined yet). Tail-recursive, effect-free.
+(def- join-strings (xs sep acc)
+  (if (null xs)
+    (if (null acc) "" acc)
+    (join-strings (cdr xs) sep (if (null acc) (car xs) (cat acc sep (car xs))))))
+
+;; All peer failures plus timeouts, in one diagnostic. nil when every peer is clean. Every captured
+;; failure is listed and timeouts are counted separately, so neither can mask the other.
+(def- peer-evidence (reps)
+  (let* ((missing (count-timeouts reps 0))
+         (fails (peer-failures reps nil)))
+    (if (and (fx= missing 0) (null fails))
+      nil
+      (let ((replies (count-replies reps 0))
+            (fstr (join-strings fails "; " nil)))
+        (cat "replies=" (str replies) " missing=" (str missing)
+             (if (null fails) "" (cat " failures=[" fstr "]")))))))
+
+;; One peer's (pid, start, end) stamp segment ('missing' for a timeout). Effect-free.
+(def- peer-timing-one (x)
+  (if (eq x 'TIMEOUT)
+    "missing"
+    (cat "(pid " (str (nth 0 x)) " start " (str (nth 1 x)) " end " (str (nth 2 x))
+         " dur_ms " (str (/ (- (nth 2 x) (nth 1 x)) 1000000)) ")")))
+
+;; Segments for every report, in arrival order. Tail-recursive, effect-free.
+(def- peer-timing-segs (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (peer-timing-segs (cdr xs) (cons (peer-timing-one (car xs)) acc))))
+
+;; Format every collected peer (pid, start, end) stamp for failure or slow-latency diagnostics.
+(def- fmt-peer-timings (reps)
+  (join-strings (peer-timing-segs reps nil) "; " nil))
 
 ;; Stop srv twice in a row: both succeed, the second within 250 ms, with no stale notices and no descriptor leak.
 (def- seq-double-stop (label srv fds0) (!io !actors !dyn !fs-ro)
@@ -524,15 +570,17 @@
                  (let* ((pt0 (sys-time-ns))
                         (r (xa-try (lambda () (http/acr-http-stop srv))))
                         (pt1 (sys-time-ns))
+                        (ret (if (eq (at r 0) 'ok) (at r 1) nil))
                         (st (xa-try (lambda () (assert-no-stale-stop-msgs "peer stop")))))
-                   (send me (list 'peer-report (self) pt0 pt1 (at r 0) (str (at r 1)) (at st 0) (str (at st 1)))))))
+                   (send me (list 'peer-report (self) pt0 pt1 (at r 0) (str (at r 1)) ret (at st 0) (str (at st 1)))))))
     (assert-ok self-label (http/acr-http-stop srv))
     (let* ((reps (await-stoppers n 2000 nil))
-           (bad (peer-evidence reps)))
-      (assert-ok (cat self-label ": reported " (str (len reps)) " peers, " (str (count-timeouts reps)) " missing, " (if (null bad) "clean" bad))
-        (null bad)))
-    (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
-      (assert-ok (cat fast-label " fast (" (str ms) " ms)") (< ms 1000))))
+           (bad (peer-evidence reps))
+           (timings (fmt-peer-timings reps)))
+      (assert-ok (cat self-label ": " (if (null bad) "clean" bad) " peers=[" timings "]")
+        (null bad))
+      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat fast-label " fast (" (str ms) " ms) peers=[" timings "]") (< ms 1000)))))
   (assert-no-stale-stop-msgs self-label))
 
 ;; Concurrent and sequential double acr-http-stop (HTTP and HTTPS) must complete promptly (no 10s-15s hang),
