@@ -793,14 +793,11 @@
 
   ;; Refuses a symlink or directory destination or a missing parent, then picks an unused sibling temp name, returning it or nil. Its stat probes raise on ELOOP/EACCES, so write-atomic runs it under xa-try.
   (def- atomic-tmp-path ((path str)) -> (? str) !fs-ro
-    (if (or (symlink-p path) (dir-p path))
-      nil
+    (if (or (symlink-p path) (dir-p path)) nil
       (let* ((parent (dirname path))
              ;; Keep the sibling name short even when the destination already uses NAME_MAX bytes.
              (tmp (path-join parent (cat ".tmp." (rand-hex 8)))))
-        (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
-          nil
-          tmp))))
+        (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp)) nil tmp))))
 
   ;; Re-checks right before the rename that path is still not a symlink; an lstat error counts as one (fail closed).
   (def- symlink-or-unknown-p ((path str)) -> bool (!fs-ro !try)
@@ -824,14 +821,16 @@
       (if (and (not (null mm)) (stringp path) (valid-nonempty-str-p path) (stringp body)
                (not (fx= (at path (fx- (len path) 1)) 47))
                (or (not sync) (and (not (win-drive-p path)) (fx< (bytes-find-byte path 0 92) 0))))
-        (let* ((dst path) (pre (xa-try (lambda () -> (? str) (atomic-tmp-path dst)))))
-          (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1))) 0
-            (let ((tmp (at pre 1)))
-              (cond ((equal (basename tmp) (basename dst)) 0)
-                ((not (if sync (sync-sibling tmp body mm) (write-sibling tmp body mm))) 0)
-                ((or (symlink-or-unknown-p dst) (not (sys-rename tmp dst))) (progn (sys-unlink tmp) 0))
-                ((and sync (not (fx= (fd-fsync-dir (dirname dst)) 0))) -1)
-                (t 1))))) 0)))
+        (let* ((dst path)
+               (pre (xa-try (lambda () -> (? str) (atomic-tmp-path dst))))
+               (tmp (at pre 1)))
+          (cond ((or (not (eq (at pre 0) 'ok)) (not (stringp tmp))) 0)
+              ((equal (basename tmp) (basename dst)) 0)
+              ((not (if sync (sync-sibling tmp body mm) (write-sibling tmp body mm))) 0)
+              ((or (symlink-or-unknown-p dst) (not (sys-rename tmp dst))) (progn (sys-unlink tmp) 0))
+              ((and sync (not (fx= (fd-fsync-dir (dirname dst)) 0))) -1)
+              (t 1)))
+        0)))
   ;; Replace a file via a sibling rename. Invalid modes, symlinks, directories and I/O errors return nil.
   (def (write-atomic m) ((path (? str)) (content (? str)) (mode m)) -> bool (!fs !try)
     (fx= (publish-file path content mode nil) 1))
