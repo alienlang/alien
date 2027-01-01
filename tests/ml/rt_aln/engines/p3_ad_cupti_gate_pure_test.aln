@@ -322,7 +322,7 @@
   (refused! r "named library absent" -1)
   ;; The real default search, on a host where CUPTI genuinely isn't installed. A GPU host loads a
   ;; working CUPTI here, and pretending otherwise would test nothing, so the test says so instead.
-  (if (cupti-here? (list "libcupti.so" "libcupti.so.13" "libcupti.so.12"))
+  (if (cupti-here? (list "libcupti.so" "libcupti.so.13" "libcupti.so.12" "libcupti.so.11.8"))
     (progn (print "[SKIP] default libcupti absence: this host has CUPTI installed") t)
     (progn (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
            (subscribe! r "default libcupti absent" -1 -1)
@@ -516,33 +516,38 @@
 (def- check-exports! ((r Rig) (xs (list (pair str str)))) -> bool !ffi
   (if (null xs) t (progn (sym-of (rig-gate r) (car (car xs))) (check-exports! r (cdr xs)))))
 
-;; One child-process check. "default" subscribes with no library variable set, where the search
-;; directory holds a symbol-poor libcupti.so in front of a working libcupti.so.13, then fires a
-;; record through the library the gate settled on. "host" loads an interposer with only its arm
-;; entry point, which init has to refuse without letting the missing calls fault.
+;; One child-process check. "default" subscribes with no library variable set and expects the
+;; search to settle on the working spelling its argument names, having closed every symbol-poor
+;; candidate in front of it, then fires a record through that library. "host" loads an
+;; interposer with only its arm entry point, which init has to refuse without a fault.
 (def- child-main ((args (list str))) -> i64 (!io !fs-ro !ffi)
   (let* ((gate (c-dlopen (nth 1 args) 2))
          (r (make-rig gate 0 "" "" "" (nth 1 args) "" "")))
     (expect "child gate loads" (not (= gate 0)) t)
     (if (equal (car args) "default")
-      (progn (library! (nth 2 args))
-             (refused! r "named partial gets no default fallback" -2)
-             (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
-             (subscribe! r "default search walks to libcupti.so.13" 0 0)
-             (expect "default first candidate closed" (mapped? "/libcupti.so\n") nil)
-             (gate-void! r "ad_cg_arm")
-             (let ((m (c-dlopen "libcupti.so.13" 2)))
-               (expect "working candidate mapped" (not (= m 0)) t)
-               (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
-               (c-dlclose m))
-             (expect "default callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
-             (gate-void! r "ad_cg_unsubscribe")
-             (expect "default teardown" (gate-i64 r "ad_cg_verdict") -2)
-             ;; Clearing a cached handle isn't teardown. The child's own reference is already
-             ;; closed, so a gate that skipped dlclose leaves the library mapped and findable
-             ;; with RTLD_NOLOAD, while a real close makes both probes come back empty.
-             (expect "teardown unmaps the library"
-               (list (c-dlopen "libcupti.so.13" 6) (mapped? "libcupti.so.13")) (list 0 nil)))
+      (let ((winner (nth 3 args)))
+        (library! (nth 2 args))
+        (refused! r "named partial gets no default fallback" -2)
+        (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+        (subscribe! r (cat "default search walks to " winner) 0 0)
+        (expect "default first candidate closed" (mapped? "/libcupti.so\n") nil)
+        (if (equal winner "libcupti.so.11.8")
+          (expect "default versioned candidates closed"
+            (list (mapped? "libcupti.so.13") (mapped? "libcupti.so.12")) (list nil nil))
+          t)
+        (gate-void! r "ad_cg_arm")
+        (let ((m (c-dlopen winner 2)))
+          (expect "working candidate mapped" (not (= m 0)) t)
+          (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
+          (c-dlclose m))
+        (expect "default callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
+        (gate-void! r "ad_cg_unsubscribe")
+        (expect "default teardown" (gate-i64 r "ad_cg_verdict") -2)
+        ;; Clearing a cached handle isn't teardown. The child's own reference is already
+        ;; closed, so a gate that skipped dlclose leaves the library mapped and findable
+        ;; with RTLD_NOLOAD, while a real close makes both probes come back empty.
+        (expect "teardown unmaps the library"
+          (list (c-dlopen winner 6) (mapped? winner)) (list 0 nil)))
       (progn (expect "partial interposer loads" (not (= (c-dlopen (nth 2 args) 258) 0)) t)
              (expect "partial host init refused" (gate-i32 r "ad_cg_host_init") -1)
              (gate-void! r "ad_cg_host_arm")
@@ -573,7 +578,7 @@
          (partial (sh/path-join dir "libpartialcupti.so"))
          (host (sh/path-join dir "libpartialhost.so"))
          (short (sh/path-join dir "libshortcupti.so"))
-         (search (sh/path-join dir "search")))
+         (search (sh/path-join dir "search")) (search118 (sh/path-join dir "search118")))
     (g/build-cupti-gate! alien cc (sh/path-join dir "gate") gate)
     (build-mock! alien cc (sh/path-join dir "mock") mock 1)
     (build-mock! alien cc (sh/path-join dir "partial") partial 0)
@@ -586,7 +591,19 @@
     (child! "default library search"
       (list (cons "LD_LIBRARY_PATH" search) (cons "AD_CUPTI_GATE_LIBRARY" nil)
             (cons "AD_CUPTI_GATE_POLICY" nil))
-      (list "default" gate partial))
+      (list "default" gate partial "libcupti.so.13"))
+    ;; CUDA 11.8 under DT_RUNPATH: symbol-poor copies shadow every earlier spelling, so only
+    ;; trying libcupti.so.11.8 itself can reach the working mock. A search that stopped at
+    ;; libcupti.so.12 would refuse the subscribe here.
+    (sh/mkdir-p search118)
+    (sh/cp-file partial (sh/path-join search118 "libcupti.so"))
+    (sh/cp-file partial (sh/path-join search118 "libcupti.so.13"))
+    (sh/cp-file partial (sh/path-join search118 "libcupti.so.12"))
+    (sh/cp-file mock (sh/path-join search118 "libcupti.so.11.8"))
+    (child! "CUDA 11.8 library search"
+      (list (cons "LD_LIBRARY_PATH" search118) (cons "AD_CUPTI_GATE_LIBRARY" nil)
+            (cons "AD_CUPTI_GATE_POLICY" nil))
+      (list "default" gate partial "libcupti.so.11.8"))
     (child! "partial interposer" nil (list "host" gate host))
     (let ((r (make-rig (c-dlopen gate 2) (c-dlopen mock 2) mock partial dir gate host short)))
       (expect "libraries load" (list (not (= (rig-gate r) 0)) (not (= (rig-mock r) 0))) (list t t))

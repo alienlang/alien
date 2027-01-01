@@ -100,9 +100,9 @@ $(HOST_BUILD_DIR)/diff_cli_host.o: $(ALN_SRCS) | $(HOST_BUILD_DIR)
 $(HOST_BUILD_DIR)/diff_cli_host: $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o
 	$(CC) -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
-# Freestanding Typed Alien-S halves of the allocation audit: ad_interpose.o is the policy of the LD_PRELOAD interposer
-# (arm/hit counters, atomic init, CAS bootstrap carve) for its boundary suite, ad_cupti.o the callback classification of
-# the CUPTI gate.
+# Freestanding Typed Alien-S audit kernels, on demand: ad_interpose.o is the policy of the LD_PRELOAD interposer
+# (arm/hit counters, atomic init, CAS bootstrap carve) for its boundary suite. Nothing here builds ad_cupti.o any
+# more, since build_cupti_gate.aln compiles engine_diffusion_cupti.als straight into libad_cupti_gate.so below.
 $(HOST_BUILD_DIR)/ad_%.o: $(ALS_DIR)/engine_diffusion_%.als Makefile $(ALIEN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) | $(HOST_BUILD_DIR)
 	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$<" --out-obj "$@"
 

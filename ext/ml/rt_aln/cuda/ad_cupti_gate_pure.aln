@@ -162,7 +162,7 @@
       ;; gets no fallback, because falling back would audit through a different CUPTI than the
       ;; caller asked for.
       (def- named_lib () -> i64
-        (let ((named i64 (call-leaf c_getenv (call-leaf cg_name 10))))
+        (let ((named i64 (call-leaf c_getenv (call-leaf cg_name 11))))
           (return (if (and (!= named 0) (!= (call-leaf byte_at named) 0)) named 0))))
 
       ;; Fills any still-missing entry of class cls whose name CUPTI gave for id. Exact spelling
@@ -171,7 +171,7 @@
         (let ((i i64 0))
           (while (< i 37)
             (if (and (= (call-leaf class_of i) cls) (= (at cg_found i) 0)
-                     (= (call-leaf c_strcmp (call-leaf word 10) (call-leaf cg_name (+ i 14))) 0))
+                     (= (call-leaf c_strcmp (call-leaf word 10) (call-leaf cg_name (+ i 15))) 0))
               (progn
                 (put-u32! cg_tab (* i 12) cls)
                 (put-u32! cg_tab (+ (* i 12) 4) id)
@@ -215,10 +215,10 @@
       ;; negative reason. A library that doesn't yield a complete gate gets closed here, so a
       ;; refused resolution neither leaks a loader reference nor pins that library for later tries.
       (def- try_lib ((lib i64)) -> i64
-        (let ((sub i64 (call-leaf c_dlsym lib (call-leaf cg_name 3)))
-              (enable i64 (call-leaf c_dlsym lib (call-leaf cg_name 4)))
-              (unsub i64 (call-leaf c_dlsym lib (call-leaf cg_name 5)))
-              (named i64 (call-leaf c_dlsym lib (call-leaf cg_name 6))))
+        (let ((sub i64 (call-leaf c_dlsym lib (call-leaf cg_name 4)))
+              (enable i64 (call-leaf c_dlsym lib (call-leaf cg_name 5)))
+              (unsub i64 (call-leaf c_dlsym lib (call-leaf cg_name 6)))
+              (named i64 (call-leaf c_dlsym lib (call-leaf cg_name 7))))
           (if (or (= sub 0) (= enable 0) (= unsub 0) (= named 0))
             (progn (call-leaf c_dlclose lib) (return -2)))
           (call-leaf set_word 1 lib)
@@ -231,8 +231,11 @@
           (return 1)))
 
       ;; Resolves a library, its functions, and its callback table for this subscribe. The default search walks
-      ;; all three libcupti spellings and closes each candidate that can't serve, because an old
-      ;; libcupti.so beside a working versioned one shouldn't decide the outcome. A failure caches
+      ;; all four libcupti spellings and closes each candidate that can't serve, because an old
+      ;; libcupti.so beside a working versioned one shouldn't decide the outcome. The versioned names
+      ;; matter most under DT_RUNPATH: the executable's path doesn't apply to a dlopen from this
+      ;; shared object, but the loader still finds the CUPTI it loaded eagerly by its soname, and
+      ;; CUDA 11.8 spells that soname libcupti.so.11.8 rather than libcupti.so.11. A failure caches
       ;; nothing, which lets a caller fix the environment and try again. Flags 1 match the DW gate,
       ;; and every symbol is still resolved by name right after, so laziness hides nothing.
       (def- ensure () -> i64
@@ -243,7 +246,7 @@
               (let ((rc i64 (call-leaf try_lib lib)))
                 (return (if (= rc 1) 1 (call-leaf fail rc))))))
           (let ((i i64 0) (last i64 -1))
-            (while (< i 3)
+            (while (< i 4)
               (let ((lib i64 (call-leaf c_dlopen (call-leaf cg_name i) 1)))
                 (if (!= lib 0)
                   (let ((rc i64 (call-leaf try_lib lib)))
@@ -255,10 +258,10 @@
       ;; Policy from the environment: 0 strict, 1 report, and -1 for a spelling nobody defined.
       ;; An unset or empty variable means strict, which is also what the original caller enforced.
       (def- read_policy () -> i64
-        (let ((p i64 (call-leaf c_getenv (call-leaf cg_name 11))))
-          (if (or (= p 0) (= (call-leaf byte_at p) 0) (= (call-leaf c_strcmp p (call-leaf cg_name 12)) 0))
+        (let ((p i64 (call-leaf c_getenv (call-leaf cg_name 12))))
+          (if (or (= p 0) (= (call-leaf byte_at p) 0) (= (call-leaf c_strcmp p (call-leaf cg_name 13)) 0))
             (return 0))
-          (return (if (= (call-leaf c_strcmp p (call-leaf cg_name 13)) 0) 1 -1))))
+          (return (if (= (call-leaf c_strcmp p (call-leaf cg_name 14)) 0) 1 -1))))
 
       ;; Unsubscribes and answers CUPTI's status. Only success clears the handle, because a
       ;; failed unsubscribe may leave the callback installed: forgetting it would make a retry
@@ -328,9 +331,9 @@
       ;; Resolves the LD_PRELOAD interposer from the whole process; 0 only when all three of its
       ;; entry points exist. A partial set stays recorded, as it did before, but init still fails.
       (def cg_s_host_init () -> i32
-        (call-leaf set_word 6 (call-leaf c_dlsym 0 (call-leaf cg_name 7)))
-        (call-leaf set_word 7 (call-leaf c_dlsym 0 (call-leaf cg_name 8)))
-        (call-leaf set_word 8 (call-leaf c_dlsym 0 (call-leaf cg_name 9)))
+        (call-leaf set_word 6 (call-leaf c_dlsym 0 (call-leaf cg_name 8)))
+        (call-leaf set_word 7 (call-leaf c_dlsym 0 (call-leaf cg_name 9)))
+        (call-leaf set_word 8 (call-leaf c_dlsym 0 (call-leaf cg_name 10)))
         (return (if (and (!= (call-leaf word 6) 0) (!= (call-leaf word 7) 0) (!= (call-leaf word 8) 0)) 0 -1)))
       ;; Arms the host interposer when init found one.
       (def cg_s_host_arm () -> void
@@ -343,14 +346,14 @@
         (if (= (call-leaf word 8) 0) (return 0))
         (return (call-leaf cg_call (call-leaf word 8) fam 0 0 0 0 0)))))
 
-  ;; Callback names in table order, which fixes their string indices at 14 onward.
+  ;; Callback names in table order, which fixes their string indices at 15 onward.
   (def- callback-names ((xs (list CuptiCallback))) -> (list str)
     (if (null xs) nil (cons (cupticallback-name (car xs)) (callback-names (cdr xs)))))
 
-  ;; Strings that the leaves look up: 0 to 2 libraries, 3 to 6 CUPTI symbols, 7 to 9 host symbols,
-  ;; 10 and 11 environment names, 12 and 13 policies, and 14 onward the callbacks.
+  ;; Strings that the leaves look up: 0 to 3 libraries, 4 to 7 CUPTI symbols, 8 to 10 host symbols,
+  ;; 11 and 12 environment names, 13 and 14 policies, and 15 onward the callbacks.
   (def- strings () -> (list str)
-    (append (list "libcupti.so" "libcupti.so.13" "libcupti.so.12"
+    (append (list "libcupti.so" "libcupti.so.13" "libcupti.so.12" "libcupti.so.11.8"
                   "cuptiSubscribe" "cuptiEnableDomain" "cuptiUnsubscribe" "cuptiGetCallbackName"
                   "ad_host_alloc_guard_reset_and_arm" "ad_host_alloc_guard_disarm" "ad_host_alloc_guard_hits"
                   "AD_CUPTI_GATE_LIBRARY" "AD_CUPTI_GATE_POLICY" "strict" "report")
