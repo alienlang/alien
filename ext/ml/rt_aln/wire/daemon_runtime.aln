@@ -9,8 +9,15 @@
 ;;; One DaemonRuntime holds the wire.core_admin_verbs session for the life of the process. Through
 ;;; it the daemon now answers EPOCH_PUSH, EPOCH_KEEP and EPOCH_POP, BLOB_ALLOC and BLOB_ACK,
 ;;; BATCH_RUN, the PLAN_* blob verbs, FILE_READ, SET_DETERMINISTIC, SET_TF32, SET_PLAN_CGRAPH,
-;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and RESET_PEAK. SLOT_INFO had no owner anywhere, so
-;;; this module implements it from the C daemon: one to sixteen handles, answered with
+;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and RESET_PEAK. The same session owns the blob table,
+;;; so it also answers UPLOAD, UPLOAD_INLINE, DOWNLOAD and DOWNLOAD_INLINE, which are host-side
+;;; staging on a CPU daemon and were never device verbs. KV_POOL_ALLOC and KV_POOL_APPLY come from
+;;; cpu.compat_paged_fused_emb instead. The C daemon makes both of them CPU-only, their metadata
+;;; lives in the tensor's own shape words, and neither one needs that module's session directory,
+;;; so routing the pair here needs no new session to open or tear down. The rest of that family
+;;; stays with the CPU and IO session, which binds the directory and unmaps its files. SLOT_INFO
+;;; had no owner anywhere, so this module implements it from the C daemon: one to sixteen
+;;; handles, answered with
 ;;; dtype:numel pairs, and a handle that doesn't parse or doesn't live refuses the whole request.
 ;;; EXT_MULTI goes through engine_ext_multi, which keeps the C batch grammar, limits and
 ;;; first-failure reply, with the handlers below as its extension chain.
@@ -35,13 +42,15 @@
 ;;; list past about 250 handles refuses with ERR_PARSE here. EXT_MULTI is the exception,
 ;;; because cli_entry hands its rest of line over unsplit and engine_ext_multi bounds each
 ;;; operation as it scans. GPU
-;;; backends, the shared-memory serving loop, bulk upload and download, and the cache directory
-;;; distinction in INFO aren't part of this module either.
+;;; backends, the shared-memory serving loop, the UPLOAD_MULTI and DOWNLOAD_MULTI bulk frames, and
+;;; the cache directory distinction in INFO aren't part of this module either. A CUDA state still
+;;; gets an explicit refusal for the transfers and the KV pool, never a fake success.
 
 (module wire.daemon_runtime
   (export DaemonRuntime daemon-runtime-open daemon-runtime-close!
           daemon-runtime-dispatch! daemon-runtime-reply daemon-runtime-verb?)
   (import cpu.rt_iface :as rt)
+  (import cpu.compat_paged_fused_emb :as pfe)
   (import cpu.static_dispatch :as cpud)
   (import engine_ext_multi :as ext)
   (import io.safetensors :as st)
@@ -61,12 +70,18 @@
   (def- unrouted? ((verb str)) -> bool
     (or (equal verb "ALLOC") (s/starts-with verb "SHM_")))
 
+  ;; The CPU-only KV pool pair. Naming both here, rather than asking the family what it owns,
+  ;; keeps its file and mapping verbs out until a session binds their directory.
+  (def- kv-pool-verb? ((verb str)) -> bool
+    (or (equal verb "KV_POOL_ALLOC") (equal verb "KV_POOL_APPLY")))
+
   ;; True when this module answers verb. The entry point asks before it tries the CPU table,
   ;; so an admin name can never be shadowed by a CPU handler that happens to share it.
   (def daemon-runtime-verb? ((verb str)) -> bool
     (and (not (unrouted? verb))
          (or (equal verb "EXT_MULTI")
              (equal verb "SLOT_INFO")
+             (kv-pool-verb? verb)
              (not (null (admin/admin-verb-owner verb))))))
 
   ;; Applies the startup pool cap through the admin verb that owns the counters, so the
@@ -262,6 +277,7 @@
       ((not (daemon-runtime-verb? verb)) nil)
       ((equal verb "EXT_MULTI") (run-ext-multi r ctx req rest))
       ((equal verb "SLOT_INFO") (run-slot-info (daemonruntime-st r) args))
+      ((kv-pool-verb? verb) (pfe/compat-pfe-call (daemonruntime-st r) verb args))
       (t (admin/admin-dispatch! (daemonruntime-admin r) verb args))))
 
   ;; Failed operation of an admin verb, or 0 for the verbs this module answers itself. The

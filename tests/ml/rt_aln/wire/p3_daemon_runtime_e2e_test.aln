@@ -10,6 +10,14 @@
 ;;; verbs made, an epoch can free what EXT_MULTI allocated, and shutdown still removes the
 ;;; socket and the session directory even when a blob is left behind.
 ;;;
+;;; Transfers and KV pools get a daemon of their own, with values read back byte for byte rather
+;;; than handles and metadata alone. All six are meaningful without a device: the transfers stage
+;;; host bytes through inline hex or a session blob, and the C daemon makes the KV pair CPU-only.
+;;; 512 bytes stay inline and 513 spill, 4096 upload inline and 4097 refuse before the hex, and a
+;;; sparse blob past 4 GiB refuses without anyone writing 4 GiB. Two things a socket client can't
+;;; set up run directly: a truncated mapping, which must answer ERR_IO instead of SIGBUS, and a
+;;; CUDA, poisoned or blob-full session.
+;;;
 ;;; Later daemons cover what one session can't. A batch that poisons the session ends it, the
 ;;; startup pool cap and the FILE_READ roots come from the environment, a killed daemon's
 ;;; directory and blob have to go at the next start, a relative TMPDIR has to be ignored,
@@ -32,6 +40,7 @@
 ;;;     --link-lib m && /tmp/p3_daemon_runtime_e2e_test
 
 (import builder.runtime_build_pure :as rb)
+(import cpu.compat_paged_fused_emb :as pfe)
 (import cpu.rt_iface :as rt)
 (import submods_daemon_cli :as d)
 (import wire.daemon_runtime :as dr)
@@ -819,6 +828,424 @@
         (finish-daemon "cpu ops" proc parts fd 72))
       (reap-fail proc))))
 
+;; Exact text, with both sides in a failure. Large payloads stay out of this helper.
+(def- same ((label str) (got str) (want str)) -> bool
+  (if (equal got want) t (error (cat "p3_daemon_runtime_e2e: " label ": expected " want " got " got))))
+
+;; An external command that has to work, for truncate, mkfifo and links.
+(def- run! ((label str) (argv (list str))) -> bool (!exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (check label (fx= (at r 0) 0))))
+
+;; One request, numbered through the counter cell. Returns (id . trimmed reply), so every
+;; expectation below can pin the id the daemon echoed without hand-counting the suite.
+(def- ask ((fd i64) (cell i64) (msg str)) -> (pair i64 str) (!ffi !net !try)
+  (let ((id (fx+ (ffi-handle-get cell) 1)))
+    (ffi-handle-set cell id)
+    (let ((w (xa-try (lambda () (unix-write-bounded fd (cat "V1 " (str id) " " msg "\n") 30000)))))
+      (if (or (not (eq (at w 0) 'ok)) (null (at w 1)))
+        (error (cat "write failed: " (str (at w 1))))
+        (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+          (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+            (error (cat "read failed for " (sub msg 0 (if (fx> (len msg) 80) 80 (len msg))) ": " (str (at r 1))))
+            (cons id (s/rstrip-nl (at r 1)))))))))
+
+;; A request that must answer one exact error, given everything after the operation index.
+(def- expect-err ((label str) (fd i64) (cell i64) (msg str) (rest str)) -> bool (!ffi !net !try)
+  (let ((r (ask fd cell msg)))
+    (same label (cdr r) (cat "ERR " (str (car r)) " 0 " rest))))
+
+;; A request that must answer one exact OK payload, which may be empty.
+(def- expect-ok ((label str) (fd i64) (cell i64) (msg str) (payload str)) -> bool (!ffi !net !try)
+  (let ((r (ask fd cell msg)))
+    (same label (cdr r) (cat "OK " (str (car r)) (if (equal payload "") "" (cat " " payload))))))
+
+;; Tokens of an OK reply whose id matches, for handles and blob paths.
+(def- ok-toks ((label str) (fd i64) (cell i64) (msg str)) -> (list str) (!ffi !net !try)
+  (let* ((r (ask fd cell msg)) (toks (s/split-ws (cdr r))))
+    (check (cat label ": " (sub (cdr r) 0 (if (fx> (len (cdr r)) 160) 160 (len (cdr r)))))
+           (and (fx>= (len toks) 2) (equal (nth 0 toks) "OK") (equal (nth 1 toks) (str (car r)))))
+    toks))
+
+;; The handle or id token of an OK reply.
+(def- ok-at ((label str) (fd i64) (cell i64) (msg str) (idx i64)) -> str (!ffi !net !try)
+  (nth idx (ok-toks label fd cell msg)))
+
+;; n bytes that vary with their position, so a shifted or repeated block can't compare equal.
+(def- pattern-loop ((out !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (pattern-loop (strbuf-push-byte! out (fxand (fx+ (fx+ (fx* i 37) (fxshr i 8)) 11) 255)) (fx+ i 1) n)))
+(def- pattern ((n i64)) -> str (pattern-loop (strbuf-new n) 0 n))
+
+;; Little-endian hex of 32-bit words.
+(def- words-hex ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "")
+    (words-hex (cdr xs) (cons (s/bytes-to-hex (bytes-u32 (fxand (car xs) 4294967295))) acc))))
+
+;; IEEE bits of the small whole numbers the KV pools carry, indexed by value.
+(def- f32-word ((v i64)) -> i64
+  (nth v (list 0 1065353216 1073741824 1077936128 1082130432 1084227584 1086324736 1088421888
+               1090519040 1091567616 1092616192 1093664768 1094713344 1095761920 1096810496
+               1097859072 1098907648)))
+
+;; Hex of f32 values named by their whole-number value.
+(def- f32-hex ((xs (list i64)) (acc (list i64))) -> str
+  (if (null xs) (words-hex (reverse acc) nil) (f32-hex (cdr xs) (cons (f32-word (car xs)) acc))))
+
+;; Uploads words inline and returns the handle text.
+(def- upload-words ((label str) (fd i64) (cell i64) (dt str) (hex str) (n i64)) -> str (!ffi !net !try)
+  (ok-at label fd cell (cat "UPLOAD_INLINE " dt " " (str n) " " hex) 2))
+
+;; A fresh blob as (id path), with its path checked against the session folder.
+(def- new-blob ((label str) (fd i64) (cell i64) (folder str)) -> (list str) (!ffi !net !try)
+  (let ((toks (ok-toks label fd cell "BLOB_ALLOC 64")))
+    (check (cat label " shape") (fx= (len toks) 4))
+    (same (cat label " path") (nth 3 toks) (cat folder "/b_" (nth 2 toks) ".bin"))
+    (list (nth 2 toks) (nth 3 toks))))
+
+;; Checks a spilled or plain download reply and reads its blob. Returns the blob id, so the
+;; caller decides whether to ack it or leave it for shutdown.
+(def- blob-bytes ((label str) (toks (list str)) (at i64) (folder str) (want str)) -> str (!fs-ro !try)
+  (same (cat label " path") (nth (fx+ at 1) toks) (cat folder "/b_" (nth at toks) ".bin"))
+  (same (cat label " size") (nth (fx+ at 2) toks) (str (len want)))
+  (check (cat label " bytes") (equal (read-file (nth (fx+ at 1) toks)) want))
+  (nth at toks))
+
+;; Inline transfers at every boundary, plus the malformed forms. The 4096-byte tensor also
+;; spills on the way back, which ties the two caps together in one round trip.
+(def- inline-checks ((fd i64) (cell i64) (folder str)) -> bool (!ffi !fs !fs-ro !net !try)
+  (let* ((h (upload-words "inline f32" fd cell "f32" (f32-hex (list 1 2) nil) 2))
+         (empty (ok-at "inline empty" fd cell "UPLOAD_INLINE u8 0" 2))
+         (half (ok-at "inline f16" fd cell "UPLOAD_INLINE f16 3 003c0040ff7b" 2))
+         (upper (ok-at "inline upper hex" fd cell "UPLOAD_INLINE u8 2 ABCD" 2)))
+    (expect-ok "inline f32 back" fd cell (cat "DOWNLOAD_INLINE " h)
+               (cat "INLINE 8 " (f32-hex (list 1 2) nil)))
+    (expect-ok "inline empty back" fd cell (cat "DOWNLOAD_INLINE " empty) "INLINE 0")
+    (expect-ok "inline f16 back" fd cell (cat "DOWNLOAD_INLINE " half) "INLINE 6 003c0040ff7b")
+    (expect-ok "inline upper hex back" fd cell (cat "DOWNLOAD_INLINE " upper) "INLINE 2 abcd")
+    (expect-ok "inline slot" fd cell (cat "SLOT_INFO " h) "f32:2")
+    ;; 512 stays inline, 513 spills, and the upload cap itself is 4096.
+    (let* ((p512 (pattern 512)) (p513 (pattern 513)) (p4096 (pattern 4096))
+           (a (ok-at "inline 512" fd cell (cat "UPLOAD_INLINE u8 512 " (s/bytes-to-hex p512)) 2))
+           (b (ok-at "inline 513" fd cell (cat "UPLOAD_INLINE u8 513 " (s/bytes-to-hex p513)) 2))
+           (c (ok-at "inline 4096" fd cell (cat "UPLOAD_INLINE f32 1024 " (s/bytes-to-hex p4096)) 2)))
+      (expect-ok "512 stays inline" fd cell (cat "DOWNLOAD_INLINE " a)
+                 (cat "INLINE 512 " (s/bytes-to-hex p512)))
+      (let ((toks (ok-toks "513 spills" fd cell (cat "DOWNLOAD_INLINE " b))))
+        (same "513 tag" (nth 2 toks) "BLOB")
+        (check "513 shape" (fx= (len toks) 6))
+        (expect-ok "513 ack" fd cell (cat "BLOB_ACK " (blob-bytes "513" toks 3 folder p513)) "")
+        (check "513 blob gone" (null (sys-lstat (nth 4 toks)))))
+      (let ((toks (ok-toks "4096 spills" fd cell (cat "DOWNLOAD_INLINE " c))))
+        (same "4096 tag" (nth 2 toks) "BLOB")
+        (expect-ok "4096 ack" fd cell (cat "BLOB_ACK " (blob-bytes "4096" toks 3 folder p4096)) "")))
+    ;; Malformed uploads. The cap beats the hex, and a wrong length beats a bad digit.
+    (expect-err "inline arity" fd cell "UPLOAD_INLINE u8" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline extra" fd cell "UPLOAD_INLINE u8 1 00 x" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline alias dtype" fd cell "UPLOAD_INLINE float32 1 00000000" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline upper dtype" fd cell "UPLOAD_INLINE F32 1 00000000" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline negative" fd cell "UPLOAD_INLINE u8 -1" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline plus" fd cell "UPLOAD_INLINE u8 +1 00" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline numel overflow" fd cell "UPLOAD_INLINE u8 9223372036854775808" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+    (expect-err "inline 4097" fd cell "UPLOAD_INLINE u8 4097" "ERR_INVALID_ARG UPLOAD_INLINE size invalid or > 4096")
+    (expect-err "inline size overflow" fd cell "UPLOAD_INLINE f64 9223372036854775807" "ERR_INVALID_ARG UPLOAD_INLINE size invalid or > 4096")
+    (expect-err "inline missing hex" fd cell "UPLOAD_INLINE u8 1" "ERR_INVALID_ARG UPLOAD_INLINE hex length mismatch")
+    (expect-err "inline odd hex" fd cell "UPLOAD_INLINE u8 2 abc" "ERR_INVALID_ARG UPLOAD_INLINE hex length mismatch")
+    (expect-err "inline long hex" fd cell "UPLOAD_INLINE u8 1 aabb" "ERR_INVALID_ARG UPLOAD_INLINE hex length mismatch")
+    (expect-err "inline bad hex" fd cell "UPLOAD_INLINE u8 2 abcg" "ERR_PARSE UPLOAD_INLINE invalid hex byte")
+    (expect-err "inline empty with hex" fd cell "UPLOAD_INLINE u8 0 aa" "ERR_INVALID_ARG UPLOAD_INLINE hex length mismatch")
+    ;; Handle checks are shared by both downloads.
+    (expect-err "download word" fd cell "DOWNLOAD x" "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download plus" fd cell "DOWNLOAD +1" "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download negative" fd cell "DOWNLOAD -1" "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download prefix" fd cell (cat "DOWNLOAD h:" h) "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download u64 overflow" fd cell "DOWNLOAD 18446744073709551616" "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download extra" fd cell (cat "DOWNLOAD " h " x") "ERR_PARSE DOWNLOAD expects handle")
+    (expect-err "download zero" fd cell "DOWNLOAD 0" "ERR_STALE_HANDLE stale handle")
+    (expect-err "download max stale" fd cell "DOWNLOAD_INLINE 18446744073709551615" "ERR_STALE_HANDLE stale handle")
+    (expect-ok "free uploaded" fd cell (cat "FREE " h) "")
+    (expect-err "download freed" fd cell (cat "DOWNLOAD_INLINE " h) "ERR_STALE_HANDLE stale handle")
+    t))
+
+;; Blob transfers: a large round trip, an empty one, and every way a blob can refuse. Each
+;; refusal also spends its blob, which the next request proves.
+(def- transfer-blob-checks ((fd i64) (cell i64) (folder str) (tmp str)) -> bool
+    (!ffi !fs !fs-ro !exec !net !try)
+  (let* ((big (pattern 8388621)) (blob (new-blob "large blob" fd cell folder)))
+    (write-file (nth 1 blob) big)
+    (let ((h (ok-at "large upload" fd cell (cat "UPLOAD " (nth 0 blob) " u8 8388621") 2)))
+      (check "large upload blob gone" (null (sys-lstat (nth 1 blob))))
+      (expect-ok "large slot" fd cell (cat "SLOT_INFO " h) "u8:8388621")
+      (let ((toks (ok-toks "large download" fd cell (cat "DOWNLOAD " h))))
+        (check "large download shape" (fx= (len toks) 5))
+        (expect-ok "large ack" fd cell (cat "BLOB_ACK " (blob-bytes "large" toks 2 folder big)) ""))
+      ;; An epoch frees an uploaded tensor like any other, and the handle then reads stale.
+      (ok-toks "epoch push" fd cell "EPOCH_PUSH")
+      (let ((e (ok-at "epoch upload" fd cell "UPLOAD_INLINE u8 1 07" 2)))
+        (expect-ok "epoch pop" fd cell "EPOCH_POP 0" "1")
+        (expect-err "epoch upload stale" fd cell (cat "DOWNLOAD_INLINE " e) "ERR_STALE_HANDLE stale handle")))
+    ;; Empty tensors travel through blobs too, with a real empty file on the way back.
+    (let* ((blob (new-blob "empty blob" fd cell folder))
+           (h (ok-at "empty upload" fd cell (cat "UPLOAD " (nth 0 blob) " f64 0") 2))
+           (toks (ok-toks "empty download" fd cell (cat "DOWNLOAD " h))))
+      (expect-ok "empty ack" fd cell (cat "BLOB_ACK " (blob-bytes "empty" toks 2 folder "")) ""))
+    ;; Argument and table refusals.
+    (expect-err "upload arity" fd cell "UPLOAD 1 u8" "ERR_PARSE UPLOAD expects blob_id dtype numel")
+    (expect-err "upload bad dtype" fd cell "UPLOAD 1 float32 1" "ERR_PARSE UPLOAD expects blob_id dtype numel")
+    (expect-err "upload negative" fd cell "UPLOAD 1 u8 -1" "ERR_PARSE UPLOAD expects blob_id dtype numel")
+    (expect-err "upload unknown" fd cell "UPLOAD 999999 u8 1" "ERR_INVALID_ARG unknown blob_id")
+    (expect-err "upload huge id" fd cell "UPLOAD 18446744073709551615 u8 1" "ERR_INVALID_ARG unknown blob_id")
+    ;; A size mismatch spends the blob, including a numel whose bytes overflow a u64.
+    (let ((blob (new-blob "short blob" fd cell folder)))
+      (write-file (nth 1 blob) "abc")
+      (expect-err "upload mismatch" fd cell (cat "UPLOAD " (nth 0 blob) " u8 4")
+                  "ERR_INVALID_ARG upload byte size mismatch")
+      (check "mismatch blob gone" (null (sys-lstat (nth 1 blob))))
+      (expect-err "mismatch blob spent" fd cell (cat "UPLOAD " (nth 0 blob) " u8 3")
+                  "ERR_INVALID_ARG unknown blob_id"))
+    (let ((blob (new-blob "overflow blob" fd cell folder)))
+      (write-file (nth 1 blob) "abcdefgh")
+      (expect-err "upload byte overflow" fd cell (cat "UPLOAD " (nth 0 blob) " f64 9223372036854775807")
+                  "ERR_INVALID_ARG upload byte size mismatch"))
+    ;; Past 4 GiB the stat refuses. Truncate keeps the file sparse, so nothing writes the bytes.
+    (let ((blob (new-blob "huge blob" fd cell folder)))
+      (run! "truncate huge" (list "truncate" "-s" "4294967297" (nth 1 blob)))
+      (expect-err "upload past 4 GiB" fd cell (cat "UPLOAD " (nth 0 blob) " u8 4294967297")
+                  "ERR_IO failed to stat upload blob")
+      (check "huge blob gone" (null (sys-lstat (nth 1 blob)))))
+    ;; A swapped name can't redirect or wedge the daemon: NOFOLLOW refuses the link, and the
+    ;; nonblocking open plus the regular-file stat refuse the FIFO.
+    (let ((blob (new-blob "link blob" fd cell folder)) (target (sh/path-join tmp "target.bin")))
+      (write-file target "abcd")
+      (run! "remove link blob" (list "rm" (nth 1 blob)))
+      (run! "plant link" (list "ln" "-s" target (nth 1 blob)))
+      (expect-err "upload symlink" fd cell (cat "UPLOAD " (nth 0 blob) " u8 4")
+                  "ERR_IO failed to open upload blob")
+      (check "link blob gone" (null (sys-lstat (nth 1 blob)))))
+    (let ((blob (new-blob "fifo blob" fd cell folder)))
+      (run! "remove fifo blob" (list "rm" (nth 1 blob)))
+      (run! "plant fifo" (list "mkfifo" (nth 1 blob)))
+      (expect-err "upload fifo" fd cell (cat "UPLOAD " (nth 0 blob) " u8 4")
+                  "ERR_IO failed to stat upload blob")
+      (check "fifo blob gone" (null (sys-lstat (nth 1 blob)))))
+    (let ((blob (new-blob "missing blob" fd cell folder)))
+      (run! "remove missing blob" (list "rm" (nth 1 blob)))
+      (expect-err "upload missing file" fd cell (cat "UPLOAD " (nth 0 blob) " u8 0")
+                  "ERR_IO failed to open upload blob"))
+    t))
+
+;; The pools after the token writes below, as whole-number f32 values in storage order.
+;; Geometry is [2 blocks, 2 heads, 2 positions, 2 wide].
+(def- k-written () -> (list i64) (list 0 0 1 2 0 0 3 4 5 6 0 0 7 8 0 0))
+(def- v-written () -> (list i64) (list 0 0 9 10 0 0 11 12 13 14 0 0 15 16 0 0))
+
+;; KV pools with real values, then the refusals. A failed apply that pairs a valid copy with a
+;; bad token write is the atomicity row: everything is checked first, so neither pool may move.
+(def- kv-checks ((fd i64) (cell i64)) -> str (!ffi !net !try)
+  (let* ((k (ok-at "k pool" fd cell "KV_POOL_ALLOC f32 2 2 2 2" 2))
+         (v (ok-at "v pool" fd cell "KV_POOL_ALLOC f32 2 2 2 2" 2))
+         (kn (upload-words "k new" fd cell "f32" (f32-hex (list 1 2 3 4 5 6 7 8) nil) 8))
+         (vn (upload-words "v new" fd cell "f32" (f32-hex (list 9 10 11 12 13 14 15 16) nil) 8))
+         (sm (upload-words "slot map" fd cell "i32" (words-hex (list 0 1 1 0) nil) 4)))
+    (expect-ok "pool slot" fd cell (cat "SLOT_INFO " k) "f32:16")
+    (expect-ok "pool starts zeroed" fd cell (cat "DOWNLOAD_INLINE " k)
+               (cat "INLINE 64 " (f32-hex (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) nil)))
+    ;; h: handles are the legacy spelling, and the apply reply carries no payload.
+    (expect-ok "kv token writes" fd cell
+               (cat "KV_POOL_APPLY h:" k " h:" v " 0 0 " kn " " vn " " sm " 2") "")
+    (expect-ok "k written" fd cell (cat "DOWNLOAD_INLINE " k)
+               (cat "INLINE 64 " (f32-hex (k-written) nil)))
+    (expect-ok "v written" fd cell (cat "DOWNLOAD_INLINE " v)
+               (cat "INLINE 64 " (f32-hex (v-written) nil)))
+    ;; A valid copy beside an out-of-bounds slot changes nothing at all.
+    (let* ((ops (upload-words "copy ops" fd cell "i32" (words-hex (list 0 1 1) nil) 3))
+           (bad-sm (upload-words "bad slot map" fd cell "i32" (words-hex (list 2 0) nil) 2))
+           (one (upload-words "one token" fd cell "f32" (f32-hex (list 1 1 1 1) nil) 4)))
+      (expect-err "kv slot out of bounds" fd cell
+                  (cat "KV_POOL_APPLY " k " " v " " ops " 1 " one " " one " " bad-sm " 1")
+                  "BAD_ARGS slot_map (phys_blk, slot_off) out of bounds")
+      (expect-ok "k unchanged by refusal" fd cell (cat "DOWNLOAD_INLINE " k)
+                 (cat "INLINE 64 " (f32-hex (k-written) nil)))
+      (expect-ok "v unchanged by refusal" fd cell (cat "DOWNLOAD_INLINE " v)
+                 (cat "INLINE 64 " (f32-hex (v-written) nil)))
+      ;; The same copy on its own keeps position 0 of each head and clears the rest of block 1.
+      (expect-ok "kv block copy" fd cell (cat "KV_POOL_APPLY " k " " v " " ops " 1 0 0 0 0") "")
+      (expect-ok "k copied" fd cell (cat "DOWNLOAD_INLINE " k)
+                 (cat "INLINE 64 " (f32-hex (list 0 0 1 2 0 0 3 4 0 0 0 0 0 0 0 0) nil)))
+      (expect-ok "v copied" fd cell (cat "DOWNLOAD_INLINE " v)
+                 (cat "INLINE 64 " (f32-hex (list 0 0 9 10 0 0 11 12 0 0 0 0 0 0 0 0) nil)))
+      ;; Refusals that name their reason.
+      (expect-err "kv copy out of range" fd cell
+                  (cat "KV_POOL_APPLY " k " " v " "
+                       (upload-words "bad copy" fd cell "i32" (words-hex (list 0 2 1) nil) 3) " 1 0 0 0 0")
+                  "BAD_ARGS copy_op out of range or src == dst")
+      (expect-err "kv duplicate slot" fd cell
+                  (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " "
+                       (upload-words "dup slots" fd cell "i32" (words-hex (list 0 0 0 0) nil) 4) " 2")
+                  "ALIAS_ERR duplicate (phys_blk, slot_off) in slot_map")
+      (expect-err "kv shape mismatch" fd cell (cat "KV_POOL_APPLY " k " " v " 0 0 " one " " vn " " sm " 2")
+                  "BAD_SHAPE k_new/v_new/slot_map shape mismatch")
+      (expect-err "kv zero tokens with handles" fd cell (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " 0 0 0")
+                  "BAD_ARGS k_new/v_new/slot_map must be 0 when num_tokens == 0")
+      (expect-err "kv negative tokens" fd cell (cat "KV_POOL_APPLY " k " " v " 0 0 0 0 0 -1")
+                  "BAD_ARGS num_copies and num_tokens must be >= 0")
+      (expect-err "kv same pool" fd cell (cat "KV_POOL_APPLY " k " " k " 0 0 0 0 0 0")
+                  "ALIAS_ERR k_pool and v_pool must be distinct")
+      (expect-err "kv stale pool" fd cell (cat "KV_POOL_APPLY 999999 " v " 0 0 0 0 0 0")
+                  "BAD_HANDLE invalid k_pool or v_pool handle")
+      (let ((plain (ok-at "plain tensor" fd cell "ALLOC f32 16" 2))
+            (other (ok-at "other geometry" fd cell "KV_POOL_ALLOC f32 4 2 2 2" 2)))
+        (expect-err "kv plain tensor" fd cell (cat "KV_POOL_APPLY " plain " " v " 0 0 0 0 0 0")
+                    "BAD_ARGS handles must be KV_POOL_ALLOC pools")
+        (expect-err "kv geometry mismatch" fd cell (cat "KV_POOL_APPLY " k " " other " 0 0 0 0 0 0")
+                    "BAD_SHAPE k_pool and v_pool metadata mismatch")))
+    ;; Allocation refusals, from arity to the slot limit.
+    (expect-err "kv alloc arity" fd cell "KV_POOL_ALLOC f32 1 1 1" "BAD_ARGS bad KV_POOL_ALLOC args")
+    (expect-err "kv alloc word" fd cell "KV_POOL_ALLOC f32 x 1 1 1" "BAD_ARGS bad KV_POOL_ALLOC args")
+    (expect-err "kv alloc upper dtype" fd cell "KV_POOL_ALLOC F32 1 1 1 1" "BAD_ARGS bad KV_POOL_ALLOC args")
+    (expect-err "kv alloc f64" fd cell "KV_POOL_ALLOC f64 1 1 1 1" "BAD_DTYPE KV_POOL_ALLOC requires f32 dtype")
+    (expect-err "kv alloc zero dim" fd cell "KV_POOL_ALLOC f32 0 1 1 1" "BAD_ARGS KV_POOL_ALLOC dims must be >= 1")
+    (expect-err "kv alloc negative dim" fd cell "KV_POOL_ALLOC f32 1 -1 1 1" "BAD_ARGS KV_POOL_ALLOC dims must be >= 1")
+    (expect-err "kv alloc block 3" fd cell "KV_POOL_ALLOC f32 1 1 3 1"
+                "BAD_ARGS block_size must be power of 2 in {1..64}")
+    (expect-err "kv alloc block 128" fd cell "KV_POOL_ALLOC f32 1 1 128 1"
+                "BAD_ARGS block_size must be power of 2 in {1..64}")
+    (expect-err "kv alloc overflow" fd cell "KV_POOL_ALLOC f32 9223372036854775807 2 2 2"
+                "OVERFLOW KV_POOL_ALLOC size overflow")
+    (expect-err "kv alloc slot limit" fd cell "KV_POOL_ALLOC f32 1048576 1024 64 1"
+                "OVERFLOW KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+    (expect-err "kv apply arity" fd cell (cat "KV_POOL_APPLY " k " " v " 0 0 0 0 0")
+                "BAD_ARGS bad KV_POOL_APPLY args")
+    ;; Only the pair is routed. The rest of the family still waits for its own session.
+    (expect-err "paged attn still unsupported" fd cell "PAGED_ATTN"
+                "ERR_UNSUPPORTED PAGED_ATTN not supported on CPU")
+    (expect-err "mmap open still unknown" fd cell "TBE_MMAP_OPEN" "ERR_PARSE unknown verb")
+    (expect-err "batched transfer" fd cell "EXT_MULTI UPLOAD_INLINE u8 1 00"
+                "ERR_PARSE EXT_MULTI op 0 (UPLOAD_INLINE): not an extension verb")
+    (expect-err "batched kv" fd cell "EXT_MULTI KV_POOL_ALLOC f32 1 1 1 1"
+                "ERR_PARSE EXT_MULTI op 0 (KV_POOL_ALLOC): not an extension verb")
+    k))
+
+;; One daemon for the transfer and KV socket checks. Shutdown leaves a download blob and both pools
+;; behind on purpose, since cleanup has to remove the folder anyway.
+(def- transfer-kv-checks ((exe str) (tmp str)) -> bool (!actors !ffi !io !fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env tmp))) (proc (car spq)) (parts (cdr spq))
+         (sock (nth 1 parts)) (folder (nth 2 parts)) (cell (ffi-handle-new 0)))
+    (unwind-protect
+      (let ((fd (connect-sock sock)))
+        (expect-ok "ping" fd cell "PING" "PONG")
+        (inline-checks fd cell folder)
+        (transfer-blob-checks fd cell folder tmp)
+        (let* ((k (kv-checks fd cell)) (toks (ok-toks "leftover download" fd cell (cat "DOWNLOAD " k))))
+          (check "leftover blob present" (not (null (sys-lstat (nth 3 toks)))))
+          (expect-ok "shutdown" fd cell "SHUTDOWN" "BYE")
+          (unix-close fd)
+          (let ((w (xa-try (lambda () (proc-wait proc)))))
+            (check "exit zero" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+            (check "socket cleaned" (null (sys-lstat sock)))
+            (check "folder cleaned with blob and pools" (null (sys-lstat folder)))
+            t)))
+      (reap-fail proc))))
+
+;; Text of one direct dispatch, as "OK ..." or "CODE message".
+(def- direct-text ((r any)) -> str
+  (cond ((null r) "nil")
+        ((eq (car r) 'err) (cat (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))
+        (t (cat "OK " (str (cdr r))))))
+
+;; Sets or clears the CUDA bit of a state, which no CPU verb can do for a client.
+(def- set-cuda! ((st rt/RtState) (on bool)) -> i64 !ffi
+  (let ((raw (rt/rtstate-raw st)))
+    (ffi-write-i64 raw 32 (if on (fxor (ffi-read-i64-fx raw 32) 1) (fxand (ffi-read-i64-fx raw 32) -2)))
+    0))
+
+;; Allocates n blobs through the runtime session, checking every one.
+(def- fill-blobs! ((run dr/DaemonRuntime) (n i64)) -> bool (!actors !ffi !try)
+  (or (fx= n 0)
+      (let ((r (dr/daemon-runtime-dispatch! run 0 1 "BLOB_ALLOC" (list "1") "")))
+        (and (not (null r)) (eq (car r) 'ok) (fill-blobs! run (fx- n 1))))))
+
+;; A full blob table refuses a download by name, while an inline one still works. Freeing one
+;; slot lets the next download through under a fresh id, so the refusal spends nothing.
+(def- blob-full-checks ((tmp str)) -> bool (!actors !ffi !fs !fs-ro !try)
+  (let ((dir (sh/path-join tmp "full")))
+    (check "full dir" (sh/mkdir-p dir))
+    (let* ((st (rt/rt-state-new 1)) (run (cdr (dr/daemon-runtime-open st dir nil 0)))
+           (h (cdr (dr/daemon-runtime-dispatch! run 0 1 "UPLOAD_INLINE" (list "u8" "1" "07") ""))))
+      (check "2048 blobs" (fill-blobs! run 2048))
+      (same "download with a full table"
+            (direct-text (dr/daemon-runtime-dispatch! run 0 2 "DOWNLOAD" (list h) ""))
+            "ERR_IO blob table full")
+      (same "inline with a full table"
+            (direct-text (dr/daemon-runtime-dispatch! run 0 3 "DOWNLOAD_INLINE" (list h) ""))
+            "OK INLINE 1 07")
+      (dr/daemon-runtime-dispatch! run 0 4 "BLOB_ACK" (list "1") "")
+      (same "download after one ack"
+            (direct-text (dr/daemon-runtime-dispatch! run 0 5 "DOWNLOAD" (list h) ""))
+            (cat "OK 2049 " dir "/b_2049.bin 1"))
+      (dr/daemon-runtime-close! run)
+      (rt/rt-state-destroy! st)
+      (let ((left (sys-readdir-result dir)))
+        (check "full folder emptied by close" (or (null left) (and (not (integerp left)) (fx= (len left) 0)))))
+      t)))
+
+;; A truncated mapping, a CUDA state and a poisoned one. The daemon can't create a mapping
+;; yet, so the mapping comes from cpu.compat_paged_fused_emb directly and the download still
+;; goes through the admin session that serves the socket.
+(def- direct-checks ((tmp str)) -> bool (!actors !ffi !fs !fs-ro !exec !try)
+  (let ((dir (sh/path-join tmp "direct")))
+    (check "direct dir" (sh/mkdir-p dir))
+    (let* ((st (rt/rt-state-new 1)) (made (dr/daemon-runtime-open st dir nil 0)))
+      (check "direct runtime" (eq (car made) 'ok))
+      (let ((run (cdr made)) (small (sh/path-join dir "small.bin")) (large (sh/path-join dir "large.bin")))
+        (check "pfe open" (eq (car (pfe/compat-pfe-open! st dir nil)) 'ok))
+        (write-file small (pattern 512))
+        (write-file large (pattern 4096))
+        (let* ((a (pfe/compat-pfe-call st "TBE_MMAP_OPEN" (list small "u8" "512")))
+               (b (pfe/compat-pfe-call st "TBE_MMAP_OPEN" (list large "u8" "4096"))))
+          (check "mappings open" (and (eq (car a) 'ok) (eq (car b) 'ok)))
+          (same "mapped inline before truncate"
+                (direct-text (dr/daemon-runtime-dispatch! run 0 1 "DOWNLOAD_INLINE" (list (str (cdr a))) ""))
+                (cat "OK INLINE 512 " (s/bytes-to-hex (pattern 512))))
+          (run! "truncate small" (list "truncate" "-s" "0" small))
+          (run! "truncate large" (list "truncate" "-s" "0" large))
+          (same "truncated inline"
+                (direct-text (dr/daemon-runtime-dispatch! run 0 2 "DOWNLOAD_INLINE" (list (str (cdr a))) ""))
+                "ERR_IO DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)")
+          (same "truncated blob download"
+                (direct-text (dr/daemon-runtime-dispatch! run 0 3 "DOWNLOAD" (list (str (cdr b))) ""))
+                "ERR_IO DOWNLOAD mmap I/O error (SIGBUS: backing file truncated)")
+          (check "failed download blob dropped" (null (sys-lstat (cat dir "/b_1.bin")))))
+        ;; A CUDA state refuses the transfers by name and keeps the KV pair CPU-only.
+        (set-cuda! st t)
+        (same "cuda upload"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 4 "UPLOAD" (list "1" "u8" "1") ""))
+              "ERR_NO_CUDA UPLOAD requires a CPU runtime")
+        (same "cuda download"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 5 "DOWNLOAD_INLINE" (list "1") ""))
+              "ERR_NO_CUDA DOWNLOAD_INLINE requires a CPU runtime")
+        (same "cuda kv alloc"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 6 "KV_POOL_ALLOC" (list "f32" "1" "1" "1" "1") ""))
+              "UNSUPPORTED_BACKEND KV_POOL_ALLOC is CPU-only")
+        (same "cuda kv apply"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 7 "KV_POOL_APPLY"
+                                                        (list "1" "2" "0" "0" "0" "0" "0" "0") ""))
+              "UNSUPPORTED_BACKEND KV_POOL_APPLY is CPU-only")
+        (set-cuda! st nil)
+        ;; Poison beats every argument, for the admin verbs and the KV pair alike.
+        (rt/rt-set-poisoned! st)
+        (same "poisoned upload"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 8 "UPLOAD_INLINE" nil ""))
+              "ERR_SESSION_POISONED session is poisoned")
+        (same "poisoned kv"
+              (direct-text (dr/daemon-runtime-dispatch! run 0 9 "KV_POOL_ALLOC" nil ""))
+              "ERR_SESSION_POISONED session is poisoned")
+        (pfe/compat-pfe-teardown! st)
+        (dr/daemon-runtime-close! run)
+        (rt/rt-state-destroy! st)
+        t))))
+
+
 ;; The poisoned reply on its own. Over the socket the only way to poison a
 ;; session is a batch whose failing operation already carries the poison code,
 ;; so that row can't tell whether the branch exists. Here a plan fails at
@@ -868,6 +1295,9 @@
                   (source-order-checks)
                   (let ((rc (serve-checks exe (or tmp ""))))
                     (poison-reply-checks (or tmp ""))
+                    (transfer-kv-checks exe (or tmp ""))
+                    (direct-checks (or tmp ""))
+                    (blob-full-checks (or tmp ""))
                     (cpu-op-checks exe)
                     (poison-checks exe)
                     (env-checks exe)

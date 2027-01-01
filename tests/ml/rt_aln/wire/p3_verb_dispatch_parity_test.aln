@@ -5,21 +5,21 @@
 ;;; continuity, but this suite doesn't compare against any other daemon. Every expectation is pinned
 ;;; in this file, so the suite catches drift only in the names and sample replies listed here.
 ;;; That limit matters. A new verb, or a new unported-verb? entry that isn't listed below, can't be
-;;; detected by these requests. Deleting one of the 22 shadowed names from unported-verb? alone is
-;;; also invisible here, because the CPU dispatcher handles that name first. Full CPU family table
+;;; detected by these requests. Deleting one of the shadowed names from unported-verb? alone is
+;;; also invisible here, because a handler answers that name first. Full CPU family table
 ;;; coverage belongs to tests/ml/rt_aln/cpu/test_cpu_static_dispatch.aln. This file pins wire-level
 ;;; routing for its own snapshot, not the whole CPU table and not the structure behind it.
 ;;; What's pinned:
 ;;; - Core rows and flows: PING, VERSION, SYNC, and INFO (exact, using the paths READY named);
 ;;;   ALLOC/FREE/GET/MATMUL zero-argument arity lines; an ARANGE/ADD/GET/RESHAPE/FREE metadata flow;
 ;;;   an ALLOC/TBE_FWD/GET flow; and exact one-element ADD and SUB values, read back through
-;;;   INDEX_SELECT bounds, because DOWNLOAD_INLINE returns ERR_UNSUPPORTED from this daemon.
+;;;   INDEX_SELECT bounds. The runtime e2e suite reads values back directly.
 ;;;   TBE_FWD isn't in unported-verb? at all. It's an implemented CPU verb, reached after the core
 ;;;   and ST_/GGUF_/CKPT_ routing misses. ARANGE and GEMM are examples of actual shadowed names.
 ;;; - The 99 distinct names in sweep-table below, which is the snapshot of the unported-verb? names
-;;;   when this suite was written, less the 22 names wire.daemon_runtime now answers. With zero arguments, 77 return exactly
-;;;   "ERR <id> 0 ERR_UNSUPPORTED <V> not supported on CPU". The other 22 are also handled by the CPU
-;;;   dispatcher, so each one returns its exact CPU-path argument error instead.
+;;;   when this suite was written, less the 22 names wire.daemon_runtime now answers. With zero arguments, 71 return exactly
+;;;   "ERR <id> 0 ERR_UNSUPPORTED <V> not supported on CPU". The other 28 have CPU handlers, including
+;;;   the four transfers and the KV pool pair, so each one returns its exact argument error instead.
 ;;; - Routing and unhandled-name samples, each with its exact reply: LORA_FWD, DORA_FWD,
 ;;;   ANN_PQ_CREATE, SAMPLE_GREEDY, STREAM_SYNCHRONIZE, ST_TEARDOWN (twice), ST_OPEN, ST_STAT,
 ;;;   GGUF_OPEN, and CKPT_MANIFEST. NO_SUCH_VERB, ST_NOPE, GGUF_NOPE, and CKPT_NOPE also go over the
@@ -220,12 +220,12 @@
 (cons "SHM_ENTER" nil)
 (cons "SHM_DETACH" nil)
 (cons "STREAM_CREATE" nil)
-(cons "KV_POOL_ALLOC" nil)
-(cons "KV_POOL_APPLY" nil)
-(cons "UPLOAD" nil)
-(cons "UPLOAD_INLINE" nil)
-(cons "DOWNLOAD" nil)
-(cons "DOWNLOAD_INLINE" nil)
+(cons "KV_POOL_ALLOC" "BAD_ARGS bad KV_POOL_ALLOC args")
+(cons "KV_POOL_APPLY" "BAD_ARGS bad KV_POOL_APPLY args")
+(cons "UPLOAD" "ERR_PARSE UPLOAD expects blob_id dtype numel")
+(cons "UPLOAD_INLINE" "ERR_PARSE UPLOAD_INLINE expects dtype numel [hex]")
+(cons "DOWNLOAD" "ERR_PARSE DOWNLOAD expects handle")
+(cons "DOWNLOAD_INLINE" "ERR_PARSE DOWNLOAD_INLINE expects handle")
 (cons "ADAMW_MULTI_STEP" nil)
 (cons "ADAMW_AMP_MULTI_STEP" nil)
 (cons "FP8_LT_PREPARE" nil)
@@ -248,15 +248,15 @@
       (check-distinct (cdr table) (put seen verb t)))))
 
 ;; Sweep the listed names with zero arguments: nil-rest names must read the exact
-;; ERR_UNSUPPORTED line, and string-rest names must read their exact CPU-path line.
-;; Distinctness plus the 77 and 22 counts pin this table's own shape. They can't see a
+;; ERR_UNSUPPORTED line, and string-rest names must read their exact handler line.
+;; Distinctness plus the 71 and 28 counts pin this table's own shape. They can't see a
 ;; name the daemon gained after the snapshot was taken. Returns the next request id.
 (def- sweep-unported ((fd i64) (id i64)) -> i64 (!io !net !try)
   (let* ((table (sweep-table))
          (_distinct (check-distinct table (map)))
          (tally (sweep-each fd table id 0 0)))
-    (check "listed unsupported count" (fx= (car tally) 77))
-    (check "listed shadowed count" (fx= (cdr tally) 22))
+    (check "listed unsupported count" (fx= (car tally) 71))
+    (check "listed handled count" (fx= (cdr tally) 28))
     (fx+ id 99)))
 
 ;; Probe each listed name in turn, with the verb itself as the failure label. Returns both counts.
@@ -271,7 +271,7 @@
             (cat "ERR " (str id) " 0 ERR_UNSUPPORTED " verb " not supported on CPU"))
           (sweep-each fd (cdr table) (fx+ id 1) (fx+ n-unsup 1) n-shadow))
         (progn
-          (expect-line (cat verb " listed shadowed")
+          (expect-line (cat verb " listed handled")
             (rpc-id fd id verb)
             (cat "ERR " (str id) " 0 " rest))
           (sweep-each fd (cdr table) (fx+ id 1) n-unsup (fx+ n-shadow 1)))))))

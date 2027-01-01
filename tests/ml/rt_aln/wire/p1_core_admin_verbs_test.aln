@@ -7,7 +7,7 @@
 ;;;   $a, "OK =a"    a handle that an earlier reply named a
 ;;;   @D             the session directory
 ;;; The rest covers what a table can't: tensors of other modules in an epoch, leaks, the bytes of the ring, timings, the
-;;; peak, registration, closing, a fork, and poison for all 24 verbs.
+;;; peak, registration, closing, a fork, and poison for all 28 verbs.
 ;;;
 ;;; Run from the repository root:
 ;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
@@ -482,18 +482,12 @@
 ;; An integer token.
 (def- num ((tok str)) -> i64 (let ((v (s/parse-int-strict tok))) (if (fixnump v) v -1)))
 
-;; Stand-ins for the upload and download verbs of other modules. They use the tensor table directly.
-(def- other-verb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
-  (if (equal verb "UPLOAD_INLINE")
-    (let ((x (rt/rt-tensor-alloc-from-bytes! st (rt/dtype-from-str (car args)) (list (num (cadr args))) (s/hex-to-bytes (nth 2 args)))))
-      (if (eq (car x) 'ok) (rt/ok-val (str (rt/tensorslot-handle (cdr x)))) x))
-    (let ((x (rt/rt-tensor-get st (num (car args)))))
-      (cond
-        ((eq (car x) 'err) (rt/err-val "ERR_STALE_HANDLE" "SLOT_INFO: stale handle"))
-        ((equal verb "SLOT_INFO")
-         (rt/ok-val (cat (rt/dtype-to-str (rt/tensorslot-dtype (cdr x))) ":" (str (rt/tensorslot-numel (cdr x))))))
-        (t (let ((n (rt/tensorslot-nbytes (cdr x))))
-             (rt/ok-val (cat "INLINE " (str n) " " (s/bytes-to-hex (ffi-read-str (rt/tensorslot-host-ptr (cdr x)) n))))))))))
+;; A stand-in for SLOT_INFO, which another module owns. Transfers go through the real handlers now.
+(def- other-verb ((st rt/RtState) (_verb str) (args (list str))) -> (pair sym any) !ffi
+  (let ((x (rt/rt-tensor-get st (num (car args)))))
+    (if (eq (car x) 'err)
+      (rt/err-val "ERR_STALE_HANDLE" "SLOT_INFO: stale handle")
+      (rt/ok-val (cat (rt/dtype-to-str (rt/tensorslot-dtype (cdr x))) ":" (str (rt/tensorslot-numel (cdr x))))))))
 
 ;; Reply line of a request without the request id and the newline.
 (def- ask ((st rt/RtState) (ses a/AdminSession) (line str)) -> str !ffi
@@ -553,11 +547,11 @@
     (ffi-free-buf p 8)
     (if (fx= got pid) status -1)))
 
-;; The registry: 24 names, each once, a taken name raises, and nil for the verbs of others. dist_io_wire answers
+;; The registry: 28 names, each once, a taken name raises, and nil for the verbs of others. dist_io_wire answers
 ;; PLAN_DECODE_GREEDY, and VIEW is only a plan op.
 (def- check-registry ((c i64) (ses a/AdminSession)) -> nil (!io !ffi)
   (let ((reg (a/admin-register-tags! (map "PLAN_DECODE_GREEDY" 'io))))
-    (chk c (and (fx= (len (a/admin-verb-names)) 24) (fx= (len reg) 25)) "24 verbs beside another module's")
+    (chk c (and (fx= (len (a/admin-verb-names)) 28) (fx= (len reg) 29)) "28 verbs beside another module's")
     (chk c (and (eq (map-get-or reg "PLAN_RUN" nil) 'admin) (eq (map-get-or reg "PLAN_DECODE_GREEDY" nil) 'io)) "tags"))
   (let ((pid (c-fork)))
     (if (fx= pid 0)
@@ -649,7 +643,7 @@
 (def- check-fork ((c i64) (st rt/RtState) (ses a/AdminSession) (dir str)) -> nil (!io !ffi)
   (let ((pid (c-fork)))
     (if (fx= pid 0)
-      (c-exit (if (and (fx= (count-code ses (a/admin-verb-names) "ERR_CLOSED" 0) 24) (eq (car (a/admin-close! ses)) 'err)) 0 1))
+      (c-exit (if (and (fx= (count-code ses (a/admin-verb-names) "ERR_CLOSED" 0) 28) (eq (car (a/admin-close! ses)) 'err)) 0 1))
       (progn
         (chk c (fx= (exit-status pid) 0) "a forked child is refused")
         (chk c (fx= (c-access (cat dir "/rpc.shm") 0) 0) "the ring survives the child")
@@ -659,7 +653,7 @@
 (def- check-close ((c i64) (st rt/RtState) (ses a/AdminSession) (dir str)) -> nil (!io !ffi)
   (ask st ses "BLOB_ALLOC 1")
   (chk c (and (eq (car (a/admin-close! ses)) 'ok) (eq (car (a/admin-close! ses)) 'ok)) "closing twice")
-  (chk c (fx= (count-code ses (a/admin-verb-names) "ERR_CLOSED" 0) 24) "a closed session refuses all 24 verbs")
+  (chk c (fx= (count-code ses (a/admin-verb-names) "ERR_CLOSED" 0) 28) "a closed session refuses all 28 verbs")
   (c-unlink (cat dir "/w.bin"))
   (c-unlink (cat dir "/l.bin"))
   (chk c (fx= (c-rmdir dir) 0) "the directory is empty"))
@@ -670,7 +664,7 @@
     (chk c (eq (car (a/admin-open st "relative" nil)) 'err) "a relative session directory is refused")
     (chk c (eq (car (a/admin-open st (cat dir "/none") nil)) 'err) "a missing session directory is refused")
     (run-rows c st ses (POISON-ROWS) (map "@D" dir))
-    (chk c (fx= (count-code ses (a/admin-verb-names) "ERR_SESSION_POISONED" 0) 24) "poison stops all 24 verbs")
+    (chk c (fx= (count-code ses (a/admin-verb-names) "ERR_SESSION_POISONED" 0) 28) "poison stops all 28 verbs")
     (chk c (fx= (live st) 0) "the failed batch left nothing")
     (a/admin-close! ses)
     (rt/rt-state-destroy! st)

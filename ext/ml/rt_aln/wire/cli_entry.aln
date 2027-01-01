@@ -24,7 +24,7 @@
 ;;; 14 io.safetensors verbs via io.safetensors (ST_TEARDOWN takes no args)
 ;;; GGUF_* (8) via io.gguf, CKPT_SAVE/VERIFY/LOAD/MANIFEST via io.checkpoint
 ;;; ALLOC, FREE, GET, MATMUL core verbs
-;;; Admin, SLOT_INFO and EXT_MULTI through wire.daemon_runtime
+;;; Admin, transfers, KV pools, SLOT_INFO and EXT_MULTI through wire.daemon_runtime
 ;;; Startup sweeps dead alien-ml-rt.* session dirs before mkdir, like C.
 ;;; Bind/listen failure after mkdir removes the session dir (M3).
 ;;; Known C daemon verbs in this set that the CPU/IO dispatcher does not handle
@@ -105,7 +105,8 @@
     " cpu.static_dispatch verbs (incl. RESHAPE), 14 io.safetensors verbs,\n"
     " GGUF_* (8), CKPT_* (4), ALLOC, FREE, GET, MATMUL,\n"
     " EPOCH_*, BLOB_*, BATCH_RUN, PLAN_*, FILE_READ, SET_*, CU_POOL_*,\n"
-    " RESET_PEAK, SLOT_INFO, EXT_MULTI. SHM_* stays unsupported.\n"
+    " RESET_PEAK, UPLOAD, UPLOAD_INLINE, DOWNLOAD, DOWNLOAD_INLINE,\n"
+    " KV_POOL_ALLOC, KV_POOL_APPLY, SLOT_INFO, EXT_MULTI. SHM_* stays unsupported.\n"
     "Known C daemon verbs not handled on CPU return ERR_UNSUPPORTED.\n"
     "Accepted on CPU: --device 1 and ALIEN_ML_TF32=1.\n"
     "Refused with exit 1: --backend cuda|vulkan|metal,\n"
@@ -458,8 +459,7 @@
         "DIST_DESTROY" "DIST_SEND" "DIST_P2P_AR_FREE" "DIST_SENDRECV" "KERNEL_LOAD"
         "KERNEL_LAUNCH" "KERNEL_LIST" "CGRAPH_BEGIN" "CGRAPH_END" "SHM_INIT"
         "SHM_ENTER" "SHM_DETACH" "STREAM_CREATE"
-        "KV_POOL_ALLOC" "KV_POOL_APPLY" "UPLOAD"
-        "UPLOAD_INLINE" "DOWNLOAD" "DOWNLOAD_INLINE" "ADAMW_MULTI_STEP"
+        "ADAMW_MULTI_STEP"
         "ADAMW_AMP_MULTI_STEP"
         "FP8_LT_PREPARE" "FP8_LT_GEMM" "FP8_QUANT_BF16" "FP8_RESIDUAL_RMSNORM_BF16"
         "FP8_SWIGLU_BF16" "DYN_EMB_CREATE" "DYN_EMB_DESTROY" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT"

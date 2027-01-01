@@ -1,8 +1,10 @@
 ;;; ext/ml/rt_aln/wire/core_admin_verbs.aln -- Core and admin wire verbs for CPU sessions of the Pure-Alien runtime
 ;;;
-;;; These are the 24 verbs of ext/ml/alien_ml_rt.c that no other rt_aln module answers:
+;;; These are the 28 verbs of ext/ml/alien_ml_rt.c that no other rt_aln module answers:
 ;;;   ALLOC dtype numel [UNINIT|ZERO_ONCE] -> handle      FILE_READ path offset dtype numel -> handle
 ;;;   BLOB_ALLOC nbytes -> id path                        BLOB_ACK id
+;;;   UPLOAD blob dtype numel -> handle                   UPLOAD_INLINE dtype numel [hex] -> handle
+;;;   DOWNLOAD handle -> id path nbytes                   DOWNLOAD_INLINE handle -> INLINE nbytes [hex] or BLOB id path nbytes
 ;;;   EPOCH_PUSH -> depth    EPOCH_KEEP handle            EPOCH_POP nkeep [handle ...] -> tensors freed
 ;;;   BATCH_RUN blob -> handles                           PLAN_CREATE blob -> plan id  PLAN_FREE plan
 ;;;   PLAN_RUN plan ni [in ...] nd [donate ...] [ASYNC] -> handles
@@ -44,6 +46,12 @@
 ;;;   other wire surfaces, but a file op may bind only once per registry: their handlers take no session
 ;;;   directory and allow no symlink component, while this module adds the session root, so the
 ;;;   dispatch that chooses between them must not register two FILE_READ handlers together.
+;;; - Transfers keep the C bounds and refusals: inline uploads carry at most 4096 bytes, inline downloads
+;;;   carry at most 512 and spill larger tensors to a blob, and a blob upload reads a regular file of at
+;;;   most 4 GiB whose size matches exactly. UPLOAD consumes its blob whether it works or not. A download
+;;;   writes the blob descriptor it just created instead of reopening the name, so a swapped name can't
+;;;   redirect it, and borrowed bytes go through the kernel, so a truncated mapping answers ERR_IO
+;;;   instead of raising SIGBUS in the daemon. A CUDA session still gets ERR_NO_CUDA for all four.
 ;;; - SHM creation, clamping and closing go through wire.shm_ring (shm-ring-create,
 ;;;   shm-ring-clamp-cap, shm-ring-mark-closed! and shm-ring-close!). This module never
 ;;;   re-implements the ring header, the futex CAS or the mmap/ftruncate sequence, so the two
@@ -68,6 +76,9 @@
   (extern-c c-openat "openat" ((dir i32) (name c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
   (extern-c c-unlinkat "unlinkat" ((dir i32) (name c-str) (flags i32)) -> i32)
   (extern-c c-errno "__errno_location" () -> c-ptr)
   (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
@@ -101,7 +112,8 @@
     (map "ALLOC" 1 "FILE_READ" 2 "BLOB_ALLOC" 3 "BLOB_ACK" 4 "EPOCH_PUSH" 5 "EPOCH_KEEP" 6 "EPOCH_POP" 7
          "BATCH_RUN" 8 "PLAN_CREATE" 9 "PLAN_RUN" 10 "PLAN_PROFILE" 11 "PLAN_INFO" 12 "PLAN_CG_PATCH" 13
          "SET_DETERMINISTIC" 14 "SET_TF32" 15 "SET_PLAN_CGRAPH" 16 "CU_POOL_CAP" 17 "CU_POOL_TRIM" 18
-         "CU_POOL_STATS" 19 "RESET_PEAK" 20 "SHM_INIT" 21 "SHM_ENTER" 22 "SHM_DETACH" 23 "PLAN_FREE" 24))
+         "CU_POOL_STATS" 19 "RESET_PEAK" 20 "SHM_INIT" 21 "SHM_ENTER" 22 "SHM_DETACH" 23 "PLAN_FREE" 24
+         "UPLOAD" 25 "UPLOAD_INLINE" 26 "DOWNLOAD" 27 "DOWNLOAD_INLINE" 28))
 
   ;; Every verb this module answers.
   (def admin-verb-names () -> (list str) (map-keys (verb-tags)))
@@ -659,20 +671,29 @@
   ;; Name of a blob's file.
   (def- blob-name ((id i64)) -> str (cat "b_" (str id) ".bin"))
 
+  ;; Creates and registers one empty 0600 blob: (ok . (id name fd)), with the descriptor still open.
+  ;; A download writes through that descriptor, so nobody can swap the name between create and write.
+  ;; A failed create still spends the id, as in the C daemon.
+  (def- create-blob! ((a AdminSession)) -> Reply !ffi
+    (let ((m (admin-of a)))
+      (if (fx>= (len (admin-blobs m)) 2048)
+        (rt/err-val "ERR_IO" "blob table full")
+        (let* ((id (fx+ (admin-next-blob m) 1)) (name (blob-name id)) (next (admin-with-next-blob m id))
+               (fd (c-openat (adminsession-dir-fd a) name (CREATE-FLAGS (adminsession-a64 a)) 384))
+               (why (if (fx< fd 0) (errno-text) "")))
+          (if (fx< fd 0)
+            (progn (save! a next) (rt/err-val "ERR_IO" (cat "blob create failed: " why)))
+            (progn (save! a (admin-with-blobs next (map-put (admin-blobs m) id t)))
+                   (rt/ok-val (list id name fd))))))))
+
   ;; BLOB_ALLOC creates an empty file for the client to write. As in the C daemon, nbytes is only a hint.
   (def- run-blob-alloc! ((a AdminSession) (args Toks)) -> Reply !ffi
-    (let ((m (admin-of a)))
-      (cond
-        ((or (not (fx= (len args) 1)) (null (u64-of (car args)))) (parse-err "BLOB_ALLOC expects nbytes"))
-        ((fx>= (len (admin-blobs m)) 2048) (rt/err-val "ERR_IO" "blob table full"))
-        (t (let* ((id (fx+ (admin-next-blob m) 1)) (name (blob-name id)) (next (admin-with-next-blob m id))
-                  (fd (c-openat (adminsession-dir-fd a) name (CREATE-FLAGS (adminsession-a64 a)) 384))
-                  (why (if (fx< fd 0) (errno-text) "")))
-             (if (fx< fd 0)
-               (progn (save! a next) (rt/err-val "ERR_IO" (cat "blob create failed: " why)))
-               (progn (c-close fd)
-                      (save! a (admin-with-blobs next (map-put (admin-blobs m) id t)))
-                      (rt/ok-val (cat (str id) " " (adminsession-dir a) "/" name)))))))))
+    (if (or (not (fx= (len args) 1)) (null (u64-of (car args))))
+      (parse-err "BLOB_ALLOC expects nbytes")
+      (let ((made (create-blob! a)))
+        (if (not (ok? made)) made
+          (progn (c-close (nth 2 (cdr made)))
+                 (rt/ok-val (cat (str (nth 0 (cdr made))) " " (adminsession-dir a) "/" (nth 1 (cdr made)))))))))
 
   ;; Id of a blob the client may use, 0 if there is none, or -1 if the arguments aren't one number.
   (def- blob-arg ((a AdminSession) (args Toks)) -> i64 !ffi
@@ -712,6 +733,130 @@
              (if (fx< fd 0) nil (c-close fd))
              (drop-blob! a id)
              (if (null text) (rt/err-val "ERR_IO" (cat "failed to read " kind " blob")) (rt/ok-val text)))))))
+
+  ;; ---- Transfers ----
+
+  ;; Writes n bytes from p, in pieces a single write can take. 0 is success; anything else is the
+  ;; errno that stopped it, or -1 for a write that moved nothing. The kernel copies the pages, so a
+  ;; truncated mapping answers EFAULT here instead of raising SIGBUS in this process.
+  (def- write-all! ((fd i64) (p int) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((got (c-write fd p (if (fx> n 1073741824) 1073741824 n))))
+        (cond ((and (fx> got 0) (fx<= got n)) (write-all! fd (ffi-ptr-add p got) (fx- n got)))
+              ((fx< got 0) (let ((e (ffi-read-i32 (c-errno) 0))) (if (fx= e 4) (write-all! fd p n) e)))
+              (t -1)))))
+
+  ;; Reads n bytes into p from a pipe. False on an error or an early end.
+  (def- read-all! ((fd i64) (p int) (n i64)) -> bool !ffi
+    (or (fx<= n 0)
+        (let ((got (c-read fd p n)))
+          (cond ((and (fx> got 0) (fx<= got n)) (read-all! fd (ffi-ptr-add p got) (fx- n got)))
+                ((and (fx< got 0) (fx= (ffi-read-i32 (c-errno) 0) 4)) (read-all! fd p n))
+                (t nil)))))
+
+  ;; Borrowed bytes of an inline download, or nil when the kernel can't read them. At most 512 bytes
+  ;; go through a fresh pipe, far below its capacity, so the write can't block before the read.
+  (def- borrowed-bytes ((x rt/TensorSlot)) -> (? str) !ffi
+    (let* ((n (rt/tensorslot-nbytes x)) (fds (ffi-alloc-buf 8)) (buf (ffi-alloc-buf n))
+           (opened (and (not (= fds 0)) (not (= buf 0)) (fx= (c-pipe2 fds 524288) 0)))
+           (ok (and opened (fx= (write-all! (ffi-read-i32 fds 4) (rt/tensorslot-host-ptr x) n) 0)
+                    (read-all! (ffi-read-i32 fds 0) buf n)))
+           (bytes (if ok (ffi-read-str buf n) nil)))
+      (if opened (progn (c-close (ffi-read-i32 fds 0)) (c-close (ffi-read-i32 fds 4))) 0)
+      (if (= fds 0) 0 (ffi-free-buf fds 8))
+      (if (= buf 0) 0 (ffi-free-buf buf n))
+      bytes))
+
+  ;; Bytes of a small tensor. Only borrowed memory needs the kernel; our own buffers read directly.
+  (def- tensor-bytes ((x rt/TensorSlot)) -> (? str) !ffi
+    (let ((n (rt/tensorslot-nbytes x)))
+      (cond ((fx= n 0) "")
+            ((rt/tensorslot-borrowed x) (borrowed-bytes x))
+            (t (ffi-read-str (rt/tensorslot-host-ptr x) n)))))
+
+  ;; UPLOAD_INLINE dtype numel [hex]. The 4096-byte cap comes before the hex checks, and a wrong
+  ;; length beats a bad digit, exactly as the C daemon orders them. Hex is optional only because an
+  ;; empty tensor has none; a missing token for a nonempty tensor is a length mismatch.
+  (def- run-upload-inline! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((shape (or (fx= (len args) 2) (fx= (len args) 3)))
+           (dt (if shape (dtype-of (car args)) -1))
+           (numel (if shape (i64-of (nth 1 args)) nil)))
+      (cond
+        ((or (fx< dt 0) (null numel) (< numel 0)) (parse-err "UPLOAD_INLINE expects dtype numel [hex]"))
+        ((> (* numel (rt/dtype-size dt)) 4096) (bad-arg "UPLOAD_INLINE size invalid or > 4096"))
+        (t (let* ((n (fx (* numel (rt/dtype-size dt)))) (hex (if (fx= (len args) 3) (nth 2 args) "")))
+             (if (not (fx= (len hex) (fx* 2 n)))
+               (bad-arg "UPLOAD_INLINE hex length mismatch")
+               (let ((bytes (s/hex-to-bytes hex)))
+                 (if (null bytes)
+                   (parse-err "UPLOAD_INLINE invalid hex byte")
+                   (let ((made (new-tensor! a dt numel "ERR_OOM")))
+                     (if (not (ok? made)) made
+                       (progn (if (fx> n 0) (ffi-write-bytes (rt/tensorslot-host-ptr (cdr made)) n bytes) 0)
+                              (rt/ok-val (str (rt/tensorslot-handle (cdr made)))))))))))))))
+
+  ;; The tensor an open upload blob holds. The caller closes fd whatever happens here. A regular
+  ;; file of at most 4 GiB whose size matches exactly is the whole contract, so a FIFO, a sparse
+  ;; file past the cap and a short file all refuse before anything allocates. Exact big-integer
+  ;; arithmetic also catches a numel whose byte size would overflow a u64, as a mismatch.
+  (def- upload-open! ((a AdminSession) (fd i64) (dt i64) (numel int)) -> Reply !ffi
+    (let ((n (pg/path-guard-fd-size fd)))
+      (cond
+        ((or (fx< n 0) (fx> n 4294967296)) (rt/err-val "ERR_IO" "failed to stat upload blob"))
+        ((not (= n (* numel (rt/dtype-size dt)))) (bad-arg "upload byte size mismatch"))
+        (t (let ((made (new-tensor! a dt numel "ERR_OOM")))
+             (cond ((not (ok? made)) made)
+                   ((pread-all! fd 0 (rt/tensorslot-host-ptr (cdr made)) n)
+                    (rt/ok-val (str (rt/tensorslot-handle (cdr made)))))
+                   (t (drop! a (rt/tensorslot-handle (cdr made)))
+                      (rt/err-val "ERR_IO" "upload read failed"))))))))
+
+  ;; UPLOAD blob dtype numel. The blob goes as soon as its name opens, or fails to, so no refusal
+  ;; leaves a file a client could present twice. O_NONBLOCK and O_NOFOLLOW in READ-FLAGS keep a
+  ;; planted FIFO or symlink from wedging or redirecting the open.
+  (def- run-upload! ((a AdminSession) (args Toks)) -> Reply !ffi
+    (let* ((shape (fx= (len args) 3)) (id (if shape (u64-of (car args)) nil))
+           (dt (if shape (dtype-of (nth 1 args)) -1)) (numel (if shape (i64-of (nth 2 args)) nil)))
+      (cond
+        ((or (null id) (fx< dt 0) (null numel) (< numel 0)) (parse-err "UPLOAD expects blob_id dtype numel"))
+        ((not (map-has (admin-blobs (admin-of a)) (fx id))) (bad-arg "unknown blob_id"))
+        (t (let ((fd (c-openat (adminsession-dir-fd a) (blob-name (fx id)) (READ-FLAGS (adminsession-a64 a)) 0)))
+             (drop-blob! a (fx id))
+             (if (fx< fd 0)
+               (rt/err-val "ERR_IO" "failed to open upload blob")
+               (let ((done (upload-open! a fd dt numel))) (c-close fd) done)))))))
+
+  ;; A tensor in a fresh blob, tagged BLOB when an inline download spilled. A failed write drops
+  ;; the blob again, so a client never acks or reads a partial file the daemon disowned.
+  (def- download-blob! ((a AdminSession) (x rt/TensorSlot) (inline bool)) -> Reply !ffi
+    (let ((made (create-blob! a)))
+      (if (not (ok? made)) made
+        (let* ((id (nth 0 (cdr made))) (n (rt/tensorslot-nbytes x))
+               (why (write-all! (nth 2 (cdr made)) (rt/tensorslot-host-ptr x) n)))
+          (c-close (nth 2 (cdr made)))
+          (if (fx= why 0)
+            (rt/ok-val (cat (if inline "BLOB " "") (str id) " " (adminsession-dir a) "/" (nth 1 (cdr made))
+                            " " (str n)))
+            (progn (drop-blob! a id)
+                   (rt/err-val "ERR_IO" (if (and (rt/tensorslot-borrowed x) (fx= why 14))
+                                          "DOWNLOAD mmap I/O error (SIGBUS: backing file truncated)"
+                                          "download write failed"))))))))
+
+  ;; DOWNLOAD and DOWNLOAD_INLINE, which share their handle checks. Any live tensor downloads,
+  ;; KV pools and mappings included, as rt_lookup_any allowed. 512 bytes stay inline and 513 spill.
+  (def- run-download! ((a AdminSession) (verb str) (args Toks) (inline bool)) -> Reply !ffi
+    (if (or (not (fx= (len args) 1)) (null (u64-of (car args))))
+      (parse-err (cat verb " expects handle"))
+      (let ((x (live-tok a (car args))))
+        (cond
+          ((null x) (rt/err-val "ERR_STALE_HANDLE" "stale handle"))
+          ((and inline (fx<= (rt/tensorslot-nbytes x) 512))
+           (let ((bytes (tensor-bytes x)))
+             (if (null bytes)
+               (rt/err-val "ERR_IO" "DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)")
+               (rt/ok-val (cat "INLINE " (str (rt/tensorslot-nbytes x))
+                               (if (equal bytes "") "" (cat " " (s/bytes-to-hex bytes))))))))
+          (t (download-blob! a x inline))))))
 
   ;; ---- Epochs ----
 
@@ -1418,6 +1563,10 @@
       (21 (run-shm-init! a args))
       (22 (run-shm-switch! a args t))
       (23 (run-shm-switch! a args nil))
+      (25 (run-upload! a args))
+      (26 (run-upload-inline! a args))
+      (27 (run-download! a "DOWNLOAD" args nil))
+      (28 (run-download! a "DOWNLOAD_INLINE" args t))
       (_ (run-plan-free! a args))))
 
   ;; Answers a verb, or returns nil when it belongs to another module. A forked child, a closed session and a poisoned
