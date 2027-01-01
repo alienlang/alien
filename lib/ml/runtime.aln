@@ -387,16 +387,17 @@
         (and (fx>= (byte x i) 32) (fx<= (byte x i) 126) (printable-from-p x (fx+ i 1)))))
   ;; The fields of a whole V1 error frame, or nil when resp isn't one. This keeps the shipped
   ;; V1 parser's framing (ext/ml/rt_aln/builder/diff_oracle.aln): one printable ASCII line with
-  ;; no leading or trailing space, single ASCII spaces between the header fields (so tabs and
-  ;; doubled spaces leave an empty or glued field that can't match), and a known code. The op
-  ;; index must also fit in a signed 64-bit integer, since that's all a daemon can print. A
-  ;; frame also needs a non-empty message, because a daemon error always says what went wrong
-  ;; and a truncated "ERR <id> 0 ERR_PARSE" mustn't pass for a handler that rejected its
-  ;; arguments. Spaces inside the message itself stay free.
+  ;; no leading space, single ASCII spaces between the header fields (so tabs and doubled
+  ;; spaces leave an empty or glued field that can't match), and a known code. The op index
+  ;; must also fit in a signed 64-bit integer, since that's all a daemon can print. A frame
+  ;; also needs a non-empty message, because a daemon error always says what went wrong and a
+  ;; truncated "ERR <id> 0 ERR_PARSE" mustn't pass for a handler that rejected its arguments.
+  ;; Spaces inside or at the end of a non-empty message stay free, since the daemon's
+  ;; 1022-byte error cap can truncate a valid message right on a space.
   (def- v1-err-toks ((resp str)) -> (list str)
     (let ((toks (s/split-char resp 32)))
       (if (and (fx> (len resp) 0) (printable-from-p resp 0)
-               (not (fx= (byte resp 0) 32)) (not (fx= (byte resp (fx- (len resp) 1)) 32))
+               (not (fx= (byte resp 0) 32))
                (fx>= (len toks) 5) (equal (nth 0 toks) "ERR") (fx> (len (nth 1 toks)) 0)
                (rc-text-p (nth 2 toks)) (err-code-p (nth 3 toks)) (fx> (len (nth 4 toks)) 0))
         toks

@@ -472,6 +472,9 @@
           ((equal verb "MAXRC") (cat "ERR " rid " 9223372036854775807 ERR_PARSE MAXRC expects arguments\n"))
           ((equal verb "MINRC") (cat "ERR " rid " -9223372036854775808 ERR_PARSE MINRC expects arguments\n"))
           ((equal verb "MENTION") (cat "ERR " rid " 0 ERR_PARSE ERR_UNSUPPORTED is only mentioned here\n"))
+          ((equal verb "TRAILSPACE")
+           (let ((prefix (cat "ERR " rid " 0 ERR_PARSE ")))
+             (cat prefix (s/repeat "x" (fx- 1021 (len prefix))) " \n")))
           ((equal verb "MENTION2")
            (cat "ERR " rid " 0 ERR_PARSE ERR_SESSION_POISONED and ERR_INTERNAL are only mentioned\n"))
           ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "UPLOAD"))
@@ -702,9 +705,9 @@
     (check-frame-case "an op index below signed 64 bits can't either"
       pure "SMALLRC" "ERR " " -9223372036854775809 ERR_PARSE too small"
       (requiring-case self cwd root tmp bin "smallrc" "ok" "1" "UPLOAD,SMALLRC,SYNC" fields))
-    (check-case "both signed 64-bit ends pass, and a code named in a message classifies nothing"
+    (check-case "both signed 64-bit ends and a 1022-byte error ending in a space pass, and a code named in a message classifies nothing"
       (ok-line pure)
-      (requiring-case self cwd root tmp bin "bounds" "ok" "1" "MAXRC,MINRC,MENTION,MENTION2" fields)
+      (requiring-case self cwd root tmp bin "bounds" "ok" "1" "MAXRC,MINRC,MENTION,TRAILSPACE,MENTION2" fields)
       stopped)
     (check-fatal-case "a poisoned session fails the caller instead of counting the verb present"
       pure "POISONED" " 0 ERR_SESSION_POISONED session is poisoned"
