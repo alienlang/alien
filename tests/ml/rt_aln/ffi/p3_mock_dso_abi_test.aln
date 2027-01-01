@@ -1241,6 +1241,16 @@
                    (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dev (+ dev 16) 8 s))))
           (env! "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC" "")
           (+ a b c (check! "extras cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))))
+;; A handle slot with only four bytes before the armed redzone. cublasCreate_v2 writes eight,
+;; so the touch must report it; without the touch the write lands silently in the redzone.
+(def- asan-create! ((cb int) (dev int) (arm int) (reports int)) -> i64 (!ffi !io)
+  (let ((before (call-c-fn (c-fn () -> i64) reports)))
+    (call-c-fn (c-fn (c-ptr) -> i64) arm (+ dev 64))
+    (let* ((rc (call! cb "cublasCreate_v2" (c-ptr) (+ dev 60))) (h (rd (+ dev 60) 0))
+           (n (call-c-fn (c-fn () -> i64) reports)))
+      (call-c-fn (c-fn (c-ptr) -> i64) arm 0)
+      (check! "poisoned handle slot" (list 0 (+ before 1) 0)
+              (list rc n (call! cb "cublasDestroy_v2" (c-ptr) h))))))
 ;; The wider memsets under a stand-in AddressSanitizer. A range covering the armed redzone
 ;; must report and write nothing, which the C loops got from instrumentation and an
 ;; uninstrumented loop would have missed entirely. The GEMM also proves no stale loader
@@ -1276,6 +1286,7 @@
                    (list (ffi-read-u8 dev 0) (ffi-read-u16 dev 1) (ffi-read-u16 dev 9)
                          (ffi-read-u8 dev 11) (ffi-read-u32 dev 17) (ffi-read-u32 dev 25)
                          (ffi-read-u8 dev 29)))
+                 (asan-create! cb dev arm reports)
                  (check! "poison cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))))))
 ;; Captures n memsets, so the graph has to grow past its first 16 nodes.
 (def- capture-nodes! ((cu int) (dev int) (s int) (i i64) (n i64)) -> nil !ffi

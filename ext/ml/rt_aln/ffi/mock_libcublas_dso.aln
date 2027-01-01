@@ -40,8 +40,10 @@
 ;;;
 ;;; The sanitizer path is dynamic rather than compile-time. The C shim touched matrices only
 ;;; when someone compiled it with -fsanitize=address, and this DSO asks the process whether
-;;; AddressSanitizer is there, so a sanitized test keeps its overrun checks without a second
-;;; build of the mock.
+;;; AddressSanitizer is there, so a sanitized test keeps its overrun checks. What it doesn't
+;;; keep is clang's -fsanitize=function signature checking on these 11 exports: an
+;;; uninstrumented Pure Alien library doesn't carry clang UBSan, and that coverage is dropped
+;;; for cuBLAS while the C CUDA and NCCL mocks beside it still get it.
 
 ;; Returns the Typed Alien-S forms for the cached sanitizer symbols and the word that says
 ;; whether anyone has looked yet. Hosted Alien has no writable globals.
@@ -289,13 +291,17 @@
 
 ;; ---- Handles ----
 
-;; cublasCreate_v2. A handle is just the stream it was last given.
+;; cublasCreate_v2. A handle is just the stream it was last given. The caller's slot gets the
+;; same sanitizer touch the matrices do, since an 8-byte write into a short allocation is
+;; exactly the overrun an instrumented C shim would have caught.
 (def cb-create ((out int)) -> i64 !ffi
   (log-line "cublasCreate_v2")
   (cond
     ((= out 0) 7)
-    (t (let ((h (c-calloc 1 8)))
-         (if (= h 0) 3 (progn (wr out 0 h) 0))))))
+    (t (progn
+         (asan-touch (asan-poisoned) out 8)
+         (let ((h (c-calloc 1 8)))
+           (if (= h 0) 3 (progn (wr out 0 h) 0)))))))
 ;; cublasDestroy_v2.
 (def cb-destroy ((h int)) -> i64 !ffi
   (log-line "cublasDestroy_v2")

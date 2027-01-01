@@ -1150,7 +1150,7 @@
 ;; exports declare :on-error sentinels and whose leaf must not leak; the trapping-UBSan flags cover the C mocks.
 (def- build-mock-so! ((cc-cmd (list str)) (xflags (list str)) (c-src str) (leaf-o str)
                       (out-so str) (want-pub str)) -> str (!io !fs-ro !exec)
-  (let ((r (if (equal c-src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out-so) "") (sh/exec-cmd (mock-so-argv cc-cmd xflags c-src leaf-o out-so) ""))))
+  (let ((r (if (equal c-src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out-so "--alien" (find-tool "alien") "--alien-run" (find-tool "alien-run")) "") (sh/exec-cmd (mock-so-argv cc-cmd xflags c-src leaf-o out-so) ""))))
     (check! (cat "build " out-so ": " (at r 2)) (fx= (at r 0) 0))
     (audit-shlib-exports! out-so want-pub)
     out-so))

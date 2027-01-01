@@ -529,10 +529,13 @@
       (free-handles! sess (cdr hs)))))
 
 ;; Runs Gate M7-2b: the daemon and the CUDA and NCCL mocks carry ASan + clang UBSan, whose
-;; -fsanitize=function check aborts on a call through a mismatched function-pointer type. cuBLAS is
-;; the Pure Alien DSO instead: it finds AddressSanitizer in the sanitized daemon and touches matrices
-;; itself, and its exports declare :on-error sentinels, so a failure returns a cuBLAS status rather
-;; than unwinding through C. The DSO test calls its wide entry points at their true signatures.
+;; -fsanitize=function check aborts on a call through a mismatched function-pointer type. cuBLAS
+;; doesn't get that check anymore, and that's a deliberate loss: its 11 exports live in an
+;; uninstrumented Pure Alien DSO, which doesn't carry clang UBSan, so signature checking for
+;; cuBLAS is dropped rather than replaced. What remains is narrower -- the DSO finds
+;; AddressSanitizer in the sanitized daemon and touches matrices and the handle slot itself, its
+;; exports declare :on-error sentinels, and the DSO test calls the wide entry points through
+;; libffi at their true signatures. None of that proves a caller declared the right type.
 (def test-gate-m7-2b-ubsan-abi! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[Gate M7-2b] GPU driver / NCCL ABI under ASan + UBSan, Pure Alien cuBLAS DSO beside them...")
   (let ((clang (find-ubsan-clang tmpdir)))

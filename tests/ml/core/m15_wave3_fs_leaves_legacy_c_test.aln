@@ -667,7 +667,7 @@
                                        "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl" "-lm") "")
                     blc))
              (rc2 (if (fx= (at rc1 0) 0)
-                    (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" cb-so) "")
+                    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" cb-so "--alien" al "--alien-run" ar) "")
                     rc1))
              (rd (if (fx= (at rc2 0) 0)
                    (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file"

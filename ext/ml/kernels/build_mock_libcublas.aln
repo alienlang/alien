@@ -7,7 +7,9 @@
 ;;; Options --repo, --alien and --alien-run name the checkout and tools when the caller isn't
 ;;; sitting at the repo root with build/ next to it. The shared form links the hidden
 ;;; freestanding GEMM leaf, reusing mock_libcublas_fs.o beside the library when the caller
-;;; already built one there, plus the storage object the DSO keeps its sanitizer cache in.
+;;; already built one there and it still checks out, plus the storage object the DSO keeps its
+;;; sanitizer cache in. Outputs need a directory of their own, because those objects go beside
+;;; the output and the builder won't scatter them through the current directory.
 ;;; The object form writes only the DSO object and that storage object, because a program
 ;;; linking the mock directly may want the real leaf beside it or its own hooks in its place.
 ;;;
@@ -17,10 +19,12 @@
 ;;; builder refuses there instead of emitting a library whose wide calls read the wrong slots.
 ;;; Raising the export-c parameter cap would remove that limit, as the DSO header explains.
 ;;;
-;;; Sanitized callers need no second build. The DSO asks the process whether
-;;; AddressSanitizer is present and touches matrices itself, so the same library serves an
-;;; ordinary process and an instrumented one.
+;;; One library serves ordinary and sanitized callers, because the DSO asks the process
+;;; whether AddressSanitizer is present and touches matrices itself. That isn't the same
+;;; coverage the C mock had: clang's -fsanitize=function signature checking on the 11 cuBLAS
+;;; exports is dropped, since an uninstrumented Pure Alien library doesn't carry clang UBSan.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -64,26 +68,133 @@
             "--quoted-def" "xa-mock-libcublas-storage-src" "--out-obj" obj "--file" src))
     obj))
 
+
+;; The leaf symbols the DSO imports. A reused object has to define every one of them, because
+;; the linker happily leaves them undefined and the library only fails when someone loads it.
+(def- leaf-symbols () -> (list str)
+  '("mock_cublas_fs_validate" "mock_cublas_fs_snapshot_scalars" "mock_cublas_fs_exec_host"
+    "mock_cublas_fs_exec_batch_idx" "mock_cublas_fs_batch_meta" "mock_cublas_fs_set_stream"
+    "mock_cublas_fs_set_math_mode"))
+
+;; Refuses a leaf object the builder won't link, saying which file and why.
+(def- bad-leaf! ((path str) (why str)) -> bool
+  (error (cat "build_mock_libcublas: refusing " path ": " why
+              "; delete it and rerun, or rebuild the leaf there")))
+
+;; Little-endian integer of n bytes at i, once the width is known to fit. Callers bounds-check first.
+(def- le-small ((v str) (i i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (+ (byte v i) (* 256 (le-small v (fx+ i 1) (fx- n 1))))))
+
+;; Little-endian field of n bytes at i, or -1 when an 8-byte field is too large to be an offset
+;; in any object this builder would link. A crafted header gets a refusal, not an overflow.
+(def- le ((v str) (i i64) (n i64)) -> i64
+  (if (and (fx= n 8) (or (fx> (byte v (fx+ i 5)) 0) (fx> (byte v (fx+ i 6)) 0) (fx> (byte v (fx+ i 7)) 0)))
+    -1
+    (le-small v i n)))
+
+;; True when [i, i+n) lies inside v, with no overflow games from a crafted header.
+(def- in-range? ((v str) (i i64) (n i64)) -> bool
+  (and (>= i 0) (>= n 0) (<= n (len v)) (<= i (- (len v) n))))
+
+;; Offset of section header i, or -1 when the header doesn't have that many sections.
+(def- shdr ((shoff i64) (shnum i64) (i i64)) -> i64
+  (if (and (>= i 0) (< i shnum)) (+ shoff (* i 64)) -1))
+
+;; Index of the first symbol table section at or after i, or -1.
+(def- symtab-at ((v str) (shoff i64) (shnum i64) (i i64)) -> i64
+  (cond
+    ((>= i shnum) -1)
+    ((fx= (le v (+ (shdr shoff shnum i) 4) 4) 2) i)
+    (t (symtab-at v shoff shnum (fx+ i 1)))))
+
+;; Name of symbol entry e through the string table at [soff, soff+slen), or "" when it doesn't fit.
+(def- sym-name ((v str) (e i64) (soff i64) (slen i64)) -> str
+  (let* ((a (+ soff (le v e 4))) (z (if (in-range? v a 1) (bytes-find-byte-in v a (+ soff slen) 0) -1)))
+    (if (and (< a (+ soff slen)) (>= z a)) (sub v a z) "")))
+
+;; True when some entry from i on defines name. Undefined references carry section index 0, so
+;; an object that merely calls the leaf can't pass itself off as the leaf.
+(def- defines? ((v str) (tab i64) (count i64) (soff i64) (slen i64) (i i64) (name str)) -> bool
+  (cond
+    ((>= i count) nil)
+    ((let ((e (+ tab (* i 24))))
+       (and (not (fx= (le v (+ e 6) 2) 0)) (equal (sym-name v e soff slen) name))) t)
+    (t (defines? v tab count soff slen (fx+ i 1) name))))
+
+;; The names from want that the symbol table doesn't define.
+(def- missing-syms ((v str) (tab i64) (count i64) (soff i64) (slen i64) (want (list str))) -> (list str)
+  (cond
+    ((null want) nil)
+    ((defines? v tab count soff slen 0 (car want)) (missing-syms v tab count soff slen (cdr want)))
+    (t (cons (car want) (missing-syms v tab count soff slen (cdr want))))))
+
+;; Checks the symbol table of a leaf whose ELF header already passed, and refuses it otherwise.
+(def- check-syms! ((path str) (v str) (shoff i64) (shnum i64)) -> bool
+  (let ((i (symtab-at v shoff shnum 0)))
+    (if (< i 0)
+      (bad-leaf! path "it has no symbol table, so it isn't the GEMM leaf")
+      (let* ((h (shdr shoff shnum i)) (tab (le v (+ h 24) 8)) (size (le v (+ h 32) 8))
+             (link (le v (+ h 40) 4)) (s (shdr shoff shnum link)))
+        (cond
+          ((or (< s 0) (not (fx= (le v (+ h 56) 8) 24)) (fx<= size 0) (not (fx= (mod size 24) 0))
+               (not (in-range? v tab size)))
+           (bad-leaf! path "its symbol table is malformed or truncated"))
+          (t (let* ((soff (le v (+ s 24) 8)) (slen (le v (+ s 32) 8)))
+               (if (not (in-range? v soff slen))
+                 (bad-leaf! path "its symbol string table is truncated")
+                 (let ((gone (missing-syms v tab (fx/ size 24) soff slen (leaf-symbols))))
+                   (if (pairp gone)
+                     (bad-leaf! path (cat "it doesn't define " (string-join gone ", ")))
+                     t))))))))))
+
+;; Checks a leaf object before anything links it: a real ELF64 relocatable for this machine,
+;; defining the symbols the DSO imports. Size alone proves nothing, since a truncated or
+;; wrong-architecture object links just as quietly as an empty one.
+(def- check-leaf! ((o Opts) (path str) (machine i64)) -> bool !fs-ro
+  (let* ((st (sys-stat path)) (v (if (pairp st) (read-file path) ""))
+         (kdir (sh/path-join (opts-repo o) "ext/ml/kernels"))
+         (src (sh/path-join kdir (mp/locate-in kdir "mock_libcublas_fs.aln"))) (sst (sys-stat src)))
+    (cond
+      ((not (pairp st)) (bad-leaf! path "it isn't there"))
+      ((and (pairp sst) (< (nth 1 st) (nth 1 sst)))
+       (bad-leaf! path (cat "it's older than " src ", so it predates the leaf it claims to be")))
+      ((< (len v) 64)
+       (bad-leaf! path (cat "it's " (str (len v)) " bytes, too small to be an object file")))
+      ((not (and (fx= (byte v 0) 127) (equal (sub v 1 4) "ELF") (fx= (byte v 4) 2)
+                 (fx= (byte v 5) 1) (fx= (byte v 6) 1)))
+       (bad-leaf! path "it isn't a little-endian ELF64 object"))
+      ((not (fx= (le v 16 2) 1)) (bad-leaf! path "it isn't a relocatable object"))
+      ((not (= (le v 18 2) machine))
+       (bad-leaf! path (cat "it's built for ELF machine " (str (le v 18 2))
+                            ", and this host needs " (str machine))))
+      (t (let* ((shoff (le v 40 8)) (shnum (le v 60 2)))
+           (if (not (and (fx= (le v 58 2) 64) (> shnum 0) (in-range? v shoff (* shnum 64))))
+             (bad-leaf! path "its section headers are missing or truncated")
+             (check-syms! path v shoff shnum)))))))
+
 ;; Builds the hidden GEMM leaf unless the caller already left one beside the library.
 ;; Callers often audit or link that object themselves, so rebuilding it would waste the work
-;; and could replace the exact object they checked.
-(def- leaf! ((o Opts) (dir str)) -> bool (!fs-ro !exec)
-  (if (sh/file-p (sh/path-join dir "mock_libcublas_fs.o"))
-    t
-    (step! "mock_libcublas_fs.o"
-      (list (tool (opts-alien-run o) (opts-repo o) "alien-run") "--lib-dir" (sh/path-join (opts-repo o) "lib")
-            (sh/path-join (opts-repo o) "ext/ml/build_rt_lib_leaves.aln") "--repo" (opts-repo o)
-            "--alien" (tool (opts-alien o) (opts-repo o) "alien") "--out-dir" dir
-            "--leaf" "mock_libcublas_fs"))))
+;; and could replace the exact object they checked. Either way the object gets checked first,
+;; because reusing one on trust is how an empty file became an unloadable library.
+(def- leaf! ((o Opts) (dir str) (machine i64)) -> bool (!fs-ro !exec)
+  (let ((path (sh/path-join dir "mock_libcublas_fs.o")))
+    (if (not (sh/file-p path))
+      (step! "mock_libcublas_fs.o"
+        (list (tool (opts-alien-run o) (opts-repo o) "alien-run") "--lib-dir" (sh/path-join (opts-repo o) "lib")
+              (sh/path-join (opts-repo o) "ext/ml/build_rt_lib_leaves.aln") "--repo" (opts-repo o)
+              "--alien" (tool (opts-alien o) (opts-repo o) "alien") "--out-dir" dir
+              "--leaf" "mock_libcublas_fs"))
+      t)
+    (check-leaf! o path machine)))
 
 ;; Builds whichever form the caller asked for. The prefix keeps the mock's Alien lifecycle
 ;; exports from interposing on the other mocks or on the ML runtime in the same process.
-(def- build! ((o Opts)) -> bool (!fs !fs-ro !exec)
+(def- build! ((o Opts) (machine i64)) -> bool (!fs !fs-ro !exec)
   (let* ((shared (fx> (len (opts-out o)) 0)) (out (if shared (opts-out o) (opts-out-obj o)))
          (dir (out-dir out)) (src (sh/path-join (opts-repo o) "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
          (alien (tool (opts-alien o) (opts-repo o) "alien")))
     (sh/mkdir-p dir)
-    (if shared (leaf! o dir) t)
+    (if shared (leaf! o dir machine) t)
     (storage! o dir src)
     (step! (if shared "mock cuBLAS library" "mock cuBLAS object")
       (append (list alien "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libcublas_")
@@ -105,4 +216,6 @@
       ((not (or (and (fx> (len (opts-out o)) 0) (fx= (len (opts-out-obj o)) 0))
                 (and (fx= (len (opts-out o)) 0) (fx> (len (opts-out-obj o)) 0))))
        (error "build_mock_libcublas: give exactly one of --out and --out-obj"))
-      (t (build! o) 0))))
+      ((equal (sh/dirname (if (fx> (len (opts-out o)) 0) (opts-out o) (opts-out-obj o))) ".")
+       (error "build_mock_libcublas: give --out or --out-obj a directory of its own, as in <dir>/libmock_cublas.so; the builder writes its objects beside the output and won't scatter them through the current directory"))
+      (t (build! o (if (equal os "Linux x86_64") 62 183)) 0))))
