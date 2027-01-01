@@ -567,23 +567,52 @@
     (if (null args) (cons 0 (reverse acc))
       (let ((v (tok-int (car args)))) (if (null v) nil (all-ints (cdr args) (cons v acc))))))
 
-  ;; Creates a zeroed pool shaped [blocks, kv_heads, block_size, head_dim].
+  ;; Largest signed 64-bit integer. The KV pair validates counts at this width, because C
+  ;; carries them in int64_t and only its __builtin_mul_overflow checks decide which refusal a
+  ;; huge count earns. Saturating to a fixnum first would call some of those counts an overflow
+  ;; where C sees an ordinary shape mismatch.
+  (def- I64-MAX () -> int 9223372036854775807)
+
+  ;; An integer a successful check has already proved small, as a fixnum.
+  (def- small ((x any)) -> i64 (fx+ x 0))
+
+  ;; Exact signed 64-bit integers of a control verb, or nil when one is malformed or outside
+  ;; that range. The leading 0 marks success, as all-ints has it.
+  (def- all-bigs ((args (list str)) (acc (list int))) -> (? (list int))
+    (if (null args) (cons 0 (reverse acc))
+      (let ((v (tok-big (car args)))) (if (null v) nil (all-bigs (cdr args) (cons v acc))))))
+
+  ;; Product of two nonnegative counts, or nil when it leaves signed 64 bits. Exact
+  ;; big-integer arithmetic makes this the same question __builtin_mul_overflow answers.
+  (def- i64-mul ((a int) (b int)) -> (? int)
+    (let ((n (* a b))) (if (> n (I64-MAX)) nil n)))
+
+  ;; Creates a zeroed pool shaped [blocks, kv_heads, block_size, head_dim]. Dimensions and
+  ;; their products stay exact signed 64-bit integers through every check, in C's order, so a
+  ;; pool too large for a slot isn't reported as one whose size overflowed. Only a pool that
+  ;; passes has dimensions small enough to narrow.
   (def- kv-pool-alloc ((st rt/RtState) (args (list str))) -> Reply !ffi
     (m/let-ok ((_ (live-session st)))
-      (let* ((ok (fx= (length args) 5)) (dt (if ok (tok-dtype (car args)) -1)) (xs (if ok (all-ints (cdr args) nil) nil)))
+      (let* ((ok (fx= (length args) 5)) (dt (if ok (tok-dtype (car args)) -1))
+             (xs (if ok (all-bigs (cdr args) nil) nil)))
         (if (or (fx< dt 0) (null xs)) (fail "BAD_ARGS" "bad KV_POOL_ALLOC args")
-          (let* ((shape (cdr xs)) (bsz (nth 2 shape)))
+          (let* ((dims (cdr xs)) (bsz (nth 2 dims))
+                 (bh (i64-mul (nth 0 dims) (nth 1 dims)))
+                 (bhs (if (null bh) nil (i64-mul bh bsz)))
+                 (total (if (null bhs) nil (i64-mul bhs (nth 3 dims)))))
             (cond
               ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" "KV_POOL_ALLOC is CPU-only"))
               ((not (fx= dt 0)) (fail "BAD_DTYPE" "KV_POOL_ALLOC requires f32 dtype"))
-              ((or (fx< (nth 0 shape) 1) (fx< (nth 1 shape) 1) (fx< (nth 3 shape) 1))
+              ((or (< (nth 0 dims) 1) (< (nth 1 dims) 1) (< (nth 3 dims) 1))
                (fail "BAD_ARGS" "KV_POOL_ALLOC dims must be >= 1"))
-              ((or (fx< bsz 1) (fx> bsz 64) (not (fx= (fxand bsz (fx- bsz 1)) 0)))
+              ((not (member bsz (list 1 2 4 8 16 32 64)))
                (fail "BAD_ARGS" "block_size must be power of 2 in {1..64}"))
-              ((fx< (rt/shape-numel shape) 0) (fail "OVERFLOW" "KV_POOL_ALLOC size overflow"))
-              ((fx> (rt/shape-numel shape) (fx/ (MAX-TENSOR-BYTES) 4))
+              ((or (null (i64-mul (nth 0 dims) bsz)) (null total))
+               (fail "OVERFLOW" "KV_POOL_ALLOC size overflow"))
+              ((> (* total 4) (MAX-TENSOR-BYTES))
                (fail "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES"))
-              (t (m/let-ok ((out (alloc! st 0 shape "OOM")))
+              (t (m/let-ok ((out (alloc! st 0 (list (small (nth 0 dims)) (small (nth 1 dims))
+                                                    (small bsz) (small (nth 3 dims))) "OOM")))
                    (mark! st (rt/tensorslot-handle out) (KV-POOL) nil)
                    (done out)))))))))
 
@@ -608,38 +637,38 @@
           (t (check-writes p (fx+ i 1) n nblk bsz (map-put seen at t)))))))
 
   ;; Validates the copy list and returns its pointer, or 0 for an empty list.
-  (def- copy-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (h i64) (n i64)) -> Reply !ffi
-    (if (fx= n 0)
+  (def- copy-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (h i64) (n int)) -> Reply !ffi
+    (if (= n 0)
       (if (fx= h 0) (rt/ok-val 0) (fail "BAD_ARGS" "copy_ops_h must be 0 when num_copies == 0"))
       (let ((c (live st h)))
         (cond
           ((null c) (fail "BAD_HANDLE" "invalid copy_ops handle"))
           ((not (separate? (touch (touch (touch nil k t) v t) c nil))) (fail "ALIAS_ERR" "copy_ops aliases KV pool"))
           ((not (fx= (dt-of c) 2)) (fail "BAD_DTYPE" "copy_ops must be i32"))
-          ((fx< (mul n 3) 0) (fail "OVERFLOW" "num_copies*3 overflow"))
-          ((not (fx= (numel c) (fx* n 3))) (fail "BAD_SHAPE" "copy_ops numel != num_copies*3"))
-          (t (case (check-copies (ptr c) 0 n (pool-blocks pool) (pool-bsz pool) (map) (map) nil)
+          ((null (i64-mul n 3)) (fail "OVERFLOW" "num_copies*3 overflow"))
+          ((not (= (numel c) (* n 3))) (fail "BAD_SHAPE" "copy_ops numel != num_copies*3"))
+          (t (case (check-copies (ptr c) 0 (small n) (pool-blocks pool) (pool-bsz pool) (map) (map) nil)
                (0 (rt/ok-val (ptr c)))
                (1 (fail "BAD_ARGS" "copy_op out of range or src == dst"))
                (2 (fail "ALIAS_ERR" "duplicate dst_blk in copy_ops"))
                (else (fail "ALIAS_ERR" "copy_ops dst_set intersects src_set"))))))))
 
   ;; Validates the token writes and returns the pointers (k_new v_new slot_map).
-  (def- write-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (hs (list i64)) (n i64)) -> Reply !ffi
-    (if (fx= n 0)
+  (def- write-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (hs (list i64)) (n int)) -> Reply !ffi
+    (if (= n 0)
       (if (and (fx= (nth 0 hs) 0) (fx= (nth 1 hs) 0) (fx= (nth 2 hs) 0)) (rt/ok-val (list 0 0 0))
         (fail "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0"))
       (let ((kn (live st (nth 0 hs))) (vn (live st (nth 1 hs))) (sm (live st (nth 2 hs)))
-            (rows (mul n (mul (pool-heads pool) (pool-dim pool)))))
+            (rows (i64-mul n (fx* (pool-heads pool) (pool-dim pool)))))
         (cond
           ((or (null kn) (null vn) (null sm)) (fail "BAD_HANDLE" "invalid k_new/v_new/slot_map handle"))
           ((not (separate? (touch-reads (touch (touch nil k t) v t) (list kn vn sm)))) (fail "ALIAS_ERR" "input aliases KV pool"))
           ((not (and (fx= (dt-of kn) 0) (fx= (dt-of vn) 0) (fx= (dt-of sm) 2)))
            (fail "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32"))
-          ((or (fx< rows 0) (fx< (mul n 2) 0)) (fail "OVERFLOW" "KV_POOL_APPLY token shape overflow"))
-          ((not (and (fx= (numel kn) rows) (fx= (numel vn) rows) (fx= (numel sm) (fx* n 2))))
+          ((or (null rows) (null (i64-mul n 2))) (fail "OVERFLOW" "KV_POOL_APPLY token shape overflow"))
+          ((not (and (= (numel kn) rows) (= (numel vn) rows) (= (numel sm) (* n 2))))
            (fail "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch"))
-          (t (case (check-writes (ptr sm) 0 n (pool-blocks pool) (pool-bsz pool) (map))
+          (t (case (check-writes (ptr sm) 0 (small n) (pool-blocks pool) (pool-bsz pool) (map))
                (0 (rt/ok-val (list (ptr kn) (ptr vn) (ptr sm))))
                (1 (fail "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds"))
                (else (fail "ALIAS_ERR" "duplicate (phys_blk, slot_off) in slot_map"))))))))
@@ -696,13 +725,13 @@
       (let* ((ok (fx= (length args) 8))
              (hs (if ok (handles (list (nth 0 args) (nth 1 args) (nth 2 args) (nth 4 args) (nth 5 args) (nth 6 args)))
                    (list -1)))
-             (nc (if ok (tok-int (nth 3 args)) nil)) (nt (if ok (tok-int (nth 7 args)) nil)))
+             (nc (if ok (tok-big (nth 3 args)) nil)) (nt (if ok (tok-big (nth 7 args)) nil)))
         (cond
           ((or (member -1 hs) (null nc) (null nt)) (fail "BAD_ARGS" "bad KV_POOL_APPLY args"))
           ((any-mapped? st hs)
            (fail "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
           ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" "KV_POOL_APPLY is CPU-only"))
-          ((or (fx< nc 0) (fx< nt 0)) (fail "BAD_ARGS" "num_copies and num_tokens must be >= 0"))
+          ((or (< nc 0) (< nt 0)) (fail "BAD_ARGS" "num_copies and num_tokens must be >= 0"))
           (t
            (let* ((k (live st (nth 0 hs))) (v (live st (nth 1 hs))))
              (if (or (null k) (null v)) (fail "BAD_HANDLE" "invalid k_pool or v_pool handle")
@@ -714,10 +743,11 @@
                    ((not (same-pool? kp vp)) (fail "BAD_SHAPE" "k_pool and v_pool metadata mismatch"))
                    (t (m/let-ok ((ops (copy-list st k v kp (nth 2 hs) nc))
                                  (new (write-list st k v kp (cdr (cdr (cdr hs))) nt)))
-                        (copy-blocks! kp ops 0 nc)
-                        (copy-blocks! vp ops 0 nc)
-                        (put-tokens! kp (nth 0 new) (nth 2 new) 0 nt)
-                        (put-tokens! vp (nth 1 new) (nth 2 new) 0 nt)
+                        ;; Both counts matched real tensors, so they're fixnums by now.
+                        (copy-blocks! kp ops 0 (small nc))
+                        (copy-blocks! vp ops 0 (small nc))
+                        (put-tokens! kp (nth 0 new) (nth 2 new) 0 (small nt))
+                        (put-tokens! vp (nth 1 new) (nth 2 new) 0 (small nt))
                         (rt/ok-val ""))))))))))))
 
   ;; ---- Paged attention ----

@@ -37,6 +37,10 @@
 ;;;   imports are released without touching foreign memory.
 ;;; - live_bytes and peak_bytes track allocations across all modules in O(1) via RtState.
 ;;; - dyn_emb tables are not yet folded into EPOCH/live/peak accounting.
+;;; - A KV pool always lives in the root epoch, as in C, where KV_POOL_ALLOC stamps epoch 0 on its
+;;;   slot. Epochs here are handle marks rather than a word on each slot, so EPOCH_POP asks
+;;;   cpu.compat_paged_fused_emb which live tensors are pools and leaves those alone whenever
+;;;   they were made. The pool module owns that record, which is why this one doesn't read it.
 ;;; - A borrowed tensor with a native export refuses detach under pop/donate.
 ;;; - Releasing a detached buffer happens when its export pin's last holder releases.
 ;;; - Where both operands of an arithmetic op are NaN, the payload and sign of the result can differ.
@@ -63,6 +67,7 @@
           admin-last-failed-op admin-live-bytes admin-peak-bytes admin-epoch-depth admin-kept-count admin-deterministic? admin-tf32?
           admin-cgraph-mode admin-shm-active? admin-shm-ptr mmap-failed?)
   (import core.exact_f32_parse :as f32)
+  (import cpu.compat_paged_fused_emb :as pfe)
   (import cpu.ops :as ops)
   (import cpu.rt_iface :as rt)
   (import io.dlpack :as dl)
@@ -893,9 +898,14 @@
         (if (null x) (rt/err-val "ERR_STALE_HANDLE" "invalid keep handle")
           (keep-list a (cdr toks) (fx- n 1) (map-put keep (rt/tensorslot-handle x) t))))))
 
-  ;; Handles that aren't in keep.
-  (def- without ((hs (list i64)) (keep (map i64 bool)) (acc (list i64))) -> (list i64)
-    (if (null hs) acc (without (cdr hs) keep (if (map-has keep (car hs)) acc (cons (car hs) acc)))))
+  ;; Tensors of an epoch that a pop may free: everything at or past its mark, except the handles
+  ;; it keeps and the KV pools. A pool lives in the root epoch in C, so one made inside this
+  ;; epoch survives it just as one made before the push does, and it isn't counted as freed.
+  (def- epoch-tensors ((a AdminSession) (hs (list i64)) (keep (map i64 bool)) (acc (list i64))) -> (list i64) !ffi
+    (if (null hs) acc
+      (let ((x (if (map-has keep (car hs)) nil (live-slot a (car hs)))))
+        (epoch-tensors a (cdr hs) keep
+          (if (or (null x) (pfe/compat-pfe-kv-pool? (adminsession-st a) x)) acc (cons (car hs) acc))))))
 
   ;; EPOCH_POP frees the tensors of the current epoch, except the listed ones, which join the one before. A dead
   ;; handle outranks a wrong count, and nothing changes on an error.
@@ -910,7 +920,7 @@
         (t (save! a (admin-with-depth (admin-with-marks m (cdr (admin-marks m))) (fx- (admin-depth m) 1)))
            ;; Only EPOCH_KEEP entries stay in the map: a handle listed here still belongs to the epoch before.
            (save-pruned! a (admin-of a) (admin-kept m))
-           (rt/ok-val (str (drop-all! a (without (live-handles a (car (admin-marks m))) (cdr keep) nil) 0)))))))
+           (rt/ok-val (str (drop-all! a (epoch-tensors a (live-handles a (car (admin-marks m))) (cdr keep) nil) 0)))))))
 
   ;; ---- Programs ----
 
