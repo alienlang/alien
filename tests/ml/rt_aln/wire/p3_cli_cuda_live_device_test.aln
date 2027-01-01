@@ -1,0 +1,473 @@
+;;; tests/ml/rt_aln/wire/p3_cli_cuda_live_device_test.aln -- The live CUDA device under the dispatcher
+;;;
+;;; The driver here is a table of C callbacks that ffi.cuda_driver resolves the way it resolves
+;;; libcuda, so every call in the log went through a real wrapper with real C arguments. That
+;;; matters more than the replies: an OK from STREAM_CREATE can't tell a driver call from a
+;;; shrug, while cuStreamCreateWithPriority(1,0) in the log can. Scripted CUresults cover the
+;;; other half, since a device that opens cleanly says nothing about whether a broken driver, an
+;;; absent one and a poisoned fence keep their separate answers.
+;;;
+;;; The core, attention, distributed and Hopper families are still test doubles, because their
+;;; live drivers are later slices and this suite shouldn't pretend otherwise. It asserts only
+;;; what the device and the streams trait do, and the doubles answer just enough for a session
+;;; to open and close around them. No verb of a doubled family runs here.
+;;;
+;;; When TMPDIR names an empty directory at startup, the suite requires it to be empty at the
+;;; end too. A shared TMPDIR can't prove that, so the check stands down there.
+;;;
+;;; Run from the repository root with the rt_aln library directories, at -O2, linked against dl,
+;;; pthread and m.
+
+(import core.device :as dev)
+(import cpu.rt_iface :as rt)
+(import cuda_attn_ctx :as ac)
+(import cuda_core_vision_ctx :as xc)
+(import ffi.cuda_driver :as cu)
+(import hopper_wgmma_ctx :as hw)
+(import submods_daemon_cli :as d)
+(import wire.cli_cuda_live_device :as live)
+(import wire.cli_cuda_live_streams :as gl)
+(import wire.cli_cuda_session_dispatch :as gd)
+
+(extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; ---- A scripted CUDA driver ----
+;; Callbacks can't close over state, so the script and the call log live in one fixed page, as
+;; the session dispatch suite's log does. Words: 0 log bytes, 8 init rc, 16 device count,
+;; 24 retain rc, 32 context handle, 40 set-current rc, 48 current context, 56 stream-create rc,
+;; 64 next stream, 72 stream-destroy rc, 80 release rc, 88 sync rc, 96 event-create rc,
+;; 104 next event, 112 memory-info rc.
+(def- page () -> int 35184372092928)
+;; One script word.
+(def- word ((at i64)) -> i64 !ffi (ffi-read-i64 (page) at))
+;; Sets one script word.
+(def- word! ((at i64) (v int)) -> i64 !ffi (ffi-write-i64 (page) at v) 0)
+;; Appends one callback call to the log.
+(def- note! ((x str)) -> i64 !ffi
+  (let ((n (word 0)))
+    (ffi-write-bytes (ffi-ptr-add (page) (+ 1024 n)) (- 7000 n) x)
+    (word! 0 (+ n (len x)))))
+;; The callback log.
+(def- noted () -> str !ffi (ffi-read-str (ffi-ptr-add (page) 1024) (word 0)))
+;; True when the log holds a call.
+(def- logged? ((x str)) -> bool !ffi (fx>= (string-find (noted) x 0) 0))
+;; How often a call appears, so a second close can't hide behind the first.
+(def- count-in ((s str) (x str) (at i64) (n i64)) -> i64
+  (let ((found (string-find s x at)))
+    (if (fx< found 0) n (count-in s x (fx+ found (len x)) (fx+ n 1)))))
+;; Calls of one driver symbol so far.
+(def- calls ((x str)) -> i64 !ffi (count-in (noted) x 0 0))
+;; A clean script: two sm_90 devices, context 4096, streams from 8192, events from 601.
+(def- reset! () -> i64 !ffi
+  (word! 0 0) (word! 8 0) (word! 16 2) (word! 24 0) (word! 32 4096) (word! 40 0)
+  (word! 48 0) (word! 56 0) (word! 64 8192) (word! 72 0) (word! 80 0) (word! 88 0)
+  (word! 96 0) (word! 104 601) (word! 112 0))
+;; Every symbol these checks don't pin.
+(def- cb-any () -> i64 0)
+;; cuInit(flags).
+(def- cb-init ((a int)) -> i64 !ffi (note! (cat "cuInit(" (str a) ");")) (word 8))
+;; cuDriverGetVersion(out).
+(def- cb-version ((o int)) -> i64 !ffi (note! "cuDriverGetVersion();") (ffi-write-i32 o 0 12090) 0)
+;; cuDeviceGetCount(out).
+(def- cb-count ((o int)) -> i64 !ffi (note! "cuDeviceGetCount();") (ffi-write-i32 o 0 (word 16)) 0)
+;; cuDeviceGet(out, ordinal), where the handle is the ordinal itself.
+(def- cb-get ((o int) (a int)) -> i64 !ffi
+  (note! (cat "cuDeviceGet(" (str a) ");")) (ffi-write-i32 o 0 a) 0)
+;; cuDeviceGetName(buf, len, dev). The space exercises the INFO cleaning the probe owns.
+(def- cb-name ((o int) (n int) (a int)) -> i64 !ffi
+  (note! (cat "cuDeviceGetName(" (str a) ");")) (ffi-write-bytes o 16 "Mock H100") 0)
+;; cuDeviceTotalMem_v2(out, dev).
+(def- cb-total ((o int) (a int)) -> i64 !ffi
+  (note! (cat "cuDeviceTotalMem_v2(" (str a) ");")) (ffi-write-u64 o 0 85899345920) 0)
+;; cuDeviceGetAttribute(out, attr, dev) for the attributes the probe and the adapter read.
+(def- cb-attr ((o int) (a int) (b int)) -> i64 !ffi
+  (note! (cat "cuDeviceGetAttribute(" (str a) "," (str b) ");"))
+  (ffi-write-i32 o 0 (cond ((= a 75) 9) ((= a 16) 132) ((= a 8) 49152) ((= a 97) 232448) (t 0))) 0)
+;; cuDevicePrimaryCtxRetain(out, dev).
+(def- cb-retain ((o int) (a int)) -> i64 !ffi
+  (note! (cat "cuDevicePrimaryCtxRetain(" (str a) ");"))
+  (if (fx= (word 24) 0) (ffi-write-u64 o 0 (ffi-read-u64 (page) 32)) 0) (word 24))
+;; cuDevicePrimaryCtxRelease_v2(dev).
+(def- cb-release ((a int)) -> i64 !ffi
+  (note! (cat "cuDevicePrimaryCtxRelease_v2(" (str a) ");")) (word 80))
+;; cuCtxSetCurrent(ctx), which records the binding when it succeeds.
+(def- cb-set ((a int)) -> i64 !ffi
+  (note! (cat "cuCtxSetCurrent(" (str a) ");"))
+  (if (fx= (word 40) 0) (word! 48 a) 0) (word 40))
+;; cuCtxGetCurrent(out).
+(def- cb-current ((o int)) -> i64 !ffi (note! "cuCtxGetCurrent();") (ffi-write-u64 o 0 (word 48)) 0)
+;; The next handle from a counter word.
+(def- next! ((at i64) (step i64)) -> int !ffi
+  (let ((n (word at))) (word! at (+ n step)) n))
+;; cuStreamCreate(out, flags).
+(def- cb-screate ((o int) (a int)) -> i64 !ffi
+  (note! (cat "cuStreamCreate(" (str a) ");"))
+  (if (fx= (word 56) 0) (ffi-write-u64 o 0 (next! 64 16)) 0) (word 56))
+;; cuStreamCreateWithPriority(out, flags, priority).
+(def- cb-prio ((o int) (a int) (b int)) -> i64 !ffi
+  (note! (cat "cuStreamCreateWithPriority(" (str a) "," (str b) ");"))
+  (ffi-write-u64 o 0 (next! 64 16)) 0)
+;; cuCtxGetStreamPriorityRange(least, greatest).
+(def- cb-range ((a int) (b int)) -> i64 !ffi
+  (note! "cuCtxGetStreamPriorityRange();") (ffi-write-i32 a 0 0) (ffi-write-i32 b 0 -5) 0)
+;; cuStreamDestroy_v2(stream).
+(def- cb-sdestroy ((a int)) -> i64 !ffi
+  (note! (cat "cuStreamDestroy_v2(" (str a) ");")) (word 72))
+;; cuStreamSynchronize(stream).
+(def- cb-sync ((a int)) -> i64 !ffi (note! (cat "cuStreamSynchronize(" (str a) ");")) (word 88))
+;; cuStreamGetCaptureInfo_v2, always idle, since no verb here starts a capture.
+(def- cb-capinfo ((a int) (s int) (i int) (g int) (e int) (n int)) -> i64 !ffi
+  (ffi-write-i32 s 0 0) (ffi-write-u64 i 0 0) 0)
+;; cuEventCreate(out, flags).
+(def- cb-ecreate ((o int) (a int)) -> i64 !ffi
+  (note! (cat "cuEventCreate(" (str a) ");"))
+  (if (fx= (word 96) 0) (ffi-write-u64 o 0 (next! 104 1)) 0) (word 96))
+;; cuEventRecord(event, stream).
+(def- cb-record ((e int) (s int)) -> i64 !ffi (note! (cat "cuEventRecord(" (str e) "," (str s) ");")) 0)
+;; cuEventSynchronize(event).
+(def- cb-esync ((a int)) -> i64 !ffi (note! (cat "cuEventSynchronize(" (str a) ");")) 0)
+;; cuEventDestroy_v2(event).
+(def- cb-edestroy ((a int)) -> i64 !ffi (note! (cat "cuEventDestroy_v2(" (str a) ");")) 0)
+;; cuStreamWaitEvent(stream, event, flags).
+(def- cb-wait ((a int) (b int) (c int)) -> i64 !ffi
+  (note! (cat "cuStreamWaitEvent(" (str a) "," (str b) "," (str c) ");")) 0)
+;; cuMemGetInfo_v2(free, total).
+(def- cb-meminfo ((a int) (b int)) -> i64 !ffi
+  (note! "cuMemGetInfo_v2();")
+  (if (fx= (word 112) 0) (progn (ffi-write-u64 a 0 75161927680) (ffi-write-u64 b 0 85899345920)) 0)
+  (word 112))
+;; Symbol lookup for cu-load-with, minus whatever the caller wants the driver to lack.
+(def- mock-sym ((missing (list str)) (name str)) -> int !ffi
+  (if (member name missing) 0 (found-sym name)))
+;; One callback per pinned symbol, and a harmless stub for the rest of the required table.
+(def- found-sym ((name str)) -> int !ffi
+  (cond
+    ((equal name "cuInit") (ffi-callback cb-init ((a u32)) -> i32))
+    ((equal name "cuDriverGetVersion") (ffi-callback cb-version ((o c-ptr)) -> i32))
+    ((equal name "cuDeviceGetCount") (ffi-callback cb-count ((o c-ptr)) -> i32))
+    ((equal name "cuDeviceGet") (ffi-callback cb-get ((o c-ptr) (a i32)) -> i32))
+    ((equal name "cuDeviceGetName") (ffi-callback cb-name ((o c-ptr) (n i32) (a i32)) -> i32))
+    ((equal name "cuDeviceTotalMem_v2") (ffi-callback cb-total ((o c-ptr) (a i32)) -> i32))
+    ((equal name "cuDeviceGetAttribute") (ffi-callback cb-attr ((o c-ptr) (a i32) (b i32)) -> i32))
+    ((equal name "cuDevicePrimaryCtxRetain") (ffi-callback cb-retain ((o c-ptr) (a i32)) -> i32))
+    ((equal name "cuDevicePrimaryCtxRelease_v2") (ffi-callback cb-release ((a i32)) -> i32))
+    ((equal name "cuCtxSetCurrent") (ffi-callback cb-set ((a c-ptr)) -> i32))
+    ((equal name "cuCtxGetCurrent") (ffi-callback cb-current ((o c-ptr)) -> i32))
+    ((equal name "cuStreamCreate") (ffi-callback cb-screate ((o c-ptr) (a u32)) -> i32))
+    ((equal name "cuStreamCreateWithPriority") (ffi-callback cb-prio ((o c-ptr) (a u32) (b i32)) -> i32))
+    ((equal name "cuCtxGetStreamPriorityRange") (ffi-callback cb-range ((a c-ptr) (b c-ptr)) -> i32))
+    ((equal name "cuStreamDestroy_v2") (ffi-callback cb-sdestroy ((a c-ptr)) -> i32))
+    ((equal name "cuStreamSynchronize") (ffi-callback cb-sync ((a c-ptr)) -> i32))
+    ((equal name "cuStreamGetCaptureInfo_v2")
+     (ffi-callback cb-capinfo ((a c-ptr) (s c-ptr) (i c-ptr) (g c-ptr) (e c-ptr) (n c-ptr)) -> i32))
+    ((equal name "cuEventCreate") (ffi-callback cb-ecreate ((o c-ptr) (a u32)) -> i32))
+    ((equal name "cuEventRecord") (ffi-callback cb-record ((e c-ptr) (s c-ptr)) -> i32))
+    ((equal name "cuEventSynchronize") (ffi-callback cb-esync ((a c-ptr)) -> i32))
+    ((equal name "cuEventDestroy_v2") (ffi-callback cb-edestroy ((a c-ptr)) -> i32))
+    ((equal name "cuStreamWaitEvent") (ffi-callback cb-wait ((a c-ptr) (b c-ptr) (c u32)) -> i32))
+    ((equal name "cuMemGetInfo_v2") (ffi-callback cb-meminfo ((a c-ptr) (b c-ptr)) -> i32))
+    (t (ffi-callback cb-any () -> i32))))
+;; A driver over the callbacks, lacking the named symbols.
+(def- driver ((missing (list str))) -> cu/CuApi !ffi
+  (cdr (cu/cu-load-with (lambda (name) (mock-sym missing name)) 0 nil t)))
+
+;; ---- Checks and the doubled families ----
+
+;; Fails the run with a name unless ok holds, and counts one check when it does.
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " name))))
+;; A reply as one line, so a failure shows both sides.
+(def- show ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) (cat "OK " (if (stringp (cdr r)) (cdr r) (str (cdr r))))
+    (cat "ERR " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))
+;; Pins one exact reply.
+(def- expect ((name str) (r (pair sym any)) (want str)) -> i64
+  (check (cat name ": wanted " want ", got " (show r)) (equal (show r) want)))
+;; True when a reply failed with a code and a message holding a phrase.
+(def- failed? ((r (pair sym any)) (code str) (phrase str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)
+       (fx>= (string-find (rt/rterr-msg (cdr r)) phrase 0) 0)))
+
+;; The core family stands in with the live device's facts and nothing more. Reporting the mock
+;; keeps its start-up from loading kernels this slice has no driver for.
+(struct CoreDouble (st rt/RtState) (context int) (arch str))
+(impl (xc/CcvDriver CoreDouble !ffi)
+  ;; Device facts, with poison read from the shared state.
+  (def ccv-env ((m CoreDouble) (k any)) -> any !ffi
+    (cond ((eq k 'poisoned) (rt/rt-poisoned? (coredouble-st m)))
+          ((eq k 'context) (coredouble-context m))
+          ((eq k 'sm-arch) (coredouble-arch m))
+          ((eq k 'graph-failed-count) 0)
+          ((member k '(is-cuda loaded is-mock)) t)
+          (t nil)))
+  ;; Operations a session open and close may touch, each answering its empty shape.
+  (def ccv-op ((m CoreDouble) (op sym) (a (list any))) -> (pair any CoreDouble) !ffi
+    (cons (case op
+            (poison (progn (rt/rt-set-poisoned! (coredouble-st m)) nil))
+            (live-handles (cons 'ok nil))
+            (clock-ns 1000000)
+            ((sync wait) 0)
+            (else nil)) m))
+  ;; No kernel loads here, so no PTX is read either.
+  (def ccv-ptx ((m CoreDouble) (k sym)) -> str ""))
+;; The attention family, likewise.
+(struct AttnDouble (st rt/RtState))
+(impl (ac/AttnDriver AttnDouble !ffi)
+  ;; Poison and the graph counter are the only facts the dispatcher asks for here.
+  (def attn-op ((m AttnDouble) (op sym) (a (list any))) -> any !ffi
+    (case op
+      (poisoned? (rt/rt-poisoned? (attndouble-st m)))
+      (poison! (rt/rt-set-poisoned! (attndouble-st m)))
+      (state-get (if (equal (car a) "graph-failed-count") 0 nil))
+      (accel 'unhandled)
+      (blas-caps (list nil nil nil nil))
+      (workspace-stats (list 0 0 0))
+      (else nil))))
+;; One live device, one session over it, and the state both share.
+(struct Rig (st rt/RtState) (x live/CliCudaLiveDevice)
+            (s (gd/CliCudaSession CoreDouble AttnDouble gl/CliCudaLiveStreams)))
+;; The distributed driver a session carries. No group exists, so its checks find no work.
+(def- nccl-driver ((area sym) (op sym) (a any) (m map)) -> any
+  (cons (case op ((env mmap? dma-ready model-group?) nil) ((now-ms now-ns) 1000)
+              ((channels-owned) t) (else 0)) m))
+;; The Hopper snapshot a session close reads.
+(def- hop-op ((g Rig) (op sym) (a (list any))) -> any !ffi
+  (if (eq op 'snapshot)
+    (hw/make-hsnap t (rt/rt-poisoned? (rig-st g)) t nil nil t t
+                   (live/cli-cuda-live-device-id (rig-x g)) (live/cli-cuda-live-stream (rig-x g))
+                   (map) 1 t t t t t t)
+    0))
+;; The Blackwell side, answering the session facts close asks about.
+(def- bop-op ((g Rig) (op sym) (a (list any))) -> any !ffi
+  (case op
+    ((rt-is-cuda cu-loaded? cu-mock?) t)
+    ((cu-capturing? cu-capture-stuck? deterministic? has-op?) nil)
+    (cu-ctx (live/cli-cuda-live-context (rig-x g)))
+    (rt-stream (gd/cli-cuda-active-stream (rig-s g)))
+    (rt-poisoned? (rt/rt-poisoned? (rig-st g)))
+    (max-smem-optin (live/cli-cuda-live-smem-most (rig-x g)))
+    (else nil)))
+;; One verb through the real dispatcher.
+(def- run ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (gd/cli-cuda-dispatch (rig-s g)
+    (lambda ((area sym) (op sym) (a any) (m map)) -> any (nccl-driver area op a m))
+    (lambda ((op sym) (a (list any))) -> any (hop-op g op a))
+    (lambda ((op sym) (a (list any))) -> any (bop-op g op a))
+    verb args))
+;; Closes the session, leaving the device to its owner.
+(def- close-session! ((g Rig)) -> (pair sym any) !ffi
+  (gd/cli-cuda-session-close! (rig-s g)
+    (lambda ((area sym) (op sym) (a any) (m map)) -> any (nccl-driver area op a m))
+    (lambda ((op sym) (a (list any))) -> any (hop-op g op a))
+    (lambda ((op sym) (a (list any))) -> any (bop-op g op a))))
+;; A session over an opened device, opened the way the entry point will open it.
+(def- rig-of ((x live/CliCudaLiveDevice)) -> Rig !ffi
+  (let* ((st (rt/rt-state-new 1)) (info (live/cli-cuda-live-device-info x))
+         ((streams gl/CliCudaLiveStreams) (cdr (live/cli-cuda-live-streams-of x)))
+         (r (gd/cli-cuda-session-open st (live/cli-cuda-live-device-id x)
+              (live/cli-cuda-live-context x) (live/cli-cuda-live-stream x)
+              (xc/new-ctx (make-coredouble st (live/cli-cuda-live-context x) (dev/device-sm-arch info)))
+              (ac/make-rtstate (make-attndouble st) t (dev/device-sm-arch info)
+                (dev/DeviceInfo-mp-count info) (live/cli-cuda-live-smem-most x)
+                (dev/DeviceInfo-sm-major info) (dev/DeviceInfo-sm-minor info) t nil nil)
+              streams (map) (hw/hopper-state-new))))
+    (if (eq (car r) 'err) (error (cat "session open: " (show r))) (make-rig st x (cdr r)))))
+;; Opens a device the script should accept.
+(def- open! ((missing (list str)) (id i64)) -> live/CliCudaLiveDevice (!ffi !fs-ro)
+  (let ((r (live/cli-cuda-live-open-api (driver missing) id 4 t nil 268435456)))
+    (if (eq (car r) 'err) (error (cat "device open: " (show r))) (cdr r))))
+
+;; ---- The checks ----
+
+;; Refusals keep their separate meanings, and none of them hands back a CPU session. An absent
+;; device, a broken installation, a bad ordinal and a configuration that never asked for CUDA
+;; are four different situations for the person reading the daemon's first line.
+(def- test-refusals () -> i64 (!ffi !fs-ro)
+  (reset!)
+  (let* ((none (live/cli-cuda-live-open-api (cu/cu-null-api) 0 4 nil nil 0))
+         (_a (word! 8 100))
+         (absent (live/cli-cuda-live-open-api (driver nil) 0 4 nil nil 0))
+         (_b (reset!)) (_c (word! 8 35))
+         (broken (live/cli-cuda-live-open-api (driver nil) 0 4 nil nil 0))
+         (_e (reset!))
+         (past (live/cli-cuda-live-open-api (driver nil) 5 4 nil nil 0))
+         (past-log (noted))
+         (cpu (live/cli-cuda-live-open-cfg
+                (d/make-daemoncfg "cpu" 1 0 nil nil nil 0 nil nil nil) 4))
+         (auto (live/cli-cuda-live-open-cfg
+                 (d/make-daemoncfg "auto" 0 0 nil nil nil 0 nil nil nil) 4))
+         (metal (live/cli-cuda-live-open-cfg
+                  (d/make-daemoncfg "metal" 3 0 t nil nil 0 nil nil nil) 4)))
+    (+ (check (cat "no driver: " (show none)) (failed? none "ERR_NO_CUDA" "not loaded"))
+       (check (cat "no device stays absent: " (show absent)) (failed? absent "ERR_NO_CUDA" "cuInit failed: 100"))
+       (check (cat "broken driver isn't absence: " (show broken))
+              (failed? broken "ERR_CUDA_INIT_FAIL" "cuInit failed: 35"))
+       (check (cat "ordinal past the count: " (show past))
+              (failed? past "ERR_CUDA_INIT_FAIL" "out of range (device_count=2)"))
+       (check "a bad ordinal retains nothing"
+              (fx< (string-find past-log "cuDevicePrimaryCtxRetain" 0) 0))
+       (check (cat "cpu config: " (show cpu)) (failed? cpu "ERR_INVALID_ARG" "--backend cpu"))
+       (check (cat "bare auto: " (show auto)) (failed? auto "ERR_INVALID_ARG" "--backend auto"))
+       (check (cat "metal config: " (show metal)) (failed? metal "ERR_INVALID_ARG" "--backend metal")))))
+
+;; A failure after the context exists releases it again. The stream is the interesting case,
+;; because the context is current by then and a leaked retain would outlive the daemon's error.
+(def- test-open-cleanup () -> i64 (!ffi !fs-ro)
+  (reset!) (word! 56 2)
+  (let* ((stream (live/cli-cuda-live-open-api (driver nil) 1 4 nil nil 0))
+         (stream-log (noted))
+         (_a (reset!)) (_b (ffi-write-u64 (page) 32 4611686018427387904))
+         (wide (live/cli-cuda-live-open-api (driver nil) 0 4 nil nil 0))
+         (wide-log (noted))
+         (_c (reset!)) (_e (word! 40 201))
+         (unbound (live/cli-cuda-live-open-api (driver nil) 0 4 nil nil 0)))
+    (+ (check (cat "stream failure: " (show stream))
+              (failed? stream "ERR_CUDA_INIT_FAIL" "cuStreamCreate failed: 2"))
+       (check (cat "stream failure releases the context: " stream-log)
+              (fx>= (string-find stream-log "cuDevicePrimaryCtxRelease_v2(1);" 0) 0))
+       (check (cat "wide context: " (show wide))
+              (failed? wide "ERR_CUDA_INIT_FAIL" "does not fit"))
+       (check (cat "wide context released, never truncated: " wide-log)
+              (and (fx>= (string-find wide-log "cuDevicePrimaryCtxRelease_v2(0);" 0) 0)
+                   (fx< (string-find wide-log "cuStreamCreate" 0) 0)))
+       (check (cat "context won't bind: " (show unbound))
+              (failed? unbound "ERR_CUDA_INIT_FAIL" "cuCtxSetCurrent failed: 201")))))
+
+;; INFO over an opened device, then real stream and event verbs through the dispatcher. The log
+;; is the proof: it shows the blocking default stream, the priority stream the pool asked for,
+;; and a fence on the handle the pool handed the client.
+(def- test-session () -> i64 (!ffi !fs-ro)
+  (reset!)
+  (let* ((x (open! nil 1)) (info (live/cli-cuda-live-info x nil
+                                     (map "session_dir" "/tmp/sess" "cache_dir" "/tmp/cache"
+                                          "vram_free" "1" "active_handles" "3")))
+         (text (if (eq (car info) 'ok) (cdr info) ""))
+         (before (calls "cuMemGetInfo_v2"))
+         (captured (cdr (live/cli-cuda-live-info x t (map))))
+         (g (rig-of x))
+         (made (run g "STREAM_CREATE" nil)) (set (run g "STREAM_SET" '("1")))
+         (got (run g "STREAM_GET" nil)) (active (gd/cli-cuda-active-stream (rig-s g)))
+         (event (run g "EVENT_CREATE" nil)) (record (run g "EVENT_RECORD" '("1" "1")))
+         (synced (run g "STREAM_SYNC" '("1"))) (unknown (run g "NO_SUCH_VERB" nil))
+         (n (+ (check "device id" (fx= (live/cli-cuda-live-device-id x) 1))
+               (check "context" (= (live/cli-cuda-live-context x) 4096))
+               (check "default stream" (= (live/cli-cuda-live-stream x) 8192))
+               (check "smem limits" (and (fx= (live/cli-cuda-live-smem-base x) 49152)
+                                         (fx= (live/cli-cuda-live-smem-most x) 232448)))
+               (check "mock says so" (live/cli-cuda-live-mock? x))
+               (check (cat "blocking default stream: " (noted)) (logged? "cuStreamCreate(0);"))
+               (check (cat "info backend: " text)
+                      (fx= (string-find text "backend=cuda device_id=1 device_name=Mock_H100 sm_arch=sm_90 " 0) 0))
+               (check "info has no cpu claim"
+                      (and (fx< (string-find text "backend=cpu" 0) 0)
+                           (fx>= (string-find text " cpu_fused=0 " 0) 0)))
+               (check "info vram from the driver, not the caller"
+                      (fx>= (string-find text " vram_free=75161927680 vram_total=85899345920 " 0) 0))
+               (check "info keeps caller counters and paths"
+                      (and (fx>= (string-find text " active_handles=3 " 0) 0)
+                           (fx>= (string-find text "session_dir=/tmp/sess cache_dir=/tmp/cache" 0) 0)))
+               (check "capture info asks the driver nothing"
+                      (and (fx>= (string-find captured " vram_free=0 vram_total=0 " 0) 0)
+                           (fx= (calls "cuMemGetInfo_v2") before)))
+               (expect "stream create" made "OK 1") (expect "stream set" set "OK ")
+               (expect "stream get" got "OK 1")
+               (check (cat "active stream is the driver's: " (str active)) (= active 8208))
+               (expect "event create" event "OK 1") (expect "event record" record "OK ")
+               (expect "stream sync" synced "OK ")
+               (expect "unknown stays unknown" unknown "ERR ERR_UNKNOWN_VERB NO_SUCH_VERB")
+               (check (cat "pool reached the driver: " (noted))
+                      (and (or (logged? "cuStreamCreateWithPriority(1,") (logged? "cuStreamCreate(1);"))
+                           (logged? "cuEventRecord(601,8208);")
+                           (logged? "cuStreamSynchronize(8208);")))))
+         (closed (close-session! g)) (device (live/cli-cuda-live-close! x)))
+    (rt/rt-state-destroy! (rig-st g))
+    (+ n (expect "session close" closed "OK 0") (expect "device close" device "OK 0")
+       (check "pool kept the default stream for its owner"
+              (fx= (calls "cuStreamDestroy_v2(8192);") 1))
+       (check "context released once" (fx= (calls "cuDevicePrimaryCtxRelease_v2(1);") 1))
+       (check "closed shape" (and (live/cli-cuda-live-closed? x)
+                                  (= (live/cli-cuda-live-stream x) 0)
+                                  (= (live/cli-cuda-live-context x) 0)
+                                  (null (live/cli-cuda-live-api x))
+                                  (eq (car (live/cli-cuda-live-streams-of x)) 'err)))
+       (expect "info after close" (live/cli-cuda-live-info x nil (map))
+               "ERR ERR_CLOSED CUDA device is closed")
+       (expect "close twice" (live/cli-cuda-live-close! x) "OK 0")
+       (check "second close touched nothing" (fx= (calls "cuDevicePrimaryCtxRelease_v2") 1)))))
+
+;; A driver error reaches the client as itself. A refused event stays an ordinary CUDA error,
+;; while a failed fence poisons the session, and the verb after it says so instead of running
+;; on the CPU or pretending the work finished.
+(def- test-errors () -> i64 (!ffi !fs-ro)
+  (reset!)
+  (let* ((x (open! nil 0)) (g (rig-of x))
+         (_a (word! 96 1)) (event (run g "EVENT_CREATE" nil))
+         (_b (word! 96 0)) (again (run g "EVENT_CREATE" nil))
+         (_c (word! 88 700)) (fence (run g "STREAM_SYNC" '("0")))
+         (after (run g "STREAM_GET" nil))
+         (n (+ (check (cat "refused event: " (show event))
+                      (failed? event "ERR_CUDA" "cuEventCreate failed: 1"))
+               (expect "session still works" again "OK 1")
+               (expect "failed fence poisons" fence
+                       "ERR ERR_SESSION_POISONED CUDA stream fence failed")
+               (expect "no cpu fallback after poison" after
+                       "ERR ERR_SESSION_POISONED session is poisoned")
+               (check "state poisoned too" (rt/rt-poisoned? (rig-st g))))))
+    (word! 88 0)
+    (let ((closed (close-session! g)) (device (live/cli-cuda-live-close! x)))
+      (rt/rt-state-destroy! (rig-st g))
+      (+ n (check (cat "poisoned session close: " (show closed))
+                  (failed? closed "ERR_SESSION_POISONED" "poisoned"))
+         (expect "device still closes" device "OK 0")))))
+
+;; Close stops where the driver refused and resumes on the next call. Releasing a context whose
+;; stream wouldn't die is the shortcut this exists to prevent, so the log has to show the
+;; release waiting for the retry.
+(def- test-close-retry () -> i64 (!ffi !fs-ro)
+  (reset!)
+  (let* ((x (open! nil 0)) (_a (word! 72 700))
+         (refused (live/cli-cuda-live-close! x)) (held (calls "cuDevicePrimaryCtxRelease_v2")) (still-open (not (live/cli-cuda-live-closed? x)))
+         (_b (word! 72 0)) (_c (word! 80 201))
+         (context (live/cli-cuda-live-close! x)) (streams (calls "cuStreamDestroy_v2(8192);"))
+         (_e (word! 80 0)) (done (live/cli-cuda-live-close! x)))
+    (+ (check (cat "stream refusal: " (show refused))
+              (failed? refused "ERR_CUDA" "cuStreamDestroy_v2 failed: 700"))
+       (check "context held behind the stream" (fx= held 0))
+       (check "device isn't closed yet" still-open)
+       (check (cat "release refusal: " (show context))
+              (fx>= (string-find (show context) "201" 0) 0))
+       (check "destroyed stream stays destroyed" (fx= streams 2))
+       (expect "retry finishes" done "OK 0")
+       (check "stream not destroyed a third time"
+              (fx= (calls "cuStreamDestroy_v2(8192);") 2)))))
+
+;; An older driver keeps working. Without a device count it has one device, as in C, and
+;; without memory info or a current-context query INFO reports unknown VRAM while close still
+;; unbinds the context it made current itself.
+(def- test-optional () -> i64 (!ffi !fs-ro)
+  (reset!)
+  (let* ((x (open! '("cuDeviceGetCount" "cuMemGetInfo_v2" "cuCtxGetCurrent") 0))
+         (text (cdr (live/cli-cuda-live-info x nil (map))))
+         (past (live/cli-cuda-live-open-api (driver '("cuDeviceGetCount")) 1 4 nil nil 0))
+         (done (live/cli-cuda-live-close! x)))
+    (+ (check (cat "unknown vram: " text) (fx>= (string-find text " vram_free=0 vram_total=0 " 0) 0))
+       (check (cat "one device without a count: " (show past))
+              (failed? past "ERR_CUDA_INIT_FAIL" "device_count=1"))
+       (expect "close without the query" done "OK 0")
+       (check (cat "context unbound: " (noted)) (logged? "cuCtxSetCurrent(0);")))))
+
+;; TMPDIR when it names an empty directory, since only then can the end of the run prove much.
+(def- empty-tmpdir () -> (? str) (!ffi !fs-ro)
+  (let ((v (ffi-read-cstr (x-getenv "TMPDIR") 4096)))
+    (if (and (stringp v) (fx> (len v) 0) (null (sys-readdir v))) v nil)))
+
+;; Runs every section and prints the check count.
+(def main () -> i64 (!ffi !fs-ro !io)
+  (let* ((_m (x-mmap (page) 8192 3 1048610 -1 0)) (tmp (empty-tmpdir))
+         (n (+ (test-refusals) (test-open-cleanup) (test-session) (test-errors)
+               (test-close-retry) (test-optional)
+               (check "callback page mapped" (= _m (page)))
+               (if tmp (check (cat "TMPDIR left empty: " tmp) (null (sys-readdir tmp))) 0))))
+    (print (cat "p3_cli_cuda_live_device: " (str n) " checks passed"))
+    0))

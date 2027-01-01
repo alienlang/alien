@@ -1,0 +1,359 @@
+;;; ext/ml/rt_aln/wire/cli_cuda_live_device.aln -- The live CUDA device a daemon session stands on
+;;;
+;;; wire.cli_cuda_session_dispatch can run the CUDA verbs, and wire.cli_cuda_live_streams already
+;;; turns its stream operations into real driver calls. Nothing in the tree opened the device those
+;;; two need, though. core.context probes a device and retains its primary context, but it takes
+;;; the driver as a function argument, and every caller in the tree was a test passing a mock. This
+;;; module is the missing production caller: it loads libcuda through ffi.cuda_driver, hands
+;;; core.context a function that calls the real wrappers, creates the blocking default stream the
+;;; C daemon creates, and owns all three until close.
+;;;
+;;; The scope is deliberately the first slice, and it doesn't pretend to be more:
+;;;   - It opens an explicitly requested CUDA device and refuses anything else. It never falls
+;;;     back to the CPU, because a caller that asked for CUDA and quietly got host memory would
+;;;     only find out through wrong answers. Deciding what "auto" means belongs to the entry
+;;;     point, which also knows about the other backends and about whether a device was named.
+;;;   - It reports the device facts the later driver adapters need (architecture, processor
+;;;     count, shared-memory limits, mock or real) and builds the INFO payload from
+;;;     core.context, with live VRAM when the driver can say and counters from the caller.
+;;;     Counters this module can't see aren't invented here.
+;;;   - It hands out CliCudaLiveStreams bound to the default stream, which is the one trait of
+;;;     cli_cuda_session_dispatch that has a live implementation today. The core, attention,
+;;;     distributed and Hopper drivers are later slices, so main-serve can't honestly offer
+;;;     --backend cuda yet and this module doesn't make it try.
+;;;
+;;; Ownership follows the C daemon. The default stream uses flags 0, because pageable uploads
+;;; ride the legacy default stream and must order with this one in both directions. The streams
+;;; pool borrows slot 0 and never destroys it, so close destroys the stream here, after the
+;;; session above it has closed. Close runs in stages and remembers which ones finished, since a
+;;; stream the driver refused to destroy may still carry work and releasing its context anyway
+;;; would be exactly the unsafe shortcut the refusal was warning about. A close that fails can
+;;; be called again, and it resumes where it stopped. After a fork the cell belongs to another
+;;; process, so close frees the cell and makes no CUDA call at all.
+;;;
+;;; Two driver facts need care. RtContext holds its context in a fixnum, while the driver hands
+;;; out 64 bits, so a context that doesn't fit is released again and reported instead of being
+;;; truncated into a handle for something else. Optional symbols keep the C answers: a driver
+;;; without cuDeviceGetCount counts one device, a missing cuMemGetInfo_v2 leaves VRAM unknown,
+;;; and a missing cuCtxGetCurrent at close means the context this module just made current,
+;;; which is a fact it established itself rather than a guess. Errors leave this module in the
+;;; cpu.rt_iface shape the dispatcher formats, converted once from core.error at the boundary.
+
+(module wire.cli_cuda_live_device
+  (export CliCudaLiveDevice cli-cuda-live-open cli-cuda-live-open-api cli-cuda-live-open-cfg
+          cli-cuda-live-close! cli-cuda-live-info cli-cuda-live-streams-of
+          cli-cuda-live-closed? cli-cuda-live-api cli-cuda-live-device-info
+          cli-cuda-live-device-id cli-cuda-live-context cli-cuda-live-stream
+          cli-cuda-live-smem-base cli-cuda-live-smem-most cli-cuda-live-mock?)
+  (import core.context :as ctx)
+  (import core.device :as dev)
+  (import core.error :as e)
+  (import cpu.rt_iface :as rt)
+  (import ffi.cuda_driver :as cu)
+  (import submods_daemon_cli :as d)
+  (import wire.cli_cuda_live_streams :as gl)
+
+  ;; One dispatcher reply: (ok . value) or (err . RtErr) of cpu.rt_iface.
+  (type Reply (pair sym any))
+
+  ;; An opened CUDA device. The api and the facts the probe learned stay in the value, since
+  ;; later adapters need them and they don't change, while the cell holds what close changes:
+  ;; the context core.context returned, the default stream, which close stages finished, and
+  ;; the pid that owns them. A freed cell is how a closed device is known.
+  (struct CliCudaLiveDevice (api cu/CuApi) (cell i64) (info dev/DeviceInfo)
+                             (smem-base i64) (smem-most i64))
+
+  (extern-c c-getpid "getpid" () -> i32)
+
+  ;; ---- The driver function core.context calls ----
+
+  ;; True when r says the driver lacks an optional symbol, as opposed to refusing the call.
+  (def- missing? ((r (pair sym any))) -> bool
+    (and (not (e/rt-ok? r)) (fx= (cu/cu-err-rc r) 801)))
+
+  ;; A context the session can hold. RtContext keeps it in a fixnum, so one that doesn't fit is
+  ;; released on the device it came from and reported, never truncated.
+  (def- held-context ((api cu/CuApi) (device i64) (r (pair sym any))) -> (pair sym any) !ffi
+    (cond
+      ((not (e/rt-ok? r)) r)
+      ((and (fixnump (cdr r)) (> (cdr r) 0)) r)
+      (t (let ((gone (cu/cu-primary-ctx-release api device)))
+           (e/rt-err (e/ERR-CUDA-INIT-FAIL)
+             (cat "CUDA context " (str (cdr r)) " does not fit the runtime context"
+                  (if (e/rt-ok? gone) "" (cat "; then the release failed: " (e/rt-err-msg gone)))))))))
+
+  ;; A size the device record can hold, or an error the probe turns into its unknown default.
+  (def- held-size ((r (pair sym any))) -> (pair sym any)
+    (if (or (not (e/rt-ok? r)) (fixnump (cdr r)))
+      r
+      (e/rt-err (e/ERR-CUDA) "cuDeviceTotalMem_v2 returned a size the runtime cannot hold")))
+
+  ;; The current context. Without the optional symbol, current is the context the caller just
+  ;; made current on this thread, and 0 when it established none.
+  (def- current-context ((api cu/CuApi) (current i64)) -> (pair sym any) !ffi
+    (let ((r (cu/cu-ctx-get-current api)))
+      (cond
+        ((missing? r) (e/rt-ok current))
+        ((and (e/rt-ok? r) (not (fixnump (cdr r))))
+         (e/rt-err (e/ERR-CUDA) "cuCtxGetCurrent returned a context the runtime cannot hold"))
+        (t r))))
+
+  ;; One driver operation in the shape core.device documents, over the real wrappers. The
+  ;; function is built at each call site and never stored, which is what keeps the PTX emitters
+  ;; linkable beside it.
+  (def- cu-call ((api cu/CuApi) (current i64) (op sym) (a i64) (b i64)) -> (pair sym any) !ffi
+    (case op
+      (init (cu/cu-init api a))
+      (driver-version (cu/cu-driver-version api))
+      (device-count (let ((r (cu/cu-device-count api))) (if (missing? r) (e/rt-ok 1) r)))
+      (device-get (cu/cu-device-get api a))
+      (device-name (cu/cu-device-name api a))
+      (device-total-mem (held-size (cu/cu-device-total-mem api a)))
+      (device-attr (cu/cu-device-attr api a b))
+      (ctx-retain (held-context api a (cu/cu-primary-ctx-retain api a)))
+      (ctx-release (cu/cu-primary-ctx-release api a))
+      (ctx-set-current (cu/cu-ctx-set-current api a))
+      (ctx-get-current (current-context api current))
+      (else (error (cat "cli_cuda_live_device: unknown driver operation " (str op))))))
+
+  ;; A core.error failure in the dispatcher's shape, keeping its code and message exactly.
+  (def- as-reply ((r (pair sym any))) -> Reply
+    (if (e/rt-ok? r) r (rt/err-val (e/rt-err-code r) (e/rt-err-msg r))))
+
+  ;; ---- Opening ----
+
+  ;; The original failure, plus word of a cleanup step that also failed. The first error is the
+  ;; one a caller acts on, but a leaked context shouldn't pass silently either.
+  (def- with-cleanup ((r (pair sym any)) (what str) (gone (pair sym any))) -> (pair sym any)
+    (if (e/rt-ok? gone)
+      r
+      (e/rt-err (e/rt-err-code r)
+        (cat (e/rt-err-msg r) "; then " what " failed: " (e/rt-err-msg gone)))))
+
+  ;; Drops a context and the library behind it, reporting r with any cleanup failure attached.
+  (def- drop-context ((api cu/CuApi) (c ctx/RtContext) (r (pair sym any))) -> Reply !ffi
+    (let* ((step (ctx/ctx-destroy! (lambda (op a b) (cu-call api (ctx/RtContext-cu-ctx c) op a b)) c))
+           (r (with-cleanup r "the context release" (ctx/ctxstep-res step))))
+      (as-reply (with-cleanup r "dlclose(libcuda)" (cu/cu-unload! api)))))
+
+  ;; A shared-memory limit the driver reported, or 0 when it can't say. The planners own the
+  ;; 49152-byte default, so this doesn't apply a second one here.
+  (def- smem-attr ((api cu/CuApi) (attr i64) (device i64)) -> i64 !ffi
+    (let ((r (cu/cu-device-attr api attr device)))
+      (if (and (e/rt-ok? r) (fixnump (cdr r)) (fx> (cdr r) 0)) (cdr r) 0)))
+
+  ;; The opened device around a fresh cell, or the failure with everything released again. A
+  ;; full handle table isn't a reason to leak a stream and a context.
+  (def- finish-open ((api cu/CuApi) (c ctx/RtContext) (stream int)) -> Reply !ffi
+    (let ((cell (ffi-handle-new
+                  (map 'pid (c-getpid) 'ctx c 'stream stream 'stream-gone nil 'ctx-gone nil))))
+      (if (fx> cell 0)
+        (rt/ok-val (make-clicudalivedevice api cell (ctx/RtContext-dev c)
+                     (smem-attr api 8 (ctx/RtContext-cu-dev c))
+                     (smem-attr api 97 (ctx/RtContext-cu-dev c))))
+        (let ((r (e/rt-err (e/ERR-OOM) "FFI handle table is full")))
+          (drop-context api c (with-cleanup r "the stream destroy" (cu/cu-stream-destroy api stream)))))))
+
+  ;; Opens device-id over a driver library the caller loaded, and takes ownership of that
+  ;; reference: close unloads it when the api owns it. The context stays current on the calling
+  ;; thread, which owns the device from here on.
+  (def cli-cuda-live-open-api ((api cu/CuApi) (device-id i64) (num-threads i64)
+                               (deterministic bool) (tf32 bool) (pool-cap i64))
+      -> Reply (!ffi !fs-ro)
+    (cond
+      ((not (cu/cu-loaded? api))
+       (as-reply (with-cleanup (e/rt-err (e/ERR-NO-CUDA) "CUDA driver not loaded")
+                   "dlclose(libcuda)" (cu/cu-unload! api))))
+      ((fx< pool-cap 0)
+       (as-reply (with-cleanup (e/rt-err (e/ERR-INVALID-ARG) (cat "negative pool cap: " (str pool-cap)))
+                   "dlclose(libcuda)" (cu/cu-unload! api))))
+      (t (let ((made (ctx/ctx-create-cuda (lambda (op a b) (cu-call api 0 op a b))
+                       device-id num-threads deterministic tf32 pool-cap)))
+           (if (not (e/rt-ok? made))
+             (as-reply (with-cleanup made "dlclose(libcuda)" (cu/cu-unload! api)))
+             (let* ((c (cdr made)) (stream (cu/cu-stream-create api 0)))
+               (if (e/rt-ok? stream)
+                 (finish-open api c (cdr stream))
+                 (drop-context api c
+                   (e/rt-err (e/ERR-CUDA-INIT-FAIL) (e/rt-err-msg stream))))))))))
+
+  ;; Loads libcuda and opens device-id on it. A host without CUDA answers ERR_NO_CUDA, and a
+  ;; broken installation answers ERR_CUDA_INIT_FAIL, because those need different reactions.
+  (def cli-cuda-live-open ((device-id i64) (num-threads i64) (deterministic bool)
+                           (tf32 bool) (pool-cap i64))
+      -> Reply (!ffi !fs-ro)
+    (let ((loaded (cu/cu-load!)))
+      (if (e/rt-ok? loaded)
+        (cli-cuda-live-open-api (cdr loaded) device-id num-threads deterministic tf32 pool-cap)
+        (as-reply loaded))))
+
+  ;; True when cfg names CUDA outright, or names a device under "auto". The C daemon requires
+  ;; CUDA in both cases, while a bare "auto" is the entry point's decision to make.
+  (def- required? ((cfg d/DaemonCfg)) -> bool
+    (or (fx= (d/daemoncfg-backend-id cfg) 2)
+        (and (fx= (d/daemoncfg-backend-id cfg) 0) (d/daemoncfg-device-set cfg))))
+
+  ;; An integer already checked to fit the runtime, as a fixnum.
+  (def- fx ((v int)) -> i64 (if (fixnump v) v -1))
+
+  ;; Opens the device a parsed daemon configuration asks for. A configuration that doesn't
+  ;; require CUDA is refused here rather than served on the CPU under a CUDA name.
+  (def cli-cuda-live-open-cfg ((cfg d/DaemonCfg) (num-threads i64)) -> Reply (!ffi !fs-ro)
+    (cond
+      ((not (required? cfg))
+       (rt/err-val "ERR_INVALID_ARG"
+         (cat "a CUDA device needs --backend cuda or a named device, not --backend "
+              (d/daemoncfg-backend cfg))))
+      ((or (not (fixnump (d/daemoncfg-device-id cfg))) (not (fixnump (d/daemoncfg-pool-cap-bytes cfg))))
+       (rt/err-val "ERR_INVALID_ARG" "CUDA device and pool cap must fit the runtime"))
+      (t (cli-cuda-live-open (fx (d/daemoncfg-device-id cfg)) num-threads
+           (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg)
+           (fx (d/daemoncfg-pool-cap-bytes cfg))))))
+
+  ;; ---- Device state ----
+
+  ;; The live cell of this process, or nil once close ran or a fork intervened.
+  (def- cell-of ((x CliCudaLiveDevice)) -> any !ffi
+    (let ((cell (clicudalivedevice-cell x)))
+      (if (fx= (ffi-handle-valid-p cell) 1)
+        (let ((m (ffi-handle-get cell)))
+          (if (and (mapp m) (fx= (or (get m 'pid) 0) (c-getpid))) m nil))
+        nil)))
+
+  ;; True after close finished, and in a process that forked away from the owner.
+  (def cli-cuda-live-closed? ((x CliCudaLiveDevice)) -> bool !ffi
+    (null (cell-of x)))
+
+  ;; The loaded driver the later adapters call through, or nil once it may be unloaded.
+  (def cli-cuda-live-api ((x CliCudaLiveDevice)) -> (? cu/CuApi) !ffi
+    (if (cell-of x) (clicudalivedevice-api x) nil))
+
+  ;; What the probe learned about the device. Facts survive close, since they describe what
+  ;; was opened rather than handing anything back.
+  (def cli-cuda-live-device-info ((x CliCudaLiveDevice)) -> dev/DeviceInfo
+    (clicudalivedevice-info x))
+
+  ;; The ordinal the caller asked for.
+  (def cli-cuda-live-device-id ((x CliCudaLiveDevice)) -> i64
+    (dev/DeviceInfo-device-id (clicudalivedevice-info x)))
+
+  ;; The retained primary context, or 0 once it isn't the caller's to use.
+  (def cli-cuda-live-context ((x CliCudaLiveDevice)) -> int !ffi
+    (let ((m (cell-of x)))
+      (if (and m (not (get m 'ctx-gone))) (ctx/RtContext-cu-ctx (get m 'ctx)) 0)))
+
+  ;; The blocking default stream, or 0 once close destroyed it.
+  (def cli-cuda-live-stream ((x CliCudaLiveDevice)) -> int !ffi
+    (let ((m (cell-of x))) (if (and m (not (get m 'stream-gone))) (or (get m 'stream) 0) 0)))
+
+  ;; Shared memory a block gets by default, or 0 when the driver wouldn't say.
+  (def cli-cuda-live-smem-base ((x CliCudaLiveDevice)) -> i64
+    (clicudalivedevice-smem-base x))
+
+  ;; Shared memory a block may opt into, or 0 when the driver wouldn't say.
+  (def cli-cuda-live-smem-most ((x CliCudaLiveDevice)) -> i64
+    (clicudalivedevice-smem-most x))
+
+  ;; True when the driver is the test library, so no caller mistakes it for hardware.
+  (def cli-cuda-live-mock? ((x CliCudaLiveDevice)) -> bool
+    (cu/cuapi-is-mock (clicudalivedevice-api x)))
+
+  ;; The streams trait of cli_cuda_session_dispatch over this device, bound to its default
+  ;; stream. A closed device refuses, since a driver over an unloaded library is worse than
+  ;; no driver at all.
+  (def cli-cuda-live-streams-of ((x CliCudaLiveDevice)) -> Reply !ffi
+    (let ((stream (cli-cuda-live-stream x)))
+      (if (> stream 0)
+        (rt/ok-val (gl/cli-cuda-live-streams (clicudalivedevice-api x) stream))
+        (rt/err-val "ERR_CLOSED" "CUDA device is closed"))))
+
+  ;; ---- INFO ----
+
+  ;; Live VRAM as INFO fields, or the zeros clients read as unknown. Capture is the caller's
+  ;; fact to pass, because the streams pool owns it, and the C daemon doesn't ask the driver
+  ;; for memory while a capture is open. A driver that can't answer leaves the zeros too, as
+  ;; it does in C, where INFO stays a report rather than a new way to fail a session.
+  (def- vram-fields ((x CliCudaLiveDevice) (m map) (capturing bool)) -> (map str str) !ffi
+    (let ((unknown (map "vram_free" "0" "vram_total" "0")))
+      (if (or capturing (get m 'ctx-gone))
+        unknown
+        (let ((bound (cu/cu-ctx-set-current (clicudalivedevice-api x)
+                       (ctx/RtContext-cu-ctx (get m 'ctx)))))
+          (if (not (e/rt-ok? bound))
+            unknown
+            (let ((r (cu/cu-mem-get-info (clicudalivedevice-api x))))
+              (if (e/rt-ok? r)
+                (map "vram_free" (str (car (cdr r))) "vram_total" (str (cdr (cdr r))))
+                unknown)))))))
+
+  ;; The INFO payload of this device, with the caller's counters and paths laid over the facts
+  ;; the context knows. Telemetry wins where both have a field, except for VRAM, which only the
+  ;; driver can report and which a stale caller copy would quietly falsify. An unknown
+  ;; telemetry key raises in core.context, because that's a bug in the caller, not a session
+  ;; state a client should hear about.
+  (def cli-cuda-live-info ((x CliCudaLiveDevice) (capturing bool) (telemetry (map str str)))
+      -> Reply !ffi
+    (let ((m (cell-of x)))
+      (if (null m)
+        (rt/err-val "ERR_CLOSED" "CUDA device is closed")
+        (rt/ok-val (ctx/ctx-info-str-with (get m 'ctx)
+                     (map-merge telemetry (vram-fields x m capturing)))))))
+
+  ;; ---- Closing ----
+
+  ;; Puts the next cell back, so a retried close sees which stages already finished.
+  (def- cell-put! ((x CliCudaLiveDevice) (m map)) -> map !ffi
+    (ffi-handle-set (clicudalivedevice-cell x) m)
+    m)
+
+  ;; Destroys the default stream on its own context, or reports why it stays. Nothing after a
+  ;; refusal runs, since the stream may still carry the work that made the driver refuse.
+  (def- close-stream! ((x CliCudaLiveDevice) (m map)) -> (pair sym any) !ffi
+    (cond
+      ((get m 'stream-gone) (e/rt-ok m))
+      ((get m 'ctx-gone) (e/rt-ok (cell-put! x (put m 'stream-gone t))))
+      (t (let ((bound (cu/cu-ctx-set-current (clicudalivedevice-api x)
+                        (ctx/RtContext-cu-ctx (get m 'ctx)))))
+           (if (not (e/rt-ok? bound))
+             bound
+             (let ((gone (cu/cu-stream-destroy (clicudalivedevice-api x) (get m 'stream))))
+               (if (e/rt-ok? gone) (e/rt-ok (cell-put! x (put m 'stream-gone t))) gone)))))))
+
+  ;; Releases the context, keeping the one core.context returned. Its message says when the
+  ;; release itself finished and only the unbinding failed, and that context must not be
+  ;; released twice, so the stage counts as done and the error still reaches the caller.
+  (def- close-context! ((x CliCudaLiveDevice) (m map)) -> (pair sym any) !ffi
+    (if (get m 'ctx-gone)
+      (e/rt-ok (cons m nil))
+      (let* ((c (get m 'ctx))
+             (step (ctx/ctx-destroy!
+                     (lambda (op a b)
+                       (cu-call (clicudalivedevice-api x) (ctx/RtContext-cu-ctx c) op a b)) c))
+             (r (ctx/ctxstep-res step))
+             (released (or (e/rt-ok? r) (string-eq-at (e/rt-err-msg r) 0 "context released")))
+             (m (cell-put! x (put (put m 'ctx (ctx/ctxstep-ctx step)) 'ctx-gone released))))
+        (if released (e/rt-ok (cons m (if (e/rt-ok? r) nil r))) r))))
+
+  ;; Closes the device in the C daemon's order: default stream, context, then the library. The
+  ;; caller closes the session above it first. A failure stops the walk and a later call
+  ;; resumes it, while a finished close and a forked child both answer success without touching
+  ;; the driver.
+  (def cli-cuda-live-close! ((x CliCudaLiveDevice)) -> Reply !ffi
+    (let ((cell (clicudalivedevice-cell x)) (m (cell-of x)))
+      (cond
+        ((not (fx= (ffi-handle-valid-p cell) 1)) (rt/ok-val 0))
+        ((null m) (progn (ffi-handle-free cell) (rt/ok-val 0)))
+        (t (let ((stream (close-stream! x m)))
+             (if (not (e/rt-ok? stream))
+               (as-reply stream)
+               (let ((context (close-context! x (cdr stream))))
+                 (if (not (e/rt-ok? context))
+                   (as-reply context)
+                   (let* ((kept (cdr (cdr context)))
+                          (gone (cu/cu-unload! (clicudalivedevice-api x))))
+                     (ffi-handle-free cell)
+                     (cond
+                       (kept (as-reply (with-cleanup kept "dlclose(libcuda)" gone)))
+                       ((e/rt-ok? gone) (rt/ok-val 0))
+                       (t (as-reply gone))))))))))))
+)
