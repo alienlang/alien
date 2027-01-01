@@ -470,13 +470,38 @@
                  ((:after 0) nil))))
     (assert-ok (cat label ": stale stop notice " (str stale)) (null stale))))
 
-;; Collect n peer-stop-done completions within timeout-ms.
-(def- await-stoppers (n timeout-ms) (!io !actors)
-  (times n (lambda (_k)
-             (assert-ok "concurrent stopper finished"
-               (recv-match
-                 ((list 'peer-stop-done) t)
-                 ((:after timeout-ms) nil))))))
+;; NOTE on the concurrent-stop check: a peer that raised or hung used to vanish silently, so the caller
+;; only ever saw a generic "concurrent stopper finished" timeout. Peers now ALWAYS report their exact
+;; outcome (xa-try tag, error value, stale-check outcome, start/end stamps); the caller fails with that
+;; evidence instead of masking a peer failure as a timeout. The waits keep the same timeouts.
+
+;; Collect n peer reports within timeout-ms each, preserving every outcome (a 'TIMEOUT entry when a peer
+;; never reported). Returns the reports in reverse order.
+(def- await-stoppers (n timeout-ms acc) (!io !actors)
+  (if (<= n 0)
+    acc
+    (let ((got (recv-match
+                 ((list 'peer-report pid t0 t1 tag err stale serr) (list pid t0 t1 tag err stale serr))
+                 ((:after timeout-ms) 'TIMEOUT))))
+      (await-stoppers (- n 1) timeout-ms (cons got acc)))))
+
+;; Count reports that never arrived.
+(def- count-timeouts (xs) !io
+  (if (null xs)
+    0
+    (+ (if (eq (car xs) 'TIMEOUT) 1 0) (count-timeouts (cdr xs)))))
+
+;; The first peer evidence that means the stop did not complete cleanly: a timeout, a stop error, or a
+;; stale-notice error, rendered with the peer's own error text. nil when every peer is clean.
+;; Report layout: (pid t0 t1 stop-tag stop-err stale-tag stale-err).
+(def- peer-evidence (reps) !io
+  (if (null reps)
+    nil
+    (let ((x (car reps)))
+      (cond ((eq x 'TIMEOUT) "peer did not finish")
+            ((not (eq (nth 3 x) 'ok)) (cat "peer stop raised: " (nth 4 x)))
+            ((not (eq (nth 5 x) 'ok)) (cat "peer stale check raised: " (nth 6 x)))
+            (t (peer-evidence (cdr reps)))))))
 
 ;; Stop srv twice in a row: both succeed, the second within 250 ms, with no stale notices and no descriptor leak.
 (def- seq-double-stop (label srv fds0) (!io !actors !dyn !fs-ro)
@@ -490,22 +515,29 @@
   (assert-ok (cat label " no fd leak") (<= (open-fd-count) fds0)))
 
 ;; Stop srv from n spawned stoppers and from the caller at once: all finish within 1000 ms, leaving no stale notice.
-(def- conc-stop (self-label fast-label srv me n) (!io !actors !dyn)
+(def- conc-stop (self-label fast-label srv me n) (!io !actors !dyn !try)
   (let ((t0 (sys-time-ns)))
-    ;; n concurrent peer stoppers, each reporting completion with zero stale notices.
+    ;; n concurrent peer stoppers; each ALWAYS reports its exact outcome (start/end stamps, stop tag and
+    ;; error, stale-check tag and error), never asserts locally, so a peer failure reaches the caller as
+    ;; data instead of a silent actor death masked as a timeout.
     (spawn-n n (lambda ()
-                 (assert-ok "peer stop ok" (http/acr-http-stop srv))
-                 (assert-no-stale-stop-msgs "peer stop")
-                 (send me (list 'peer-stop-done))))
+                 (let* ((pt0 (sys-time-ns))
+                        (r (xa-try (lambda () (http/acr-http-stop srv))))
+                        (pt1 (sys-time-ns))
+                        (st (xa-try (lambda () (assert-no-stale-stop-msgs "peer stop")))))
+                   (send me (list 'peer-report (self) pt0 pt1 (at r 0) (str (at r 1)) (at st 0) (str (at st 1)))))))
     (assert-ok self-label (http/acr-http-stop srv))
-    (await-stoppers n 2000)
+    (let* ((reps (await-stoppers n 2000 nil))
+           (bad (peer-evidence reps)))
+      (assert-ok (cat self-label ": reported " (str (len reps)) " peers, " (str (count-timeouts reps)) " missing, " (if (null bad) "clean" bad))
+        (null bad)))
     (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
       (assert-ok (cat fast-label " fast (" (str ms) " ms)") (< ms 1000))))
   (assert-no-stale-stop-msgs self-label))
 
 ;; Concurrent and sequential double acr-http-stop (HTTP and HTTPS) must complete promptly (no 10s-15s hang),
 ;; leave zero stale mailbox messages, and leak zero descriptors.
-(def- check-double-stop () (!io !actors !dyn !fs-ro)
+(def- check-double-stop () (!io !actors !dyn !fs-ro !try)
   (let ((routes (list (list "GET" "/ds" (lambda (req) (http/acr-http-text 200 "ds"))))))
     ;; 1. HTTP sequential double stop
     (let* ((fds0 (open-fd-count))
@@ -539,7 +571,7 @@
         t))))
 
 ;; Run every regression phase.
-(def xa-cli-main () (!io !actors !dyn !fs-ro)
+(def xa-cli-main () (!io !actors !dyn !fs-ro !try)
   (let* ((lp (net/acr-tcp-listen 0))
          (lfd (car lp))
          (port (cdr lp))
