@@ -585,6 +585,13 @@
              (near (sh/path-join dir (cat nm ".aln"))) (path (if (s/contains nm "/") (sh/path-join (sh/dirname dir) (cat nm ".aln")) near)))
         (module-names dir (cdr ls) (if (and (not (equal nm "")) (sh/file-p path)) (header-names (s/split-lines (read-file path)) acc) acc)))))
 
+  ;; Keys of ks without k, in order. A suite whose image can't define one name on some host
+  ;; asks for its table minus that name, rather than carrying a second copy of the list.
+  (def- without-key ((ks (list str)) (k str)) -> (list str)
+    (cond ((null ks) nil)
+          ((equal (car ks) k) (without-key (cdr ks) k))
+          (t (cons (car ks) (without-key (cdr ks) k)))))
+
   ;; Keys of table nm, or those that the header of driver nm, a file, and its modules list: "NAME" for a constant, "root.path" for a
   ;; field, "sizeof(X)", "&global", "fn:function", "tls:variable".
   (def names-of ((nm str)) -> (list str) !fs-ro
@@ -601,6 +608,9 @@
       ((equal nm "m19-bf16") (cons "sizeof(RtBf16GemmScratch)" (names-of "m19"))) ; a type of AVX-512 BF16 builds
       ((member nm (list "m20-dma" "m20-ws" "m20-sess"))
        (let ((suite (sub nm 4 (len nm)))) (append (m20-keys suite) (paths (m20-fields suite)))))
+      ;; The mock cuBLAS is Linux LP64 only, so a Darwin image of the workspace suite defines
+      ;; no cublasGemmEx and the suite skips the one check that calls it.
+      ((equal nm "m20-ws-darwin") (without-key (names-of "m20-ws") "fn:cublasGemmEx"))
       ((equal nm "w7-session") (append (w7-keys) (paths (w7-fields))))
       ((equal nm "w7-session-x86") (append (list "sizeof(fenv_t)" "fenv_t.__mxcsr") (names-of "w7-session")))
       ((equal nm "w8f-session") (w8f-keys))

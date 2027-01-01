@@ -21,8 +21,13 @@
 ;;;
 ;;; One library serves ordinary and sanitized callers, because the DSO asks the process
 ;;; whether AddressSanitizer is present and touches matrices itself. That isn't the same
-;;; coverage the C mock had: clang's -fsanitize=function signature checking on the 11 cuBLAS
-;;; exports is dropped, since an uninstrumented Pure Alien library doesn't carry clang UBSan.
+;;; coverage the C mock had, and two checks are dropped rather than replaced: clang's
+;;; -fsanitize=function signature checking on the 11 cuBLAS exports, and trapping UBSan's
+;;; alignment check on the handle slot cublasCreate_v2 writes through. An uninstrumented
+;;; Pure Alien library doesn't carry clang UBSan, so a caller that declares the wrong type,
+;;; or that hands cublasCreate_v2 a slot that isn't eight-byte aligned, isn't caught here.
+;;; The AddressSanitizer touch on that slot only reports poisoned bytes; it says nothing
+;;; about alignment.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -112,13 +117,19 @@
   (let* ((a (+ soff (le v e 4))) (z (if (in-range? v a 1) (bytes-find-byte-in v a (+ soff slen) 0) -1)))
     (if (and (< a (+ soff slen)) (>= z a)) (sub v a z) "")))
 
-;; True when some entry from i on defines name. Undefined references carry section index 0, so
-;; an object that merely calls the leaf can't pass itself off as the leaf.
+;; True when some entry from i on defines name for the linker. That takes both halves of the
+;; entry: a section, because undefined references carry section index 0 and an object that
+;; merely calls the leaf can't pass itself off as the leaf, and a binding the linker can
+;; bind to, STB_GLOBAL (1) or STB_WEAK (2) in the high half of st_info at e+4. A leaf whose
+;; symbols someone localized (STB_LOCAL) still carries sections and names, but nothing
+;; outside it can bind to them, so linking it would leave the DSO's imports undefined.
 (def- defines? ((v str) (tab i64) (count i64) (soff i64) (slen i64) (i i64) (name str)) -> bool
   (cond
     ((>= i count) nil)
     ((let ((e (+ tab (* i 24))))
-       (and (not (fx= (le v (+ e 6) 2) 0)) (equal (sym-name v e soff slen) name))) t)
+       (and (not (fx= (le v (+ e 6) 2) 0))
+            (or (fx= (fxshr (byte v (+ e 4)) 4) 1) (fx= (fxshr (byte v (+ e 4)) 4) 2))
+            (equal (sym-name v e soff slen) name))) t)
     (t (defines? v tab count soff slen (fx+ i 1) name))))
 
 ;; The names from want that the symbol table doesn't define.
@@ -144,41 +155,73 @@
                  (bad-leaf! path "its symbol string table is truncated")
                  (let ((gone (missing-syms v tab (fx/ size 24) soff slen (leaf-symbols))))
                    (if (pairp gone)
-                     (bad-leaf! path (cat "it doesn't define " (string-join gone ", ")))
+                     (bad-leaf! path (cat "it doesn't define " (string-join gone ", ")
+                                  " with global or weak binding, so the DSO could not bind to them"))
                      t))))))))))
 
-;; Checks a leaf object before anything links it: a real ELF64 relocatable for this machine,
-;; defining the symbols the DSO imports. Size alone proves nothing, since a truncated or
-;; wrong-architecture object links just as quietly as an empty one.
+;; True when a sys-stat result names a regular file. The mode's S_IFMT bits decide, so a
+;; directory, a FIFO or a device standing where an object or a source should be is refused
+;; by kind rather than read.
+(def- regular? ((st any)) -> bool
+  (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; Checks the bytes of a leaf that already passed its kind and staleness checks: a real
+;; ELF64 relocatable for this machine, defining the symbols the DSO imports. Size alone
+;; proves nothing, since a truncated or wrong-architecture object links just as quietly
+;; as an empty one.
+(def- check-leaf-bytes! ((path str) (v str) (machine i64)) -> bool
+  (cond
+    ((< (len v) 64)
+     (bad-leaf! path (cat "it's " (str (len v)) " bytes, too small to be an object file")))
+    ((not (and (fx= (byte v 0) 127) (equal (sub v 1 4) "ELF") (fx= (byte v 4) 2)
+               (fx= (byte v 5) 1) (fx= (byte v 6) 1)))
+     (bad-leaf! path "it isn't a little-endian ELF64 object"))
+    ((not (fx= (le v 16 2) 1)) (bad-leaf! path "it isn't a relocatable object"))
+    ((not (= (le v 18 2) machine))
+     (bad-leaf! path (cat "it's built for ELF machine " (str (le v 18 2))
+                          ", and this host needs " (str machine))))
+    (t (let* ((shoff (le v 40 8)) (shnum (le v 60 2)))
+         (if (not (and (fx= (le v 58 2) 64) (> shnum 0) (in-range? v shoff (* shnum 64))))
+           (bad-leaf! path "its section headers are missing or truncated")
+           (check-syms! path v shoff shnum))))))
+
+;; Checks a leaf object before anything links it. Kind and staleness come first and the
+;; bytes are read last, because reading a FIFO can block and reading a directory only
+;; fails somewhere less clear than here. A leaf source that can't be found is a refusal
+;; too. Without it there's no staleness to check, and quietly skipping that check is how
+;; a checkout that isn't this one would pass. An empty answer from locate-in counts as
+;; missing before any path gets built from it, because joining "" would stat the kernels
+;; directory itself and call that the source.
 (def- check-leaf! ((o Opts) (path str) (machine i64)) -> bool !fs-ro
-  (let* ((st (sys-stat path)) (v (if (pairp st) (read-file path) ""))
-         (kdir (sh/path-join (opts-repo o) "ext/ml/kernels"))
-         (src (sh/path-join kdir (mp/locate-in kdir "mock_libcublas_fs.aln"))) (sst (sys-stat src)))
+  (let* ((st (sys-stat path)) (kdir (sh/path-join (opts-repo o) "ext/ml/kernels"))
+         (rel (mp/locate-in kdir "mock_libcublas_fs.aln"))
+         (src (if (equal rel "") "" (sh/path-join kdir rel)))
+         (sst (if (equal src "") nil (sys-stat src))))
     (cond
       ((not (pairp st)) (bad-leaf! path "it isn't there"))
-      ((and (pairp sst) (< (nth 1 st) (nth 1 sst)))
+      ((not (regular? st)) (bad-leaf! path "it isn't a regular file"))
+      ((equal src "")
+       (error (cat "build_mock_libcublas: no mock_libcublas_fs.aln under " kdir
+                   ", so the leaf's staleness can't be checked; give --repo this checkout")))
+      ((not (pairp sst))
+       (error (cat "build_mock_libcublas: no " src
+                   ", so the leaf's staleness can't be checked; give --repo this checkout")))
+      ((not (regular? sst))
+       (error (cat "build_mock_libcublas: " src
+                   " isn't a regular file, so the leaf's staleness can't be checked")))
+      ((< (nth 1 st) (nth 1 sst))
        (bad-leaf! path (cat "it's older than " src ", so it predates the leaf it claims to be")))
-      ((< (len v) 64)
-       (bad-leaf! path (cat "it's " (str (len v)) " bytes, too small to be an object file")))
-      ((not (and (fx= (byte v 0) 127) (equal (sub v 1 4) "ELF") (fx= (byte v 4) 2)
-                 (fx= (byte v 5) 1) (fx= (byte v 6) 1)))
-       (bad-leaf! path "it isn't a little-endian ELF64 object"))
-      ((not (fx= (le v 16 2) 1)) (bad-leaf! path "it isn't a relocatable object"))
-      ((not (= (le v 18 2) machine))
-       (bad-leaf! path (cat "it's built for ELF machine " (str (le v 18 2))
-                            ", and this host needs " (str machine))))
-      (t (let* ((shoff (le v 40 8)) (shnum (le v 60 2)))
-           (if (not (and (fx= (le v 58 2) 64) (> shnum 0) (in-range? v shoff (* shnum 64))))
-             (bad-leaf! path "its section headers are missing or truncated")
-             (check-syms! path v shoff shnum)))))))
+      (t (check-leaf-bytes! path (read-file path) machine)))))
 
 ;; Builds the hidden GEMM leaf unless the caller already left one beside the library.
 ;; Callers often audit or link that object themselves, so rebuilding it would waste the work
 ;; and could replace the exact object they checked. Either way the object gets checked first,
-;; because reusing one on trust is how an empty file became an unloadable library.
+;; because reusing one on trust is how an empty file became an unloadable library. Only an
+;; absent leaf gets built. Something that's there but isn't a regular file goes to the
+;; check and is refused by kind, rather than being built over or read.
 (def- leaf! ((o Opts) (dir str) (machine i64)) -> bool (!fs-ro !exec)
   (let ((path (sh/path-join dir "mock_libcublas_fs.o")))
-    (if (not (sh/file-p path))
+    (if (not (sh/exists-p path))
       (step! "mock_libcublas_fs.o"
         (list (tool (opts-alien-run o) (opts-repo o) "alien-run") "--lib-dir" (sh/path-join (opts-repo o) "lib")
               (sh/path-join (opts-repo o) "ext/ml/build_rt_lib_leaves.aln") "--repo" (opts-repo o)

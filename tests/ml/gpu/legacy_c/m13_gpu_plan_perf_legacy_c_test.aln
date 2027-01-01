@@ -121,7 +121,7 @@
   (let ((so (sh/path-join tmp (cat name ".so"))))
     (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                 "--out-dir" tmp "--leaf" (cat name "_fs")))
-    (run! (if (equal name "mock_libcublas") (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+    (run! (if (equal name "mock_libcublas") (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--alien-run" (alien-run-path) "--out" so) (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
                 "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm")))
     so))
 

@@ -291,17 +291,19 @@
 
 ;; ---- Handles ----
 
-;; cublasCreate_v2. A handle is just the stream it was last given. The caller's slot gets the
-;; same sanitizer touch the matrices do, since an 8-byte write into a short allocation is
-;; exactly the overrun an instrumented C shim would have caught.
+;; cublasCreate_v2. A handle is just the stream it was last given. The order is the C shim's:
+;; allocate first, and only a handle that exists reaches the caller's slot. An allocation
+;; failure answers CUBLAS_STATUS_ALLOC_FAILED (3) without touching memory the caller may
+;; not have given this call to write, which matters when the slot is the poisoned one. The
+;; slot then gets the same sanitizer touch the matrices do, before the store, since an 8-byte
+;; write into a short allocation is exactly the overrun an instrumented C shim would have
+;; caught. That touch checks poison, not alignment, as the header says.
 (def cb-create ((out int)) -> i64 !ffi
   (log-line "cublasCreate_v2")
   (cond
     ((= out 0) 7)
-    (t (progn
-         (asan-touch (asan-poisoned) out 8)
-         (let ((h (c-calloc 1 8)))
-           (if (= h 0) 3 (progn (wr out 0 h) 0)))))))
+    (t (let ((h (c-calloc 1 8)))
+         (if (= h 0) 3 (progn (asan-touch (asan-poisoned) out 8) (wr out 0 h) 0))))))
 ;; cublasDestroy_v2.
 (def cb-destroy ((h int)) -> i64 !ffi
   (log-line "cublasDestroy_v2")

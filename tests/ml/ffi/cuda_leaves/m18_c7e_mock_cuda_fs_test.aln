@@ -1034,10 +1034,10 @@
       "(extern-c cu-eel \"cuEventElapsedTime\" ((ms c-ptr) (s c-ptr) (e c-ptr)) -> i32)"
       "(extern-c cu-edst \"cuEventDestroy_v2\" ((e c-ptr)) -> i32)"
       "(extern-c cu-tmap \"cuTensorMapEncodeTiled\" ((tm c-ptr) (dt i32) (rk u32) (ga c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32) (ob i32)) -> i32)"
-      "(extern-c cb-crt \"cublasCreate_v2\" ((h c-ptr)) -> i32)"
-      "(extern-c cb-sstm \"cublasSetStream_v2\" ((h c-ptr) (s c-ptr)) -> i32)"
-      "(extern-c cb-sgemm \"cublasSgemm_v2\" ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (pa c-ptr) (lda i32) (pb c-ptr) (ldb i32) (be c-ptr) (pc c-ptr) (ldc i32)) -> i32)"
-      "(extern-c cb-dst \"cublasDestroy_v2\" ((h c-ptr)) -> i32)"
+      (e2e-cb cublas "(extern-c cb-crt \"cublasCreate_v2\" ((h c-ptr)) -> i32)")
+      (e2e-cb cublas "(extern-c cb-sstm \"cublasSetStream_v2\" ((h c-ptr) (s c-ptr)) -> i32)")
+      (e2e-cb cublas "(extern-c cb-sgemm \"cublasSgemm_v2\" ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (pa c-ptr) (lda i32) (pb c-ptr) (ldb i32) (be c-ptr) (pc c-ptr) (ldc i32)) -> i32)")
+      (e2e-cb cublas "(extern-c cb-dst \"cublasDestroy_v2\" ((h c-ptr)) -> i32)")
       "(extern-c nc-uid \"ncclGetUniqueId\" ((u c-ptr)) -> i32)"
       "(extern-c nc-dst \"ncclCommDestroy\" ((c c-ptr)) -> i32)"
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
@@ -1066,18 +1066,20 @@
       "    (chk! \"cuModuleLoadDataEx\" (fx= (cu-mload modp ptx 0 0 0) 0))"
       "    (chk! \"cuModuleGetFunction\" (fx= (cu-mfn fnp (ffi-read-ptr modp 0) knm) 0))"
       "    (chk! \"cuStreamCreate\" (fx= (cu-scrt stp 1) 0))"
-      "    (chk! \"cublasCreate\" (fx= (cb-crt h) 0))"
-      "    (chk! \"cublasSetStream\" (fx= (cb-sstm (ffi-read-ptr h 0) (ffi-read-ptr stp 0)) 0))"
+      (e2e-cb cublas "    (chk! \"cublasCreate\" (fx= (cb-crt h) 0))")
+      (e2e-cb cublas "    (chk! \"cublasSetStream\" (fx= (cb-sstm (ffi-read-ptr h 0) (ffi-read-ptr stp 0)) 0))")
       "    (ffi-write-f32 al 0 1.0) (ffi-write-f32 be 0 0.0)"
       "    (ffi-write-f32 A 0 2.0) (ffi-write-f32 B 0 3.0)"
       "    (chk! \"begin capture\" (fx= (cu-bcap (ffi-read-ptr stp 0) 0) 0))"
       "    (chk! \"cap memset\" (fx= (cu-mset buf 77 (u64 4) (ffi-read-ptr stp 0)) 0))"
-      "    (chk! \"cap sgemm\" (fx= (cb-sgemm (ffi-read-ptr h 0) 0 0 1 1 1 al A 1 B 1 be C 1) 0))"
+      (e2e-cb cublas "    (chk! \"cap sgemm\" (fx= (cb-sgemm (ffi-read-ptr h 0) 0 0 1 1 1 al A 1 B 1 be C 1) 0))")
       "    (chk! \"end capture\" (fx= (cu-ecap (ffi-read-ptr stp 0) gp) 0))"
       "    (chk! \"graph inst\" (fx= (cu-ginst gep (ffi-read-ptr gp 0) (u64 0)) 0))"
       "    (ffi-write-i32 buf 0 0) (ffi-write-f32 C 0 0.0)"
       "    (chk! \"graph launch\" (fx= (cu-glnch (ffi-read-ptr gep 0) (ffi-read-ptr stp 0)) 0))"
-      "    (chk! \"graph replay memset+sgemm\" (and (fx= (ffi-read-i32 buf 0) 77) (f64= (ffi-read-f32 C 0) 6.0)))"
+      (if cublas
+        "    (chk! \"graph replay memset+sgemm\" (and (fx= (ffi-read-i32 buf 0) 77) (f64= (ffi-read-f32 C 0) 6.0)))"
+        "    (chk! \"graph replay memset\" (fx= (ffi-read-i32 buf 0) 77))")
       "    (chk! \"events\" (and (fx= (cu-ecrt e1p 0) 0) (fx= (cu-ecrt e2p 0) 0)"
       "                        (fx= (cu-erec (ffi-read-ptr e1p 0) (ffi-read-ptr stp 0)) 0)"
       "                        (fx= (cu-erec (ffi-read-ptr e2p 0) (ffi-read-ptr stp 0)) 0)"
@@ -1090,7 +1092,8 @@
       "                                                      (all-u8-eq! tmap 0 0 128)))"
       "    (chk! \"ncclGetUniqueId\" (and (fx= (nc-uid uid) 0) (fx= (nc-dst 0) 0)))"
       "    (cu-gedst (ffi-read-ptr gep 0)) (cu-gdst (ffi-read-ptr gp 0))"
-      "    (cb-dst (ffi-read-ptr h 0)) (cu-sdst (ffi-read-ptr stp 0)) (cu-munl (ffi-read-ptr modp 0))"
+      (e2e-cb cublas "    (cb-dst (ffi-read-ptr h 0))")
+      "    (cu-sdst (ffi-read-ptr stp 0)) (cu-munl (ffi-read-ptr modp 0))"
       "    (c-free modp) (c-free fnp) (c-free stp) (c-free gp) (c-free gep) (c-free e1p) (c-free e2p)"
       "    (c-free h) (c-free uid) (c-free buf) (c-free buf2) (c-free tmap) (c-free gd) (c-free bd) (c-free es) (c-free A) (c-free B) (c-free C)"
       "    (c-free al) (c-free be) (c-free ptx) (c-free knm))"
@@ -1302,11 +1305,13 @@
          (e2e-aln (sh/path-join tmp "c7e_ubsan_e2e.aln"))
          (e2e-o (sh/path-join tmp "c7e_ubsan_e2e.o"))
          (e2e-bin (sh/path-join tmp "c7e_ubsan_e2e"))
-         (_w2 (write-file e2e-aln (ubsan-e2e-src)))
+         (_w2 (write-file e2e-aln (ubsan-e2e-src cublas)))
          (c2 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" e2e-aln "--out-obj" e2e-o) ""))
          (_k4 (check! (cat "compile ubsan e2e: " (at c2 2)) (fx= (at c2 0) 0)))
-         (l2 (sh/exec-cmd (append ub-cc (list "-O2" e2e-o cu-so cb-so nc-so (cat "-Wl,-rpath," tmp)
-                                              "-lpthread" "-ldl" "-lm" "-o" e2e-bin)) ""))
+         (l2 (sh/exec-cmd (append ub-cc (append (list "-O2" e2e-o cu-so)
+                                                (append (if cublas (list cb-so) nil)
+                                                        (list nc-so (cat "-Wl,-rpath," tmp)
+                                                              "-lpthread" "-ldl" "-lm" "-o" e2e-bin)))) ""))
          (_k5 (check! (cat "link ubsan e2e: " (at l2 2)) (fx= (at l2 0) 0)))
          (x2 (sh/exec-env (list (cons "LD_LIBRARY_PATH" tmp) (cons "DYLD_LIBRARY_PATH" tmp)) (list e2e-bin) ""))
          (_p2 (if (fx> (len (at x2 1)) 0) (print (s/trim-right (at x2 1))) nil)))

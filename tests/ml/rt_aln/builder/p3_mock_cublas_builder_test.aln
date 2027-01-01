@@ -1,0 +1,246 @@
+;;; tests/ml/rt_aln/builder/p3_mock_cublas_builder_test.aln -- What ext/ml/kernels/build_mock_libcublas.aln refuses.
+;;; Runner: alien-run
+;;;
+;;; The builder reuses a GEMM leaf a caller already left beside the library, which is only
+;;; safe because it checks that object first. This suite builds one real leaf and then hands
+;;; the builder damaged copies of it, so every refusal is a small change to an object that
+;;; would otherwise link, rather than a hand-made file that might fail for some other reason.
+;;; The case that matters most is the localized leaf: its symbols keep their sections and
+;;; names, so a check that read only st_shndx would pass it and leave the DSO's imports
+;;; undefined. A weak leaf is the other side of that line, and it has to keep building.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs this. To run it alone from
+;;; the repo root: build/alien-run --lib-dir lib tests/ml/rt_aln/builder/p3_mock_cublas_builder_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Tools, scratch directory and the bytes of one real leaf, which every case starts from.
+(struct Ctx (tmp str) (alien str) (alien-run str) (leaf str))
+
+;; Counts one check, and stops with its name and the builder's own words when it fails.
+(def- check! ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok 1 (error (cat "mock cuBLAS builder: " label "\n" detail))))
+
+;; A tool from its environment variable, the checkout's build directory, or PATH.
+(def- tool ((env str) (rel str) (name str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (cond ((and (stringp v) (fx> (len v) 0)) v)
+          ((sh/exec-p rel) rel)
+          (t (or (sh/which name) rel)))))
+
+;; Runs the builder with args after the tool options, and answers the whole result.
+(def- build ((c Ctx) (args (list str))) -> any !exec
+  (sh/exec-cmd (append (list (ctx-alien-run c) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                             "--alien" (ctx-alien c) "--alien-run" (ctx-alien-run c))
+                       args)
+               ""))
+
+;; True when the builder refused and said why. A nonzero exit alone isn't enough here, since
+;; a case could fail at the linker for a reason that has nothing to do with the check.
+(def- refused? ((r any) (needle str)) -> bool
+  (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) needle)))
+
+;; Little-endian field of n bytes at i in an object this suite already knows is whole.
+(def- le ((v str) (i i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (+ (byte v i) (* 256 (le v (fx+ i 1) (fx- n 1))))))
+
+;; v with single bytes replaced at ascending positions, built in one pass over the object.
+(def- patched-from ((v str) (i i64) (ps (list (pair i64 i64))) (acc (list str))) -> str
+  (if (null ps)
+    (bytes-concat (reverse (cons (sub v i (len v)) acc)))
+    (patched-from v (fx+ (car (car ps)) 1) (cdr ps)
+      (cons (bytes-byte (cdr (car ps))) (cons (sub v i (car (car ps))) acc)))))
+
+;; v with single bytes replaced, as (position . byte) pairs in ascending order.
+(def- patched ((v str) (ps (list (pair i64 i64)))) -> str (patched-from v 0 ps nil))
+
+;; Offset of the first section header of type ty at or after i, or -1.
+(def- section ((v str) (i i64) (ty i64)) -> i64
+  (let ((shoff (le v 40 8)) (shnum (le v 60 2)))
+    (cond ((>= i shnum) -1)
+          ((fx= (le v (+ (+ shoff (* i 64)) 4) 4) ty) (+ shoff (* i 64)))
+          (t (section v (fx+ i 1) ty)))))
+
+;; Symbol table header, entries, byte size and string table header of leaf v, or an error
+;; naming the part that isn't there. The builder's own audit is what the cases test, so this
+;; only has to find the bytes a case changes.
+(def- symtab ((v str)) -> (vec i64)
+  (let ((h (section v 0 2)))
+    (if (< h 0)
+      (error "mock cuBLAS builder: the real leaf has no symbol table to damage")
+      (let ((link (le v (+ h 40) 4)))
+        (vec h (le v (+ h 24) 8) (le v (+ h 32) 8) (+ (le v 40 8) (* link 64)))))))
+
+;; Byte patches for the symbol entries from i on whose binding the linker can use, with f
+;; answering the patches for one such entry. Section and file symbols are left alone, since
+;; localizing or weakening those would damage the object in ways the check shouldn't need.
+(def- entry-patches ((v str) (tab i64) (i i64) (n i64) (f (fn (i64 i64) (list (pair i64 i64))))
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (>= i n)
+    (reverse acc)
+    (let* ((e (+ tab (* i 24))) (info (byte v (+ e 4))) (bind (fxshr info 4)))
+      (entry-patches v tab (fx+ i 1) n f
+        (if (or (fx= bind 1) (fx= bind 2)) (append (reverse (funcall f e info)) acc) acc)))))
+
+;; Patches that give every bindable symbol of v binding b, keeping each symbol's type.
+(def- binding-patches ((v str) (b i64)) -> (list (pair i64 i64))
+  (let ((t1 (symtab v)))
+    (entry-patches v (at t1 1) 0 (fx/ (at t1 2) 24)
+      (lambda ((e i64) (info i64)) -> (list (pair i64 i64))
+        (list (cons (+ e 4) (fxor (fxshl b 4) (fxand info 15)))))
+      nil)))
+
+;; Patches that turn every bindable symbol of v into an undefined reference.
+(def- undefined-patches ((v str)) -> (list (pair i64 i64))
+  (let ((t1 (symtab v)))
+    (entry-patches v (at t1 1) 0 (fx/ (at t1 2) 24)
+      (lambda ((e i64) (info i64)) -> (list (pair i64 i64))
+        (list (cons (+ e 6) 0) (cons (+ e 7) 0)))
+      nil)))
+
+;; Puts leaf bytes in a directory of their own and asks for a library beside them.
+(def- leaf-case! ((c Ctx) (name str) (bytes str) (needle str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join (ctx-tmp c) name)) (out (sh/path-join dir "libmock_cublas.so")))
+    (sh/mkdir-p dir)
+    (bytes-write-file bytes (sh/path-join dir "mock_libcublas_fs.o") 420)
+    (let ((r (build c (list "--out" out))))
+      (check! (cat name " leaf refused, and no library written")
+              (and (refused? r needle) (not (sh/exists-p out)))
+              (cat "wanted: " needle "\n" (at r 1) (at r 2))))))
+
+;; Damaged leaves: each one is the real object with one thing wrong.
+(def- leaf-checks! ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((v (ctx-leaf c)) (t1 (symtab v)) (other (if (fx= (le v 18 2) 62) 183 62)))
+    (+ (leaf-case! c "empty" "" "0 bytes, too small to be an object file")
+       (leaf-case! c "truncated" (sub v 0 128) "its section headers are missing or truncated")
+       (leaf-case! c "junk" (s/repeat "x" 128) "it isn't a little-endian ELF64 object")
+       (leaf-case! c "shared" (patched v (list (cons 16 3))) "it isn't a relocatable object")
+       (leaf-case! c "wrong-arch" (patched v (list (cons 18 other)))
+                   (cat "it's built for ELF machine " (str other)))
+       (leaf-case! c "no-symtab" (patched v (list (cons (+ (at t1 0) 4) 1)))
+                   "it has no symbol table")
+       (leaf-case! c "bad-symtab" (patched v (list (cons (+ (at t1 0) 56) 23)))
+                   "its symbol table is malformed or truncated")
+       (leaf-case! c "big-strtab" (patched v (list (cons (+ (at t1 3) 35) 255)))
+                   "its symbol string table is truncated")
+       (leaf-case! c "missing-symbol"
+                   (s/replace-all v "mock_cublas_fs_validate" "mock_cublas_fs_validatX")
+                   "it doesn't define mock_cublas_fs_validate with global or weak binding")
+       (leaf-case! c "undefined" (patched v (undefined-patches v))
+                   "with global or weak binding, so the DSO could not bind to them")
+       ;; The localized leaf keeps every section and every name, so only the binding gives it away.
+       (leaf-case! c "local-only" (patched v (binding-patches v 0))
+                   "with global or weak binding, so the DSO could not bind to them"))))
+
+;; Asks for a library in dir with extra builder arguments, for the cases a leaf's bytes can't make.
+(def- dir-case! ((c Ctx) (dir str) (args (list str)) (label str) (needle str)) -> i64 (!io !fs-ro !exec)
+  (let* ((out (sh/path-join dir "libmock_cublas.so")) (r (build c (append args (list "--out" out)))))
+    (check! label (and (refused? r needle) (not (sh/exists-p out)))
+            (cat "wanted: " needle "\n" (at r 1) (at r 2)))))
+
+;; A checkout-shaped directory whose kernels hold no leaf source, or one that isn't a file.
+(def- fake-repo! ((c Ctx) (name str) (source-dir bool)) -> str (!fs !fs-ro)
+  (let* ((repo (sh/path-join (ctx-tmp c) name)) (kdir (sh/path-join repo "ext/ml/kernels")))
+    (sh/mkdir-p (if source-dir (sh/path-join kdir "mock_libcublas_fs.aln") kdir))
+    repo))
+
+;; A directory of its own holding the real leaf, ready for a case about the source or the clock.
+(def- leaf-dir! ((c Ctx) (name str)) -> str (!fs !fs-ro)
+  (let ((dir (sh/path-join (ctx-tmp c) name)))
+    (sh/mkdir-p dir)
+    (bytes-write-file (ctx-leaf c) (sh/path-join dir "mock_libcublas_fs.o") 420)
+    dir))
+
+;; Kind, staleness and the source the staleness check reads. None of these is in the bytes,
+;; and the directory case would block or fail somewhere unclear if the builder read it first.
+(def- host-checks! ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir-leaf (sh/path-join (ctx-tmp c) "leaf-is-dir"))
+         (_d (sh/mkdir-p (sh/path-join dir-leaf "mock_libcublas_fs.o")))
+         (stale (leaf-dir! c "stale"))
+         (old (sh/exec-cmd (list "touch" "-t" "200001010000" (sh/path-join stale "mock_libcublas_fs.o")) ""))
+         (no-src (fake-repo! c "no-source-repo" nil))
+         (dir-src (fake-repo! c "dir-source-repo" t)))
+    (check! "touch can date the stale leaf" (fx= (at old 0) 0) (at old 2))
+    (+ (dir-case! c dir-leaf nil "a directory where the leaf should be" "it isn't a regular file")
+       (dir-case! c stale nil "a leaf older than its source" "so it predates the leaf it claims to be")
+       (dir-case! c (leaf-dir! c "no-source") (list "--repo" no-src)
+                  "a checkout with no leaf source" "the leaf's staleness can't be checked")
+       ;; locate-in refuses this one itself, before the builder's own kind check can see it.
+       (dir-case! c (leaf-dir! c "dir-source") (list "--repo" dir-src)
+                  "a leaf source that isn't a file" "module path is not a regular file"))))
+
+;; One command line the builder won't take.
+(def- cli-case! ((c Ctx) (label str) (args (list str)) (needle str)) -> i64 (!io !exec)
+  (let ((r (build c args)))
+    (check! label (refused? r needle) (cat "wanted: " needle "\n" (at r 1) (at r 2)))))
+
+;; Arguments: exactly one output, in a directory of its own, and nothing the builder doesn't know.
+(def- cli-checks! ((c Ctx)) -> i64 (!io !exec)
+  (let ((out (sh/path-join (ctx-tmp c) "cli/libmock_cublas.so"))
+        (obj (sh/path-join (ctx-tmp c) "cli/mock_libcublas.o")))
+    (+ (cli-case! c "unknown argument" (list "--bogus" "--out" out) "unknown argument: --bogus")
+       (cli-case! c "an option with no value" (list "--out") "missing value for --out")
+       (cli-case! c "no output" nil "give exactly one of --out and --out-obj")
+       (cli-case! c "both outputs" (list "--out" out "--out-obj" obj)
+                  "give exactly one of --out and --out-obj")
+       (cli-case! c "an output in the current directory" (list "--out" "libmock_cublas.so")
+                  "give --out or --out-obj a directory of its own"))))
+
+;; True when a built library leaves no leaf symbol undefined, on a host that has nm.
+(def- bound! ((out str) (label str)) -> i64 (!io !fs-ro !exec)
+  (let ((nm (sh/which "nm")))
+    (if (not (stringp nm))
+      (progn (print (cat "[SKIP] mock cuBLAS builder " label " undefined symbols: nm not found")) 0)
+      (let ((r (sh/exec-cmd (list nm "-u" out) "")))
+        (check! (cat label " leaves no leaf symbol undefined")
+                (and (fx= (at r 0) 0) (not (s/contains (at r 1) "mock_cublas_fs_")))
+                (cat (at r 1) (at r 2)))))))
+
+;; Builds a library beside leaf bytes that should pass, and checks what came out.
+(def- good-leaf! ((c Ctx) (name str) (bytes str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join (ctx-tmp c) name)) (out (sh/path-join dir "libmock_cublas.so")))
+    (sh/mkdir-p dir)
+    (bytes-write-file bytes (sh/path-join dir "mock_libcublas_fs.o") 420)
+    (let ((r (build c (list "--out" out))))
+      (+ (check! (cat name " leaf builds a library")
+                 (and (fx= (at r 0) 0) (sh/file-p out)) (cat (at r 1) (at r 2)))
+         (bound! out name)))))
+
+;; The leaves and forms that have to keep working, so a check that refuses everything can't pass.
+(def- positive-checks! ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join (ctx-tmp c) "direct/mock_libcublas.o")) (r (build c (list "--out-obj" obj))))
+    (+ (good-leaf! c "real" (ctx-leaf c))
+       ;; Weak is bindable, unlike local, and the builder has to accept it for the same reason.
+       (good-leaf! c "weak" (patched (ctx-leaf c) (binding-patches (ctx-leaf c) 2)))
+       (check! "the direct object form builds without a leaf"
+               (and (fx= (at r 0) 0) (sh/file-p obj)
+                    (sh/file-p (sh/path-join (ctx-tmp c) "direct/mock_libcublas_storage.o")))
+               (cat (at r 1) (at r 2))))))
+
+;; Builds one real leaf, then runs every case against copies of it.
+(def- run! ((tmp str) (alien str) (alien-run str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "leaf"))
+         (_d (sh/mkdir-p dir))
+         (r (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "."
+                               "--alien" alien "--out-dir" dir "--leaf" "mock_libcublas_fs")
+                         "")))
+    (check! "the real leaf builds" (fx= (at r 0) 0) (cat (at r 1) (at r 2)))
+    (let ((c (make-ctx tmp alien alien-run (read-file (sh/path-join dir "mock_libcublas_fs.o")))))
+      (+ (leaf-checks! c) (host-checks! c) (cli-checks! c) (positive-checks! c)))))
+
+;; Linux LP64 only, like the builder itself. Off Linux the builder refuses every case for the
+;; same reason, which would prove nothing about the checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (alien (tool "ALIEN_BIN" "build/alien" "alien"))
+         (alien-run (tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+    (cond
+      ((not (or (equal os "Linux x86_64") (equal os "Linux aarch64")))
+       (progn (print "[SKIP-SUITE] mock cuBLAS builder: requires Linux LP64") 0))
+      ((not (and (sh/exec-p alien) (sh/exec-p alien-run)))
+       (progn (print "[SKIP-SUITE] mock cuBLAS builder: alien or alien-run not found") 0))
+      (t (let ((n (sh/with-temp-dir "mock-cublas-builder"
+                    (lambda ((tmp str)) -> i64 (run! tmp alien alien-run)))))
+           (print (cat "[PASS] mock cuBLAS builder: " (str n) " checks"))
+           0)))))

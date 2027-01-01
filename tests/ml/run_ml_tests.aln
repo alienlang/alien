@@ -1637,15 +1637,19 @@
     nil "xa-cli-main" "M13_GPU_PLAN_PERF_LEGACY_C_PASSED" modes gate tally))
 
 ;; Builds tmp-dir/<name>.so: cuBLAS from its Pure Alien DSO, the rest from ext/ml/<name>.c with a freestanding leaf.
-(def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
-  (let* ((so (sh/path-join tmp-dir (cat name ".so")))
+;; The runner comes from resolve-alien-run, and the cuBLAS builder gets it back as --alien-run: a runner
+;; found beside a custom ALIEN_BIN or on PATH isn't the repo's build/alien-run, which is where the builder
+;; would otherwise look for the leaf build.
+(def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((alien-run (resolve-alien-run repo-dir alien))
+         (so (sh/path-join tmp-dir (cat name ".so")))
          (leaf (cond
                  ((equal name "mock_libcublas") "mock_libcublas_fs")
                  ((equal name "mock_libcuda") "mock_libcuda_fs")
                  (t "")))
          (rf (if (fx> (len leaf) 0)
                (sh/exec-in-dir repo-dir nil
-                 (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                 (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                        "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" leaf) "")
                (list 0 "" ""))))
     (if (not (fx= 0 (at rf 0)))
@@ -1653,8 +1657,8 @@
       (let* ((extra (if (fx> (len leaf) 0) (list (sh/path-join tmp-dir (cat leaf ".o"))) nil))
              (r (if (equal name "mock_libcublas")
                     (sh/exec-in-dir repo-dir nil
-                      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
-                            "--repo" repo-dir "--alien" alien "--out" so) "")
+                      (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                            "--repo" repo-dir "--alien" alien "--alien-run" alien-run "--out" so) "")
                     (sh/exec-in-dir repo-dir nil
                   (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
                                 (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) ""))))

@@ -103,6 +103,15 @@
 ;; Objects of ss.
 (def- suite-objs ((tmp str) (ss (list (vec str)))) -> (list str) (if (null ss) nil (cons (suite-obj tmp (car ss)) (suite-objs tmp (cdr ss)))))
 
+;; True on Darwin, where the mock cuBLAS can't be built: export-c stops at 16 parameters and Darwin arm64
+;; packs 32-bit stack arguments four bytes apart, so the 18-, 19- and 23-argument GEMMs need a higher cap.
+(def- darwin? () -> bool !exec (equal (wb/strict-target) "aarch64-apple-darwin"))
+
+;; Bridge table of suite on this host. Only the workspace suite names a cuBLAS symbol, and only for its
+;; packed-GEMM check, so Darwin gets that table minus fn:cublasGemmEx and the other two get theirs unchanged.
+(def- bridge-name ((suite (vec str))) -> str !exec
+  (if (and (darwin?) (equal (at suite 0) "ws")) "m20-ws-darwin" (cat "m20-" (at suite 0))))
+
 ;; Links one compiled suite with the shared link inputs, writes its bridge table, and runs it.
 (def- link-and-run-suite! ((cc-cmd (list str)) (alien-run str) (eff-cf (list str)) (ldf (list str)) (ldlibs (list str))
                            (tmp str) (inputs (list str)) (suite (vec str)) (mock-so str) (fix-dir str) (vg (? str)) (tmo i64))
@@ -114,7 +123,7 @@
                                        (append ldf
                                                (cons (suite-obj tmp suite)
                                                      (append inputs (append (list "-o" test-bin "-pthread" "-ldl" "-lm") ldlibs)))))))
-         (wb/write-bridge! alien-run (cat "m20-" (at suite 0)) test-bin tmp)
+         (wb/write-bridge! alien-run (bridge-name suite) test-bin tmp)
          (run-test-bin! (at suite 0) test-bin mock-so fix-dir vg tmo))))
 
 ;; Runs every suite in order, stopping at the first failure.
@@ -148,7 +157,8 @@
   "memcpy:3,free:1:void,usleep:1,pthread_mutex_lock:1,pthread_mutex_unlock:1,pthread_cond_broadcast:1,wb_alien_ml_ffi_rpc:6")
 
 ;; Builds the freestanding rt_lib + W2 leaves, PTX overlays, mock_libcuda.so, the suites, their driver hooks, and the runtime; returns
-;; the inputs that every suite links, or nil on failure.
+;; the inputs that every suite links, or nil on failure. Darwin leaves out the mock cuBLAS object and its storage, and nothing else:
+;; the DMA and session suites never named a cuBLAS symbol, and the workspace suite skips only its packed-GEMM check there.
 (def- build-prereqs! ((cc-cmd (list str)) (alien str) (alien-run str) (cppf (list str)) (eff-cf (list str))
                       (ldf (list str)) (ldlibs (list str)) (tmp str)) -> (list str) (!io !fs !fs-ro !exec !try)
   (let* ((leaf! (lambda ((what str) (opts (list str))) -> bool
@@ -162,7 +172,7 @@
                           (ch/run-step! "emit Pure-Alien PTX overlay headers"
                                         (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                               "--out-dir" tmp "--only" "ptx")))))
-         (sh-flag (if (equal (wb/strict-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
+         (sh-flag (if (darwin?) "-dynamiclib" "-shared"))
          (cc! (lambda ((what str) (args (list str))) -> bool (ch/run-step! (cat "build " what) (append cc-cmd (append cppf (append eff-cf args))))))
          (cublas-o (sh/path-join tmp "mock_libcublas.o"))
          (ok-mocks (and ok-ptx
@@ -172,9 +182,11 @@
                                      (append ldf (append (list "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")
                                                                "-o" (sh/path-join tmp "mock_libcuda.so") "-ldl" "-lm")
                                                          ldlibs))))
-                        (ch/run-step! "build mock_libcublas.o"
-                                      (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
-                                            "--alien" alien "--alien-run" alien-run "--out-obj" cublas-o))))
+                        (if (darwin?)
+                          (progn (print "[SKIP] m20_rt_cpu_selftest: mock cuBLAS object: the Pure Alien mock cuBLAS requires Linux LP64") t)
+                          (ch/run-step! "build mock_libcublas.o"
+                                        (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                                              "--alien" alien "--alien-run" alien-run "--out-obj" cublas-o)))))
          (hooks (if (and ok-mocks (compile-suites! alien tmp (suites))) (wb/compile-leaves! alien "m20_hooks" (hook-imports) tmp) nil))
          (w2f (if hooks (build-leaf-flags tmp) (cons nil nil)))
          (runtime (if hooks
@@ -185,8 +197,9 @@
     (if (null runtime) nil
       (append runtime
               (append hooks
-                      (append (list cublas-o (sh/path-join tmp "mock_libcublas_storage.o") (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")
-                                    (sh/path-join tmp "rt_hopper_soc_leaves.o"))
+                      (append (append (if (darwin?) nil (list cublas-o (sh/path-join tmp "mock_libcublas_storage.o")))
+                                      (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")
+                                            (sh/path-join tmp "rt_hopper_soc_leaves.o")))
                               (cdr w2f)))))))
 
 ;; Builds shared fixtures once, then compiles, links, and runs the three Pure-Alien C-ABI suites.

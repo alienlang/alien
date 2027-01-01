@@ -1120,7 +1120,14 @@
                (= (wb-lt-confirm-reserve 10000000) 0))
           "lt_as_confirm_reserve_ns reserves non-zero confirmation slice for budgets >= 30 ms")
   (pr1-check-deadline-drain!)
-  (pr1-check-packed-ieee!)
+  ;; The packed GEMM is the one check here that needs the mock cuBLAS, whose cublasGemmEx
+  ;; takes its compute type as the 18th argument. That mock is Linux LP64 only, because
+  ;; export-c stops at 16 parameters and Darwin arm64 packs 32-bit stack arguments four
+  ;; bytes apart, so the runner doesn't link it on macOS and the bridge table carries no
+  ;; fn:cublasGemmEx there. Everything else in this suite runs on Darwin as it does on Linux.
+  (if (= (k "HOST_DARWIN") 1)
+    (print "[SKIP] m20_rt_cpu_ws: packed IEEE/TF32 GEMM: the Pure Alien mock cuBLAS requires Linux LP64")
+    (pr1-check-packed-ieee!))
   t)
 
 ;; ===========================================================================

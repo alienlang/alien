@@ -1459,6 +1459,7 @@
       "tests/ml/rt_aln/builder/p1_diff_oracle_test.aln"
       "tests/ml/rt_aln/builder/p1_valgrind_gate_test.aln"
       "tests/ml/rt_aln/builder/p3_libml_rt_switch_test.aln"
+      "tests/ml/rt_aln/builder/p3_mock_cublas_builder_test.aln"
       "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln"
       "tests/ml/rt_aln/builder/p3_so_contract_gate_test.aln"
       "tests/ml/rt_aln/core/ibmm_session_test.aln"
