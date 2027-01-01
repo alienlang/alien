@@ -154,7 +154,7 @@
     (assert-true (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (at r 1)))
 
-;; The C compiler that links the mocks and compiles ext/ml/mock_lib*.c.
+;; The compiler driver that links the mocks. It compiles no C here, since the mocks are Alien all the way down.
 (def- host-cc () -> str (!fs-ro !exec)
   (let ((cc (sh/which "cc"))) (if (stringp cc) (str cc) "cc")))
 
@@ -174,9 +174,9 @@
                                      (driver-file (cat name ".als")) (sh/path-join tmpdir (cat name ".o")))
                                names)))))
 
-;; Links a shared library from inputs, which may include C sources and compiler flags.
+;; Links a shared library from inputs, which are Alien objects and linker flags.
 (def- link-so! ((so str) (inputs (list str))) -> str (!fs-ro !exec)
-  (must-run! (cat "link " so) (append (list (host-cc) "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so) inputs))
+  (must-run! (cat "link " so) (append (list (host-cc) "-shared" "-o" so) inputs))
   so)
 
 ;; Builds tmpdir/name, which starts the daemon rt-bin with the environment settings env, given as NAME=VALUE.
@@ -200,7 +200,10 @@
 ;; Builds the mock CUDA and cuBLAS libraries from ext/ml under tmpdir, and a launcher that starts the daemon with them.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((cu-so (sh/path-join tmpdir "mock_libcuda.so")))
-    (link-so! cu-so (list "ext/ml/mock_libcuda.c" (build-mock-leaf! tmpdir "mock_libcuda_fs") "-lm"))
+    (build-mock-leaf! tmpdir "mock_libcuda_fs")
+    (must-run! "build mock_libcuda.so"
+      (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+            "--alien" (alien-bin) "--alien-run" "./build/alien-run" "--cc" (host-cc) "--out" cu-so))
     (progn (build-mock-leaf! tmpdir "mock_libcublas_fs")
            (must-run! "build mock_libcublas.so" (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" (sh/path-join tmpdir "mock_libcublas.so"))))
     (build-launcher! tmpdir "m39_mock_launcher" rt-bin
@@ -1716,24 +1719,29 @@
     (assert-eq "g7cu 0 leaks" 0 (live-handles! cu-sess))
     t))
 
-;; Compiler flags that rename each of the functions names of a mock library to mock_base_NAME.
+;; A --rename pair for each name, giving the mock's own entry point the mock_base_ name the fault shim calls.
 (def- rename-flags ((names (list str))) -> (list str)
-  (if (null names) nil (cons (cat "-D" (car names) "=mock_base_" (car names)) (rename-flags (cdr names)))))
+  (if (null names) nil
+    (append (list "--rename" (cat (car names) "=mock_base_" (car names))) (rename-flags (cdr names)))))
 
-;; Compiles the mock library source src to obj with the functions names renamed, and returns obj.
-(def- renamed-mock! ((src str) (names (list str)) (obj str)) -> str (!fs-ro !exec)
-  (must-run! (cat "compile " src)
-             (append (list (host-cc) "-std=c11" "-O2" "-fPIC" "-Iext/ml") (append (rename-flags names) (list "-c" "-o" obj src))))
+;; Builds the Pure Alien mock CUDA object obj with the functions names renamed, and returns obj. Its storage object lands
+;; beside it, and the link needs that too.
+(def- renamed-mock! ((names (list str)) (obj str)) -> str (!fs-ro !exec)
+  (must-run! "build the renamed Pure Alien mock"
+             (append (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                           "--alien" (alien-bin) "--alien-run" "./build/alien-run" "--out-obj" obj)
+                     (rename-flags names)))
   obj)
 
 ;; Builds mock CUDA and NCCL libraries whose calls fail while a flag file exists (cuda_faults.als and nccl_faults.als), and a
 ;; launcher that starts the daemon with them.
 (def- build-mock-nccl-fault-launcher! ((tmpdir str) (rt-bin str) (cu-log str) (ge-flag str) (q-flag str) (sy-flag str) (d2h-flag str) (lk-flag str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cu-o (renamed-mock! "ext/ml/mock_libcuda.c"
-                              '("cuStreamQuery" "cuStreamSynchronize" "cuMemcpyDtoH_v2" "cuLaunchKernel")
+  (let* ((cu-o (renamed-mock! '("cuStreamQuery" "cuStreamSynchronize" "cuMemcpyDtoH_v2" "cuLaunchKernel")
                               (sh/path-join tmpdir "mock_cu_f.o")))
          (cu-so (link-so! (sh/path-join tmpdir "mock_libcuda_f.so")
-                          (append (list cu-o (sh/path-join tmpdir "mock_libcuda_fs.o")) (als-inputs! tmpdir "cuda_faults" nil))))
+                          (append (list cu-o (sh/path-join tmpdir "mock_libcuda_storage.o")
+                                        (sh/path-join tmpdir "mock_libcuda_fs.o"))
+                                  (append (als-inputs! tmpdir "cuda_faults" nil) (list "-pthread" "-ldl" "-lm")))))
          (nc-fs-o (sh/path-join tmpdir "mock_nc_fs.o"))
          (_fs (must-run! "compile mock_nc_fs.o"
                 (list (alien-bin) "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"

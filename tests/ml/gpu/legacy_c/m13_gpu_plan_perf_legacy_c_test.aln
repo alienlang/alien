@@ -116,19 +116,20 @@
     (check-lines! (at r 1) ran t)
     (check-lines! (at r 1) not-skipped nil)))
 
-;; Builds one mock driver library: cuBLAS from its Pure Alien DSO, reusing the leaf built just above, and the rest from ext/ml C.
-(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+;; Builds one mock driver library through its shared Pure Alien builder, reusing the leaf built just above. Both builders
+;; take the same options, so the name picks the builder and nothing here compiles a mock from C.
+(def- build-mock! ((tmp str) (name str)) -> str (!fs-ro !exec)
   (let ((so (sh/path-join tmp (cat name ".so"))))
     (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                 "--out-dir" tmp "--leaf" (cat name "_fs")))
-    (run! (if (equal name "mock_libcublas") (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--alien-run" (alien-run-path) "--out" so) (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
-                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm")))
+    (run! (list (alien-run-path) "--lib-dir" "lib" (cat "ext/ml/kernels/build_" name ".aln")
+                "--alien-run" (alien-run-path) "--out" so))
     so))
 
 ;; Environment pairs that hand the retained suite both mock driver libraries.
 (def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
-  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
-        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas"))))
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "mock_libcublas"))))
 
 ;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln directly against alien_ml_rt_lib.c
 ;; via tests/ml/ffi/shared_callers/m13_gpp_build.aln (zero embedded C) as dir/name with cc and extra flags.

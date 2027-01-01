@@ -1,8 +1,8 @@
-;;; Memory, module and launch calls of the CUDA stand-in ext/ml/mock_libcuda.c with addresses that aren't host pointers. That
-;;; library is compiled with each cuXxx below renamed to mock_cuXxx, and this file takes the real names. An address carries the
+;;; Memory, module and launch calls of the Pure Alien CUDA stand-in with addresses that aren't host pointers. That library
+;;; is built with each cuXxx below renamed to mock_cuXxx, and this file takes the real names. An address carries the
 ;;; top byte 0xb4, as an address with a pointer tag does, so host code that touches device memory crashes, and an address
 ;;; that lost its tag on the way back is refused. So is one that isn't in a live block: a second free or a use after free
-;;; fails instead of reaching the C heap, even when a new block has the same place. The host address behind each device address
+;;; fails instead of reaching the host heap, even when a new block has the same place. The host address behind each device address
 ;;; is kept in a table and never computed from it. Modules and functions have such handles, too, and end with cuModuleUnload.
 ;;; A refused call still goes to that library, with 0 in place of the bad address or handle, so its log has every call.
 ;;; MISALIGN_MOCK=N moves every block N bytes up, which breaks its alignment.

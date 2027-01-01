@@ -1,9 +1,9 @@
 ;;; tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln -- Deferred multi-stream mock CUDA driver. Every stream runs its work as
 ;;; late as CUDA allows, so a missing fence is a deterministic wrong read-back. It overrides the entry points that it
-;;; exports and leaves the rest to ext/ml/mock_libcuda.c, whose static functions and variables it can reach too.
+;;; exports and leaves the rest to the Pure Alien mock, whose internal helpers and state cells it reaches through the mbx_* test seam.
 ;;; Built by tests/ml/fuzz/build_mock_cuda.aln.
 ;;;
-;;; Blocks (all from calloc; build_mock_cuda.aln checks the base handle layouts):
+;;; Blocks (all from calloc; the DSO ABI test reads the base handle layouts back out of a live library):
 ;;;   state:         +0 streams, +8 last sequence number, +16 pins, +24 zombie events
 ;;;   pin (32B):     +0 lo, +8 hi, +16 owned, +24 next
 ;;;   stream (56B):  +0 base handle (24B), +24 head op, +32 tail op, +40 next stream, +48 busy
@@ -20,7 +20,7 @@
 (extern-c c-memalign "posix_memalign" ((pp c-ptr) (align u64) (n u64)) -> i32)
 (extern-c c-gettime "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
 
-;; Static functions of the base mock, which build_mock_cuda.aln gives a second name each.
+;; Internal helpers of the base mock, which its opt-in test seam exports under mbx_ names.
 (extern-c c-log-call "mbx_mock_log_call" ((name c-str)) -> void)
 (extern-c capturing "mbx_mock_capturing" ((s c-ptr)) -> i32)
 (extern-c legacy-conflict "mbx_mock_legacy_conflict" () -> i32)

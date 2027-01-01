@@ -36,7 +36,8 @@
   (def build-tagged-calls! ((alien str) (cc str) (target str) (dir str)) -> str !exec
     (build! alien cc target dir "tagged_calls" (list (sh/path-join dir "libcuda.so.1"))))
 
-  ;; Assembly that defines the signature symbols that nm -u lists for an Alien-S object. No C function has one.
+  ;; Assembly that defines the signature symbols that nm -u lists for an Alien-S object. The mock is hosted Alien, so none of
+  ;; its functions has one.
   (def- signatures ((lines (list str))) -> str
     (cond ((null lines) "")
           ((s/contains (car lines) "xa_leafsig_")
@@ -44,25 +45,31 @@
              (cat "\t.globl " name "\n" name ":\n" (signatures (cdr lines)))))
           (t (signatures (cdr lines)))))
 
-  ;; Flags that rename each function of the names in the C stand-in, whose place tagged_cuda.als takes.
+  ;; A --rename pair for each name, giving the mock's own entry point the mock_ name that tagged_cuda.als calls.
   (def- renames ((names (list str))) -> (list str)
-    (if (null names) nil (cons (cat "-D" (car names) "=mock_" (car names)) (renames (cdr names)))))
+    (if (null names) nil
+      (append (list "--rename" (cat (car names) "=mock_" (car names))) (renames (cdr names)))))
 
-  ;; Builds ext/ml/mock_libcuda.c behind tagged_cuda.als as dir/libcuda.so.1. dir already holds mock_libcuda_fs.o.
+  ;; Builds the Pure Alien mock behind tagged_cuda.als as dir/libcuda.so.1, through the shared builder's object form, which
+  ;; also writes the mock's storage object there. dir already holds mock_libcuda_fs.o.
   (def build-tagged-cuda! ((alien str) (cc str) (target str) (dir str)) -> bool (!fs !exec)
     (let ((obj (sh/path-join dir "tagged_cuda.o")) (sigs (sh/path-join dir "tagged_cuda_sigs.s")))
       (must! "compile tagged_cuda.als" nil
         (list alien "--target" target "-O2" "--allow-static-mut" "--allow-extern-c" "--file" (cat (sources) "tagged_cuda.als")
               "--out-obj" obj))
       (write-file sigs (signatures (s/split-lines (must! "nm" nil (list "nm" "-u" obj)))))
-      (must! "build the CUDA stand-in" nil
-        (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
+      (must! "build the Pure Alien mock" nil
+        (append (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                      "--alien" alien "--alien-run" "./build/alien-run"
+                      "--out-obj" (sh/path-join dir "mock_libcuda.o"))
                 (renames '("cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyHtoDAsync_v2" "cuMemcpyDtoH_v2"
                            "cuMemcpyDtoHAsync_v2" "cuMemcpyDtoD_v2" "cuMemcpyDtoDAsync_v2" "cuMemsetD8_v2" "cuMemsetD16_v2"
                            "cuMemsetD32_v2" "cuMemsetD8Async" "cuMemsetD16Async" "cuMemsetD32Async" "cuModuleLoadDataEx"
-                           "cuModuleGetFunction" "cuFuncGetAttribute" "cuFuncSetAttribute" "cuModuleUnload" "cuLaunchKernel"))
-                (list "-o" (sh/path-join dir "libcuda.so.1") "ext/ml/mock_libcuda.c" obj sigs
-                      (sh/path-join dir "mock_libcuda_fs.o") "-ldl")))
+                           "cuModuleGetFunction" "cuFuncGetAttribute" "cuFuncSetAttribute" "cuModuleUnload" "cuLaunchKernel"))))
+      (must! "link the CUDA stand-in" nil
+        (list cc "-shared" "-o" (sh/path-join dir "libcuda.so.1") (sh/path-join dir "mock_libcuda.o")
+              (sh/path-join dir "mock_libcuda_storage.o") obj sigs
+              (sh/path-join dir "mock_libcuda_fs.o") "-pthread" "-ldl" "-lm"))
       t))
 
   ;; Runs argv against the stand-in, then under Memcheck when vg isn't empty: no error, and no block left. Each output must be

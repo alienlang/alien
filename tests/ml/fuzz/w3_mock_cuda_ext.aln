@@ -20,8 +20,8 @@
 ;; True iff device allocations over 256 bytes must fail.
 (def- limit-alloc? () -> bool !ffi (not (fx= (h-env-is-one (c-getenv "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC")) 0)))
 
-;; CUDA result codes and limits matching ext/ml/mock_libcuda.c.
-;; A CUgraph is 24 bytes and a CUgraphExec 16 (build_mock_cuda.aln checks both). State layout at h-state(): +0 dev_total (u64), +8 nstreams (i64), +16 capturing (u64), +24 streams[4096].
+;; CUDA result codes and limits matching the Pure Alien mock.
+;; A CUgraph is 24 bytes and a CUgraphExec 16, which tests/ml/rt_aln/ffi/p3_mock_dso_abi_test.aln reads back out of a live library. State layout at h-state(): +0 dev_total (u64), +8 nstreams (i64), +16 capturing (u64), +24 streams[4096].
 (def- k-ok () -> i64 0)
 (def- k-invalid () -> i64 1)
 (def- k-oom () -> i64 2)

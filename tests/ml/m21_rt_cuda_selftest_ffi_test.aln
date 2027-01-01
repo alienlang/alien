@@ -256,11 +256,12 @@
     ((or (s/starts-with (car cf) "-fsanitize") (s/starts-with (car cf) "-fno-sanitize")) (cons (car cf) (san-flags (cdr cf))))
     (t (san-flags (cdr cf)))))
 
-;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) as the link driver; the mock itself is the
-;; uninstrumented Pure Alien DSO, so the suites' sanitizer flags get no role here and fn signature checking is dropped for it.
-(def- build-mock! ((cc-cmd (list str)) (alien str) (alien-run str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) as the link driver. The mock itself is the
+;; uninstrumented Pure Alien DSO, so function-signature checking is dropped for it; the suites' sanitizer flags reach the
+;; final link alone, which keeps the sanitizer runtime and its libc interceptors in the process.
+(def- build-mock! ((cc-cmd (list str)) (alien str) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((sh-flag (if (darwin?) "-dynamiclib" "-shared"))
-         (r (cm/build-ctx-mock cc-cmd sh-flag alien alien-run tmp)))
+         (r (cm/build-ctx-mock cc-cmd (san-flags eff-cf) sh-flag alien alien-run tmp)))
     (if (at r 0)
       t
       (progn (print-err (cat "[FAIL] build context-tracking CUDA mock:\n" (at r 2))) nil))))
@@ -413,7 +414,7 @@
          (mac (darwin?))
          (ovl (if mac (cons (cons "-DALIEN_ML_NO_GEN_MSL=1" (car ovl0)) (cdr ovl0)) ovl0))
          (metal (if (and mac ok-leaves) (metal-link! cc-cmd (car ovl0) tmp) nil))
-         (ok-mock (and ok-leaves (build-mock! cc-cmd alien alien-run tmp)))
+         (ok-mock (and ok-leaves (build-mock! cc-cmd alien alien-run eff-cf tmp)))
          (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (append (cdr ovl) metal)))
          (hooks (if ok-mock (hook-link! alien tmp) nil))
          (tools-ok (and hooks (bridge-selftests! cc-cmd alien alien-run (car hooks) tmp)))

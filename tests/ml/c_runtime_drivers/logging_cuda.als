@@ -1,12 +1,12 @@
-;;; Three functions that stand in front of those of ext/ml/mock_libcuda.c and add their arguments to its log of calls: the
-;;; address and size of new memory, a memset, and the name of a launched kernel. build_logging_cuda.aln links both.
+;;; Three functions that stand in front of those of the Pure Alien mock CUDA driver and add their arguments to its log of
+;;; calls: the address and size of new memory, a memset, and the name of a launched kernel. build_logging_cuda.aln links both.
 
 (extern-leaf base_alloc "base_cuMemAlloc_v2" ((out i64) (n i64)) -> i64)
 (extern-leaf base_memset "base_cuMemsetD8Async" ((dst i64) (v i64) (n i64) (stream i64)) -> i64)
 (extern-leaf base_launch "base_cuLaunchKernel"
   ((f i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream i64) (args i64) (extra i64)) -> i64)
-;; A slice passes its address and then its length, which the mock's static function ignores.
-(extern-leaf log_line "c_mock_log_call" ((line (slice u8))) -> void)
+;; A slice passes its address and then its length, which the mock's test-seam log function ignores.
+(extern-leaf log_line "mbx_mock_log_call" ((line (slice u8))) -> void)
 
 ;; The 64-bit word and the byte at an address.
 (def- words ((p i64)) -> (values (ptr u64) i64) (return (values p 0)))
@@ -48,7 +48,7 @@
     (call-leaf log_line line)
     (return (call-leaf base_memset dst b n stream))))
 
-;; A kernel of the mock starts with its name, which mock_libcuda.c asserts.
+;; A kernel of the mock starts with its name, which the freestanding leaf's function layout pins at offset zero.
 (def launch ((f i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream i64) (args i64) (extra i64)) -> i64
   (attrs (link-name "cuLaunchKernel"))
   (if (!= f 0)

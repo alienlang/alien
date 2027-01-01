@@ -1248,12 +1248,12 @@
 ;; Verifies XFORM_STATIC_WEIGHTS error contracts under mock CUDA (CPU-safe):
 ;; XFORM_STATIC_WEIGHTS 0 is a clean no-op when skinny context is uninitialized, and
 ;; XFORM_STATIC_WEIGHTS 1 fails closed with ERR_UNSUPPORTED on mock CUDA.
-;; Returns 'pass when executed, or 'skip when cc or mock_libcuda.c is absent.
+;; Returns 'pass when executed, or 'skip when no linker driver is around to link the Pure Alien mock.
 (def- test-mock-static-weights-contracts! ((rt-bin str)) -> sym (!io !fs !fs-ro !net !exec !try)
   (let ((cc (sh/which "cc")))
-    (if (or (not (stringp cc)) (not (sh/file-p "ext/ml/mock_libcuda.c")))
+    (if (not (stringp cc))
       (progn
-        (print "  [SKIP] mock_static_weights: missing cc or ext/ml/mock_libcuda.c")
+        (print "  [SKIP] mock_static_weights: cc not found")
         'skip)
       (sh/with-temp-dir "m13_mock_sw_"
         (lambda ((td str))
@@ -1262,8 +1262,8 @@
                  (c0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                         "--out-dir" td "--leaf" "mock_libcuda_fs") ""))
                  (_ck0 (check (cat "build mock_libcuda_fs.o: " (at c0 2)) (fx= (at c0 0) 0)))
-                 (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                        "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o")) ""))
+                 (c1 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                        "--cc" cc "--out" cu-so) ""))
                  (_ck1 (check (cat "build mock_libcuda.so: " (at c1 2)) (fx= (at c1 0) 0)))
                  (_w (sh/write-atomic wrap
                        (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\n"
@@ -1349,9 +1349,9 @@
 ;; two concurrent alien-ml-rt daemons to verify asymmetric distributed-graph preflight rejection.
 (def- test-dist-2rank-preflight! ((self str) (rt-bin str)) -> sym (!io !fs !fs-ro !net !exec !try)
   (let ((cc (sh/which "cc")))
-    (if (or (not (stringp cc)) (not (sh/file-p "ext/ml/mock_libcuda.c")))
+    (if (not (stringp cc))
       (progn
-        (print "  [SKIP] dist_2rank_preflight: missing cc or ext/ml/mock_libcuda.c")
+        (print "  [SKIP] dist_2rank_preflight: cc not found")
         'skip)
       (sh/with-temp-dir "m13_2r_"
         (lambda ((td str))
@@ -1367,8 +1367,13 @@
                  (c0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                         "--out-dir" td "--leaf" "mock_libcuda_fs") ""))
                  (_ck0 (check (cat "build 2rank mock_libcuda_fs.o: " (at c0 2)) (fx= (at c0 0) 0)))
-                 (c1 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                                "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o")) ev-o) ""))
+                 ;; The mock comes in object form here, since cuEventRecordWithFlags has to join the same library.
+                 (c1a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                         "--out-obj" (sh/path-join td "mock_libcuda.o")) ""))
+                 (_ck1a (check (cat "build 2rank mock_libcuda.o: " (at c1a 2)) (fx= (at c1a 0) 0)))
+                 (c1 (sh/exec-cmd (append (list cc "-shared" "-o" cu-so (sh/path-join td "mock_libcuda.o")
+                                                (sh/path-join td "mock_libcuda_storage.o") (sh/path-join td "mock_libcuda_fs.o"))
+                                          ev-o (list "-pthread" "-ldl" "-lm")) ""))
                  (_ck1 (check (cat "build 2rank libcuda.so.1: " (at c1 2)) (fx= (at c1 0) 0)))
                  (c2 (sh/exec-cmd (append (list cc "-shared" "-o" nc-so (join-alias!)) nc-o) ""))
                  (_ck2 (check (cat "build 2rank mock_ipc_nccl.so: " (at c2 2)) (fx= (at c2 0) 0)))
@@ -1525,7 +1530,7 @@
          (if (and (eq r1 'pass) (eq r2 'pass))
            (print "M13_DIST_PREFLIGHT_PASSED")
            (progn
-             (tk/skip-suite! "m13_a100_infer_dist_preflight" "missing cc or ext/ml/mock_libcuda.c")
+             (tk/skip-suite! "m13_a100_infer_dist_preflight" "cc not found")
              (print "M13_DIST_PREFLIGHT_SKIPPED")))
          0))
       (t

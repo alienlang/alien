@@ -1112,7 +1112,7 @@
 (def- phys-env ((env (list str))) -> (list str)
   (append (list "-u" "ALIEN_ML_CUDA_LIB" "-u" "ALIEN_ML_CUBLAS_LIB" "ALIEN_ML_ALLOW_MOCK=0") env))
 
-;; True when the session's device is the test mock (ext/ml/mock_libcuda.c names it "Mock-...").
+;; True when the session's device is the test mock (the Pure Alien mock names it "Mock-...").
 (def- mock-device-p ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let ((nm (field-str (expect-ok "INFO" (rt/rt-raw-rpc sess "V1 96 INFO")) "device_name")))
     (and (stringp nm) (s/starts-with nm "Mock"))))

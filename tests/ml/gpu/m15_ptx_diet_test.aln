@@ -10,7 +10,7 @@
 ;;;      tests/ml/gpu/ptx_codec_cabi.aln, linked with ext/ml/rt_ptx_codec.h (strict C11, -Wall -Wextra -Werror, gcc and clang
 ;;;      at -O2 and -O3 -march=native), round-trips every packed image byte-for-byte and fails closed on truncated, oversized, bit-flipped and
 ;;;      garbage blobs; plus ASan+UBSan, trapping UBSan and Valgrind runs where those tools work ([SKIP] otherwise).
-;;;   4. Mock-CUDA end to end: the packed daemon against ext/ml/mock_libcuda.c loads packed modules (the mock looks up
+;;;   4. Mock-CUDA end to end: the packed daemon against the Pure Alien mock loads packed modules (the mock looks up
 ;;;      kernel entry names in the decoded PTX text) and reports active_handles == 0.
 ;;; Live section (a CUDA GPU; run with CUDA_VISIBLE_DEVICES limited to the GPUs you own): the packed daemon loads every
 ;;; module behind the *_PREPARE verbs on the real device; with ALIEN_PTX_DIET_BASELINE=<unpacked alien-ml-rt> the
@@ -444,8 +444,8 @@
          (r1f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
          (r1 (if (fx= (at r1f 0) 0)
-               (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cu
-                                  "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")) "")
+               (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                  "--cc" cc "--out" cu) "")
                r1f))
          (r2f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmp "--leaf" "mock_libcublas_fs") ""))

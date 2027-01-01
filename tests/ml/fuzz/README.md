@@ -21,10 +21,16 @@ libFuzzer reports.
   - **Target:** `rt_streams_park` / `rt_streams_free_parked` of `rt_cuda_streams.h`
   - **Oracle:** a drain hands exactly the parked pointers to `cuMemFree`, in order
 
-`build_mock_cuda.aln` builds a mock `libcuda.so` from an Alien driver over `ext/ml/mock_libcuda.c`: here `w3_mock_cuda_ext.aln`,
-and `../fixtures/m13_cr8_r89_defer_cuda.aln` for the RecSys ordering tests. It renames every entry point of the base mock that the
-driver exports to `mock_base_<name>`, gives the base mock's static functions and variables that the drivers use a second name
-`mbx_<name>`, and checks their types and the layouts that the drivers repeat against the debug info of the library.
+`build_mock_cuda.aln` builds a mock `libcuda.so` from an Alien driver over the Pure Alien mock: here `w3_mock_cuda_ext.aln`,
+and `../fixtures/m13_cr8_r89_defer_cuda.aln` for the RecSys ordering tests. The shared builder renames every entry point of the
+base mock that the driver exports to `mock_base_<name>` and turns on the twelve `mbx_*` test-seam exports, which are the internal
+helpers the drivers use plus a function apiece for the address of each state cell. There's no C debug info left to check the handle
+layouts the drivers repeat, so the DSO ABI test reads those layouts back out of a live library instead.
+
+A sanitizer flag passed to `build_mock_cuda.aln` reaches the final link alone. The fuzzer process still carries the sanitizer
+runtime, the daemon C it includes stays instrumented, and libc still sees the mock's bulk copies, but the mock library itself
+isn't instrumented anymore. The AddressSanitizer and UBSan checks inside the C mock, including clang's function-signature check,
+are dropped rather than replaced.
 
 The mock driver extension zero-fills device memory, accepts every live stream, provides capture/graph/event/priority
 symbols, and caps "device" allocations (256 MiB each, 1 GiB live) so fuzzed sizes behave like a full GPU. Kernels
@@ -53,7 +59,7 @@ done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
 ./build/alien-run --lib-dir lib tests/ml/fuzz/build_mock_cuda.aln --driver tests/ml/fuzz/w3_mock_cuda_ext.aln \
   --out $O/libw3cuda.so --cc $CL -O1 -g -fsanitize=address
-# The Pure Alien DSO finds AddressSanitizer in the fuzzer process, so one build serves both
+# The cuBLAS DSO finds AddressSanitizer in the fuzzer process, so one build serves both; the CUDA mock above isn't instrumented either
 ./build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcublas.aln --out $O/libw3cublas.so
 ```
 

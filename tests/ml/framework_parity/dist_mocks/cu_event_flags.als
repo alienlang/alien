@@ -1,4 +1,4 @@
-;;; Adds cuEventRecordWithFlags to the mock CUDA library of ext/ml/mock_libcuda.c, which has no such function. The runtime
+;;; Adds cuEventRecordWithFlags to the Pure Alien mock CUDA library, which has no such function. The runtime
 ;;; admits a distributed graph only when the driver has it.
 
 (extern-leaf event_record "cuEventRecord" ((event u64) (stream u64)) -> i32)

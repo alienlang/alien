@@ -1,4 +1,4 @@
-;;; ext/ml/mock_libcuda.c finds a kernel only by the exact name behind an .entry of the module: not in a comment, not by a
+;;; The mock CUDA driver finds a kernel only by the exact name behind an .entry of the module: not in a comment, not by a
 ;;; part of the name, but also when comments and line ends surround the name.
 ;;;
 ;;; C names: CUDA_SUCCESS CUDA_ERROR_NOT_FOUND

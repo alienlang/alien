@@ -29,7 +29,8 @@
 ;;; queries, allocation with its fault counters, copies and memsets at every width,
 ;;; deferred DMA and orphaned copies, module loading and a real emulated kernel, the atomic
 ;;; table assignment and batched copy, capture rules and graph replay including a captured
-;;; GEMM that crosses between the two DSOs, events, tensor maps, logs, sanitizer poison
+;;; GEMM that crosses between the two DSOs, events, tensor maps, logs, the mbx_* test seam
+;;; and the handle layouts drivers linked over the mock repeat, sanitizer poison
 ;;; checks on the wider memsets, dlclose safety across thread exit
 ;;; and 1,100 reopen cycles, and every cuBLAS entry point with its invalid-argument paths.
 ;;; The wide GEMMs use distinct dimensions, leading dimensions and strides, so a swapped or
@@ -227,7 +228,7 @@
 (def- mbx-symbols () -> (list str)
   '("mbx_mock_log_call" "mbx_mock_capturing" "mbx_mock_legacy_conflict" "mbx_mock_capture_violation"
     "mbx_mock_enqueue_host" "mbx_mock_memset_async" "mbx_mock_memset_exec" "mbx_mock_dispatch_kernel"
-    "mbx_stream" "mbx_ctx_fault" "mbx_capture" "mbx_capture_invalid"))
+    "mbx_g_stream_cell" "mbx_g_mock_ctx_fault_cell" "mbx_g_capture_cell" "mbx_g_capture_invalid_cell"))
 ;; The cuBLAS surface. There are no Lt symbols, because the legacy mock never had any.
 (def- cublas-symbols () -> (list str)
   '("cublasCreate_v2" "cublasDestroy_v2" "cublasSetStream_v2" "cublasSetMathMode" "cublasSgemm_v2"
@@ -300,6 +301,111 @@
         (mbx-names (cdr lines) acc)
         (let* ((start (fx+ at 11)) (end (string-find (car lines) "\"" start)))
           (mbx-names (cdr lines) (cons (sub (car lines) start end) acc)))))))
+
+;; Host work for the seam probe: the context's first word decides what its second one becomes.
+(def- mbx-host-work ((ctx int)) -> i64 !ffi
+  (ffi-write-i64 ctx 8 (+ (ffi-read-i64 ctx 0) 1)) 0)
+;; One state cell from the seam, by export name.
+(def- mbx-cell ((lib int) (name str)) -> int !ffi
+  (call-c-fn (c-fn () -> c-ptr) (sym lib name)))
+;; The test seam and the handle layouts a driver linked over this mock repeats.
+;;
+;; Those drivers used to be checked against the C mock's debug info, and there's no C left under them to read. Reading the
+;; layouts back out of a live library is the stronger check anyway: it follows the stream's host-work hook, puts the event's
+;; time where the driver expects it, and proves the 520-byte node by finding the second launch exactly there. The cells get
+;; checked the same way, by watching the mock's own calls move them rather than by trusting an offset.
+(def- mbx-seam! ((tmp str) (lib int)) -> i64 (!ffi !io !fs !fs-ro)
+  (env! "ALIEN_ML_MOCK_CUDA_LOG" (sh/path-join tmp "mbx.log"))
+  (let* ((p (block! 16384))
+         (_i (call! lib "cuInit" (u32) 0))
+         (_s (call! lib "cuStreamCreate" (c-ptr u32) p 0)) (stream (rd p 0))
+         (_e (call! lib "cuEventCreate" (c-ptr u32) p 2)) (event (rd p 0))
+         (_m (call! lib "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0))
+         (module (rd p 0)) (add (func! lib p module "alien_vec_add_f32"))
+         (a (dev! lib p 64)) (b (dev! lib p 64)) (out (dev! lib p 64)) (buf (dev! lib p 64)))
+    (f32s! a '(1.0 2.0 3.0 4.0) 0)
+    (f32s! b '(10.0 20.0 30.0 40.0) 0)
+    (call! lib "cuFuncSetAttribute" (c-ptr i32 i32) add 8 65536)
+    (ffi-write-i64 (+ p 4096) 0 41)
+    (let ((layouts
+            (check! "mbx handle layouts" (list 0 5570745254880236081 t stream 2 0 "alien_vec_add_f32" 65536)
+              (list (ffi-read-i32 stream 0) (ffi-read-u64 stream 8) (not (= (rd stream 16) 0))
+                    (rd (mbx-cell lib "mbx_g_stream_cell") 0)
+                    (ffi-read-i32 event 4) (ffi-read-i32 event 8)
+                    (ffi-read-cstr add 128) (ffi-read-i32 add 128))))
+          (recorded
+            (check! "mbx event record" '(0 1 t)
+              (list (call! lib "cuEventRecord" (c-ptr c-ptr) event stream)
+                    (ffi-read-i32 event 8) (not (= (ffi-read-i64 event 16) 0)))))
+          (host
+            (check! "mbx host work" '(0 42 1 0)
+              (list (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i32) (rd stream 16) stream
+                      (ffi-callback mbx-host-work ((ctx c-ptr)) -> void) (+ p 4096) 16)
+                    (ffi-read-i64 (+ p 4096) 8)
+                    (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) stream
+                      (ffi-callback mbx-host-work ((ctx c-ptr)) -> void) (+ p 4096) 161)
+                    (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) stream
+                      (ffi-callback mbx-host-work ((ctx c-ptr)) -> void) (+ p 4096) 160)))))
+      (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (sym lib "mbx_mock_memset_exec") buf 305419896 4 4)
+      (call-c-fn (c-fn (c-ptr) -> void) (sym lib "mbx_mock_log_call") (cstr! p 512 "mbx_custom_line 123"))
+      (let ((fills
+              (check! "mbx memsets" '(305419896 305419896 0 7 0 0)
+                (list (ffi-read-u32 buf 0) (ffi-read-u32 buf 12)
+                      (call! lib "mbx_mock_memset_async" (u64 u32 u32 u64 c-ptr) buf 7 1 4 stream)
+                      (ffi-read-u8 buf 0)
+                      (call! lib "mbx_mock_capturing" (c-ptr) stream)
+                      (call! lib "mbx_mock_legacy_conflict" ())))))
+        (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) stream 0)
+        (let ((open (check! "mbx capture cells" '(1 1 t 0 0)
+                      (list (call! lib "mbx_mock_capturing" (c-ptr) stream)
+                            (call! lib "mbx_mock_legacy_conflict" ())
+                            (not (= (rd (mbx-cell lib "mbx_g_capture_cell") 0) 0))
+                            (ffi-read-i32 (mbx-cell lib "mbx_g_capture_invalid_cell") 0)
+                            (ffi-read-i32 (mbx-cell lib "mbx_g_mock_ctx_fault_cell") 0)))))
+          (call! lib "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+            add 1 1 1 32 1 1 0 stream (params! p (list a b out 4) 0) 0)
+          (call! lib "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+            add 2 3 5 7 11 13 0 stream (params! p (list a b out 4) 0) 0)
+          (call! lib "cuStreamEndCapture" (c-ptr c-ptr) stream p)
+          (let* ((g (rd p 0)) (nodes (rd g 0))
+                 (graph
+                   (check! "mbx graph node layout" (list 2 1 add '(1 1 1 32 1 1) 1 add '(2 3 5 7 11 13) 0)
+                     (list (rd g 8) (ffi-read-i32 nodes 0) (rd nodes 8)
+                           (list (ffi-read-u32 nodes 16) (ffi-read-u32 nodes 20) (ffi-read-u32 nodes 24)
+                                 (ffi-read-u32 nodes 28) (ffi-read-u32 nodes 32) (ffi-read-u32 nodes 36))
+                           (ffi-read-i32 (+ nodes 520) 0) (rd (+ nodes 520) 8)
+                           (list (ffi-read-u32 (+ nodes 520) 16) (ffi-read-u32 (+ nodes 520) 20)
+                                 (ffi-read-u32 (+ nodes 520) 24) (ffi-read-u32 (+ nodes 520) 28)
+                                 (ffi-read-u32 (+ nodes 520) 32) (ffi-read-u32 (+ nodes 520) 36))
+                           (rd (mbx-cell lib "mbx_g_capture_cell") 0)))))
+            (call-c-fn (c-fn (c-ptr c-ptr) -> void) (sym lib "mbx_mock_dispatch_kernel") add nodes)
+            (call! lib "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p g 0)
+            (let* ((e (rd p 0))
+                   (ran (check! "mbx dispatch and exec graph" '((11.0 22.0 33.0 44.0) 2 t 1)
+                          (list (f32-list out 0 4 nil) (rd e 8) (not (= (rd e 0) nodes))
+                                (ffi-read-i32 (+ (rd e 0) 520) 0)))))
+              (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) stream 0)
+              (let ((bad (check! "mbx capture violation" '(906 1 901 0 0)
+                           (list (call! lib "mbx_mock_capture_violation" (i32) 906)
+                                 (ffi-read-i32 (mbx-cell lib "mbx_g_capture_invalid_cell") 0)
+                                 (call! lib "cuStreamEndCapture" (c-ptr c-ptr) stream p)
+                                 (rd (mbx-cell lib "mbx_g_capture_cell") 0)
+                                 (ffi-read-i32 (mbx-cell lib "mbx_g_capture_invalid_cell") 0)))))
+                (env! "ALIEN_ML_MOCK_CUDA_LOG" (sh/path-join tmp "cuda.log"))
+                (let ((logged (check! "mbx log line" t
+                                (s/contains (read-file (sh/path-join tmp "mbx.log")) "mbx_custom_line 123"))))
+                  (call! lib "cuGraphExecDestroy" (c-ptr) e)
+                  (call! lib "cuGraphDestroy" (c-ptr) g)
+                  (call! lib "cuEventDestroy_v2" (c-ptr) event)
+                  (call! lib "cuModuleUnload" (c-ptr) module)
+                  (call! lib "cuMemFree_v2" (u64) a)
+                  (call! lib "cuMemFree_v2" (u64) b)
+                  (call! lib "cuMemFree_v2" (u64) out)
+                  (call! lib "cuMemFree_v2" (u64) buf)
+                  (call! lib "cuStreamDestroy_v2" (c-ptr) stream)
+                  (c-free p)
+                  (+ layouts recorded host fills open graph ran bad logged))))))))))
+
 ;; The shared builder's surfaces. The default has to drop the host-allocation pair even
 ;; though the source exports it, because a runtime that finds the pair picks pinned staging;
 ;; --with-host-alloc keeps all four optional symbols. The mbx_* seam is exactly twelve exports
@@ -350,7 +456,8 @@
                             (surface! tmp "mock_libcuda_builder_mbx.so" lib
                               (append (without (cuda-symbols)
                                         '("cuMemHostAlloc" "cuMemFreeHost") nil) names)
-                              "mock_libcuda_"))))
+                              "mock_libcuda_")
+                            (mbx-seam! tmp lib))))
                  (dl/dl-close lib)
                  n)))))
     (dl/dl-close host-lib)
@@ -1454,9 +1561,6 @@
         (env! "ALIEN_ML_MOCK_CUDA_LOG" "")
         (+ a (check! "reopen cycles" 1100 (reopen-cycles! path 0 1100))))))
 
-;; The state cell one mbx_ accessor hands back.
-(def- mbx-cell ((lib int) (name str)) -> int !ffi
-  (call-c-fn (c-fn () -> c-ptr) (sym lib name)))
 ;; Host work for mbx_mock_enqueue_host. The context names an output block at +0 and carries a
 ;; marker in its last eight bytes, so a run only reports the marker when all 160 bytes arrived.
 (def- mbx-host-cb ((ctx int)) -> i64 !ffi
@@ -1514,8 +1618,8 @@
 ;; their distance from the stream cell and by what live operations leave in them, since either
 ;; check alone could agree with a wrong layout.
 (def- mbx! ((lib int) (p int)) -> i64 (!ffi !io)
-  (let* ((stream (mbx-cell lib "mbx_stream")) (capture (mbx-cell lib "mbx_capture"))
-         (invalid (mbx-cell lib "mbx_capture_invalid")) (fault (mbx-cell lib "mbx_ctx_fault"))
+  (let* ((stream (mbx-cell lib "mbx_g_stream_cell")) (capture (mbx-cell lib "mbx_g_capture_cell"))
+         (invalid (mbx-cell lib "mbx_g_capture_invalid_cell")) (fault (mbx-cell lib "mbx_g_mock_ctx_fault_cell"))
          (buf (+ p 2048))
          (a (check! "mbx cells start clear" '(0 0 0 0)
               (list (rd stream 0) (rd capture 0) (ffi-read-i32 invalid 0) (ffi-read-i32 fault 0))))

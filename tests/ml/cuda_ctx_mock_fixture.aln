@@ -3,8 +3,8 @@
 ;;; points renamed to mock_impl_*, behind the Typed Alien-S shim tests/ml/cuda_ctx_mock/cuda_ctx_shim.als, which tracks the current
 ;;; context per thread. Before a suite gets the mock, ctx_shim_selftest.aln checks the shim. Used by
 ;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln (the Pure-Alien rt_lib whitebox suites). The DSO stays uninstrumented, so a sanitizer
-;;; run here instruments the runtime, the leaves and the shim, but not the mock, and -fsanitize=function signature checking is dropped
-;;; for it rather than replaced.
+;;; run here instruments the runtime, but not the mock or the Alien leaves and shim beside it, and -fsanitize=function
+;;; signature checking is dropped for the mock rather than replaced.
 
 (module cuda_ctx_mock_fixture
   (import sh :as sh)
@@ -79,26 +79,31 @@
       (if (or (not (fx= (at r4 0) 0)) (s/starts-with (at r4 1) "[PASS] CUDA context shim: ")) r4
         (vec 1 (at r4 1) "the context shim self-test ended without its verdict"))))
 
-  ;; Builds tmp/libcuda_ctxmock.so with cc-cmd: mock_libcuda_fs.o through alien-run, the Pure Alien DSO object (renamed, with the
-  ;; host-allocation pair the C build used to take from a -D) and the checked shim, linked with ld-shared ("-shared" or
-  ;; "-dynamiclib"); returns #(ok so-path log). The builder writes the storage object beside mock-o, which the link takes along.
-  (def build-ctx-mock ((cc-cmd (list str)) (ld-shared str) (alien str) (alien-run str) (tmp str))
+  ;; Builds tmp/libcuda_ctxmock.so: mock_libcuda_fs.o through alien-run, the Pure Alien mock in object form (renamed, with
+  ;; host allocation, since the shim wraps it) and the checked shim, linked by cc-cmd + cflags with ld-shared ("-shared" or
+  ;; "-dynamiclib"); returns #(ok so-path log). Those cflags reach the link alone now, so a sanitized suite keeps the
+  ;; sanitizer runtime and its libc interceptors in the process without instrumenting the mock. The AddressSanitizer and
+  ;; UBSan checks inside the C mock, including clang's function-signature check, are dropped rather than replaced, and the
+  ;; shim beside it was never instrumented either.
+  (def build-ctx-mock ((cc-cmd (list str)) (cflags (list str)) (ld-shared str) (alien str) (alien-run str) (tmp str))
       -> (vec any) (!io !fs !fs-ro !exec)
     (let* ((mac (s/ends-with (ch/host-target) "-darwin"))
            (mock-o (sh/path-join tmp "mock_libcuda_ctx.o"))
            (cu-fs-o (sh/path-join tmp "mock_libcuda_fs.o"))
            (shim-o (sh/path-join tmp "cuda_ctx_shim.o"))
            (so (sh/path-join tmp "libcuda_ctxmock.so"))
-           ;; The mock's own cuDevicePrimaryCtxRelease_v2 gets a new name too, but the shim doesn't call it.
+           ;; The mock's own cuDevicePrimaryCtxRelease_v2 gets a new name too, because the shim defines that name itself and
+           ;; the link would otherwise carry both. It doesn't call the mock's.
            (renames (mock-rename-args (cons "cuDevicePrimaryCtxRelease_v2" (wrapped))))
            (r0 (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
            (r1 (step r0 (append (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
-                                     "--out-obj" mock-o "--with-host-alloc" "--alien" alien "--alien-run" alien-run
-                                     "--cc" (car cc-cmd))
+                                      "--alien" alien "--alien-run" alien-run "--with-host-alloc" "--cc" (car cc-cmd) "--out-obj" mock-o)
                                 renames)))
            (r2 (leaf-step r1 alien "cuda_ctx_shim.als" (shim-imports) shim-o))
            (r3 (selftest-step r2 cc-cmd alien mac shim-o tmp))
            (r4 (step r3 (list "nm" "-u" shim-o)))
-           (r5 (step r4 (append cc-cmd (list ld-shared "-o" so mock-o cu-fs-o (sh/path-join tmp "mock_libcuda_storage.o") shim-o) (shim-names mac)
-                                (mark-flags mac (s/split-ws (at r4 1))) (list "-pthread" "-lm")))))
+           (r5 (step r4 (append cc-cmd cflags
+                                (list ld-shared "-o" so mock-o (sh/path-join tmp "mock_libcuda_storage.o") cu-fs-o shim-o)
+                                (shim-names mac)
+                                (mark-flags mac (s/split-ws (at r4 1))) (list "-pthread" "-ldl" "-lm")))))
       (vec (fx= (at r5 0) 0) so (cat (at r5 1) (at r5 2))))))

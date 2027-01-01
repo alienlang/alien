@@ -558,8 +558,8 @@
                               "--out-dir" tmpdir "--leaf" "mock_libcuda_fs")
                         (sh/path-join tmpdir "mock_libcuda_fs.o"))
         (build-variant! "mock libcuda"
-                        (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                              "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o"))
+                        (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                              "--cc" cc "--out" so)
                         so)))
     (make-wrapper! (sh/path-join tmpdir name) rt-bin
                    (cat "export ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_CUDA_LIB=" so

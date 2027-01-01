@@ -1,20 +1,34 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/fuzz/build_mock_cuda.aln -- Builds a mock libcuda.so from an Alien driver over ext/ml/mock_libcuda.c.
+;;; tests/ml/fuzz/build_mock_cuda.aln -- Builds a mock libcuda.so from an Alien driver over the Pure Alien mock.
 ;;;
 ;;;   build/alien-run --lib-dir lib tests/ml/fuzz/build_mock_cuda.aln --driver <driver.aln> --out <lib.so> [--cc <cc>]
-;;;                   [cflag ...]
+;;;                   [flag ...]
 ;;;
 ;;; Run from the repo root. Every cu* function that the driver exports replaces the base mock's, which stays callable as
-;;; mock_base_<name>. The names come from the driver's own export-c forms, so there is no list to keep in step. The static
-;;; functions and variables of the base mock that a driver uses have a second name, mbx_<name>, and the debug info of the library
-;;; must agree with every layout and signature that the drivers rely on. Objects go next to the library. Remaining arguments are extra compiler flags, such as -fsanitize=address; the flags with which
-;;; mock_libcuda.c leaves out an optional entry point leave it out of the driver too.
+;;; mock_base_<name> when the base has one. The names come from the driver's own export-c forms and from the base mock's, so
+;;; there is no list to keep in step, and a driver that adds an entry point the base never had needs no rename. The base comes
+;;; from ext/ml/kernels/build_mock_libcuda.aln in its object form, with the twelve mbx_* test-seam exports turned on: eight
+;;; internal helpers, and four functions that hand back the address of one state cell each. Objects go next to the library.
+;;;
+;;; A driver still repeats some of the base mock's handle layouts, and there is no C debug info left to check them against.
+;;; That check didn't simply vanish, though. tests/ml/rt_aln/ffi/p3_mock_dso_abi_test.aln reads those layouts back out of a live
+;;; library -- a stream's flags, magic and host-work hook, an event's recorded flag and time, and two graph nodes 520 bytes
+;;; apart -- which is what a drifted offset would actually break.
+;;;
+;;; Remaining arguments are link flags, such as -fsanitize=address, plus the three surface switches the C mock spelled as
+;;; defines: -DALIEN_ML_MOCK_OMIT_DTOD, -DALIEN_ML_MOCK_OMIT_DTOD_ASYNC and -DALIEN_ML_MOCK_WITH_HOST_ALLOC. A switch that
+;;; leaves out an optional entry point leaves it out of the driver too, and any other -D is refused rather than quietly
+;;; ignored, because it used to change how the base mock compiled. Sanitizer flags now reach the link alone. They keep the
+;;; sanitizer runtime and its libc interceptors in the process, but they don't instrument this library: the AddressSanitizer
+;;; and UBSan checks inside the C mock, including clang's function-signature check, are dropped rather than replaced. The
+;;; mock's bulk copies still go through libc and its wide fills ask AddressSanitizer about the whole range, and that's the
+;;; narrower checking that remains.
 
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 
-;; Command-line options: driver source, library, C compiler and extra compiler flags.
+;; Command-line options: driver source, library, the linker to drive, and extra flags.
 (defstruct Opts (driver str) (out str) (cc str) (flags (list str)))
 
 ;; Parses the arguments after the script name.
@@ -26,72 +40,101 @@
     ((and (equal (car args) "--cc") (pairp (cdr args))) (parse (cdr (cdr args)) (opts-with-cc o (nth 1 args))))
     (t (parse (cdr args) (opts-with-flags o (cons (car args) (opts-flags o)))))))
 
-;; Flags of mock_libcuda.c that drop an optional entry point, and its name.
-(def- optional () -> (list (pair str str))
-  (list (cons "-DALIEN_ML_MOCK_OMIT_DTOD" "cuMemcpyDtoD_v2") (cons "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" "cuMemcpyDtoDAsync_v2")))
+;; Surface switches that drop an optional entry point, with its name and the shared builder's flag.
+(def- optional () -> (list (list str))
+  (list (list "ALIEN_ML_MOCK_OMIT_DTOD" "cuMemcpyDtoD_v2" "--omit-dtod")
+        (list "ALIEN_ML_MOCK_OMIT_DTOD_ASYNC" "cuMemcpyDtoDAsync_v2" "--omit-dtod-async")))
+
+;; The switch that asks for the host-allocation pair, which the base mock leaves out by default.
+(def- host-alloc-switch () -> str "ALIEN_ML_MOCK_WITH_HOST_ALLOC")
+
+;; The name a -D flag defines, without any =value, or "" when the flag isn't a define.
+(def- defined-name ((flag str)) -> str
+  (if (not (s/starts-with flag "-D"))
+    ""
+    (let* ((rest (sub flag 2 (len flag))) (at (string-find rest "=" 0)))
+      (if (fx< at 0) rest (sub rest 0 at)))))
+
+;; True when flags define name, bare or with a value.
+(def- defined? ((flags (list str)) (name str)) -> bool
+  (and (pairp flags) (or (equal (defined-name (car flags)) name) (defined? (cdr flags) name))))
+
+;; Refuses a define this builder doesn't translate. The C mock read its defines while it compiled, so passing an unknown
+;; one to the link would look like it worked and change nothing at all.
+(def- check-flags! ((flags (list str))) -> bool
+  (if (null flags)
+    t
+    (let ((name (defined-name (car flags))))
+      (if (or (equal name "") (equal name (host-alloc-switch))
+              (equal name (nth 0 (nth 0 (optional)))) (equal name (nth 0 (nth 1 (optional)))))
+        (check-flags! (cdr flags))
+        (error (cat "build_mock_cuda: " (car flags) " isn't a surface switch of the Pure Alien mock, and a define can't reach it anymore"))))))
+
+;; The flags that belong to the final link, which is everything except the surface switches.
+(def- link-flags ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((equal (defined-name (car flags)) "") (cons (car flags) (link-flags (cdr flags))))
+        (t (link-flags (cdr flags)))))
+
+;; Shared-builder flags for the surface that flags ask for.
+(def- surface-flags ((flags (list str)) (opts (list (list str)))) -> (list str)
+  (if (null opts)
+    (if (defined? flags (host-alloc-switch)) (list "--with-host-alloc") nil)
+    (append (if (defined? flags (nth 0 (car opts))) (list (nth 2 (car opts))) nil)
+            (surface-flags flags (cdr opts)))))
 
 ;; Driver source src with the one-line exports of the entry points that flags drops commented out. The compiler then discards
 ;; their functions, and with them the reference to the base mock's function.
-(def- without-omitted ((src str) (flags (list str)) (opts (list (pair str str)))) -> str
+(def- without-omitted ((src str) (flags (list str)) (opts (list (list str)))) -> str
   (if (null opts)
     src
-    (let ((form (cat "(export-c \"" (cdr (car opts)) "\"")))
-      (without-omitted (if (member (car (car opts)) flags) (s/replace-all src (cat "\n" form) (cat "\n;; " form)) src) flags (cdr opts)))))
+    (let ((form (cat "(export-c \"" (nth 1 (car opts)) "\"")))
+      (without-omitted (if (defined? flags (nth 0 (car opts))) (s/replace-all src (cat "\n" form) (cat "\n;; " form)) src) flags (cdr opts)))))
 
-;; The -D flag that renames the base mock's name, for each cu* name that src exports, newest first.
-(def- renames ((src str) (from i64) (acc (list str))) -> (list str)
+;; The cu* names that src exports live, newest first. A commented export isn't one, which is what keeps an omitted entry
+;; point out of both halves of the library.
+(def- exported ((src str) (from i64) (acc (list str))) -> (list str)
   (let ((at (string-find src "\n(export-c \"cu" from)))
     (if (fx< at 0)
       acc
-      (let* ((start (fx+ at 12)) (end (string-find src "\"" start)) (name (sub src start end)))
-        (renames src end (cons (cat "-D" name "=mock_base_" name) acc))))))
+      (let* ((start (fx+ at 12)) (end (string-find src "\"" start)))
+        (exported src end (cons (sub src start end) acc))))))
+
+;; The entry points this build's base mock carries. Its source exports all four optional symbols, so the ones the surface
+;; drops come off here: renaming a dropped or unknown export is something the shared builder rightly refuses.
+(def- base-names ((flags (list str)) (names (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((and (not (defined? flags (host-alloc-switch)))
+              (or (equal (car names) "cuMemHostAlloc") (equal (car names) "cuMemFreeHost")))
+         (base-names flags (cdr names)))
+        ((or (and (defined? flags "ALIEN_ML_MOCK_OMIT_DTOD") (equal (car names) "cuMemcpyDtoD_v2"))
+             (and (defined? flags "ALIEN_ML_MOCK_OMIT_DTOD_ASYNC") (equal (car names) "cuMemcpyDtoDAsync_v2")))
+         (base-names flags (cdr names)))
+        (t (cons (car names) (base-names flags (cdr names))))))
+
+;; A --rename pair for each driver entry point that the base mock also has. Drivers add entry points of their own, such as
+;; cuStreamCreateWithPriority, and those simply don't replace anything.
+(def- renames ((driver (list str)) (base (list str))) -> (list str)
+  (cond ((null driver) nil)
+        ((member (car driver) base)
+         (append (list "--rename" (cat (car driver) "=mock_base_" (car driver))) (renames (cdr driver) base)))
+        (t (renames (cdr driver) base))))
 
 ;; Runs one command and ends the script with its output when it fails.
 (def- run! ((what str) (argv (list str))) -> bool (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 600 nil argv "")))
     (if (fx= (at r 0) 0) t (error (cat "build_mock_cuda: " what " failed (rc " (str (at r 0)) "):\n" (str (at r 1)) (str (at r 2)))))))
 
-;; Static functions and variables of mock_libcuda.c that the drivers use: name and C type.
-(def- statics () -> (list (pair str str))
-  (list (cons "mock_log_call" "void (const char *)") (cons "mock_capturing" "int (struct CUstream_st *)")
-        (cons "mock_legacy_conflict" "int (void)") (cons "mock_capture_violation" "int (int)")
-        (cons "mock_enqueue_host" "int (struct CUstream_st *, void (*)(const void *), const void *, unsigned long)")
-        (cons "mock_memset_async" "int (unsigned long long, unsigned int, unsigned int, unsigned long, struct CUstream_st *)")
-        (cons "mock_memset_exec" "void (unsigned long long, unsigned int, unsigned int, unsigned long)")
-        (cons "mock_dispatch_kernel" "void (struct CUfunc_st *, const MockGraphNode *)")
-        (cons "g_stream" "struct CUstream_st *") (cons "g_mock_ctx_fault" "int") (cons "g_capture" "struct CUgraph_st *")
-        (cons "g_capture_invalid" "int")))
-
-;; Members of the base mock's records that the drivers read or write: name, offset and C type.
-(def- members () -> (list (list str))
-  '(("CUstream_st.flags" "0" "unsigned int") ("CUstream_st.magic" "8" "uint64_t")
-    ("CUstream_st.enqueue_host" "16" "int (*)(struct CUstream_st *, void (*)(const void *), const void *, unsigned long)")
-    ("CUevent_st.flags" "4" "unsigned int") ("CUevent_st.recorded" "8" "int") ("CUevent_st.ts" "16" "struct timespec")
-    ("CUfunc_st.max_dynamic_smem" "128" "int") ("CUgraph_st.nodes" "0" "MockGraphNode *")
-    ("MockGraphNode.kind" "0" "int") ("MockGraphNode.func" "8" "struct CUfunc_st *") ("MockGraphNode.gx" "16" "unsigned int")
-    ("MockGraphNode.gy" "20" "unsigned int") ("MockGraphNode.gz" "24" "unsigned int") ("MockGraphNode.bx" "28" "unsigned int")
-    ("MockGraphNode.by" "32" "unsigned int") ("MockGraphNode.bz" "36" "unsigned int")))
-
-;; Sizes and constants of the base mock that the drivers repeat.
-(def- numbers () -> (list str)
-  (list "sizeof struct CUstream_st == 24" "sizeof struct CUevent_st == 32" "sizeof MockGraphNode == 520"
-        "sizeof struct CUgraph_st == 24" "sizeof struct CUgraphExec_st == 16" "MOCK_STREAM_MAGIC == 5570745254880236081"
-        "CLOCK_MONOTONIC == 1" "MOCK_NODE_LAUNCH == 1" "MOCK_HOST_CTX_MAX == 160"))
-
-;; The rows of c_unit.aln for all of these.
-(def- static-rows ((xs (list (pair str str)))) -> (list str)
-  (if (null xs) nil (cons (cat (car (car xs)) " :: " (cdr (car xs))) (static-rows (cdr xs)))))
-(def- member-rows ((xs (list (list str)))) -> (list str)
-  (if (null xs) nil
-    (let ((m (car xs)))
-      (cons (cat (nth 0 m) " == " (nth 1 m)) (cons (cat (nth 0 m) " :: " (nth 2 m)) (member-rows (cdr xs)))))))
-(def- names-of ((xs (list (pair str str)))) -> (list str) (if (null xs) nil (cons (car (car xs)) (names-of (cdr xs)))))
+;; Runs one command and returns its output, failing the build when it does.
+(def- run-out! ((what str) (argv (list str))) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 600 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "build_mock_cuda: " what " failed (rc " (str (at r 0)) "):\n" (str (at r 1)) (str (at r 2)))))))
 
 ;; An Alien tool from the shared harness (its environment variable, then build/, then PATH).
 (def- alien-tool ((env str) (name str)) -> str (!fs-ro !exec !try)
   (or (ch/find-tool env (cat "build/" name) name) name))
 
-;; The C compiler argv: --cc when the caller names one, else the shared harness, so an invalid CC is an error.
+;; The linker argv: --cc when the caller names one, else the shared harness, so an invalid CC is an error.
 (def- c-compiler ((given str)) -> (list str) (!fs-ro !exec !try)
   (if (fx> (len given) 0)
     (list (or (ch/resolve-exe-path given) (error (cat "build_mock_cuda: C compiler not found: " given))))
@@ -100,52 +143,61 @@
       ((ch/CcMissing reason) (error (cat "build_mock_cuda: " reason)))
       ((ch/CcOk cc) cc))))
 
-;; Runs mode of c_unit.aln with args and then the command that compiles the base mock.
-(def- c-unit! ((what str) (mode str) (args (list str)) (cc (list str)) (flags (list str))) -> bool (!io !fs-ro !exec !try)
-  (run! what (append (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
-                           "tests/ml/w31_pure_drivers/c_unit.aln" mode)
-                     args cc (list "--" "-std=c11" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml") flags (list "ext/ml/mock_libcuda.c"))))
-
 ;; Compiles an Alien source for the host, with these flags. Returns the object.
 (def- alien-object! ((src str) (obj str) (flags (list str))) -> str (!io !fs-ro !exec !try)
   (run! (cat "compile " src) (append (list (alien-tool "ALIEN" "alien") "--target" (ch/host-target) "-O2") flags
                                      (list "--file" src "--out-obj" obj)))
   obj)
 
-;; Compiles the base mock, whose exports that the driver replaces are renamed by defs, and links the library from it and objs.
-;; A library whose debug info does not agree with the rows is removed again.
-(def- link! ((o Opts) (dir str) (defs (list str)) (objs (list str))) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (c-compiler (opts-cc o))) (flags (append (opts-flags o) defs)) (base (sh/path-join dir "mock_libcuda.o"))
-        (rows (sh/path-join dir "mock_libcuda.rows")))
-    (c-unit! "base mock" "object" (list base "mbx_" (string-join (names-of (statics)) ",")) cc flags)
-    (run! "library" (append cc (opts-flags o) (list "-shared" base) objs (list "-o" (opts-out o) "-lm" "-lpthread")))
-    (write-file rows (string-join (append (numbers) (member-rows (members)) (static-rows (statics))) "\n"))
-    (let ((r (xa-try (lambda () -> bool
-                             (c-unit! "layout of the base mock" "facts"
-                                      (list (if (s/ends-with (ch/host-target) "-darwin") base (opts-out o)) "MockGraphNode" rows
-                                            (cat rows ".out")) cc flags)))))
-      (if (eq (at r 0) 'ok) t (progn (sh/rm-rf (opts-out o)) (error (str (at r 1))))))))
+;; Linker flags for the signature symbols among the undefined ones that nm lists for an object. An Alien-S leaf asks for
+;; one per C function it imports for its signature, which only another Alien-S object could define and nothing reads.
+(def- signature-flags ((lines (list str))) -> (list str)
+  (if (null lines)
+    nil
+    (let ((k (string-find (car lines) "xa_leafsig_" 0)) (more (signature-flags (cdr lines))))
+      (if (fx< k 0)
+        more
+        (let ((name (s/trim (sub (car lines) k (len (car lines))))))
+          (cons (cat "-Wl,--defsym=" name "=0") more))))))
 
-;; Builds the base mock's Alien-S leaf, the driver with its state words, and the library.
+;; Builds the base mock through the shared builder and links the library from it and objs. The object form writes the storage
+;; object beside the mock, and both belong in the link: the storage holds the state word that the seam's cells live in.
+(def- link! ((o Opts) (dir str) (surface (list str)) (objs (list str)) (sigs (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (c-compiler (opts-cc o))) (base (sh/path-join dir "mock_libcuda.o")))
+    (run! "base mock"
+      (append (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                    "--alien" (alien-tool "ALIEN" "alien") "--alien-run" (alien-tool "ALIEN_RUN" "alien-run")
+                    "--with-mbx" "--out-obj" base)
+              surface))
+    (run! "library"
+      (append cc (link-flags (opts-flags o))
+              (list "-shared" base (sh/path-join dir "mock_libcuda_storage.o"))
+              (append objs (append sigs (list "-o" (opts-out o) "-ldl" "-lm" "-lpthread")))))))
+
+;; Builds the base mock's freestanding leaf, the driver with its state words, and the library.
 (def- build ((o Opts)) -> bool (!io !fs !fs-ro !exec !try)
+  (check-flags! (opts-flags o))
   (let* ((stem (s/replace-all (sh/basename (opts-driver o)) ".aln" ""))
          (dir (sh/dirname (opts-out o)))
          (text (cat "\n" (read-file (opts-driver o))))
          (src (without-omitted text (opts-flags o) (optional)))
          (file (if (equal src text) (opts-driver o) (sh/path-join dir (cat stem "_omit.aln"))))
          (_w (if (equal src text) t (write-file file src)))
-         (defs (renames src 0 nil)))
-    (if (null defs) (error (cat "build_mock_cuda: " (opts-driver o) " exports no cu* function")) nil)
+         (names (exported src 0 nil))
+         (base (base-names (opts-flags o) (exported (cat "\n" (read-file "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")) 0 nil))))
+    (if (null names) (error (cat "build_mock_cuda: " (opts-driver o) " exports no cu* function")) nil)
     (run! "mock_libcuda_fs leaf" (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--alien" (alien-tool "ALIEN" "alien")
                                        "--out-dir" dir "--leaf" "mock_libcuda_fs"))
-    (link! o dir defs
-           (list (alien-object! file (sh/path-join dir (cat stem "_aln.o"))
-                                (list "--lib" "--lib-prefix" (cat stem "_") "--strict-types" "--verify-ir" "--lib-dir" "lib"))
-                 (alien-object! "tests/ml/fuzz/mock_cuda_cells.als" (sh/path-join dir "mock_cuda_cells.o")
-                                (list "--hidden" "--allow-static-mut" "--verify-ir"))
-                 (alien-object! "tests/ml/fuzz/mock_cuda_addrs.als" (sh/path-join dir "mock_cuda_addrs.o")
-                                (list "--hidden" "--allow-extern-c"))
-                 (sh/path-join dir "mock_libcuda_fs.o")))))
+    (let* ((driver-o (alien-object! file (sh/path-join dir (cat stem "_aln.o"))
+                     (list "--lib" "--lib-prefix" (cat stem "_") "--strict-types" "--verify-ir" "--lib-dir" "lib")))
+           (cells-o (alien-object! "tests/ml/fuzz/mock_cuda_cells.als" (sh/path-join dir "mock_cuda_cells.o")
+                     (list "--hidden" "--allow-static-mut" "--verify-ir")))
+           (addrs-o (alien-object! "tests/ml/fuzz/mock_cuda_addrs.als" (sh/path-join dir "mock_cuda_addrs.o")
+                     (list "--hidden" "--allow-extern-c")))
+           (sigs (signature-flags
+                   (s/split-lines (run-out! "nm" (list "nm" "-u" addrs-o))))))
+      (link! o dir (append (surface-flags (opts-flags o) (optional)) (renames names base))
+             (list driver-o cells-o addrs-o (sh/path-join dir "mock_libcuda_fs.o")) sigs))))
 
 ;; Parses the command line and builds; a failure raises.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

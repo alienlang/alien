@@ -4,7 +4,7 @@
 ;;;   ./build/alien-run tests/ml/gpu/m12_bh10_cuda_plan_cublaslt_test.aln [--rt <daemon>]
 ;;;
 ;;; Each gate drives a daemon built from this tree's ext/ml (or `--rt <bin>`, e.g. an ASan build)
-;;; against ext/ml/mock_libcuda.c compiled with test hooks that drop optional driver exports:
+;;; against the Pure Alien mock built with optional driver exports dropped, which is how the shared builder spells an older driver:
 ;;;   1. UNIQUE_CONSECUTIVE without cuMemcpyDtoDAsync_v2 (older drivers): the daemon called the NULL
 ;;;      optional pointer and died with SIGSEGV; it now falls back to cuMemcpyDtoD_v2.
 ;;;   2. UNIQUE_CONSECUTIVE without either D2D export: the host-bounce fallback returns exact data.
@@ -32,15 +32,16 @@
   (let ((c (sh/which "cc")))
     (if (stringp c) c "cc")))
 
-;; Builds mock_libcuda.so with the given -D test hooks under tmpdir.
-(def- build-mock! ((tmpdir str) (name str) (defs (list str))) -> str (!fs !fs-ro !exec !try)
+;; Builds a mock CUDA library under tmpdir with the given shared-builder surface flags, such as --omit-dtod. The builder
+;; drops the export itself, so the daemon really can't find the symbol.
+(def- build-mock! ((tmpdir str) (name str) (surface (list str))) -> str (!fs !fs-ro !exec !try)
   (let* ((so (sh/path-join tmpdir (cat name ".so")))
          (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
          (_cf (check (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= 0 (at rf 0))))
-         (args (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
-                       defs
-                       (list "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o"))))
+         (args (append (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                             "--cc" (cc-bin) "--out" so)
+                       surface))
          (r (sh/exec-cmd args "")))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
@@ -174,7 +175,7 @@
 
 ;; Runs gates 1, 3, 4 and 6 against a mock without cuMemcpyDtoDAsync_v2, gate 2 without either export, then gate 5.
 (def- run-gates! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((so1 (build-mock! dir "mock_no_dtod_async" (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC")))
+  (let* ((so1 (build-mock! dir "mock_no_dtod_async" (list "--omit-dtod-async")))
          (l1 (write-launcher! dir rt-bin so1 "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC=1" "bh10_no_dtod_async"))
          (s1 (expect-ok "session without DtoDAsync" (rt/rt-start l1 "cuda")))
          (_u1 (unique-exact! s1 "no-DtoDAsync"))
@@ -183,7 +184,7 @@
          (_h1 (no-live-handles! s1 "no-DtoDAsync"))
          (_x1 (expect-ok "stop no-DtoDAsync" (rt/rt-stop s1)))
          (so2 (build-mock! dir "mock_no_dtod"
-                           (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" "-DALIEN_ML_MOCK_OMIT_DTOD")))
+                           (list "--omit-dtod-async" "--omit-dtod")))
          (l2 (write-launcher! dir rt-bin so2 "" "bh10_no_dtod"))
          (s2 (expect-ok "session without D2D" (rt/rt-start l2 "cuda")))
          (_u2 (unique-exact! s2 "no-D2D host-bounce"))

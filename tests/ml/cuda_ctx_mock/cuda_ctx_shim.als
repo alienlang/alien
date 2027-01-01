@@ -1,6 +1,6 @@
-;;; tests/ml/cuda_ctx_mock/cuda_ctx_shim.als -- Context tracking over the mock CUDA driver ext/ml/mock_libcuda.c.
+;;; tests/ml/cuda_ctx_mock/cuda_ctx_shim.als -- Context tracking over the Pure Alien mock CUDA driver.
 ;;;
-;;; cuda_ctx_mock_fixture.aln compiles the mock with its context-dependent entry points renamed to mock_impl_*, and links this
+;;; cuda_ctx_mock_fixture.aln builds the mock with its context-dependent entry points renamed to mock_impl_*, and links this
 ;;; module in front of them. As the real driver does, it keeps one current context per thread, and refuses a
 ;;; context-dependent call with CUDA_ERROR_INVALID_CONTEXT unless the primary context is bound on the calling thread. It counts
 ;;; the refused calls, and separately those made with a foreign context bound. It also counts how often the primary context is

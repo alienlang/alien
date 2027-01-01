@@ -1,5 +1,5 @@
 ;;; tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln -- Pure-Alien white-box CUDA FlashAttention / XForm launch
-;;; regressions over ext/ml/mock_libcuda.c (no GPU), plus the SM80+ live numerical witnesses (--gpu). Every case, input,
+;;; regressions over the Pure Alien mock CUDA driver (no GPU), plus the SM80+ live numerical witnesses (--gpu). Every case, input,
 ;;; tolerance and verdict lives here, as do the mock callbacks and the dispatcher tokenization; the C side
 ;;; (tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c) only opens up the daemon's statics and private structs.
 ;;; Built and run by tests/ml/gpu/m12_bh6_cuda_flash_xform_test.aln (plain and under Valgrind Memcheck).

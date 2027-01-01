@@ -7,7 +7,7 @@
 ;;; The last release of the context prints a report line and forgets everything.
 ;;;
 ;;; The four kernels that the probe launches move bytes, so that a wrong address, length or argument shows in its files.
-;;; Functions that take no handle come from ext/ml/mock_libcuda.c, against which the suite links this library.
+;;; Functions that take no handle come from the mock CUDA driver, against which the suite links this library.
 
 ;; A slice is two C arguments, its address and its length. getenv ignores the second one.
 (extern-leaf c-write "write" ((fd i64) (text (slice u8) :borrowed)) -> i64)

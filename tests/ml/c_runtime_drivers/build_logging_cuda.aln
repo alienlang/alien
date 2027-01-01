@@ -1,19 +1,25 @@
-;;; Links the functions of logging_cuda.als in front of ext/ml/mock_libcuda.c, compiled unchanged, and checks what they log.
+;;; Links the functions of logging_cuda.als in front of the Pure Alien mock CUDA driver, and checks what they log.
 ;;;
 ;;;   build_logging_cuda.aln DIR CC OUT
 ;;;
-;;; DIR is a scratch directory that has the leaf object mock_libcuda_fs.o, and OUT the shared library.
+;;; DIR is a scratch directory that has the leaf object mock_libcuda_fs.o, and OUT the shared library. The base mock comes
+;;; from ext/ml/kernels/build_mock_libcuda.aln in its object form, with the three functions the shim replaces renamed to
+;;; base_<name> and the mbx_* test seam turned on, because the shim adds its lines through the mock's own call log. That's
+;;; what keeps the shim's lines in order with the driver's, and it's the whole point of the fixture.
 
 (import cuda_abi_drivers.build :as b)
 (import pure_drivers.c_object :as co)
 (import sh :as sh)
 (import str :as s)
 
-;; Names for the signature symbols among the undefined ones that nm lists. C functions have none, so any address will do.
-(def- signatures ((lines (list str))) -> (list str)
+;; Linker flags for the signature symbols among the undefined ones that nm lists. The mock is hosted Alien rather than
+;; Alien-S, so it defines none of them, and nothing reads one.
+(def- signatures ((lines (list str))) -> (list str) !exec
   (if (null lines) nil
     (let ((k (string-find (car lines) "xa_leafsig_" 0)) (more (signatures (cdr lines))))
-      (if (fx< k 0) more (cons (cat (s/trim (sub (car lines) k (len (car lines)))) "=mock_log_call") more)))))
+      (if (fx< k 0) more
+        (let ((name (s/trim (sub (car lines) k (len (car lines))))))
+          (cons (if (co/darwin-p) (cat "-Wl,-U,_" name) (cat "-Wl,--defsym=" name "=0")) more))))))
 
 ;; Compiles a source of this directory for the host. Returns the object.
 (def- object! ((dir str) (src str) (flags (list str))) -> str (!fs-ro !exec)
@@ -23,27 +29,42 @@
               (append flags (list "--file" (cat "tests/ml/c_runtime_drivers/" src) "--out-obj" obj))))
     obj))
 
-;; Runs logging_cuda_driver.aln on the library so, plainly and under Valgrind.
+;; Builds the base mock object in dir, which also writes its storage object beside it.
+(def- base! ((dir str)) -> str (!fs-ro !exec)
+  (let ((obj (sh/path-join dir "mock_libcuda.o")))
+    (b/step! "build the Pure Alien mock"
+      (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib"
+            "ext/ml/kernels/build_mock_libcuda.aln"
+            "--alien" (if (sh/file-p "build/alien") "build/alien" "alien")
+            "--alien-run" (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run")
+            "--with-mbx"
+            "--rename" "cuMemAlloc_v2=base_cuMemAlloc_v2"
+            "--rename" "cuMemsetD8Async=base_cuMemsetD8Async"
+            "--rename" "cuLaunchKernel=base_cuLaunchKernel"
+            "--out-obj" obj))
+    obj))
+
+;; Runs logging_cuda_driver.aln on the library so, plainly and under Valgrind. Memcheck can't ask for every leak kind here,
+;; because the mock pins itself with RTLD_NODELETE so a thread that exits after dlclose still finds its TLS destructor mapped.
+;; That leaves ld.so holding the library's own bookkeeping, still reachable and not the mock's to free. Definite, indirect and
+;; possible leaks all still fail, and so does every memory error; what goes is only the claim that nothing at all stays reachable.
 (def- check-lines! ((dir str) (cc str) (so str)) -> bool (!io !fs-ro !exec)
   (let* ((exe (sh/path-join dir "logging_cuda_driver")) (want "PASS logging_cuda_driver")
          (argv (lambda ((run str)) -> (list str) (list exe so (cat exe "." run ".log")))))
     (b/step! "link logging_cuda_driver"
       (list cc (object! dir "logging_cuda_driver.aln" (list "--verify-ir" "--lib-dir" "lib")) "-o" exe "-pthread" "-ldl" "-lm"))
     (b/run! dir nil (argv "plain") want)
-    (b/memcheck! dir "all" (argv "memcheck") want)
+    (b/memcheck! dir "definite,indirect,possible" (argv "memcheck") want)
     t))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((av (sys-argv)) (dir (nth 1 av)) (cc (nth 2 av)) (so (nth 3 av))
          (front (object! dir "logging_cuda.als" (list "--allow-extern-c")))
-         (base (co/c-object! dir "mock_libcuda" cc
-                 (append (list "-std=c11" "-fPIC" "-Iext/ml" "-DcuMemAlloc_v2=base_cuMemAlloc_v2"
-                               "-DcuMemsetD8Async=base_cuMemsetD8Async" "-DcuLaunchKernel=base_cuLaunchKernel")
-                         (co/static-flags cc "-O2"))
-                 "ext/ml/mock_libcuda.c"
-                 (cons "c_mock_log_call=mock_log_call" (signatures (s/split-lines (b/step! "nm" (list "nm" "-u" front))))))))
+         (base (base! dir)))
     (b/step! "link the logging mock"
-      (append (list cc "-shared" "-o" so front base (sh/path-join dir "mock_libcuda_fs.o"))
-              (append (if (co/darwin-p) nil (list "-Wl,-z,defs" "-Wl,-z,noexecstack")) (list "-ldl" "-lm"))))
+      (append (list cc "-shared" "-o" so front base (sh/path-join dir "mock_libcuda_storage.o")
+                    (sh/path-join dir "mock_libcuda_fs.o"))
+              (signatures (s/split-lines (b/step! "nm" (list "nm" "-u" front))))
+              (append (if (co/darwin-p) nil (list "-Wl,-z,defs" "-Wl,-z,noexecstack")) (list "-pthread" "-ldl" "-lm"))))
     (check-lines! dir cc so)
     0))
