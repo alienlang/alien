@@ -225,17 +225,29 @@
     obj))
 
 ;; Refuses a delivered storage object this build didn't make. An identical one is fine,
-;; since variants and reruns in one directory all need the same bytes.
+;; since variants and reruns in one directory all need the same bytes. A symlink is refused
+;; before any write, whether or not its target exists: lstat sees the link itself, so a
+;; dangling plant fails the same way a live one does.
 (def- check-storage! ((staged str) (delivered str)) -> bool !fs-ro
-  (if (or (not (sh/file-p delivered)) (equal (read-file delivered) (read-file staged)))
-    t
-    (error (cat "build_mock_libcuda: refusing to overwrite " delivered
-                "; it isn't the storage object this build made, so delete it or pick another"
-                " output directory"))))
+  (cond
+    ((sh/symlink-p delivered)
+     (error (cat "build_mock_libcuda: refusing to overwrite " delivered
+                 "; it is a symlink, so refusing to write through it")))
+    ((or (not (sh/file-p delivered)) (equal (read-file delivered) (read-file staged))) t)
+    (t (error (cat "build_mock_libcuda: refusing to overwrite " delivered
+                   "; it isn't the storage object this build made, so delete it or pick another"
+                   " output directory")))))
 
 ;; Delivers the storage object beside an object output, unless those exact bytes are there.
-(def- deliver-storage! ((staged str) (delivered str)) -> bool (!fs !fs-ro)
-  (if (sh/file-p delivered) t (progn (write-file delivered (read-file staged)) t)))
+;; write-atomic re-checks the destination right before its rename, so a link planted after
+;; the check still can't make an object build write through it.
+(def- deliver-storage! ((staged str) (delivered str)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((sh/file-p delivered) t)
+    ((sh/write-atomic delivered (read-file staged) nil) t)
+    (t
+     (error (cat "build_mock_libcuda: refusing to overwrite " delivered
+                 "; it isn't a regular file this build may replace")))))
 
 ;; Builds the hidden leaf unless the caller already left one beside the library. Callers often
 ;; audit or link that object themselves, so rebuilding it would waste the work and could
@@ -257,6 +269,19 @@
     (append (list cc "-dynamiclib" "-arch" "arm64" "-mmacosx-version-min=14.0") objs
             (list "-ldl" "-lpthread" "-lm" "-o" out))
     (append (list cc "-shared") objs (list "-pthread" "-ldl" "-lpthread" "-lm" "-o" out))))
+
+;; Links the shared library beside its final path, then renames it onto that path only when
+;; the link exited 0. Linked directly, a failed relink would truncate the library already
+;; there: the output could vanish, or turn into the linker's error written over the previous
+;; bytes. A sibling temp in the same directory keeps rename on one filesystem.
+(def- link-shared! ((o Opts) (os str) (out str) (objs (list str))) -> bool (!fs !exec !try)
+  (let* ((tmp (cat out ".tmp-" (s/bytes-to-hex (sys-random-bytes 8))))
+         (r (sh/exec-cmd (link-argv os (if (fx> (len (opts-cc o)) 0) (opts-cc o) "cc") tmp objs) "")))
+    (if (and (fx= (at r 0) 0) (sys-rename tmp out)) t
+      (progn (sys-unlink tmp)
+             (error (cat "build_mock_libcuda: mock libcuda library failed (rc=" (str (at r 0))
+                          "): " (at r 1) (at r 2)
+                          "; any previous library is untouched"))))))
 
 ;; Compiles the DSO object. The prefix keeps the mock's Alien lifecycle exports from
 ;; interposing on the other mocks or on the ML runtime in the same process.
@@ -280,9 +305,7 @@
             (let ((obj (sh/path-join stage "mock_libcuda_dso.o")))
               (leaf! o dir)
               (dso-obj! o surface obj)
-              (step! "mock libcuda library"
-                (link-argv os (if (fx> (len (opts-cc o)) 0) (opts-cc o) "cc") out
-                           (list obj storage (sh/path-join dir "mock_libcuda_fs.o")))))
+              (link-shared! o os out (list obj storage (sh/path-join dir "mock_libcuda_fs.o"))))
             (progn (check-storage! storage delivered)
                    (dso-obj! o surface out)
                    (deliver-storage! storage delivered))))))))

@@ -283,13 +283,15 @@
 ;; when the source carries it, and a source without the seam gets a loud refusal instead of a
 ;; library that's quietly missing symbols. Direct objects get the same surface treatment
 ;; through nm when it's around, since interposing shims link that form.
-(def- builder-surfaces! ((tmp str)) -> i64 (!ffi !exec !fs-ro !io)
+(def- builder-surfaces! ((tmp str)) -> i64 (!ffi !exec !fs !fs-ro !io)
   (cuda-builder! "builder default" (list "--out" (sh/path-join tmp "mock_libcuda_default.so")))
   (cuda-builder! "builder host allocation"
     (list "--with-host-alloc" "--out" (sh/path-join tmp "mock_libcuda_host.so")))
-  (cuda-builder! "builder object"
-    (list "--omit-dtod" "--omit-dtod-async" "--rename" "cuLaunchKernel=mock_base_cuLaunchKernel"
-          "--out-obj" (sh/path-join tmp "mock_libcuda_builder.o")))
+  (let ((obj-dir (sh/path-join tmp "builder-object")))
+    (sh/mkdir-p obj-dir)
+    (cuda-builder! "builder object"
+      (list "--omit-dtod" "--omit-dtod-async" "--rename" "cuLaunchKernel=mock_base_cuLaunchKernel"
+            "--out-obj" (sh/path-join obj-dir "mock_libcuda_builder.o"))))
   (let* ((names (mbx-names (s/split-lines (read-file "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")) nil))
          (default-lib (open! tmp "mock_libcuda_default.so"))
          (host-lib (open! tmp "mock_libcuda_host.so"))
@@ -305,7 +307,7 @@
               (let ((got (nm-names (s/split-lines
                                      (run-cmd! "nm object"
                                        (list nm "-P" "--defined-only"
-                                             (sh/path-join tmp "mock_libcuda_builder.o")))) nil)))
+                                             (sh/path-join tmp "builder-object/mock_libcuda_builder.o")))) nil)))
                 (check! "builder object omit and rename" '(t nil nil nil nil)
                   (list (not (null (member "mock_base_cuLaunchKernel" got)))
                         (member "cuLaunchKernel" got) (member "cuMemcpyDtoD_v2" got)
@@ -367,6 +369,11 @@
     (write-file path src)
     (sh/chmod 493 path)
     path))
+
+;; The inode of a built output, so a test can prove a failed rebuild replaced nothing.
+(def- file-ino ((path str)) -> i64 !fs-ro
+  (let ((st (fd-fstatat -100 path 1)))
+    (if (vecp st) (at st 1) (error (cat "mock DSO ABI: cannot stat " path)))))
 ;; The Darwin link line, read from stand-in tools behind a stand-in uname. The builder has to
 ;; name Alien objects by direct path there, because -l:<file> is GNU-only and ld64 refuses it.
 (def- darwin-link! ((dir str)) -> i64 (!exec !fs !fs-ro !io !ffi)
@@ -427,7 +434,8 @@
 ;; unrelated storage object survives a shared build untouched and stops an object build,
 ;; while the identical bytes a rerun makes are welcome.
 (def- builder-guards! ((tmp str)) -> i64 (!ffi !exec !fs !fs-ro !io)
-  (let* ((dir (sh/path-join tmp "builder-guards")) (storage (sh/path-join dir "mock_libcuda_storage.o")))
+  (let* ((dir (sh/path-join tmp "builder-guards"))
+         (storage (sh/path-join dir "mock_libcuda_storage.o")))
     (sh/mkdir-p dir)
     (sh/cp-file (sh/path-join tmp "mock_libcuda_fs.o") (sh/path-join dir "mock_libcuda_fs.o"))
     (write-file storage "not a storage object")
@@ -447,20 +455,44 @@
             (check! "output can't be its own storage object" '(t t)
               (list (not (fx= (at same 0) 0))
                     (s/contains (cat (at same 1) (at same 2)) "can't be the storage or leaf object"))))
-          (sys-unlink storage)
-          (cuda-builder! "builder object after refusal" (list "--out-obj" (sh/path-join dir "mock.o")))
-          (cuda-builder! "builder object rerun"
-            (list "--rename" "cuInit=mock_base_cuInit" "--out-obj" (sh/path-join dir "mock2.o")))
-          (let* ((t0 (sys-time-ns))
-                 (scale (cuda-builder (append (many-renames 20000 nil)
-                                              (list "--out" (sh/path-join dir "scale.so")))))
-                 (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-                 (d (check! "20000 renames stay linear" '(t t t)
-                      (list (not (fx= (at scale 0) 0))
-                            (s/contains (cat (at scale 1) (at scale 2))
-                                        "expected 20000 live exports to rename, found 0")
-                            (fx< ms 5000)))))
-            (+ a b c d (darwin-link! dir) (open-abi! dir))))))))
+          (let* ((lib (sh/path-join dir "libcuda.so"))
+                 (before (read-file lib))
+                 (before-ino (file-ino lib))
+                 (badcc (fake-tool! dir "badcc" "#!/bin/sh\nexit 1\n"))
+                 (failed (cuda-builder (list "--cc" badcc "--out" lib)))
+                 (f (check! "failed link leaves the previous library untouched" '(t t t t)
+                      (list (not (fx= (at failed 0) 0))
+                            (s/contains (cat (at failed 1) (at failed 2)) "mock libcuda library failed")
+                            (equal (read-file lib) before)
+                            (fx= (file-ino lib) before-ino)))))
+            (sys-unlink storage)
+            (cuda-builder! "builder object after refusal" (list "--out-obj" (sh/path-join dir "mock.o")))
+            (cuda-builder! "builder object rerun"
+              (list "--rename" "cuInit=mock_base_cuInit" "--out-obj" (sh/path-join dir "mock2.o")))
+            (let* ((sdir (sh/path-join dir "link-dir"))
+                   (target (sh/path-join sdir "keep.txt"))
+                   (linked (sh/path-join sdir "mock_libcuda_storage.o")))
+              (sh/mkdir-p sdir)
+              (write-file target "keep")
+              (c-symlink target linked)
+              (sys-unlink target)
+              (let* ((r (cuda-builder (list "--out-obj" (sh/path-join sdir "dangling.o"))))
+                     (g (check! "object build refuses a symlink storage output" '(t t t t t)
+                          (list (not (fx= (at r 0) 0))
+                                (s/contains (cat (at r 1) (at r 2)) "is a symlink")
+                                (sh/symlink-p linked)
+                                (not (sh/file-p target))
+                                (not (sh/file-p (sh/path-join sdir "dangling.o"))))))
+                     (t0 (sys-time-ns))
+                     (scale (cuda-builder (append (many-renames 20000 nil)
+                                                  (list "--out" (sh/path-join dir "scale.so")))))
+                     (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                     (d (check! "20000 renames stay linear" '(t t t)
+                          (list (not (fx= (at scale 0) 0))
+                                (s/contains (cat (at scale 1) (at scale 2))
+                                            "expected 20000 live exports to rename, found 0")
+                                (fx< ms 5000)))))
+                (+ a b c d f g (darwin-link! dir) (open-abi! dir))))))))))
 
 ;; ---- Calling the wide cuBLAS entry points through libffi ----
 
