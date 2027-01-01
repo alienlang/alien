@@ -15,7 +15,7 @@
 
 (module json
   (export parse json-parse
-          stringify json-stringify try-stringify-at-depth
+          stringify json-stringify try-stringify-at-depth normalize-unique
           get-str json-get-str
           get-int json-get-int
           get-bool json-get-bool
@@ -1492,6 +1492,12 @@
   (def (try-stringify-at-depth a) ((val a) (start-depth i64)) -> (pair bool str)
     (let ((sd (if (fx< start-depth 0) 0 start-depth)))
       (write-top val sd nil)))
+
+  ;; Normalize JSON in map key order and reject duplicate decoded keys at every depth.
+  ;; Fractions and exponents use binary64. This does not implement RFC 8785.
+  (def normalize-unique ((s str)) -> (pair bool str)
+    (let ((parsed (parse-unique s)))
+      (if (car parsed) (try-stringify-at-depth (cdr parsed) 0) (cons nil (json-node (cdr parsed))))))
 
   ;; Serializes any Alien value to RFC 8259 JSON (non-finite floats -> null, depth <= 128, coerced keys deduplicated).
   (def (stringify a) ((val a)) -> str

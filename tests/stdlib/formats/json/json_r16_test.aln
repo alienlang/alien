@@ -706,6 +706,15 @@
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
+    (assert-equal "stable nested keys" (cons t "{\"a\":[{\"a\":1,\"b\":2},0],\"z\":3}")
+      (json/normalize-unique " {\"z\":3,\"a\":[{\"b\":2,\"a\":1},0]} "))
+    (assert-equal "reject decoded duplicate" nil (car (json/normalize-unique "[{\"a\":1,\"\\u0061\":2}]")))
+    (assert-equal "normalize large integer" (cons t "9007199254740993") (json/normalize-unique " 9007199254740993 "))
+    (assert-equal "normalize null and false" (cons t "[null,false]") (json/normalize-unique "[null, false]"))
+    (assert-equal "reject float overflow" nil (car (json/normalize-unique "1e999")))
+    (assert-equal "key order independent" (json/normalize-unique "{\"a\":1,\"b\":2}")
+      (json/normalize-unique "{\"b\":2,\"a\":1}"))
+    (assert-equal "reject trailing input" nil (car (json/normalize-unique "{}[]")))
     (test-escape-cuts 3)
     (test-exponent-guards '(("0" . 0.0) ("1" . 100000.0) ("12" . 1200000.0)
                             ("-0" . -0.0) ("-5" . -500000.0) ("-12" . -1200000.0)
