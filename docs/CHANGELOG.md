@@ -24,8 +24,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   because every build and test already uses the shipped Typed Alien-S copy. The Pure-Alien CUPTI gate that replaced the C
   shim also audits through the libcupti the program actually linked, since a search path could otherwise shadow that copy
   with an unversioned or newer one, and its Makefile rule passes the caller's `ALIEN_IR_VERIFY` to the compiler. The gate
-  counts loaded objects by base address rather than probing names, so two separately loaded copies refuse at `-7` even
-  when they share a soname, which the suite proves with a renamed byte copy a name probe couldn't see.
+  counts loaded objects by their program headers rather than probing names or trusting a relocation bias, so two
+  separately loaded copies refuse at `-7` even when they share a soname or a bias of zero, and it copies the one copy's
+  loader name under the loader's lock so a close right after the walk can't leave it reading freed memory. Its callback
+  reads a direct index the subscribe built, which makes an armed miss 5.05x faster than the retired shim in an
+  interleaved mock benchmark (4.786 ns against 24.159 ns at the median).
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.

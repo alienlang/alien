@@ -18,7 +18,10 @@
 ;;; Child processes also put a libcupti.so.12 in the process before the gate loads, while a working
 ;;; libcupti.so.13 shadows it on LD_LIBRARY_PATH under both the unversioned and the newer name. The
 ;;; gate has to audit through the loaded copy, refuse a loaded copy that can't serve instead of
-;;; falling back, and refuse two loaded copies outright. Two of those children load a byte copy of
+;;; falling back, and refuse two loaded copies outright. One pair is linked at different preferred
+;;; addresses, where both copies report a relocation bias of zero, and a preloaded interposer
+;;; closes the only copy the moment the loader walk returns so Memcheck can prove the gate kept
+;;; its own copy of the name. Two of those children load a byte copy of
 ;;; the libcupti.so.12 mock under an unrelated file name, so they share the exact soname while
 ;;; their names give nothing away: alone, the gate has to find that copy by its DT_SONAME, and
 ;;; beside the linked one it has to refuse both at -7, which a soname probe couldn't even see. The build checks name a recording
@@ -206,8 +209,10 @@
 ;; Mode 3 is mode 1 with one callback renamed away. Mode 0 withholds most CUPTI symbols so resolution has to fail, and mode 2 exports only the host
 ;; interposer's arm entry point, which is the partial interposer a child process checks. A soname,
 ;; when the caller gives one, is the real thing a DT_NEEDED entry would carry, so the loaded-copy
-;; children test loader identity rather than a filename that merely looks versioned.
-(def- build-mock! ((alien str) (cc str) (dir str) (out str) (mode i64) (soname str)) -> str (!fs !fs-ro !exec)
+;; children test loader identity rather than a filename that merely looks versioned. Extra linker
+;; arguments let one pair carry different preferred addresses, which is how two copies end up
+;; sharing a relocation bias.
+(def- build-mock! ((alien str) (cc str) (dir str) (out str) (mode i64) (soname str) (extra (list str))) -> str (!fs !fs-ro !exec)
   (let ((src (sh/path-join dir "mock.als")))
     (sh/mkdir-p dir)
     (write-file src (forms-text (mock-src)))
@@ -227,7 +232,7 @@
                         (if (fx= mode 2) (list (th/jump "ad_host_alloc_guard_reset_and_arm" "mk_host_arm" t)) nil))
                       (list (th/call "mk_call") (th/names "mk_name" (if (fx= mode 3) (short-names (mock-names) 0) (mock-names)))
                             (th/addr "mk_words_at" "mk_words" nil) (th/addr "mk_thread_at" "mk_thread" nil))))
-      (append (th/shared) (if (equal soname "") nil (list (cat "-Wl,-soname," soname)))))
+      (append (th/shared) (append (if (equal soname "") nil (list (cat "-Wl,-soname," soname))) extra)))
     out))
 
 ;; The loaded gate and mock, plus the paths the environment will name.
@@ -291,6 +296,15 @@
 ;; that a refused resolution forgot to close. Linux only, as the thunks themselves are.
 (def- mapped? ((needle str)) -> bool !fs-ro
   (fx>= (string-find (read-file "/proc/self/maps") needle 0) 0))
+;; True when one maps line starts at addr and names path, which is how the equal-bias child proves
+;; the loader really honored a preferred address instead of placing the copy somewhere else.
+(def- line-at? ((lines (list str)) (addr str) (path str)) -> bool
+  (cond ((null lines) nil)
+        ((and (s/starts-with (car lines) (cat addr "-")) (s/contains (car lines) path)) t)
+        (t (line-at? (cdr lines) addr path))))
+;; True when this process has path mapped starting at the hexadecimal address addr.
+(def- mapped-at? ((addr str) (path str)) -> bool !fs-ro
+  (line-at? (s/split-lines (read-file "/proc/self/maps")) addr path))
 ;; The ten counters with one hit in family fam and nothing anywhere else.
 (def- unit ((fam i64) (i i64)) -> (list i64)
   (if (fx>= i 10) nil (cons (if (fx= i fam) 1 0) (unit fam (fx+ i 1)))))
@@ -322,6 +336,22 @@
 (def- child! ((name str) (env any) (args (list str))) -> bool (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 240 env (cons (car (sys-argv)) args) "")))
     (expect name (list (at r 0) (fx>= (string-find (at r 1) "CHILD_OK" 0) 0) (at r 2)) (list 0 t ""))))
+;; The same child under Memcheck, when this host has it. Definite and indirect leaks count as
+;; errors beside invalid reads, and the summary line has to say zero, so a quiet exit from a
+;; Valgrind that never really ran can't pass for a clean one.
+(def- valgrind-child! ((name str) (env any) (args (list str))) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] Memcheck child: valgrind not found") t)
+      (let ((r (sh/exec-timeout 600 (cons (cons "DEBUGINFOD_URLS" "") env)
+                 (append (list vg "--tool=memcheck" "--leak-check=full" "--show-leak-kinds=all"
+                               "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                               (car (sys-argv)))
+                         args) "")))
+        (expect name
+          (list (at r 0) (fx>= (string-find (at r 1) "CHILD_OK" 0) 0)
+                (fx>= (string-find (at r 2) "ERROR SUMMARY: 0 errors" 0) 0))
+          (list 0 t t))))))
 
 ;; Everything that has to fail closed before a working CUPTI appears: no library, bad policies, a
 ;; library without the symbols, and tables that are short by one callback at either end.
@@ -420,6 +450,8 @@
   (fire! r 2 200 -1)
   (fire! r 2 201 0)
   (fire! r 1 4095 0)
+  (fire! r 2 4096 0)
+  (fire! r 1 8192 0)
   (expect "decoys, exits, null and foreign domains" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 0))
   (expect "clean strict verdict" (gate-i64 r "ad_cg_verdict") 0)
   (fire! r 2 200 0)
@@ -533,6 +565,131 @@
 (def- check-exports! ((r Rig) (xs (list (pair str str)))) -> bool !ffi
   (if (null xs) t (progn (sym-of (rig-gate r) (car (car xs))) (check-exports! r (cdr xs)))))
 
+
+;; Typed Alien-S forms of a dl_iterate_phdr interposer. Word 0 caches the real function, word 1
+;; names a handle to close as soon as the real walk returns, and words 2 and 3 record that close.
+;; Closing a library between the walk and the probes otherwise takes a racing thread and luck,
+;; while this makes that exact interleaving happen on every run.
+(def- phdr-hook-src () -> any
+  '((extern-leaf hk_call ((fn i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+    (extern-leaf hk_name ((i i64)) -> i64)
+    (extern-leaf c_dlsym "dlsym" ((handle i64) (name i64)) -> i64)
+    (extern-leaf c_dlclose "dlclose" ((handle i64)) -> i32)
+    (static-buf hk_words 64 :align 64 :export)
+    ;; Word i of the interposer state.
+    (def- word ((i i64)) -> i64 (return (load-u64 hk_words (* i 8))))
+    ;; Stores v in word i.
+    (def- set_word ((i i64) (v i64)) -> void (put-u64! hk_words (* i 8) v))
+    ;; Word i, for the test.
+    (def hk_s_get ((i i64)) -> i64 (return (call-leaf word i)))
+    ;; Sets word i, for the test.
+    (def hk_s_set ((i i64) (v i64)) -> void (call-leaf set_word i v))
+    ;; Runs the real walk through RTLD_NEXT, then closes the armed handle before answering. The
+    ;; handle clears first, so a later walk in the same process closes nothing.
+    (def hk_iter ((cb i64) (data i64)) -> i32
+      (if (= (call-leaf word 0) 0)
+        (call-leaf set_word 0 (call-leaf c_dlsym -1 (call-leaf hk_name 0))))
+      (let ((rc i64 (call-leaf hk_call (call-leaf word 0) cb data 0 0 0 0)))
+        (if (!= (call-leaf word 1) 0)
+          (let ((h i64 (call-leaf word 1)))
+            (call-leaf set_word 1 0)
+            (call-leaf set_word 2 (call-leaf c_dlclose h))
+            (call-leaf set_word 3 (+ (call-leaf word 3) 1))))
+        (return rc)))))
+
+;; Builds the preload interposer that closes a library right after a loader walk.
+(def- build-phdr-hook! ((alien str) (cc str) (dir str) (out str)) -> str (!fs !fs-ro !exec)
+  (let ((src (sh/path-join dir "phdr_hook.als")))
+    (sh/mkdir-p dir)
+    (write-file src (forms-text (phdr-hook-src)))
+    (th/build! alien cc (th/target) dir out
+      (list (th/leaves (list src)
+              (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf" "hk_call:7,hk_name:1,dlsym:2,dlclose:1")))
+      (list (th/jump "dl_iterate_phdr" "hk_iter" t) (th/jump "hk_get" "hk_s_get" t)
+            (th/jump "hk_set" "hk_s_set" t) (th/call "hk_call")
+            (th/names "hk_name" (list "dl_iterate_phdr")))
+      (th/shared))
+    out))
+
+;; Leaves that drive the gate's own header arithmetic with tagged addresses. No host here can map
+;; a library at 0xb4 in its top byte, so the probe joins the shipped leaf source and calls the
+;; private helpers directly: a synthetic PT_LOAD and PT_DYNAMIC sit in real buffers, while the
+;; base carries the tag and the header fields wrap around to those buffers exactly as relocated
+;; addresses would. A signed comparison anywhere on that path loses the soname.
+(def- probe-src () -> any
+  '((extern-leaf pb_phdr_at () -> i64)
+    (extern-leaf pb_buf_at () -> i64)
+    (static-buf pb_phdr 128 :align 64 :export)
+    (static-buf pb_buf 512 :align 64 :export)
+    ;; Program header i: type, virtual address, and file size at their Elf64 offsets.
+    (def- pb_set_phdr ((i i64) (ty i64) (va i64) (sz i64)) -> void
+      (put-u32! pb_phdr (* i 56) ty)
+      (put-u64! pb_phdr (+ (* i 56) 16) va)
+      (put-u64! pb_phdr (+ (* i 56) 32) sz))
+    ;; Dynamic entry i of the synthetic object, whose entries start 128 bytes into the buffer.
+    (def- pb_entry ((i i64) (tag i64) (val i64)) -> void
+      (put-u64! pb_buf (+ 128 (* i 16)) tag)
+      (put-u64! pb_buf (+ 136 (* i 16)) val))
+    ;; How many of four string-table spellings str_addr_of places correctly: a tagged relocated
+    ;; table, the same table as a file address, a relocated table that crosses the sign boundary
+    ;; above its base, and a table outside every load that has to stay refused.
+    (def pb_s_str_cases () -> i64
+      (call-leaf pb_set_phdr 0 1 0 4096)
+      (let ((tagged i64 0xb400000000100000) (edge i64 0x7ffffffffffffe00) (n i64 0)
+            (phdr i64 (call-leaf pb_phdr_at)))
+        (if (= (call-leaf str_addr_of tagged phdr 1 (+ tagged 512) 32) (+ tagged 512)) (set! n (+ n 1)))
+        (if (= (call-leaf str_addr_of tagged phdr 1 512 32) (+ tagged 512)) (set! n (+ n 1)))
+        (if (= (call-leaf str_addr_of edge phdr 1 (+ edge 512) 32) (+ edge 512)) (set! n (+ n 1)))
+        (if (= (call-leaf str_addr_of tagged phdr 1 (+ tagged 8192) 32) 0) (set! n (+ n 1)))
+        (return n)))
+    ;; 1 when the gate recognizes the soname of a synthetic libcupti.so.12 whose base carries the
+    ;; 0xb4 tag. Its dynamic section and string table are real bytes, reached only through the
+    ;; tagged base and the virtual addresses the probe derives from it.
+    (def pb_s_soname () -> i64
+      (let ((base i64 0xb400000000100000) (buf i64 (call-leaf pb_buf_at)))
+        (let ((dyn i64 (- (+ buf 128) base)) (i i64 0) (done i64 0))
+          (call-leaf pb_set_phdr 0 1 dyn 256)
+          (call-leaf pb_set_phdr 1 2 dyn 64)
+          (call-leaf pb_entry 0 5 (+ dyn 128))
+          (call-leaf pb_entry 1 10 32)
+          (call-leaf pb_entry 2 14 1)
+          (call-leaf pb_entry 3 0 0)
+          (put! pb_buf 256 0)
+          (while (= done 0)
+            (let ((b i64 (call-leaf byte_at (+ (call-leaf cg_name 2) i))))
+              (put! pb_buf (+ 257 i) b)
+              (if (= b 0) (set! done 1) (set! i (+ i 1)))))
+          (return (call-leaf known_name (call-leaf soname_at base (call-leaf pb_phdr_at) 2))))))))
+
+;; Builds the shipped gate leaves with the tagged-address probe joined to them, plus the thunks
+;; those leaves name. Only the four library names matter here, since nothing subscribes.
+(def- build-probe! ((alien str) (cc str) (dir str) (out str)) -> str (!fs !fs-ro !exec)
+  (let ((src (sh/path-join dir "probe.als")))
+    (sh/mkdir-p dir)
+    (write-file src (forms-text (append (g/cupti-leaf-src) (probe-src))))
+    (th/build! alien cc (th/target) dir out
+      (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_cupti.als" src)
+              (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf" "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,dl_iterate_phdr:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_phdr_at:0,cg_real_at:0,cg_loaded_at:0,pb_phdr_at:0,pb_buf_at:0")))
+      (list (th/jump "pb_str_cases" "pb_s_str_cases" t) (th/jump "pb_soname" "pb_s_soname" t)
+            (th/call "cg_call")
+            (th/names "cg_name" (list "libcupti.so" "libcupti.so.13" "libcupti.so.12" "libcupti.so.11.8"))
+            (th/addr "cg_cb_at" "cg_on_call" nil) (th/addr "cg_phdr_at" "cg_on_phdr" nil)
+            (th/addr "cg_real_at" "cg_real" nil) (th/addr "cg_loaded_at" "cg_loaded_name" nil)
+            (th/addr "pb_phdr_at" "pb_phdr" nil) (th/addr "pb_buf_at" "pb_buf" nil))
+      (th/shared))
+    out))
+
+;; Tagged AArch64 addresses reach the soname arithmetic without turning into negative numbers.
+(def- check-tagged! ((path str)) -> bool !ffi
+  (let ((probe (c-dlopen path 2)))
+    (expect "tagged probe loads" (not (= probe 0)) t)
+    (expect "tagged string tables"
+      (call-c-fn (c-fn () -> i64) (sym-of probe "pb_str_cases")) 4)
+    (expect "soname under a tagged base"
+      (call-c-fn (c-fn () -> i64) (sym-of probe "pb_soname")) 1)
+    (c-dlclose probe)
+    t))
+
 ;; A child whose loader maps a libcupti through a real --no-as-needed DT_NEEDED entry before
 ;; the gate subscribes, which is exactly the diffusion program's arrangement. The consumer
 ;; libraries carry that entry because the test binary itself links no CUPTI, while
@@ -626,10 +783,53 @@
        (c-dlclose b)
        t))))
 
+
+;; A child that loads two valid copies with the same soname, linked at preferred addresses
+;; 0x40000000 and 0x50000000. The loader honors both, so dlpi_addr is zero for each and a gate
+;; counting by relocation bias sees one copy where there are two. The maps lines prove the
+;; addresses first, since a loader that placed them elsewhere wouldn't test anything, and then
+;; the gate has to refuse at -7 with neither copy scanned or subscribed.
+(def- child-bias! ((r Rig) (a str) (b str)) -> bool (!io !fs-ro !ffi)
+  (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+  (let ((ha (c-dlopen a 2)) (hb (c-dlopen b 2)))
+    (expect "equal-bias copies load apart"
+      (list (not (= ha 0)) (not (= hb 0)) (not (= ha hb))
+            (mapped-at? "40000000" a) (mapped-at? "50000000" b))
+      (list t t t t t))
+    (refused! r "two loaded copies with the same relocation bias" -7)
+    (expect "neither equal-bias copy was scanned or subscribed"
+      (list (word-of ha 19) (word-of ha 6) (word-of hb 19) (word-of hb 6)) '(0 0 0 0))
+    (c-dlclose ha)
+    (c-dlclose hb)
+    t))
+
+;; Interposer word i.
+(def- hook-word ((lib int) (i i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (sym-of lib "hk_get") i))
+
+;; A child whose only libcupti closes the moment the gate's loader walk returns, which is what
+;; a thread unloading its own library can do to a concurrent subscribe. The gate copied the
+;; loader's name under the lock, so its RTLD_NOLOAD probes simply find nothing and it refuses at
+;; -2. Keeping the loader's pointer instead reads a freed string here, and the Memcheck run of
+;; this same child is what turns that difference into a failure anyone can see.
+(def- child-unload! ((r Rig) (hook-path str) (linked str)) -> bool (!io !fs-ro !ffi)
+  (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+  (let ((hook (c-dlopen hook-path 2)) (mock (c-dlopen linked 2)))
+    (expect "unload child libraries load" (list (not (= hook 0)) (not (= mock 0))) (list t t))
+    (call-c-fn (c-fn (i64 i64) -> void) (sym-of hook "hk_set") 1 mock)
+    (refused! r "the only copy closed right after the walk" -2)
+    (expect "the walk really lost its copy"
+      (list (hook-word hook 3) (hook-word hook 2) (mapped? linked) (c-dlopen linked 6))
+      (list 1 0 nil 0))
+    (c-dlclose hook)
+    (c-dlclose (rig-gate r))
+    t))
+
 ;; One child-process check. "default" subscribes with no library variable set and expects the
 ;; search to settle on the working spelling its argument names, having closed every symbol-poor
 ;; candidate in front of it, then fires a record through that library. "host" loads an
-;; interposer with only its arm entry point, which init has to refuse without a fault.
+;; interposer with only its arm entry point, which init has to refuse without a fault. "bias" and
+;; "unload" cover two copies sharing a relocation bias and one copy closing right after the walk.
 (def- child-main ((args (list str))) -> i64 (!io !fs-ro !ffi)
   (let* ((gate (c-dlopen (nth 1 args) 2))
          (r (make-rig gate 0 "" "" "" (nth 1 args) "" "")))
@@ -639,6 +839,8 @@
        (child-linked! r (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
       ((equal (car args) "twin")
        (child-twin! r (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
+      ((equal (car args) "bias") (child-bias! r (nth 2 args) (nth 3 args)))
+      ((equal (car args) "unload") (child-unload! r (nth 2 args) (nth 3 args)))
       ((equal (car args) "default")
        (let ((winner (nth 3 args)))
          (library! (nth 2 args))
@@ -790,11 +992,12 @@
          (search (sh/path-join dir "search")) (search118 (sh/path-join dir "search118"))
          (linked-dir (sh/path-join dir "linked")) (shadow (sh/path-join dir "shadow")))
     (g/build-cupti-gate! alien cc (sh/path-join dir "gate") gate)
-    (build-mock! alien cc (sh/path-join dir "mock") mock 1 "")
-    (build-mock! alien cc (sh/path-join dir "partial") partial 0 "")
-    (build-mock! alien cc (sh/path-join dir "host") host 2 "")
-    (build-mock! alien cc (sh/path-join dir "short") short 3 "")
+    (build-mock! alien cc (sh/path-join dir "mock") mock 1 "" nil)
+    (build-mock! alien cc (sh/path-join dir "partial") partial 0 "" nil)
+    (build-mock! alien cc (sh/path-join dir "host") host 2 "" nil)
+    (build-mock! alien cc (sh/path-join dir "short") short 3 "" nil)
     (check-builds! alien cc dir)
+    (check-tagged! (build-probe! alien cc (sh/path-join dir "tagged") (sh/path-join dir "libtagged_probe.so")))
     (sh/mkdir-p search)
     (sh/cp-file partial (sh/path-join search "libcupti.so"))
     (sh/cp-file mock (sh/path-join search "libcupti.so.13"))
@@ -821,8 +1024,8 @@
     (sh/mkdir-p linked-dir)
     (sh/mkdir-p shadow)
     (let ((linked (sh/path-join linked-dir "libcupti.so.12")))
-      (build-mock! alien cc (sh/path-join dir "linked-mock") linked 1 "libcupti.so.12")
-      (build-mock! alien cc (sh/path-join dir "shadow-mock") (sh/path-join shadow "libcupti.so") 1 "libcupti.so.13")
+      (build-mock! alien cc (sh/path-join dir "linked-mock") linked 1 "libcupti.so.12" nil)
+      (build-mock! alien cc (sh/path-join dir "shadow-mock") (sh/path-join shadow "libcupti.so") 1 "libcupti.so.13" nil)
       (sh/cp-file (sh/path-join shadow "libcupti.so") (sh/path-join shadow "libcupti.so.13"))
       (let ((consumer (consumer! cc linked linked-dir (sh/path-join dir "libconsumer12.so")))
             (rival (consumer! cc (sh/path-join shadow "libcupti.so") shadow (sh/path-join dir "libconsumer13.so"))))
@@ -848,7 +1051,30 @@
           (child! "two loaded CUPTI copies with the same soname refuse"
             (list (cons "LD_LIBRARY_PATH" shadow)
                   (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
-            (list "twin" gate linked twin shadow "both" consumer)))))
+            (list "twin" gate linked twin shadow "both" consumer)))
+        ;; Both copies carry the same soname and different preferred addresses, so the loader
+        ;; maps each exactly where its linker asked and reports a zero bias for both.
+        (sh/mkdir-p (sh/path-join dir "bias-a"))
+        (sh/mkdir-p (sh/path-join dir "bias-b"))
+        (let ((bias-a (sh/path-join dir "bias-a/libcupti.so.12"))
+              (bias-b (sh/path-join dir "bias-b/libcupti.so.12"))
+              (hook (build-phdr-hook! alien cc (sh/path-join dir "phdr-hook")
+                      (sh/path-join dir "libphdr_hook.so"))))
+          (build-mock! alien cc (sh/path-join dir "bias-a-mock") bias-a 1 "libcupti.so.12"
+            (list "-Wl,-Ttext-segment=0x40000000"))
+          (build-mock! alien cc (sh/path-join dir "bias-b-mock") bias-b 1 "libcupti.so.12"
+            (list "-Wl,-Ttext-segment=0x50000000"))
+          (child! "two loaded CUPTI copies with the same relocation bias refuse"
+            (list (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+            (list "bias" gate bias-a bias-b))
+          (child! "the only loaded CUPTI closed right after the walk"
+            (list (cons "LD_PRELOAD" hook) (cons "AD_CUPTI_GATE_LIBRARY" nil)
+                  (cons "AD_CUPTI_GATE_POLICY" nil))
+            (list "unload" gate hook linked))
+          (valgrind-child! "Memcheck: the gate reads only its own copy of the loader name"
+            (list (cons "LD_PRELOAD" hook) (cons "AD_CUPTI_GATE_LIBRARY" nil)
+                  (cons "AD_CUPTI_GATE_POLICY" nil))
+            (list "unload" gate hook linked)))))
     (child! "partial interposer" nil (list "host" gate host))
     (let ((r (make-rig (c-dlopen gate 2) (c-dlopen mock 2) mock partial dir gate host short)))
       (expect "libraries load" (list (not (= (rig-gate r) 0)) (not (= (rig-mock r) 0))) (list t t))

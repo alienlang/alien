@@ -13,7 +13,10 @@ HOST_ABS       := $(abspath $(HOST_BUILD_DIR))
 ALIEN_DEP      := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_DEP  := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
 VERIFIER_DEP   := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
-ALS_TOOL_KEY   := $(ALIEN_DEP)|$(ALIEN_RUN_DEP)|$(VERIFIER_DEP)
+# The stamp key names every tool and input directory a leaf build reads through a variable, the
+# linker driver and the library directory included. A warm build that changed only CC or ALIEN_LIB
+# used to exit 0 without running anything, because no prerequisite had a newer timestamp.
+ALS_TOOL_KEY   := $(ALIEN_DEP)|$(ALIEN_RUN_DEP)|$(VERIFIER_DEP)|$(CC)|$(abspath $(ALIEN_LIB))
 ALS_TOOL_STAMP := $(HOST_BUILD_DIR)/.ad_als.tools
 ALS_DIR        := ../rt_aln/engines
 
@@ -108,10 +111,15 @@ $(HOST_BUILD_DIR)/ad_%.o: $(ALS_DIR)/engine_diffusion_%.als Makefile $(ALIEN_DEP
 
 # The preload library: the allocator hooks of ad_malloc_interpose.als over that policy, linked without any C.
 AD_ROOT        := $(abspath ../../..)
+# Every module a build script reaches through abi_thunks, its own imports included. Listing
+# abi_thunks alone left a warm build stale when elf.aln or binfmt_wire.aln changed under it.
+AD_THUNK_DEPS  := $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_LIB)/binary_mods/elf.aln \
+                  $(ALIEN_LIB)/binary_mods/binfmt_wire.aln $(ALIEN_LIB)/common_util.aln \
+                  $(ALIEN_LIB)/result.aln $(ALIEN_LIB)/sh.aln $(ALIEN_LIB)/str.aln
 AD_HOOK_SRCS   := ad_malloc_interpose.als $(ALS_DIR)/engine_diffusion_interpose.als build_interpose.aln \
-                  $(ALIEN_LIB)/devtools_mods/abi_thunks.aln
+                  $(AD_THUNK_DEPS)
 AD_HOOK_DEPS   := $(AD_HOOK_SRCS) Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP)
-AD_HOOK_BUILD   = cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+AD_HOOK_BUILD   = cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir "$(abspath $(ALIEN_LIB))" \
                   ext/ml/diffusion/build_interpose.aln "$(HOST_ABS)/$(notdir $@)"
 
 $(HOST_BUILD_DIR)/libad_malloc_interpose.so: $(AD_HOOK_DEPS) | $(HOST_BUILD_DIR)
@@ -311,12 +319,16 @@ test-audit-kernels: $(ALIEN_DEP) | $(HOST_BUILD_DIR)
 # the gate walks the loader's objects with dl_iterate_phdr, counting a copy when its loader name
 # or its own DT_SONAME matches, so a copy loaded under an unrelated file name still counts. One
 # loaded copy is the only candidate and gets no disk fallback when it can't serve, while two
-# copies at distinct base addresses refuse at -7 instead of letting soname order guess. The disk
-# search runs only when nothing is loaded at all. ALIEN_IR_VERIFY travels with the other tools, as
-# it does for the audit kernels above: the rule depends on the resolved tools and on the tool
-# stamp, so naming a different compiler, runner or verifier rebuilds the gate with those tools.
-$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_LIB)/str.aln $(ALIEN_LIB)/sh.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) Makefile | $(BUILD_DIR)
-	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" ALIEN_IR_VERIFY="$(abspath $(VERIFIER_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+# copies in distinct mappings refuse at -7 instead of letting soname order guess, since dlpi_addr
+# is only a relocation bias and the gate compares program headers. The disk search runs only when
+# nothing is loaded at all. ALIEN_IR_VERIFY travels with the other tools, as it does for the audit
+# kernels above: the rule depends on the resolved tools, on every module the build script reaches,
+# and on the tool stamp, so naming a different compiler, runner, verifier, linker driver or
+# library directory rebuilds the gate with those inputs. The recipe resolves ALIEN_LIB to an
+# absolute path because it runs at the repository root, where a relative override would point
+# somewhere else entirely.
+$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(AD_THUNK_DEPS) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) Makefile | $(BUILD_DIR)
+	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" ALIEN_IR_VERIFY="$(abspath $(VERIFIER_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir "$(abspath $(ALIEN_LIB))" \
 	  --lib-dir ext/ml/rt_aln/cuda ext/ml/diffusion/build_cupti_gate.aln "$(abspath $@)"
 
 $(BUILD_DIR)/ad_cupti_gate_aln.o: ad_cupti_gate.aln ad_slab_c_bridge.aln diff_slab.aln | $(BUILD_DIR)
