@@ -1,0 +1,238 @@
+;;; Session line commands for the pure CPU bridge, beyond PING, SYNC and SHUTDOWN.
+;;;
+;;; The bridge dispatcher answers three control verbs today, which is why
+;;; ml.runtime_ffi can't open a session at all: rtf-start calls INFO right after
+;;; creating the runtime and treats a refusal as a failed start. This module
+;;; owns the session-state surface that doesn't need a verb session behind it,
+;;; and nothing else. It formats INFO through wire.daemon_info_telemetry, so
+;;; the 123 fields, their order, their ranges and their derived counters can't
+;;; drift from the daemon's, and it takes its counters from the caller rather
+;;; than reading session offsets, because the registry's layout belongs to the
+;;; exports module.
+;;;
+;;; Served here: INFO, VERSION, SET_DETERMINISTIC, SET_TF32, RESET_PEAK,
+;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and SLOT_INFO. There are no CAPS or
+;;; LIST verbs on this wire, so none are invented here. EPOCH_PUSH, EPOCH_KEEP
+;;; and EPOCH_POP aren't here either: a pop frees tensors and detaches live
+;;; DLPack exports, which makes it session work rather than a query, and
+;;; wire.core_admin_verbs already implements it against a real tensor table.
+;;; Blob, plan, batch and compute verbs stay where they are for the same reason.
+;;;
+;;; Two things the caller has to supply honestly. The directories must be real,
+;;; since the C library creates a session directory and a cache directory at
+;;; create time and clients read session_dir back out of INFO; wire.session_dir
+;;; and wire.cache_dir already do that work. The thread counts must also be
+;;; real, and a bridge that starts no worker pool should pass zero rather than
+;;; a number it hopes is true. Peak bytes live in the command state and rise on
+;;; every command, so a caller that only dispatches lines still reports a peak
+;;; that covers the tensors it uploaded between them.
+;;;
+;;; Hooking this up in libalien_ml_rt_exports.aln, once the exports settle:
+;;;
+;;;   1. Import bridge.libalien_ml_rt_session_cmd, and keep one command state
+;;;      plus the two directory paths per session. The extension blocks on slot
+;;;      zero are the natural home, since destroy already frees them, but the
+;;;      session directory itself has to be removed there too.
+;;;   2. In dispatch and dispatch-b, before the unsupported fallthrough, split
+;;;      at most 18 argument tokens and call bridge-session-line with the facts
+;;;      read from the session header. A nil answer means the verb isn't ours,
+;;;      so the existing fallthrough still speaks for it.
+;;;   3. Store the returned state and hand the line to emit-dispatched, which
+;;;      already gives post-dispatch replies the right overflow text. SLOT_INFO
+;;;      needs the registry's tensor lookup, so it arrives as a callback.
+;;;
+;;; That isn't quite three lines, and step 1 is the reason: without directories
+;;; INFO would have to invent paths, which is worse than refusing it.
+
+(module bridge.libalien_ml_rt_session_cmd
+  (import wire.daemon_info_telemetry :as info)
+  (import str :as s)
+  (export BridgeSessionFacts BridgeCmdState make-bridgesessionfacts make-bridgecmdstate bridge-cmd-new bridge-session-verbs
+          bridge-session-verb? bridge-session-info bridge-session-cmd bridge-session-line
+          bridge-slot-info bridge-cmd-peak bridge-cmd-deterministic? bridge-cmd-pool-cap)
+
+  ;; What the caller knows about one live CPU session when a line arrives.
+  ;; Handles and bytes count slot tensors only, since the bridge keeps no
+  ;; dynamic tables, and the telemetry module derives the published totals.
+  (struct BridgeSessionFacts (handles int) (bytes int) (threads i64) (pool-threads i64)
+                              (session-dir str) (cache-dir str))
+
+  ;; The switches and counters these verbs own. Pool bytes stay zero because a
+  ;; CPU context holds no idle device blocks, so only the cap can change.
+  (struct BridgeCmdState (peak int) (deterministic bool) (tf32 bool) (pool-cap int))
+
+  ;; A fresh session: nothing live, no switches set, and an unbounded pool.
+  (def bridge-cmd-new () -> BridgeCmdState (make-bridgecmdstate 0 nil nil 0))
+
+  ;; Every verb this module answers, for a dispatcher that routes by name.
+  (def bridge-session-verbs () -> (list str)
+    (list "INFO" "VERSION" "SET_DETERMINISTIC" "SET_TF32" "RESET_PEAK"
+          "CU_POOL_CAP" "CU_POOL_TRIM" "CU_POOL_STATS" "SLOT_INFO"))
+
+  ;; True when a verb belongs here. SLOT_INFO still needs a tensor lookup, so
+  ;; bridge-session-cmd declines it and bridge-slot-info serves it.
+  (def bridge-session-verb? ((verb str)) -> bool (not (null (member verb (bridge-session-verbs)))))
+
+  ;; The peak the state carries.
+  (def bridge-cmd-peak ((st BridgeCmdState)) -> int (bridgecmdstate-peak st))
+
+  ;; Whether fixed-order reductions are on.
+  (def bridge-cmd-deterministic? ((st BridgeCmdState)) -> bool (bridgecmdstate-deterministic st))
+
+  ;; The configured pool cap in bytes, where zero means unbounded.
+  (def bridge-cmd-pool-cap ((st BridgeCmdState)) -> int (bridgecmdstate-pool-cap st))
+
+  ;; An error in the runtime's usual pair shape, with its wire code kept.
+  (def- err ((code str) (msg str)) -> (pair sym any) (cons 'err (cons code msg)))
+
+  ;; A parse refusal, which is what the daemon sends for bad arguments here.
+  (def- parse-err ((msg str)) -> (pair sym any) (err "ERR_PARSE" msg))
+
+  ;; The state with its peak raised to cover the bytes live right now.
+  (def- observed ((st BridgeCmdState) (facts BridgeSessionFacts)) -> BridgeCmdState
+    (if (> (bridgesessionfacts-bytes facts) (bridgecmdstate-peak st))
+      (bridgecmdstate-with-peak st (bridgesessionfacts-bytes facts))
+      st))
+
+  ;; True for a token of decimal digits, which is all a count may be.
+  (def- digits? ((x str) (i i64)) -> bool
+    (cond ((fx= (len x) 0) nil)
+          ((fx>= i (len x)) t)
+          (t (let ((b (byte x i))) (and (fx>= b 48) (fx<= b 57) (digits? x (fx+ i 1)))))))
+
+  ;; Accumulates digits exactly, or nil once the value passes the largest u64.
+  (def- u64-acc ((x str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len x))
+      acc
+      (let ((next (+ (* acc 10) (fx- (byte x i) 48))))
+        (if (> next 18446744073709551615) nil (u64-acc x (fx+ i 1) next)))))
+
+  ;; The u64 a token names, or nil when it isn't one.
+  (def- u64-of ((x str)) -> (? int) (if (digits? x 0) (u64-acc x 0 0) nil))
+
+  ;; A count no larger than max, or -1. Leading zeros pass, as in the daemon.
+  (def- count-of ((tok str) (max i64)) -> i64
+    (let ((v (u64-of tok))) (if (or (null v) (> v max) (not (fixnump v))) -1 v)))
+
+  ;; INFO for one CPU session. The telemetry module checks every field and
+  ;; derives active_handles, active_bytes, pool_bytes and cpu_fused, so a
+  ;; caller can't publish counters that disagree with their sources.
+  (def bridge-session-info ((st BridgeCmdState) (facts BridgeSessionFacts)) -> (pair sym any)
+    (let* ((live (observed st facts))
+           (base (info/daemon-info-new 'standard (bridgesessionfacts-session-dir facts)
+                                       (bridgesessionfacts-cache-dir facts))))
+      (if (eq (car base) 'err)
+        (err "ERR_INTERNAL" (cdr base))
+        (let ((snap (info/daemon-info-with-ints
+                      (cdr base)
+                      (list (cons "slot_handles" (bridgesessionfacts-handles facts))
+                            (cons "slot_bytes" (bridgesessionfacts-bytes facts))
+                            (cons "peak_bytes" (bridgecmdstate-peak live))
+                            (cons "deterministic" (if (bridgecmdstate-deterministic live) 1 0))
+                            (cons "cpu_threads" (bridgesessionfacts-threads facts))
+                            (cons "pool_threads" (bridgesessionfacts-pool-threads facts))
+                            (cons "cu_pool_cap_bytes" (bridgecmdstate-pool-cap live))))))
+          (if (eq (car snap) 'err)
+            (err "ERR_INTERNAL" (cdr snap))
+            (let ((text (info/format-daemon-info-reply (cdr snap))))
+              (if (eq (car text) 'err) (err "ERR_INTERNAL" (cdr text)) text)))))))
+
+  ;; The pool reply. Without a device the pool is always empty, so a trim frees
+  ;; nothing and every counter but the cap stays at zero.
+  (def- pool-text ((cap int)) -> str
+    (cat "freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=" (str cap)
+         " cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0"
+         " cu_pool_evictions=0 cu_pool_oom_flushes=0"))
+
+  ;; CU_POOL_CAP, CU_POOL_TRIM and CU_POOL_STATS, with the daemon's argument
+  ;; rules and messages. The cap counts MiB and tops out where the daemon's does.
+  (def- pool-cmd ((st BridgeCmdState) (verb str) (args (list str))) -> (pair any BridgeCmdState)
+    (let* ((n (length args)) (mb (if (fx= n 1) (count-of (car args) 16777216) -1)))
+      (cond
+        ((and (equal verb "CU_POOL_CAP") (fx< mb 0))
+         (cons (parse-err "CU_POOL_CAP expects a MiB count (0 = unbounded)") st))
+        ((and (equal verb "CU_POOL_TRIM") (fx> n 0) (fx< mb 0))
+         (cons (parse-err "CU_POOL_TRIM expects an optional target MiB count") st))
+        ((and (equal verb "CU_POOL_STATS") (fx> n 0))
+         (cons (parse-err "CU_POOL_STATS takes no arguments") st))
+        (t
+         (let* ((cap (if (equal verb "CU_POOL_CAP") (* mb 1048576) (bridgecmdstate-pool-cap st)))
+                (next (bridgecmdstate-with-pool-cap st cap)))
+           (cons (cons 'ok (pool-text cap)) next))))))
+
+  ;; SET_DETERMINISTIC and SET_TF32. Only the exact tokens 0 and 1 are flags.
+  (def- set-cmd ((st BridgeCmdState) (verb str) (args (list str))) -> (pair any BridgeCmdState)
+    (let ((v (cond ((not (fx= (length args) 1)) -1)
+                   ((equal (car args) "0") 0)
+                   ((equal (car args) "1") 1)
+                   (t -1))))
+      (if (fx< v 0)
+        (cons (parse-err "SET_* expects 0 or 1") st)
+        (cons (cons 'ok "")
+              (if (equal verb "SET_DETERMINISTIC")
+                (bridgecmdstate-with-deterministic st (fx= v 1))
+                (bridgecmdstate-with-tf32 st (fx= v 1)))))))
+
+  ;; One session command, answering (reply . new-state), or nil when the verb
+  ;; isn't this module's. INFO, VERSION and RESET_PEAK ignore their arguments,
+  ;; as the daemon's no-argument verbs do. A refusal keeps the state it was
+  ;; given, apart from the peak, which the live bytes already earned.
+  (def bridge-session-cmd ((st BridgeCmdState) (facts BridgeSessionFacts) (verb str) (args (list str)))
+    -> (? (pair any BridgeCmdState))
+    (let ((live (observed st facts)))
+      (cond
+        ((equal verb "INFO") (cons (bridge-session-info live facts) live))
+        ((equal verb "VERSION") (cons (cons 'ok "1.0.0") live))
+        ((or (equal verb "SET_DETERMINISTIC") (equal verb "SET_TF32")) (set-cmd live verb args))
+        ((equal verb "RESET_PEAK")
+         (cons (cons 'ok "") (bridgecmdstate-with-peak live (bridgesessionfacts-bytes facts))))
+        ((or (equal verb "CU_POOL_CAP") (equal verb "CU_POOL_TRIM") (equal verb "CU_POOL_STATS"))
+         (pool-cmd live verb args))
+        (t nil))))
+
+  ;; The whole reply line for one request, LF included, or nil when the verb
+  ;; isn't ours. An empty payload keeps the daemon's bare OK, with no trailing
+  ;; space for a client to trip over.
+  (def bridge-session-line ((st BridgeCmdState) (facts BridgeSessionFacts) (req int) (verb str)
+                             (args (list str))) -> (? (pair str BridgeCmdState))
+    (let ((got (bridge-session-cmd st facts verb args)))
+      (if (null got)
+        nil
+        (let ((r (car got)))
+          (cons (if (eq (car r) 'ok)
+                  (cat "OK " (str req) (if (equal (cdr r) "") "" (cat " " (cdr r))) "\n")
+                  (cat "ERR " (str req) " 0 " (car (cdr r)) " " (cdr (cdr r)) "\n"))
+                (cdr got))))))
+
+  ;; One slot as dtype:numel. The lookup answers nil for a handle that isn't
+  ;; live, and a handle past the fixnum range can't live in the table at all.
+  (def- (slot-text !e) ((lookup (fn (i64) (? (pair str int)) !e)) (tok str)) -> (pair sym any) !e
+    (let ((h (u64-of tok)))
+      (cond
+        ((null h) (parse-err "SLOT_INFO: bad handle"))
+        ((> h 1152921504606846975) (err "ERR_STALE_HANDLE" "SLOT_INFO: stale handle"))
+        ((not (fixnump h)) (err "ERR_STALE_HANDLE" "SLOT_INFO: stale handle"))
+        (t
+         (let ((got (lookup h)))
+           (if (null got)
+             (err "ERR_STALE_HANDLE" "SLOT_INFO: stale handle")
+             (cons 'ok (cat (car got) ":" (str (cdr got))))))))))
+
+  ;; Every slot in order, stopping at the first refusal so a bad token late in
+  ;; the list can't leak a partial answer for the handles before it.
+  (def- (slots-text !e) ((lookup (fn (i64) (? (pair str int)) !e)) (toks (list str)) (acc str))
+    -> (pair sym any) !e
+    (if (null toks)
+      (cons 'ok acc)
+      (let ((one (slot-text lookup (car toks))))
+        (if (eq (car one) 'err)
+          one
+          (slots-text lookup (cdr toks) (cat acc (if (equal acc "") "" " ") (cdr one)))))))
+
+  ;; SLOT_INFO handle [handle ...], at most sixteen. The count check comes
+  ;; first, as in C, so seventeen stale handles still answer the arity error.
+  (def (bridge-slot-info !e) ((lookup (fn (i64) (? (pair str int)) !e)) (args (list str))) -> (pair sym any) !e
+    (let ((n (length args)))
+      (if (or (fx< n 1) (fx> n 16))
+        (parse-err "SLOT_INFO expects 1..16 handles")
+        (slots-text lookup args "")))))

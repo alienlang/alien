@@ -15,6 +15,8 @@
 (import dist_nccl_core :as dist)
 (import hopper_wgmma_ctx :only (Sm90))
 (import str :as s)
+(import bridge.libalien_ml_rt_session_cmd :as cmd)
+(import wire.daemon_info_telemetry :as tel)
 
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -1205,11 +1207,84 @@
 (def- none-in? ((xs (list str)) (text str)) -> bool
   (or (null xs) (and (not (s/contains text (car xs))) (none-in? (cdr xs) text))))
 
+;; The session line commands, which need no verb session behind them. INFO goes
+;; through the daemon's telemetry module, so the checks here read it back with
+;; that module's parser rather than trusting substrings alone.
+;; One command this module must answer, unwrapped.
+(def- sess-cmd ((st any) (facts any) (verb str) (args (list str))) -> any
+  (or (cmd/bridge-session-cmd st facts verb args) (error (cat "declined " verb))))
+
+(def- test-session-cmd ((q Cell)) -> bool !ffi
+  (let* ((facts (cmd/make-bridgesessionfacts 3 4096 0 0 "/tmp/alien-ml-test" "/tmp/alien-ml-cache"))
+         (st0 (cmd/bridge-cmd-new))
+         (r (sess-cmd st0 facts "INFO" nil))
+         (text (cdr (car r)))
+         (parsed (tel/parse-daemon-info-reply text)))
+    (chk q "info ok" (eq (car (car r)) 'ok))
+    (chk q "info parses as daemon telemetry" (eq (car parsed) 'ok))
+    (eq! q "info field count" (len (tel/daemon-info-field-names 'standard "cpu")) 123)
+    (chk q "info backend first" (s/starts-with text "backend=cpu device_id=0 "))
+    (chk q "info handles" (s/contains text " active_handles=3 "))
+    (chk q "info bytes" (s/contains text " active_bytes=4096 "))
+    (chk q "info peak covers live" (s/contains text " peak_bytes=4096 "))
+    (chk q "info cpu fused" (s/contains text " cpu_fused=1 "))
+    (chk q "info dirs last" (s/ends-with text "session_dir=/tmp/alien-ml-test cache_dir=/tmp/alien-ml-cache"))
+    (chk q "info ignores arguments"
+         (equal (cdr (car (sess-cmd st0 facts "INFO" (list "junk" "more")))) text))
+    (chk q "info refuses an invented directory"
+         (eq (car (cmd/bridge-session-info st0 (cmd/make-bridgesessionfacts 0 0 0 0 "" "/tmp/c"))) 'err))
+    (eq! q "version" (cdr (car (sess-cmd st0 facts "VERSION" nil))) "1.0.0")
+    (chk q "unknown verb declines" (null (cmd/bridge-session-cmd st0 facts "GEMM" nil)))
+    (chk q "caps was never a verb" (null (cmd/bridge-session-cmd st0 facts "CAPS" nil)))
+    (chk q "epochs need a tensor table" (null (cmd/bridge-session-cmd st0 facts "EPOCH_POP" (list "0"))))
+    (let* ((on (sess-cmd st0 facts "SET_DETERMINISTIC" (list "1")))
+           (st1 (cdr on)))
+      (chk q "deterministic on" (cmd/bridge-cmd-deterministic? st1))
+      (chk q "info shows the switch"
+           (s/contains (cdr (car (sess-cmd st1 facts "INFO" nil))) " deterministic=1 "))
+      (chk q "bad flag refuses" (eq (car (car (sess-cmd st1 facts "SET_DETERMINISTIC" (list "2")))) 'err))
+      (chk q "missing flag refuses" (eq (car (car (sess-cmd st1 facts "SET_TF32" nil))) 'err))
+      (chk q "a refusal keeps the switch"
+           (cmd/bridge-cmd-deterministic? (cdr (sess-cmd st1 facts "SET_DETERMINISTIC" (list "x")))))
+      (let* ((capped (sess-cmd st1 facts "CU_POOL_CAP" (list "16")))
+             (st2 (cdr capped)))
+        (eq! q "pool cap bytes" (cmd/bridge-cmd-pool-cap st2) 16777216)
+        (chk q "pool reply" (s/contains (cdr (car capped)) "cu_pool_cap_bytes=16777216"))
+        (chk q "pool stats keeps the cap"
+             (s/contains (cdr (car (sess-cmd st2 facts "CU_POOL_STATS" nil))) "cu_pool_cap_bytes=16777216"))
+        (chk q "pool trim frees nothing on cpu"
+             (s/starts-with (cdr (car (sess-cmd st2 facts "CU_POOL_TRIM" nil))) "freed_bytes=0 "))
+        (chk q "pool stats takes no arguments"
+             (eq (car (car (sess-cmd st2 facts "CU_POOL_STATS" (list "1")))) 'err))
+        (chk q "pool cap bound"
+             (eq (car (car (sess-cmd st2 facts "CU_POOL_CAP" (list "16777217")))) 'err))
+        (chk q "pool cap rejects a sign"
+             (eq (car (car (sess-cmd st2 facts "CU_POOL_CAP" (list "-1")))) 'err))
+        (let* ((small (cmd/make-bridgesessionfacts 1 64 0 0 "/tmp/alien-ml-test" "/tmp/alien-ml-cache"))
+               (kept (sess-cmd st2 small "INFO" nil)))
+          (eq! q "peak survives a free" (cmd/bridge-cmd-peak (cdr kept)) 4096)
+          (eq! q "reset peak lowers to live"
+               (cmd/bridge-cmd-peak (cdr (sess-cmd st2 small "RESET_PEAK" nil))) 64))))
+    (eq! q "bare ok line" (car (or (cmd/bridge-session-line st0 facts 7 "RESET_PEAK" nil) (cons "" st0))) "OK 7\n")
+    (eq! q "version line" (car (or (cmd/bridge-session-line st0 facts 7 "VERSION" nil) (cons "" st0))) "OK 7 1.0.0\n")
+    (eq! q "error line" (car (or (cmd/bridge-session-line st0 facts 7 "CU_POOL_CAP" nil) (cons "" st0)))
+         "ERR 7 0 ERR_PARSE CU_POOL_CAP expects a MiB count (0 = unbounded)\n")
+    (chk q "line declines other verbs" (null (cmd/bridge-session-line st0 facts 7 "PING" nil)))
+    (let ((lookup (lambda ((h i64)) -> (? (pair str int))
+                    (cond ((fx= h 5) (cons "f32" 8)) ((fx= h 6) (cons "u8" 3)) (t nil)))))
+      (eq! q "slot info" (cdr (cmd/bridge-slot-info lookup (list "5" "6"))) "f32:8 u8:3")
+      (chk q "slot info stale" (eq (car (cmd/bridge-slot-info lookup (list "5" "9"))) 'err))
+      (chk q "slot info bad handle" (eq (car (cmd/bridge-slot-info lookup (list "+5"))) 'err))
+      (chk q "slot info overflow" (eq (car (cmd/bridge-slot-info lookup (list "18446744073709551616"))) 'err))
+      (chk q "slot info arity first"
+           (s/contains (cdr (cdr (cmd/bridge-slot-info lookup (list "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9" "9")))) "1..16"))
+      (chk q "slot info empty" (eq (car (cmd/bridge-slot-info lookup nil)) 'err)))))
+
 ;; Runs every family and prints one result.
 (def main () -> i64 (!io !ffi !fs-ro)
   (let ((q (cell (map "n" 0 "bad" nil))))
     (test-symbols q) (test-inference q) (test-optimizers q) (test-quant q)
-    (test-nccl q) (test-swish q) (test-hopper q)
+    (test-nccl q) (test-swish q) (test-hopper q) (test-session-cmd q)
     (if (null (getf q "bad"))
       (progn (print (cat "[PASS] p3_bridge_ops_exports (" (str (getf q "n")) " checks, 0 failed)")) 0)
       (progn (print (cat "FAIL p3_bridge_ops_exports " (format-sexp (reverse (getf q "bad"))))) 1))))
