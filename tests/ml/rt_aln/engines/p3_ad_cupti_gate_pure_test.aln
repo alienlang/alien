@@ -15,12 +15,19 @@
 ;;; What's pinned here is the whole surface: the 37 callbacks and their families, the exports, an absent library, a missing symbol, a missing callback name at both ends of the table,
 ;;; policy spellings, every CUPTI failure point with its raw status, enable order, double subscribe,
 ;;; double unsubscribe, null and exit-site records, host interposer forwarding, and both verdicts.
+;;; Child processes also put a libcupti.so.12 in the process before the gate loads, while a working
+;;; libcupti.so.13 shadows it on LD_LIBRARY_PATH under both the unversioned and the newer name. The
+;;; gate has to audit through the loaded copy, refuse a loaded copy that can't serve instead of
+;;; falling back, and refuse two loaded copies outright. The build checks name a recording
+;;; verifier through ALIEN_IR_VERIFY and drive the diffusion Makefile rule when make is present, so
+;;; the compiler invocation and the verifier's own log both have to show that exact tool.
 ;;; A GPU run still has to prove that a real CUPTI spells these names the same way. This test proves
 ;;; that an unexpected spelling fails at subscribe instead of quietly auditing less.
 
 (import ad_cupti_gate_pure :as g)
 (import abi_thunks :as th)
 (import sh :as sh)
+(import str :as s)
 
 (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
@@ -194,8 +201,10 @@
 
 ;; Builds one mock library. Mode 1 exports CUPTI, the host interposer, and the test controls.
 ;; Mode 3 is mode 1 with one callback renamed away. Mode 0 withholds most CUPTI symbols so resolution has to fail, and mode 2 exports only the host
-;; interposer's arm entry point, which is the partial interposer a child process checks.
-(def- build-mock! ((alien str) (cc str) (dir str) (out str) (mode i64)) -> str (!fs !fs-ro !exec)
+;; interposer's arm entry point, which is the partial interposer a child process checks. A soname,
+;; when the caller gives one, is the real thing a DT_NEEDED entry would carry, so the loaded-copy
+;; children test loader identity rather than a filename that merely looks versioned.
+(def- build-mock! ((alien str) (cc str) (dir str) (out str) (mode i64) (soname str)) -> str (!fs !fs-ro !exec)
   (let ((src (sh/path-join dir "mock.als")))
     (sh/mkdir-p dir)
     (write-file src (forms-text (mock-src)))
@@ -215,7 +224,7 @@
                         (if (fx= mode 2) (list (th/jump "ad_host_alloc_guard_reset_and_arm" "mk_host_arm" t)) nil))
                       (list (th/call "mk_call") (th/names "mk_name" (if (fx= mode 3) (short-names (mock-names) 0) (mock-names)))
                             (th/addr "mk_words_at" "mk_words" nil) (th/addr "mk_thread_at" "mk_thread" nil))))
-      (th/shared))
+      (append (th/shared) (if (equal soname "") nil (list (cat "-Wl,-soname," soname)))))
     out))
 
 ;; The loaded gate and mock, plus the paths the environment will name.
@@ -247,6 +256,11 @@
 ;; Sets mock word i.
 (def- mk! ((r Rig) (i i64) (v i64)) -> bool !ffi
   (progn (call-c-fn (c-fn (i64 i64) -> void) (sym-of (rig-mock r) "mk_set") i v) t))
+;; Mock word i of one loaded mock, for children that hold several copies at once.
+(def- word-of ((lib int) (i i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) (sym-of lib "mk_get") i))
+;; Sets mock word i of one loaded mock.
+(def- word-of! ((lib int) (i i64) (v i64)) -> bool !ffi
+  (progn (call-c-fn (c-fn (i64 i64) -> void) (sym-of lib "mk_set") i v) t))
 ;; Fires one mock callback record at the gate.
 (def- fire! ((r Rig) (domain i64) (id i64) (site i64)) -> bool !ffi
   (progn (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of (rig-mock r) "mk_fire") domain id site) t))
@@ -516,6 +530,62 @@
 (def- check-exports! ((r Rig) (xs (list (pair str str)))) -> bool !ffi
   (if (null xs) t (progn (sym-of (rig-gate r) (car (car xs))) (check-exports! r (cdr xs)))))
 
+;; A child whose loader maps a libcupti through a real --no-as-needed DT_NEEDED entry before
+;; the gate subscribes, which is exactly the diffusion program's arrangement. The consumer
+;; libraries carry that entry because the test binary itself links no CUPTI, while
+;; LD_LIBRARY_PATH holds a working libcupti.so.13 as both libcupti.so and libcupti.so.13. A gate
+;; that searched the disk first, or in the old spelling order, would map that shadow and
+;; subscribe through it. "works" therefore requires the shadow to stay unmapped across two
+;; subscribes, "short" gives the loaded copy a missing callback and requires a refusal rather
+;; than a disk fallback, and "ambiguous" loads a consumer for each copy and requires -7 with
+;; neither one even scanned.
+(def- child-linked! ((r Rig) (linked str) (shadow str) (how str) (consumer str) (rival str)) -> bool (!io !fs-ro !ffi)
+  (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+  (expect "DT_NEEDED consumer loads" (not (= (c-dlopen consumer 2) 0)) t)
+  (if (equal rival "") t (expect "rival DT_NEEDED consumer loads" (not (= (c-dlopen rival 2) 0)) t))
+  (cond
+    ((equal how "short")
+     (let ((m (c-dlopen linked 2)))
+       (expect "loaded copy opens by path" (not (= m 0)) t)
+       (word-of! m 4 6)
+       (c-dlclose m)
+       (refused! r "loaded copy that's short gets no disk fallback" -3)
+       (expect "shadow stayed unmapped after the refusal" (mapped? shadow) nil)
+       (let ((again (c-dlopen linked 2)))
+         (expect "short loaded copy never subscribed" (word-of again 6) 0)
+         (c-dlclose again)
+         t)))
+    ((equal how "ambiguous")
+     (progn (refused! r "two loaded copies" -7)
+            (let ((a (c-dlopen linked 2)) (b (c-dlopen (sh/path-join shadow "libcupti.so") 2)))
+              (expect "neither loaded copy was scanned or subscribed"
+                (list (word-of a 19) (word-of a 6) (word-of b 19) (word-of b 6)) '(0 0 0 0))
+              (c-dlclose a)
+              (c-dlclose b)
+              t)))
+    (t
+     (progn
+       (subscribe! r "subscribe through the loaded copy" 0 0)
+       (expect "shadow stayed unmapped" (mapped? shadow) nil)
+       (gate-void! r "ad_cg_arm")
+       (let ((m (c-dlopen linked 2)))
+         (expect "loaded copy did the work" (list (word-of m 6) (word-of m 19) (word-of m 10)) '(1 8192 21))
+         (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
+         (c-dlclose m))
+       (expect "loaded callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
+       (gate-void! r "ad_cg_unsubscribe")
+       ;; The gate closed its own reference, and the loader's eager reference is what remains,
+       ;; exactly as a DT_NEEDED copy stays mapped after teardown.
+       (expect "loaded copy stays mapped after teardown"
+         (list (gate-i64 r "ad_cg_verdict") (mapped? linked) (mapped? shadow)) (list -2 t nil))
+       (subscribe! r "resubscribe through the loaded copy" 0 0)
+       (expect "shadow stayed unmapped again" (mapped? shadow) nil)
+       (let ((m (c-dlopen linked 2)))
+         (expect "loaded copy served both subscribes" (list (word-of m 6) (word-of m 19)) '(2 16384))
+         (c-dlclose m))
+       (gate-void! r "ad_cg_unsubscribe")
+       t))))
+
 ;; One child-process check. "default" subscribes with no library variable set and expects the
 ;; search to settle on the working spelling its argument names, having closed every symbol-poor
 ;; candidate in front of it, then fires a record through that library. "host" loads an
@@ -524,43 +594,118 @@
   (let* ((gate (c-dlopen (nth 1 args) 2))
          (r (make-rig gate 0 "" "" "" (nth 1 args) "" "")))
     (expect "child gate loads" (not (= gate 0)) t)
-    (if (equal (car args) "default")
-      (let ((winner (nth 3 args)))
-        (library! (nth 2 args))
-        (refused! r "named partial gets no default fallback" -2)
-        (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
-        (subscribe! r (cat "default search walks to " winner) 0 0)
-        (expect "default first candidate closed" (mapped? "/libcupti.so\n") nil)
-        (if (equal winner "libcupti.so.11.8")
-          (expect "default versioned candidates closed"
-            (list (mapped? "libcupti.so.13") (mapped? "libcupti.so.12")) (list nil nil))
-          t)
-        (gate-void! r "ad_cg_arm")
-        (let ((m (c-dlopen winner 2)))
-          (expect "working candidate mapped" (not (= m 0)) t)
-          (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
-          (c-dlclose m))
-        (expect "default callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
-        (gate-void! r "ad_cg_unsubscribe")
-        (expect "default teardown" (gate-i64 r "ad_cg_verdict") -2)
-        ;; Clearing a cached handle isn't teardown. The child's own reference is already
-        ;; closed, so a gate that skipped dlclose leaves the library mapped and findable
-        ;; with RTLD_NOLOAD, while a real close makes both probes come back empty.
-        (expect "teardown unmaps the library"
-          (list (c-dlopen winner 6) (mapped? winner)) (list 0 nil)))
-      (progn (expect "partial interposer loads" (not (= (c-dlopen (nth 2 args) 258) 0)) t)
-             (expect "partial host init refused" (gate-i32 r "ad_cg_host_init") -1)
-             (gate-void! r "ad_cg_host_arm")
-             (gate-void! r "ad_cg_host_disarm")
-             (expect "partial host hits" (gate-hits r "ad_cg_host_hits" 3) 0)))
+    (cond
+      ((equal (car args) "linked")
+       (child-linked! r (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
+      ((equal (car args) "default")
+       (let ((winner (nth 3 args)))
+         (library! (nth 2 args))
+         (refused! r "named partial gets no default fallback" -2)
+         (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+         (subscribe! r (cat "default search walks to " winner) 0 0)
+         (expect "default first candidate closed" (mapped? "/libcupti.so\n") nil)
+         (if (equal winner "libcupti.so.11.8")
+           (expect "default versioned candidates closed"
+             (list (mapped? "libcupti.so.13") (mapped? "libcupti.so.12")) (list nil nil))
+           t)
+         (gate-void! r "ad_cg_arm")
+         (let ((m (c-dlopen winner 2)))
+           (expect "working candidate mapped" (not (= m 0)) t)
+           (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
+           (c-dlclose m))
+         (expect "default callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
+         (gate-void! r "ad_cg_unsubscribe")
+         (expect "default teardown" (gate-i64 r "ad_cg_verdict") -2)
+         ;; Clearing a cached handle isn't teardown. The child's own reference is already
+         ;; closed, so a gate that skipped dlclose leaves the library mapped and findable
+         ;; with RTLD_NOLOAD, while a real close makes both probes come back empty.
+         (expect "teardown unmaps the library"
+           (list (c-dlopen winner 6) (mapped? winner)) (list 0 nil))))
+      (t
+       (progn (expect "partial interposer loads" (not (= (c-dlopen (nth 2 args) 258) 0)) t)
+              (expect "partial host init refused" (gate-i32 r "ad_cg_host_init") -1)
+              (gate-void! r "ad_cg_host_arm")
+              (gate-void! r "ad_cg_host_disarm")
+              (expect "partial host hits" (gate-hits r "ad_cg_host_hits" 3) 0))))
     (print "CHILD_OK")
     0))
 
+;; Absolute spelling of a tool the caller named by path or by a bare PATH name, since the
+;; Makefile child runs in ext/ml/diffusion and a relative tool would quietly point elsewhere.
+(def- abs-tool ((path str)) -> str (!fs-ro !exec)
+  (cond ((fx< (string-find path "/" 0) 0) (or (sh/which path) path))
+        ((fx= (byte path 0) 47) path)
+        (t (sh/path-join (or (sh/cwd) ".") path))))
+
+;; The verifier a build would use without this test's help: the caller's ALIEN_IR_VERIFY when it
+;; names one, and otherwise the sibling of the compiler, which is where the compiler looks.
+(def- real-verifier ((alien str)) -> str (!fs-ro !exec)
+  (let ((named (sh/getenv-or "ALIEN_IR_VERIFY" "")))
+    (if (equal named "")
+      (sh/path-join (sh/dirname (abs-tool alien)) "alien-ir-verify")
+      (abs-tool named))))
+
+;; Writes an executable stand-in that records one argument per line, then runs the real tool the
+;; environment names. Paths travel through the environment, so a temp directory with a space or a
+;; quote in it can't change what the script means.
+(def- recording-tool! ((path str) (log-var str) (real-var str)) -> bool (!fs !exec)
+  (progn (write-file path
+           (cat "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$" log-var "\"\nexec \"$" real-var "\" \"$@\"\n"))
+         (sh/chmod "755" path)))
+
+;; Builds the gate once with ALIEN_IR_VERIFY naming a recording verifier and ALIEN naming a
+;; recording compiler. The diffusion Makefile rule drives this when make is present, because
+;; that's the chain a real build takes: Makefile, then build_cupti_gate.aln, then the compiler.
+;; Without make, the same build script runs directly and the test says what it couldn't cover.
+;; Either way, the compiler's recorded arguments have to carry --verify-ir and --ir-verify-bin
+;; with this exact verifier, and the verifier's own log has to show that the compiler ran it.
+(def- check-verifier! ((alien str) (cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !ffi)
+  (let* ((work (sh/path-join dir "verifier"))
+         (wrapper (sh/path-join work "recording-alien"))
+         (verifier (sh/path-join work "recording-ir-verify"))
+         (alien-log (sh/path-join work "alien-argv.log"))
+         (verifier-log (sh/path-join work "verifier-argv.log"))
+         (build (sh/path-join work "build")) (host (sh/path-join work "host"))
+         (out (sh/path-join build "libad_cupti_gate.so"))
+         (run (abs-tool (sh/getenv-or "ALIEN_RUN" "build/alien-run")))
+         (make (sh/which "make"))
+         (env (list (cons "AD_CUPTI_TEST_ALIEN_LOG" alien-log)
+                    (cons "AD_CUPTI_TEST_REAL_ALIEN" (abs-tool alien))
+                    (cons "AD_CUPTI_TEST_VERIFIER_LOG" verifier-log)
+                    (cons "AD_CUPTI_TEST_REAL_VERIFIER" (real-verifier alien))
+                    (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil))))
+    (sh/mkdir-p work)
+    (write-file alien-log "")
+    (write-file verifier-log "")
+    (recording-tool! wrapper "AD_CUPTI_TEST_ALIEN_LOG" "AD_CUPTI_TEST_REAL_ALIEN")
+    (recording-tool! verifier "AD_CUPTI_TEST_VERIFIER_LOG" "AD_CUPTI_TEST_REAL_VERIFIER")
+    (expect "real verifier exists" (sh/exec-p (real-verifier alien)) t)
+    (let ((r (if make
+               (sh/exec-timeout 600 env
+                 (list make "-C" "ext/ml/diffusion" (cat "ALIEN=" wrapper) (cat "ALIEN_RUN=" run)
+                       (cat "ALIEN_IR_VERIFY=" verifier) (cat "CC=" cc) (cat "BUILD_DIR=" build)
+                       (cat "HOST_BUILD_DIR=" host) out) "")
+               (progn (print "[SKIP] diffusion Makefile verifier chain: make not found")
+                      (sh/mkdir-p build)
+                      (sh/exec-timeout 600
+                        (append env (list (cons "ALIEN" wrapper) (cons "ALIEN_IR_VERIFY" verifier)
+                                          (cons "CC" cc)))
+                        (list run "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda"
+                              "ext/ml/diffusion/build_cupti_gate.aln" out) "")))))
+      (expect "gate build with a named verifier" (list (at r 0) (at r 2)) (list 0 "")))
+    (expect "named-verifier gate loads" (not (= (c-dlopen out 2) 0)) t)
+    (let ((argv (read-file alien-log)) (ran (read-file verifier-log)))
+      (expect "compiler got --verify-ir" (fx>= (string-find argv "--verify-ir\n" 0) 0) t)
+      (expect "compiler got the named verifier"
+        (fx>= (string-find argv (cat "--ir-verify-bin\n" verifier "\n") 0) 0) t)
+      (expect "the named verifier actually ran" (fx>= (string-find ran "--strict-unpriv\n" 0) 0) t))))
+
 ;; Builds the gate objects for both ELF targets and runs the wrapper command the module header
 ;; documents, so neither AArch64 IR verification nor that command can rot unnoticed.
-(def- check-builds! ((alien str) (dir str) (gate str)) -> bool (!fs !fs-ro !exec !ffi)
+(def- check-builds! ((alien str) (cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !ffi)
   (expect "x86-64 objects verify" (len (g/cupti-gate-objects! alien "x86-64-linux" (sh/path-join dir "x64"))) 2)
   (expect "aarch64 objects verify" (len (g/cupti-gate-objects! alien "aarch64-linux" (sh/path-join dir "a64"))) 2)
+  (check-verifier! alien cc dir)
   (let* ((wrapper (sh/path-join dir "build_gate.aln")) (out (sh/path-join dir "libgate_cli.so")))
     (write-file wrapper
       (cat "(import ad_cupti_gate_pure :as g)\n"
@@ -570,6 +715,15 @@
       (expect "documented builder command" (list (at r 0) (at r 2)) (list 0 "")))
     (expect "builder command output loads" (not (= (c-dlopen out 2) 0)) t)))
 
+;; Links an empty consumer whose only job is its DT_NEEDED entry for lib, kept by
+;; --no-as-needed just as the diffusion program keeps libcupti. The entry carries lib's soname,
+;; and the consumer's own rpath finds it, so loading the consumer maps the linked copy even
+;; though LD_LIBRARY_PATH points at the shadow.
+(def- consumer! ((cc str) (lib str) (rpath str) (out str)) -> str (!fs-ro !exec)
+  (progn (th/link! (s/split-ws cc)
+           (list "-shared" "-Wl,--no-as-needed" lib "-Wl,--as-needed" (cat "-Wl,-rpath," rpath) "-o" out))
+         out))
+
 ;; Builds the libraries in dir and runs every check against the loaded gate.
 (def- suite! ((cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec !ffi)
   (let* ((alien (sh/getenv-or "ALIEN" "build/alien"))
@@ -578,13 +732,14 @@
          (partial (sh/path-join dir "libpartialcupti.so"))
          (host (sh/path-join dir "libpartialhost.so"))
          (short (sh/path-join dir "libshortcupti.so"))
-         (search (sh/path-join dir "search")) (search118 (sh/path-join dir "search118")))
+         (search (sh/path-join dir "search")) (search118 (sh/path-join dir "search118"))
+         (linked-dir (sh/path-join dir "linked")) (shadow (sh/path-join dir "shadow")))
     (g/build-cupti-gate! alien cc (sh/path-join dir "gate") gate)
-    (build-mock! alien cc (sh/path-join dir "mock") mock 1)
-    (build-mock! alien cc (sh/path-join dir "partial") partial 0)
-    (build-mock! alien cc (sh/path-join dir "host") host 2)
-    (build-mock! alien cc (sh/path-join dir "short") short 3)
-    (check-builds! alien dir gate)
+    (build-mock! alien cc (sh/path-join dir "mock") mock 1 "")
+    (build-mock! alien cc (sh/path-join dir "partial") partial 0 "")
+    (build-mock! alien cc (sh/path-join dir "host") host 2 "")
+    (build-mock! alien cc (sh/path-join dir "short") short 3 "")
+    (check-builds! alien cc dir)
     (sh/mkdir-p search)
     (sh/cp-file partial (sh/path-join search "libcupti.so"))
     (sh/cp-file mock (sh/path-join search "libcupti.so.13"))
@@ -604,6 +759,30 @@
       (list (cons "LD_LIBRARY_PATH" search118) (cons "AD_CUPTI_GATE_LIBRARY" nil)
             (cons "AD_CUPTI_GATE_POLICY" nil))
       (list "default" gate partial "libcupti.so.11.8"))
+    ;; The program linked libcupti.so.12, while LD_LIBRARY_PATH offers a working
+    ;; libcupti.so.13 under both names the old disk search tried first. The three children cover
+    ;; the loaded copy winning, a short loaded copy refusing without a fallback, and two loaded
+    ;; copies refusing outright.
+    (sh/mkdir-p linked-dir)
+    (sh/mkdir-p shadow)
+    (let ((linked (sh/path-join linked-dir "libcupti.so.12")))
+      (build-mock! alien cc (sh/path-join dir "linked-mock") linked 1 "libcupti.so.12")
+      (build-mock! alien cc (sh/path-join dir "shadow-mock") (sh/path-join shadow "libcupti.so") 1 "libcupti.so.13")
+      (sh/cp-file (sh/path-join shadow "libcupti.so") (sh/path-join shadow "libcupti.so.13"))
+      (let ((consumer (consumer! cc linked linked-dir (sh/path-join dir "libconsumer12.so")))
+            (rival (consumer! cc (sh/path-join shadow "libcupti.so") shadow (sh/path-join dir "libconsumer13.so"))))
+        (child! "loaded CUPTI beats a shadowing newer copy"
+          (list (cons "LD_LIBRARY_PATH" shadow)
+                (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+          (list "linked" gate linked shadow "works" consumer ""))
+        (child! "short loaded CUPTI gets no disk fallback"
+          (list (cons "LD_LIBRARY_PATH" shadow)
+                (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+          (list "linked" gate linked shadow "short" consumer ""))
+        (child! "two loaded CUPTI copies refuse"
+          (list (cons "LD_LIBRARY_PATH" shadow)
+                (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+          (list "linked" gate linked shadow "ambiguous" consumer rival))))
     (child! "partial interposer" nil (list "host" gate host))
     (let ((r (make-rig (c-dlopen gate 2) (c-dlopen mock 2) mock partial dir gate host short)))
       (expect "libraries load" (list (not (= (rig-gate r) 0)) (not (= (rig-mock r) 0))) (list t t))

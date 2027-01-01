@@ -25,7 +25,13 @@
 ;;; nothing at all. Any other spelling fails the subscribe rather than picking a policy for you.
 ;;; AD_CUPTI_GATE_LIBRARY, when it's set to a nonempty path, names the only library the gate tries.
 ;;; The test uses it for its mock and for a path that doesn't exist, and the variable grants no
-;;; privilege that the process environment didn't already have through the loader.
+;;; privilege that the process environment didn't already have through the loader. Without that
+;;; explicit path, the gate first asks the loader, with RTLD_NOLOAD, for a libcupti that's already
+;;; in the process. The diffusion program links libcupti with --no-as-needed, so its DT_NEEDED copy
+;;; is the one the gate audits through, whatever unversioned or newer copy a search path would have
+;;; shadowed it with. An already-loaded copy gets no disk fallback when it can't serve, and two
+;;; distinct loaded copies fail with -7 rather than letting soname order guess which one the program
+;;; meant. The disk search runs only for a gate consumer that linked no libcupti at all.
 ;;;
 ;;; Subscribe, unsubscribe, and host init aren't thread-safe, as they weren't before. The caller
 ;;; runs them from one thread while no replay is in flight. Arming, disarming, and the callback use
@@ -38,8 +44,9 @@
 ;;;   (import ad_cupti_gate_pure :as g)
 ;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (g/run-cli (cdr (sys-argv))))
 ;;; Running that wrapper with build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda WRAPPER
-;;; OUT.so from the repository root builds the gate, with ALIEN, CC, and ALIEN_TARGET naming the
-;;; tools and target.
+;;; OUT.so from the repository root builds the gate, with ALIEN, CC, ALIEN_IR_VERIFY, and
+;;; ALIEN_TARGET naming the tools and target. A nonempty ALIEN_IR_VERIFY becomes the compiler's
+;;; --ir-verify-bin; without it, the compiler resolves its sibling verifier as it does elsewhere.
 ;;;
 ;;; Nothing here proves a live GPU run. The names come from the retired table entry for entry, and
 ;;; the test drives the finished shared object against a mock CUPTI and against an absent library,
@@ -230,12 +237,36 @@
             (progn (call-leaf release_lib) (return -3)))
           (return 1)))
 
-      ;; Resolves a library, its functions, and its callback table for this subscribe. The default search walks
-      ;; all four libcupti spellings and closes each candidate that can't serve, because an old
-      ;; libcupti.so beside a working versioned one shouldn't decide the outcome. The versioned names
-      ;; matter most under DT_RUNPATH: the executable's path doesn't apply to a dlopen from this
-      ;; shared object, but the loader still finds the CUPTI it loaded eagerly by its soname, and
-      ;; CUDA 11.8 spells that soname libcupti.so.11.8 rather than libcupti.so.11. A failure caches
+      ;; The libcupti the loader already has in this process, 0 when there is none, and -7 when
+      ;; two distinct copies are mapped. Flags 5 are RTLD_LAZY and RTLD_NOLOAD on Linux, so these
+      ;; probes can't load a file: a hit can only be the DT_NEEDED copy the program linked, or a
+      ;; copy some dependency brought in before the subscribe. Versioned sonames come before the
+      ;; unversioned spelling, because a DT_NEEDED entry carries the linked library's soname, and
+      ;; CUDA 11.8 spells that soname libcupti.so.11.8 rather than libcupti.so.11. One object can
+      ;; answer to two names, as a libcupti.so.12 loaded as libcupti.so does, so the handles are
+      ;; compared before anything counts as a second copy. The caller owns the one kept reference.
+      (def- linked_lib () -> i64
+        (let ((k i64 0) (found i64 0) (ambiguous i64 0))
+          (while (< k 4)
+            (let ((lib i64 (call-leaf c_dlopen (call-leaf cg_name (if (< k 3) (+ k 1) 0)) 5)))
+              (if (!= lib 0)
+                (if (= found 0)
+                  (set! found lib)
+                  (progn
+                    (if (!= lib found) (set! ambiguous 1))
+                    (call-leaf c_dlclose lib)))))
+            (set! k (+ k 1)))
+          (if (= ambiguous 0) (return found))
+          (call-leaf c_dlclose found)
+          (return -7)))
+
+      ;; Resolves a library, its functions, and its callback table for this subscribe. An explicit
+      ;; path and an already-loaded copy are both exclusive, since auditing through any other
+      ;; CUPTI isn't what the caller linked or asked for. Only a process with no loaded libcupti
+      ;; reaches the disk search, which walks all four spellings and closes each candidate that
+      ;; can't serve, because an old libcupti.so beside a working versioned one shouldn't decide
+      ;; the outcome. The versioned names still matter there under DT_RUNPATH, where the
+      ;; executable's path doesn't apply to a dlopen from this shared object. A failure caches
       ;; nothing, which lets a caller fix the environment and try again. Flags 1 match the DW gate,
       ;; and every symbol is still resolved by name right after, so laziness hides nothing.
       (def- ensure () -> i64
@@ -244,6 +275,11 @@
             (let ((lib i64 (call-leaf c_dlopen named 1)))
               (if (= lib 0) (return (call-leaf fail -1)))
               (let ((rc i64 (call-leaf try_lib lib)))
+                (return (if (= rc 1) 1 (call-leaf fail rc))))))
+          (let ((linked i64 (call-leaf linked_lib)))
+            (if (< linked 0) (return (call-leaf fail linked)))
+            (if (!= linked 0)
+              (let ((rc i64 (call-leaf try_lib linked)))
                 (return (if (= rc 1) 1 (call-leaf fail rc))))))
           (let ((i i64 0) (last i64 -1))
             (while (< i 4)
@@ -372,6 +408,17 @@
           (th/jump "ad_cg_host_hits" "cg_s_host_hits" t) (th/jump "ad_cg_last_error" "cg_s_last_error" t)
           (th/jump "ad_cg_verdict" "cg_s_verdict" t)))
 
+  ;; Compiler flags for the leaves. --verify-ir is always on, and a nonempty ALIEN_IR_VERIFY
+  ;; names the verifier that runs it, so a build never quietly falls back to whichever verifier
+  ;; happens to sit beside the compiler. The diffusion Makefile passes its resolved
+  ;; ALIEN_IR_VERIFY here and depends on that file, exactly as its audit-kernel rule does.
+  (def- leaf-flags () -> (list str) !exec
+    (let ((verifier (sh/getenv-or "ALIEN_IR_VERIFY" "")))
+      (append (list "--verify-ir")
+        (append (if (equal verifier "") nil (list "--ir-verify-bin" verifier))
+                (list "--allow-static-mut" "--allow-extern-leaf"
+                      "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_real_at:0")))))
+
   ;; Compiles the gate leaves and thunks for target into dir, with --verify-ir on the leaves, and
   ;; answers the objects. The classification kernel comes from its shipped file rather than a
   ;; copy. Keeping this step separate lets the test prove AArch64 IR verification on a host whose
@@ -381,9 +428,7 @@
       (sh/mkdir-p dir)
       (write-file src (forms-text (cupti-leaf-src)))
       (th/objects! alien target dir
-        (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_cupti.als" src)
-                (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
-                      "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_real_at:0")))
+        (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_cupti.als" src) (leaf-flags)))
         (append (export-thunks)
                 (list (th/call "cg_call") (th/names "cg_name" (strings))
                       (th/addr "cg_cb_at" "cg_on_call" nil) (th/addr "cg_real_at" "cg_real" nil))))))
@@ -395,7 +440,8 @@
     (progn (th/link! (s/split-ws cc)
              (append (cupti-gate-objects! alien (th/target) dir) (append (th/shared) (list "-o" out)))) t))
 
-  ;; Command-line body for a build script: one output path, with ALIEN and CC naming the tools.
+  ;; Command-line body for a build script: one output path, with ALIEN, CC, and ALIEN_IR_VERIFY
+  ;; naming the tools.
   (def run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
     (if (fx= (len args) 1) nil (error "usage: ad_cupti_gate_pure OUT.so"))
     (sh/with-temp-dir "ad_cupti_gate"

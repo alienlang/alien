@@ -305,12 +305,16 @@ test-audit-kernels: $(ALIEN_DEP) | $(HOST_BUILD_DIR)
 	  --link-exe $(HOST_BUILD_DIR)/test_audit_kernels --link-lib dl
 	cd ../../.. && ALIEN="$(abspath $(ALIEN_DEP))" P3_ENGINE_KERNELS=diffusion $(HOST_ABS)/test_audit_kernels
 
-# Pure-Alien CUPTI subscribe surface (ad_cg_* exports): the old C shim is gone, and the gate
-# dlopens libcupti by name at subscribe time. The link below still names -lcupti inside
-# --no-as-needed so --as-needed toolchains keep libcupti.so in DT_NEEDED and the runtime
-# library still loads eagerly exactly as before.
-$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) Makefile | $(BUILD_DIR)
-	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+# Pure-Alien CUPTI subscribe surface (ad_cg_* exports): the old C shim is gone. The link below
+# still names -lcupti inside --no-as-needed, so --as-needed toolchains keep the linked libcupti
+# soname in DT_NEEDED and the loader maps that copy eagerly exactly as before. At subscribe time
+# the gate takes that already-loaded copy with RTLD_NOLOAD and doesn't search the disk at all, so
+# a shadowing libcupti.so or a newer version on a search path can't become the audited CUPTI.
+# ALIEN_IR_VERIFY travels with the other tools, as it does for the audit kernels above: the rule
+# depends on the resolved verifier and on the tool stamp, so changing either tool rebuilds the
+# gate with the verifier the caller actually named.
+$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) Makefile | $(BUILD_DIR)
+	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" ALIEN_IR_VERIFY="$(abspath $(VERIFIER_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
 	  --lib-dir ext/ml/rt_aln/cuda ext/ml/diffusion/build_cupti_gate.aln "$(abspath $@)"
 
 $(BUILD_DIR)/ad_cupti_gate_aln.o: ad_cupti_gate.aln ad_slab_c_bridge.aln diff_slab.aln | $(BUILD_DIR)
