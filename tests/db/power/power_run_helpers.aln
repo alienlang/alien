@@ -403,11 +403,16 @@
         (error (cat "the run of " path " ends with status " (str (car r)) ": " (nth 1 r) (nth 2 r))))))
   ;; A log is large, so it goes as soon as it is read.
   (def- take-file ((path str)) -> str (!fs !fs-ro) (let ((x (read-file path))) (progn (sys-unlink path) x)))
-  ;; This program with the arguments args under strace, which writes to log. With the actor runtime an actor does the work, so
-  ;; writes, syncs and renames run on three threads. One worker for each lane keeps all calls of one name on one thread,
-  ;; because strace counts "call number k" for each thread.
+  ;; strace for a traced run, which writes to log. With the actor runtime an actor does the work: its writes run on the
+  ;; scheduler thread that runs it, syncs on the slow dirty lane, and renames on the fast one, so the run still has three
+  ;; threads. One worker for the scheduler and for each lane keeps all calls of one name on one thread, because strace
+  ;; counts "call number k" for each thread. More scheduler workers would let a peer steal the actor after a sync it
+  ;; waited for, and its later writes would then start a new count that call number k may never reach.
+  (def- traced-args ((log str)) -> (list str)
+    (cons "env" (cons "ALIEN_ACR_WORKERS=1" (cons "ALIEN_ACR_DIRTY_WORKERS=1" (d/strace-args log)))))
+  ;; This program with the arguments args under strace.
   (def- traced ((path str) (dir str) (log str) (call str) (k i64) (args (list str))) -> (list any) (!io !fs-ro !exec)
-    (sys-exec (append (cons "env" (cons "ALIEN_ACR_DIRTY_WORKERS=1" (d/strace-args log)))
+    (sys-exec (append (traced-args log)
                       (append (if (fx= k 0) nil (list "-e" (cat "inject=" call ":error=EIO:when=" (if (fx< k 1000) (str k) (let ((a (fxmod k 1000)) (d (fx/ k 1000))) (cat (str a) ".." (str (fx+ a d)) "+" (str d))))))) (again-with args))) ""))
 
   (def- write-files ((dir str) (fs (list (pair str str)))) -> bool !fs
@@ -566,7 +571,7 @@
   (def- full-disk ((path str) (dir str) (x d/Disk)) -> (list Entry) (!io !fs !fs-ro !exec)
     (if (not (null (member path (list "pager" "pager-evict" "pager-wb" "vacuum" "schema" "schema-evict")))) nil
       (let ((r (progn (write-files (fresh (cat dir "/look")) (d/image x "all" 0))
-                 (sys-exec (append (d/strace-args (cat dir "/look.log")) (append (list "-e" (if (equal path "disk-batch") "inject=write:error=ENOSPC:when=1" "inject=pwrite64:error=ENOSPC")) (again-with (list "look" path (cat dir "/look") (str (d/disk-tried x)))))) ""))))
+                 (sys-exec (append (traced-args (cat dir "/look.log")) (append (list "-e" (if (equal path "disk-batch") "inject=write:error=ENOSPC:when=1" "inject=pwrite64:error=ENOSPC")) (again-with (list "look" path (cat dir "/look") (str (d/disk-tried x)))))) ""))))
         (list (cons "an open on a full disk" (if (and (fx= (car r) 0) (s/contains (nth 1 r) "it opens") (fx> (count-failed (d/parse-trace (take-file (cat dir "/look.log")) (cat dir "/look")) (if (equal path "disk-batch") "write" "pwrite64") 0) 0)) nil (list (make-bad "does not open" nil (cat path " does not open on a full disk: " (nth 1 r) (nth 2 r)) ""))))))))
   (def- look-part ((path str) (dir str) (tried i64)) -> i64 (!io !fs !fs-ro !try)
     (let ((seen (w/look path dir (asked path tried) (fx+ tried 1))))
