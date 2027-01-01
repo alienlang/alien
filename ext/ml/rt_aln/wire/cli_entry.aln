@@ -72,6 +72,7 @@
 
 (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((handle c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 
 (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
 (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
@@ -1160,15 +1161,24 @@
 ;; The name the device probe prints, from a 256 byte buffer or "".
 (def- cu-name-read ((b c-ptr)) -> str !ffi (if (= b 0) "" (or (ffi-read-cstr b 256) "")))
 
-;; A real CUDA driver function, over dlopened libcuda, or nil when the library
-;; can't be opened. Each lookup is one dlsym. The -ldl link keeps dlopen in
-;; this binary, so libcuda.so.1 resolves when TensorRT or a CUDA toolkit is
-;; installed and otherwise NULL. 4098 is the RTLD_NOW|RTLD_NODELETE word. Handles
-;; are deliberately never released: the daemon keeps the handle for life.
+;; The CUDA library the bootstrap opens, or 0 when it can't be opened. When
+;; ALIEN_ML_ALLOW_MOCK is 1 and ALIEN_ML_CUDA_LIB names a library, that library
+;; is the only candidate, exactly as in ffi.cuda_driver and the C daemon, so a
+;; mock suite starts on a host with no driver and a bad mock path fails instead
+;; of quietly probing a real GPU. Each lookup is one dlsym. The -ldl link keeps
+;; dlopen in this binary, so libcuda.so.1 resolves when TensorRT or a CUDA
+;; toolkit is installed and otherwise NULL. 4098 is the RTLD_NOW|RTLD_NODELETE
+;; word. Handles are deliberately never released: the daemon keeps the handle
+;; for life. Verb dispatch still runs the CPU wire, and READY says cpu for that
+;; reason, so honoring the mock here proves startup and nothing about CUDA verbs.
 (def- cuda-lib () -> int !ffi
-  (let ((h (c-dlopen "libcuda.so.1" 4098)))
-    (if (not (= h 0)) h
-        (c-dlopen "libcuda.so" 4098))))
+  (let* ((allow (ffi-read-cstr (c-getenv "ALIEN_ML_ALLOW_MOCK") 4096))
+         (mock (if (equal allow "1") (ffi-read-cstr (c-getenv "ALIEN_ML_CUDA_LIB") 4096) ""))
+         (mock (if (stringp mock) mock "")))
+    (if (fx> (len mock) 0)
+      (c-dlopen mock 4098)
+      (let ((h (c-dlopen "libcuda.so.1" 4098)))
+        (if (not (= h 0)) h (c-dlopen "libcuda.so" 4098))))))
 
 ;; One driver entry point resolved from a handle, or 0 when absent.
 (def- cuda-fn ((h int) (name str)) -> int !ffi (c-dlsym h name))

@@ -1697,6 +1697,33 @@
     (expect-contains "help EXT_MULTI" (at r 1) "EXT_MULTI")
     (expect-contains "help SHM" (at r 1) "SHM_INIT, SHM_ENTER, SHM_DETACH")))
 
+;; A mock CUDA library named the way the legacy suites name one has to let --backend cuda
+;; start on a host with no driver. The bootstrap used to probe libcuda alone, so the Linux
+;; default daemon refused every mock suite before READY. A bad mock path still fails, which
+;; is what keeps this from becoming a quiet fallback to a real GPU. READY says cpu either
+;; way, because verb dispatch still runs the CPU wire and this check proves startup only.
+(def- mock-cuda-startup ((exe str) (tmp str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((dir (sh/path-join tmp "mock-cuda")) (so (sh/path-join dir "libmock_cuda.so"))
+         (_d (sh/mkdir-p dir))
+         (built (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                   "ext/ml/kernels/build_mock_libcuda.aln" "--out" so) "")))
+    (check (cat "mock CUDA builds: " (at built 1) (at built 2)) (fx= (at built 0) 0))
+    (let* ((envs (append (clean-env tmp)
+                         (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" so))))
+           (spq (spawn-argv (append (list "/usr/bin/env")
+                                    (append envs (list exe "--backend" "cuda")))))
+           (proc (car spq)) (parts (cdr spq)) (fd (connect-sock (nth 1 parts))))
+      (expect-line "mock CUDA daemon answers" (rpc fd "V1 1 PING") "OK 1 PONG")
+      (finish-daemon "mock CUDA" proc parts fd 2))
+    (let ((bad (sh/exec-cmd (append (list "/usr/bin/env")
+                              (append (clean-env tmp)
+                                      (list "ALIEN_ML_ALLOW_MOCK=1"
+                                            (cat "ALIEN_ML_CUDA_LIB=" (sh/path-join dir "missing.so"))
+                                            exe "--backend" "cuda"))) "")))
+      (check "a bad mock path fails instead of probing a real GPU"
+        (and (not (fx= (at bad 0) 0)) (s/contains (cat (at bad 1) (at bad 2)) "ERR_NO_CUDA")))
+      t)))
+
 ;; Entry point. The build tree exists before building starts, so the unwind
 ;; guard covers a build failure too, and success verifies the removal.
 (def main () -> i64 (!actors !ffi !io !fs !fs-ro !exec !net !try)
@@ -1706,6 +1733,7 @@
                 (let ((exe (build-daemon (or tmp ""))))
                   (choose-checks)
                   (help-check exe)
+                  (mock-cuda-startup exe (or tmp ""))
                   (source-order-checks)
                   (let ((rc (serve-checks exe (or tmp ""))))
                     (poison-reply-checks (or tmp ""))

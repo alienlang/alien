@@ -308,12 +308,30 @@
 ;; One state cell from the seam, by export name.
 (def- mbx-cell ((lib int) (name str)) -> int !ffi
   (call-c-fn (c-fn () -> c-ptr) (sym lib name)))
+;; Byte count of the first calloc in the definition of name, or -1 when either isn't there.
+;; A source pin is the honest form here, since an allocator rounds a live block up and won't
+;; say what was asked for.
+(def- calloc-size ((src str) (name str)) -> i64
+  (let* ((at (string-find src (cat " " name " (") 0))
+         (call (if (fx< at 0) -1 (string-find src "(c-calloc 1 " at)))
+         (start (fx+ call 12))
+         (end (if (fx< call 0) -1 (string-find src ")" start))))
+    (if (or (fx< at 0) (fx< call 0) (fx< end 0)) -1
+      (or (s/parse-int-strict (sub src start end)) -1))))
+;; Handle sizes drivers linked over the mock repeat: stream, event, graph and executable graph.
+(def- handle-sizes! () -> i64 (!fs-ro !io)
+  (let ((src (read-file "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")))
+    (check! "mbx handle sizes" '(24 32 24 16)
+      (list (calloc-size src "cu-stream-create") (calloc-size src "cu-event-create")
+            (calloc-size src "cu-begin-capture") (calloc-size src "graph-instantiate")))))
 ;; The test seam and the handle layouts a driver linked over this mock repeats.
 ;;
-;; Those drivers used to be checked against the C mock's debug info, and there's no C left under them to read. Reading the
-;; layouts back out of a live library is the stronger check anyway: it follows the stream's host-work hook, puts the event's
-;; time where the driver expects it, and proves the 520-byte node by finding the second launch exactly there. The cells get
-;; checked the same way, by watching the mock's own calls move them rather than by trusting an offset.
+;; Those drivers used to be checked against the C mock's debug info, and there's no C left under them to read. This
+;; check follows the stream's host-work hook in a live library, finds the event's time where the driver expects it, and
+;; puts the second launch exactly 520 bytes after the first, while the cells move under the mock's own calls. That's
+;; what it proves and no more: offsets and node stride, not handle sizes, because a live block doesn't tell you how
+;; big its allocation was. handle-sizes! pins the four sizes in the source instead, which matters most for the stream,
+;; since the deferred driver embeds a 24-byte base handle and would overwrite its own queue if the mock grew one.
 (def- mbx-seam! ((tmp str) (lib int)) -> i64 (!ffi !io !fs !fs-ro)
   (env! "ALIEN_ML_MOCK_CUDA_LOG" (sh/path-join tmp "mbx.log"))
   (let* ((p (block! 16384))
@@ -404,7 +422,7 @@
                   (call! lib "cuMemFree_v2" (u64) buf)
                   (call! lib "cuStreamDestroy_v2" (c-ptr) stream)
                   (c-free p)
-                  (+ layouts recorded host fills open graph ran bad logged))))))))))
+                  (+ (handle-sizes!) layouts recorded host fills open graph ran bad logged))))))))))
 
 ;; The shared builder's surfaces. The default has to drop the host-allocation pair even
 ;; though the source exports it, because a runtime that finds the pair picks pinned staging;

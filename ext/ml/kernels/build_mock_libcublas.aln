@@ -127,9 +127,10 @@
         (t (wanted-at v a soff slen (cdr want)))))
 
 ;; The wanted symbols the entries from i on define for the linker, as a set, in one pass
-;; over the symbol table. Defining takes both halves of the entry: a section, because
-;; undefined references carry section index 0 and an object that merely calls the leaf
-;; can't pass itself off as the leaf, and a binding the linker can bind to, STB_GLOBAL (1)
+;; over the symbol table. Defining takes both halves of the entry: a real section,
+;; because undefined references carry section index 0 and common symbols carry
+;; SHN_COMMON (0xfff2, in the reserved range from 0xff00 on), and neither holds code
+;; the linker can bind to, so an object that merely calls the leaf can't pass itself off as the leaf, and a binding the linker can bind to, STB_GLOBAL (1)
 ;; or STB_WEAK (2) in the high half of st_info at e+4. A leaf whose symbols someone
 ;; localized (STB_LOCAL) still carries sections and names, but nothing outside it can
 ;; bind to them, so linking it would leave the DSO's imports undefined.
@@ -138,7 +139,7 @@
   (if (>= i count)
     acc
     (let* ((e (+ tab (* i 24))) (bind (fxshr (byte v (+ e 4)) 4))
-           (name (if (and (not (fx= (le v (+ e 6) 2) 0)) (or (fx= bind 1) (fx= bind 2)))
+           (name (if (and (let ((shndx (le v (+ e 6) 2))) (and (> shndx 0) (< shndx 65280))) (or (fx= bind 1) (fx= bind 2)))
                    (wanted-at v (+ soff (le v e 4)) soff slen want)
                    "")))
       (defined-set v tab count soff slen want (fx+ i 1)
