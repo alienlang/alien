@@ -57,9 +57,10 @@
   ;; 1. Shard Processes
   ;; ---------------------------------------------------------------------------
 
-  ;; One live replica process: group id, replica index, TCP port, OS pid, proc handle, launch args, role and the port
-  ;; of its opt-in mTLS front end (0 when the node runs plaintext only).
-  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (args (list str)) (primary bool) (tport i64))
+  ;; One live replica process: group id, replica index, TCP port, OS pid the node reported, proc handle, the process
+  ;; group our own shell reported before it execed the timeout wrapper, launch args, role and the port of its opt-in
+  ;; mTLS front end (0 when the node runs plaintext only).
+  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (grp i64) (args (list str)) (primary bool) (tport i64))
 
   ;; Cluster processes plus the launch parameters shared by every node.
   (struct DanCluster (exe str) (base str) (mode i64) (hash bool) (rf i64) (groups i64) (procs (list DanProc)))
@@ -204,77 +205,133 @@ mk \"$2\" 1")
                              (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" "--" cd) "")))))
                         (res/Ok t))))))))))
 
-  ;; Kill the process group of a spawned handle (the timeout wrapper and the node) and wait for both; see dist-alnr-kill9.
-  (def- kill-and-reap-handle ((h i64)) -> bool (!exec !try)
-    (let* ((_k (xa-try (lambda () (proc-kill-pgrp h))))
-           (_w (xa-try (lambda () -> i64 (wait-killed h)))))
-      t))
+  ;; SIGKILL the process group of h, or nil when the handle is no longer live. Only a kill that the runtime made
+  ;; under its process table lock may be followed by a look at the group number, because after the leader has been
+  ;; reaped that number can belong to somebody else.
+  (def- kill-handle ((h i64)) -> bool (!exec !try)
+    (match (res/from-try (xa-try (lambda () -> bool (proc-kill-pgrp h)))) ((res/Ok b) b) ((res/Err _) nil)))
 
-  ;; Exit status of a handle whose group has been killed. proc-wait alone returns as soon as the wrapper has ended, while the node may
-  ;; still be on its way out. The node holds the wrapper's stdout until it exits, so that is read to its end first. The wait comes even
-  ;; when reading raises, as after a line past 16 MiB: without it the wrapper stays a zombie and its handle is never freed.
-  (def- wait-killed ((h i64)) -> i64 (!exec !try)
-    (let ((_ (xa-try (lambda () -> bool (read-to-end h))))) (proc-wait h)))
+  ;; Kill the process group of a spawned handle (the timeout wrapper and the node) and wait for both; see dist-alnr-kill9.
+  (def- kill-and-reap-handle ((h i64) (g i64)) -> bool (!exec !try)
+    (let* ((k (kill-handle h)) (_w (xa-try (lambda () -> i64 (wait-killed h g k))))) t))
+
+  ;; Exit status of a handle whose group has been killed. Neither proc-wait nor the end of stdout says that the node
+  ;; has finished leaving: proc-wait returns as soon as our own child, the timeout wrapper, has ended, and stdout
+  ;; ends when its last holder closes it, which the kernel need not do after the files that carry a port or a lock.
+  ;; The node can also have closed stdout itself and not have been run again since the kill. So stdout is read to its
+  ;; end and then the group itself is waited for, both before proc-wait, because the unreaped leader is what keeps
+  ;; the group number ours. The group wait and the proc-wait come even when reading raises, as after a line past
+  ;; 16 MiB: without the latter the wrapper stays a zombie and its handle is never freed.
+  (def- wait-killed ((h i64) (g i64) (killed bool)) -> i64 (!exec !try)
+    (if (not killed) (proc-wait h)
+      (let* ((_r (xa-try (lambda () -> bool (read-to-end h)))) (_g (wait-group g))) (proc-wait h))))
   (def- read-to-end ((h i64)) -> bool !exec (if (null (proc-read-line h)) t (read-to-end h)))
 
-  (def- kill-all-handles ((ps (list DanProc))) -> bool (!exec !try)
-    (if (null ps) t
-      (let ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle (car ps)))))))
-        (kill-all-handles (cdr ps)))))
+  ;; Wait until no process of group g is still running, in the shell that prep-dir already needs, so the callers of a
+  ;; kill gain no capability. A zombie has had every file closed by the kernel and every lock it held released, so
+  ;; this is the point at which a data directory can be opened again. Where /proc doesn't show the leader there is
+  ;; nothing sound to look at, and the caller keeps the end of stdout and the wrapper's status alone.
+  (def- wait-group ((g i64)) -> bool (!exec !try)
+    (if (fx<= g 0) t
+      (let ((_ (xa-try (lambda () (sys-exec (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" (wait-group-script) "sh" (str g)) ""))))) t)))
 
-  ;; Wait for every process in ps, after kill-all-handles.
-  (def- wait-all-handles ((ps (list DanProc))) -> bool (!exec !try)
+  ;; The group of $1 is finished once every process that /proc still shows in it is a zombie or dead. The leader is
+  ;; $1 itself and hasn't been reaped yet, so the number can't be another group's; a scan that doesn't see it means
+  ;; /proc doesn't show this group at all. Stat fields after the last ") " are the state, the parent and the group,
+  ;; however many lines or parentheses the process name between the first pair carries. A process that ends between
+  ;; the listing and the read leaves no text and is skipped, and the next scan judges the group without it.
+  (def- wait-group-script () -> str
+    "IFS=' \t\n'
+g=$1
+while :; do
+  alive=0
+  leader=0
+  for d in /proc/[0-9]*; do
+    s=
+    while IFS= read -r l || [ -n \"$l\" ]; do s=$s$l; done 2>/dev/null < \"$d/stat\" || continue
+    [ -n \"$s\" ] || continue
+    r=${s##*) }
+    set -- $r
+    [ \"$3\" = \"$g\" ] || continue
+    [ \"${d#/proc/}\" = \"$g\" ] && leader=1
+    case $1 in Z|X|x) ;; *) alive=1 ;; esac
+  done
+  [ \"$leader\" = 0 ] && exit 0
+  [ \"$alive\" = 0 ] && exit 0
+done")
+
+  ;; Kill every group in ps, keeping which handles were still live for wait-all-handles.
+  (def- kill-all-handles ((ps (list DanProc))) -> (list bool) (!exec !try)
+    (if (null ps) nil (cons (kill-handle (danproc-handle (car ps))) (kill-all-handles (cdr ps)))))
+
+  ;; Wait for every process in ps, after kill-all-handles said which handles were live.
+  (def- wait-all-handles ((ps (list DanProc)) (ks (list bool))) -> bool (!exec !try)
     (if (null ps) t
-      (let ((_w (xa-try (lambda () -> i64 (wait-killed (danproc-handle (car ps)))))))
-        (wait-all-handles (cdr ps)))))
+      (let ((_w (xa-try (lambda () -> i64 (wait-killed (danproc-handle (car ps)) (danproc-grp (car ps)) (car ks))))))
+        (wait-all-handles (cdr ps) (cdr ks)))))
 
   ;; End and reap every process in ps by its process-group handle (never by matching command lines).
   (def- kill-and-reap-all ((ps (list DanProc))) -> bool (!exec !try)
-    (let ((_k (kill-all-handles ps))) (wait-all-handles ps)))
+    (wait-all-handles ps (kill-all-handles ps)))
 
   ;; Parse and validate "READY <pid> <port> [tport]" (decimal pid 2..4194304, ports 1..65535); nil when malformed.
-  (def- parse-ready ((ws (list str)) (gid i64) (rep i64) (h i64) (args (list str)) (primary bool)) -> (? DanProc)
+  (def- parse-ready ((ws (list str)) (gid i64) (rep i64) (h i64) (g i64) (args (list str)) (primary bool)) -> (? DanProc)
     (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
       (let* ((pid-n (parse-dec (nth 1 ws) 7))
              (port-n (parse-dec (nth 2 ws) 5))
              (tport-n (if (fx= (len ws) 4) (parse-dec (nth 3 ws) 5) 0))
              (tport-ok (if (fx= (len ws) 4) (and (fx>= tport-n 1) (fx<= tport-n 65535)) t)))
         (if (and (fx>= pid-n 2) (fx<= pid-n 4194304) (fx>= port-n 1) (fx<= port-n 65535) tport-ok)
-          (make-danproc gid rep port-n (str pid-n) h (put-port args port-n) primary tport-n)
+          (make-danproc gid rep port-n (str pid-n) h g (put-port args port-n) primary tport-n)
           nil))
       nil))
 
+  ;; The process group of a node, as the first line of its stdout reports it, or 0. That line comes from the shell
+  ;; spawn-node starts, before the shell execs anything else, so it names the leader that proc-spawn-pgrp made and
+  ;; the node can't choose it the way it can choose the pid in its own READY banner.
+  (def- read-group ((h i64)) -> i64 !exec
+    (let ((line (proc-read-line h)))
+      (if (or (null line) (fx> (len line) 256)) 0
+        (let* ((ws (words line)) (n (if (and (fx= (len ws) 2) (equal (car ws) "GROUP")) (parse-dec (nth 1 ws) 7) -1)))
+          (if (and (fx>= n 2) (fx<= n 4194304)) n 0)))))
+
   ;; Spawn one node in its own process group under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
-  ;; One xa-try guards read-line, line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on
-  ;; any failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
+  ;; A shell reports the group and then execs the timeout wrapper, which leaves the wrapper exactly where it was: our
+  ;; own child, the leader, and the only process proc-wait can reap. Without that number a kill could wait for the
+  ;; wrapper alone, because the node is a grandchild whose reported pid isn't to be trusted. One xa-try guards the
+  ;; banner read, its line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on any
+  ;; failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
   (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (res/Result DanProc str) (!exec !try)
     (match (prep-dir (nth 2 args))
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (match (res/from-try (xa-try (lambda () -> i64
-                                      (proc-spawn-pgrp (append (list "env" (node-workers) "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args)))))
+                                      (proc-spawn-pgrp (append (list "env" (node-workers) "/bin/sh" "-c" "echo \"GROUP $$\"; exec \"$@\"" "sh"
+                                                                     "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args)))))
          ((res/Err e) (res/Err e))
          ((res/Ok h)
-          (match (res/from-try (xa-try (lambda () -> (res/Result DanProc str)
-                                         (let ((line (proc-read-line h)))
-                                           (cond ((null line) (res/Err "node failed to start"))
-                                                 ((fx> (len line) 256)
-                                                  (res/Err (if (string-eq-at line 0 "FAIL ")
-                                                             (sub line 5 256)
-                                                             "node sent oversized startup line")))
-                                                 ((and (fx>= (len line) 5) (string-eq-at line 0 "FAIL "))
-                                                  (res/Err (sub line 5 (len line))))
-                                                 (t (let* ((ws (words line))
-                                                           (p (parse-ready ws gid rep h args primary)))
-                                                      (cond ((not (null p)) (res/Ok p))
-                                                            ((and (not (null ws)) (equal (car ws) "READY"))
-                                                             (res/Err "node sent invalid READY banner"))
-                                                            (t (res/Err "node failed to start"))))))))))
-            ((res/Err e) (let ((_ (kill-and-reap-handle h))) (res/Err (cat "node failed to start: " e))))
-            ((res/Ok r)
-             (match r
-               ((res/Ok p) (res/Ok p))
-               ((res/Err e) (let ((_ (kill-and-reap-handle h))) (res/Err e)))))))))))
+          (let ((g (match (res/from-try (xa-try (lambda () -> i64 (read-group h)))) ((res/Ok n) n) ((res/Err _) 0))))
+            (if (fx= g 0) (let ((_ (kill-and-reap-handle h g))) (res/Err "node failed to start"))
+              (match (res/from-try (xa-try (lambda () -> (res/Result DanProc str)
+                                             (let ((line (proc-read-line h)))
+                                               (cond ((null line) (res/Err "node failed to start"))
+                                                     ((fx> (len line) 256)
+                                                      (res/Err (if (string-eq-at line 0 "FAIL ")
+                                                                 (sub line 5 256)
+                                                                 "node sent oversized startup line")))
+                                                     ((and (fx>= (len line) 5) (string-eq-at line 0 "FAIL "))
+                                                      (res/Err (sub line 5 (len line))))
+                                                     (t (let* ((ws (words line))
+                                                               (p (parse-ready ws gid rep h g args primary)))
+                                                          (cond ((not (null p)) (res/Ok p))
+                                                                ((and (not (null ws)) (equal (car ws) "READY"))
+                                                                 (res/Err "node sent invalid READY banner"))
+                                                                (t (res/Err "node failed to start"))))))))))
+                ((res/Err e) (let ((_ (kill-and-reap-handle h g))) (res/Err (cat "node failed to start: " e))))
+                ((res/Ok r)
+                 (match r
+                   ((res/Ok p) (res/Ok p))
+                   ((res/Err e) (let ((_ (kill-and-reap-handle h g))) (res/Err e)))))))))))))
 
   ;; Space-separated fields of a line (empty fields dropped).
   (def- words ((line str)) -> (list str) (words-from line 0 nil))
@@ -393,17 +450,19 @@ mk \"$2\" 1")
 
   ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
   ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No cluster is
-  ;; launched while SIGCHLD is ignored.) It returns when the node's stdout is closed. A node holds that until it exits, and at the exit the
-  ;; kernel closes its other files in the same step, not necessarily first: a port or lock can stay taken for a moment longer. An exe that
-  ;; closes stdout earlier is not waited for; one that moves to a process group of its own and keeps it is. The node is not our child: the
-  ;; first process of the system or container, or a subreaper, reaps it, and it shows as a zombie until that has done so. After the wait the
-  ;; handle is dead: a second call with an old cluster returns -1.
+  ;; launched while SIGCHLD is ignored.) It returns once stdout is closed and no process of that group is still running, so the caller can
+  ;; open the data directory or bind the port again at once, with no retry: a zombie has already had every file closed by the kernel. The
+  ;; pid in the node's own banner plays no part in that, because a node can report another process's pid. A process that left the group
+  ;; isn't killed; one that still holds stdout delays the return until it lets go of it, while one that closed stdout and kept a lock is
+  ;; outside what this can promise. Where /proc doesn't show the leader, the end of stdout is all that can be waited for. The node isn't
+  ;; our child: the first process of the system or container, or a subreaper, reaps it, and it shows as a zombie until that has done so.
+  ;; After the wait the handle is dead: a second call with an old cluster returns -1, and it doesn't look at the group number again.
   ;; The kill is there at once: what a session has sent without waiting for the answer can be lost with the node.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
       (if (null p) (cons cl -1)
-        (let* ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle p)))))
-               (rc (res/from-try (xa-try (lambda () -> i64 (wait-killed (danproc-handle p)))))))
+        (let* ((k (kill-handle (danproc-handle p)))
+               (rc (res/from-try (xa-try (lambda () -> i64 (wait-killed (danproc-handle p) (danproc-grp p) k))))))
           (cons (dancluster-with-procs cl (drop-proc (dancluster-procs cl) gid rep nil))
             (match rc ((res/Ok n) n) ((res/Err _) -1)))))))
 
@@ -413,7 +472,8 @@ mk \"$2\" 1")
       ((res/Err e) (res/Err (cat "restart failed: " e)))
       ((res/Ok p) (res/Ok (dancluster-with-procs cl (cons p (dancluster-procs cl)))))))
 
-  ;; Close stdin of every node (graceful flush and exit) and reap it; returns the number of clean exits.
+  ;; Close stdin of every node (graceful flush and exit) and reap it; returns the number of clean exits. This path needs no group wait of its
+  ;; own, because the timeout wrapper has already waited for the node by the time the wrapper exits with a status for proc-wait to return.
   (def dist-alnr-shutdown ((cl DanCluster)) -> i64 (!exec !try)
     (reap (dancluster-procs cl) 0))
 
