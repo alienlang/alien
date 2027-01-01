@@ -807,53 +807,37 @@
     (let ((r (xa-try (lambda () -> bool (symlink-p path)))))
       (if (eq (at r 0) 'ok) (if (at r 1) t nil) t)))
 
-  ;; Atomically write content to path via a sibling temp file and sys-rename, refusing invalid modes and symlinks/dirs,
-  ;; catching I/O errors (a symlink loop or an unsearchable directory returns nil), and removing the partial temp file
-  ;; whenever the write or rename fails.
-  (def (write-atomic m) ((path (? str)) (content (? str)) (mode m)) -> bool (!fs !try)
-    (let ((mm (normalize-write-mode mode)))
-      (if (and (not (null mm))
-               (stringp path)
-               (valid-nonempty-str-p path)
-               (not (fx= (at path (fx- (len path) 1)) 47))
-               (stringp content))
-        (let* ((dst path)
-               (body content)
-               (pre (xa-try (lambda () -> (? str) (atomic-tmp-path dst)))))
-          (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1)))
-            nil
-            (let* ((tmp (at pre 1))
-                   (wr (xa-try (lambda () -> bool (bytes-write-file body tmp mm)))))
-              (cond
-                ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
-                ((and (not (symlink-or-unknown-p dst)) (sys-rename tmp dst)) t)
-                (t (progn (sys-unlink tmp) nil))))))
-        nil)))
-
+  ;; Write the ordinary sibling, cleaning partial output when the writer raises.
+  (def- write-sibling ((tmp str) (body str) (mm i64)) -> bool (!fs !try)
+    (let ((wr (xa-try (lambda () -> bool (bytes-write-file body tmp mm)))))
+      (if (eq (at wr 0) 'ok) t (progn (sys-unlink tmp) nil))))
   ;; Own the sibling only after exclusive creation. Always close before publishing.
-  (def- durable-publish ((dst str) (tmp str) (body str) (mode i64)) -> i64 (!fs !try)
-    (let ((fd (fd-open tmp 13 mode)))
-      (if (fx< fd 0) 0
+  (def- sync-sibling ((tmp str) (body str) (mm i64)) -> bool !fs
+    (let ((fd (fd-open tmp 13 mm)))
+      (if (fx< fd 0) nil
         (let* ((full (fx= (fd-pwrite fd body 0) (len body)))
-               (synced (and full (fx= (fd-fdatasync fd) 0)))
-               (closed (fx= (fd-close fd) 0)))
-          (if (and synced closed (not (symlink-or-unknown-p dst)) (sys-rename tmp dst))
-            (if (fx= (fd-fsync-dir (dirname dst)) 0) 1 -1)
-            (progn (sys-unlink tmp) 0))))))
-
-  ;; Replace a file under a trusted stable parent using slash paths. Compare explicitly: 1 synced, 0 unpublished,
-  ;; -1 renamed but parent sync failed. On -1 the new bytes may already be visible.
-  (def (write-atomic-durable m) ((path (? str)) (content (? str)) (mode m)) -> i64 (!fs !try)
+               (synced (and full (fx= (fd-fdatasync fd) 0))) (closed (fx= (fd-close fd) 0)))
+          (if (and synced closed) t (progn (sys-unlink tmp) nil))))))
+  ;; Share input checks, sibling selection and the final symlink guard for both publication modes.
+  (def- (publish-file m) ((path (? str)) (body (? str)) (mode m) (sync bool)) -> i64 (!fs !try)
     (let ((mm (normalize-write-mode mode)))
-      (if (and (not (null mm)) (stringp path) (valid-nonempty-str-p path)
-               (not (win-drive-p path)) (fx< (bytes-find-byte path 0 92) 0)
-               (not (fx= (at path (fx- (len path) 1)) 47)) (stringp content))
+      (if (and (not (null mm)) (stringp path) (valid-nonempty-str-p path) (stringp body)
+               (not (fx= (at path (fx- (len path) 1)) 47))
+               (or (not sync) (and (not (win-drive-p path)) (fx< (bytes-find-byte path 0 92) 0))))
         (let* ((dst path) (pre (xa-try (lambda () -> (? str) (atomic-tmp-path dst)))))
           (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1))) 0
             (let ((tmp (at pre 1)))
-              (if (equal (basename tmp) (basename dst)) 0
-                (durable-publish dst tmp content mm)))))
-        0)))
+              (cond ((equal (basename tmp) (basename dst)) 0)
+                ((not (if sync (sync-sibling tmp body mm) (write-sibling tmp body mm))) 0)
+                ((or (symlink-or-unknown-p dst) (not (sys-rename tmp dst))) (progn (sys-unlink tmp) 0))
+                ((and sync (not (fx= (fd-fsync-dir (dirname dst)) 0))) -1)
+                (t 1))))) 0)))
+  ;; Replace a file via a sibling rename. Invalid modes, symlinks, directories and I/O errors return nil.
+  (def (write-atomic m) ((path (? str)) (content (? str)) (mode m)) -> bool (!fs !try)
+    (fx= (publish-file path content mode nil) 1))
+  ;; Trusted stable parent, slash paths only. Compare explicitly: 1 synced, 0 unpublished, -1 renamed but parent sync failed.
+  (def (write-atomic-durable m) ((path (? str)) (content (? str)) (mode m)) -> i64 (!fs !try)
+    (publish-file path content mode t))
 
   ;; Recursively create directory prefixes via sys-mkdir so mkdir-p requires zero subprocess forks.
   (def- mkdir-p-rec ((path str)) -> bool !fs
