@@ -1,0 +1,353 @@
+;;; Recording-mock differential driver for the Typed Alien-S Vulkan job dispatch.
+;;; The driver exports the dispatch leaf's vkdisp_* adapter imports itself, records every
+;;; call with its exact arguments, and can fail any fallible call. It then compares the
+;;; returned status and the whole trace against an independent model of the deleted C
+;;; dispatch: stage present inputs in order, allocate a private destination, seed it only
+;;; when vkops_job_check says so, run one op, download only on success, and free the
+;;; destination then the inputs on every path. The matrix covers every op with a failure
+;;; injected at every step, plus unknown ops, absent and zero-length inputs, bad embed
+;;; kinds above i32 range, and the null and no-op guards. The real vkops_job_check leaf
+;;; makes the seeding and guard decisions. m18_c7c_vulkan_ops_fs_test.aln builds and runs it.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((d c-ptr) (v i32) (n i64)) -> c-ptr)
+(extern-c run-job "vkdisp_run_job" ((ctx c-ptr) (job c-ptr)) -> i32)
+
+;; Fails with a tagged diagnostic when ok is false.
+(def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "C7C DISPATCH FAIL: " msg))))
+
+;; Context words, by byte offset: 0 fail-at, 8 fallible calls, 16 next handle,
+;; 24 trace length, 32 case count, 40..72 job and buffer pointers, 128 trace text.
+(def- word ((ctx int) (off i64)) -> i64 !ffi (ffi-read-i64-fx ctx off))
+(def- word! ((ctx int) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 ctx off v) 0))
+(def- ptr-at ((ctx int) (off i64)) -> int !ffi (ffi-read-u64 ctx off))
+
+;; Appends text to the recorded trace.
+(def- rec! ((ctx int) (text str) (i i64)) -> i64 !ffi
+  (if (fx>= i (len text))
+    0
+    (let ((n (word ctx 24)))
+      (ffi-write-u8 ctx (fx+ 128 n) (byte text i))
+      (word! ctx 24 (fx+ n 1))
+      (rec! ctx text (fx+ i 1)))))
+
+;; The recorded trace, as text.
+(def- trace-of ((ctx int) (i i64) (acc str)) -> str !ffi
+  (if (fx>= i (word ctx 24)) acc
+    (trace-of ctx (fx+ i 1) (cat acc (byte-str (ffi-read-u8 ctx (fx+ 128 i)))))))
+
+;; One byte as a one-character string.
+(def- byte-str ((b i64)) -> str
+  (sub "                                 !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" b (fx+ b 1)))
+
+;; Text of one recorded call: its name, each argument, and a semicolon.
+(def- call-str ((name str) (args (list int))) -> str
+  (if (null args) (cat name ";") (call-str (cat name " " (str (car args))) (cdr args))))
+
+;; Records one call.
+(def- rec-call! ((ctx int) (name str) (args (list int))) -> i64 !ffi (rec! ctx (call-str name args) 0))
+
+;; Counts one fallible call and answers -7 when this case told that call to fail.
+(def- step! ((ctx int)) -> i64 !ffi
+  (let ((n (word ctx 8)))
+    (word! ctx 8 (fx+ n 1))
+    (if (fx= n (word ctx 0)) -7 0)))
+
+;; First byte of a host buffer, which names it in the trace without an address.
+(def- tag ((p int)) -> i64 !ffi (if (= p 0) 0 (ffi-read-u8 p 0)))
+
+;; Float argument scaled for the trace; the job uses exactly representable values.
+(def- milli ((x f64)) -> i64 (f64->int (f64* x 1000.0)))
+
+;; The mock adapter. Allocation hands out handles from 1 up, download marks the output
+;; only when it succeeds, and embed rejects a kind outside the enum the way the real
+;; planner does. Its kind is i32, like that enum, so a job kind above i32 range shows up
+;; here with its bits intact.
+(def- mock-alloc ((ctx int) (n int) (out int)) -> i64 !ffi
+  (rec-call! ctx "alloc" (list n))
+  (let ((st (step! ctx)))
+    (if (fx= st 0)
+      (let ((h (word ctx 16))) (word! ctx 16 (fx+ h 1)) (ffi-write-u64 out 0 h) 0)
+      st)))
+(def- mock-free ((ctx int) (h int)) -> i64 !ffi (rec-call! ctx "free" (list h)) 0)
+(def- mock-upload ((ctx int) (h int) (src int) (n int)) -> i64 !ffi
+  (rec-call! ctx "upload" (list h (tag src) n)) (step! ctx))
+(def- mock-download ((ctx int) (h int) (dst int) (n int)) -> i64 !ffi
+  (rec-call! ctx "download" (list h (tag dst) n))
+  (let ((st (step! ctx))) (if (fx= st 0) (progn (ffi-write-u8 dst 0 90) 0) st)))
+(def- mock-add ((ctx int) (a int) (b int) (c int) (n i64)) -> i64 !ffi (rec-call! ctx "add" (list a b c n)) (step! ctx))
+(def- mock-swiglu ((ctx int) (a int) (b int) (c int) (n i64)) -> i64 !ffi (rec-call! ctx "swiglu" (list a b c n)) (step! ctx))
+(def- mock-rmsnorm ((ctx int) (x int) (w int) (y int) (rows i64) (d i64) (eps f64)) -> i64 !ffi
+  (rec-call! ctx "rmsnorm" (list x w y rows d (milli eps))) (step! ctx))
+(def- mock-softmax ((ctx int) (x int) (y int) (rows i64) (d i64)) -> i64 !ffi
+  (rec-call! ctx "softmax" (list x y rows d)) (step! ctx))
+(def- mock-rope ((ctx int) (x int) (c int) (s int) (y int) (rows i64) (sp i64) (d i64) (bwd i64)) -> i64 !ffi
+  (rec-call! ctx "rope" (list x c s y rows sp d bwd)) (step! ctx))
+(def- mock-gemm ((ctx int) (a int) (b int) (c int) (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> i64 !ffi
+  (rec-call! ctx "gemm" (list a b c m n k ta tb)) (step! ctx))
+(def- mock-gemv ((ctx int) (a int) (b int) (y int) (n i64) (k i64) (tb i64)) -> i64 !ffi
+  (rec-call! ctx "gemv" (list a b y n k tb)) (step! ctx))
+(def- mock-q8 ((ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64)) -> i64 !ffi
+  (rec-call! ctx "q8" (list a w s y n k)) (step! ctx))
+(def- mock-embed ((ctx int) (tbl int) (ids int) (o int) (tc i64) (d i64) (v i64) (kind i64)) -> i64 !ffi
+  (rec-call! ctx "embed" (list tbl ids o tc d v kind))
+  (let ((st (step! ctx))) (cond ((not (fx= st 0)) st) ((or (fx< kind 0) (fx> kind 2)) -2) (t 0))))
+(def- mock-q4 ((ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64) (g i64)) -> i64 !ffi
+  (rec-call! ctx "q4" (list a w s y n k g)) (step! ctx))
+(def- mock-sdpa ((ctx int) (q int) (k int) (v int) (o int) (b i64) (h i64) (hkv i64) (sq i64) (sk i64)
+                 (cap i64) (d i64) (scale f64) (causal i64)) -> i64 !ffi
+  (rec-call! ctx "sdpa" (list q k v o b h hkv sq sk cap d (milli scale) causal)) (step! ctx))
+(def- mock-f32f16 ((ctx int) (x int) (y int) (n i64)) -> i64 !ffi (rec-call! ctx "f32f16" (list x y n)) (step! ctx))
+(def- mock-f16f32 ((ctx int) (x int) (y int) (n i64)) -> i64 !ffi (rec-call! ctx "f16f32" (list x y n)) (step! ctx))
+(def- mock-copy ((ctx int) (s int) (d int) (c int)) -> i64 !ffi
+  (rec-call! ctx "copy"
+    (list s d (ffi-read-u32 c 0) (ffi-read-u32 c 4) (ffi-read-u32 c 8) (ffi-read-u64 c 16) (ffi-read-u64 c 24)
+          (ffi-read-u64 c 32) (ffi-read-u64 c 40) (ffi-read-u64 c 48) (ffi-read-u64 c 56)))
+  (step! ctx))
+(def- mock-q4gemm ((ctx int) (a int) (w int) (s int) (c int) (m i64) (n i64) (k i64) (g i64)) -> i64 !ffi
+  (rec-call! ctx "q4gemm" (list a w s c m n k g)) (step! ctx))
+
+(export-c "vkdisp_alloc" mock-alloc ((ctx c-ptr) (n u64) (out c-ptr)) -> i32)
+(export-c "vkdisp_free" mock-free ((ctx c-ptr) (h u64)) -> i32)
+(export-c "vkdisp_upload" mock-upload ((ctx c-ptr) (h u64) (src c-ptr) (n u64)) -> i32)
+(export-c "vkdisp_download" mock-download ((ctx c-ptr) (h u64) (dst c-ptr) (n u64)) -> i32)
+(export-c "vkdisp_add_f32" mock-add ((ctx c-ptr) (a u64) (b u64) (c u64) (n u32)) -> i32)
+(export-c "vkdisp_swiglu_f32" mock-swiglu ((ctx c-ptr) (a u64) (b u64) (c u64) (n u32)) -> i32)
+(export-c "vkdisp_rmsnorm_f32" mock-rmsnorm ((ctx c-ptr) (x u64) (w u64) (y u64) (rows u32) (d u32) (eps f32)) -> i32)
+(export-c "vkdisp_softmax_f32" mock-softmax ((ctx c-ptr) (x u64) (y u64) (rows u32) (d u32)) -> i32)
+(export-c "vkdisp_rope_f32" mock-rope ((ctx c-ptr) (x u64) (c u64) (s u64) (y u64) (rows u32) (sp u32) (d u32) (bwd u32)) -> i32)
+(export-c "vkdisp_gemm_f32" mock-gemm ((ctx c-ptr) (a u64) (b u64) (c u64) (m u32) (n u32) (k u32) (ta u32) (tb u32)) -> i32)
+(export-c "vkdisp_gemv_f32" mock-gemv ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb u32)) -> i32)
+(export-c "vkdisp_q8_0_gemv" mock-q8 ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)) -> i32)
+(export-c "vkdisp_embed_f32" mock-embed ((ctx c-ptr) (tbl u64) (ids u64) (o u64) (tc u32) (d u32) (v u32) (kind i32)) -> i32)
+(export-c "vkdisp_q4_g32_gemv" mock-q4 ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (g u32)) -> i32)
+(export-c "vkdisp_sdpa_f32" mock-sdpa ((ctx c-ptr) (q u64) (k u64) (v u64) (o u64) (b u32) (h u32) (hkv u32) (sq u32)
+                                       (sk u32) (cap u32) (d u32) (scale f32) (causal u32)) -> i32)
+(export-c "vkdisp_cast_f32_to_f16" mock-f32f16 ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
+(export-c "vkdisp_cast_f16_to_f32" mock-f16f32 ((ctx c-ptr) (x u64) (y u64) (n u32)) -> i32)
+(export-c "vkdisp_copy_strided_f32" mock-copy ((ctx c-ptr) (s u64) (d u64) (c c-ptr)) -> i32)
+(export-c "vkdisp_q4_g32_gemm" mock-q4gemm ((ctx c-ptr) (a u64) (w u64) (s u64) (c u64) (m u32) (n u32) (k u32) (g u32)) -> i32)
+
+;; Handles of inputs 0..2 and the destination for a present-input mask. Present inputs
+;; allocate in order from 1, and the destination takes the next handle.
+(def- handles-of ((mask i64) (i i64) (next i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i 3) (append acc (list next)))
+    ((not (fx= (fxand mask (fxshl 1 i)) 0)) (handles-of mask (fx+ i 1) (fx+ next 1) (append acc (list next))))
+    (t (handles-of mask (fx+ i 1) next (append acc (list 0))))))
+
+;; The job fields as the adapter should see them: m=3, n as given, k=7, both transpose
+;; and causal flags set, eps 0.5, g as given, B/H/H_kv/cap 11/13/17/19, scale 2.5, and a
+;; copy descriptor of 21..29. This table comes from the header's field use per op, not
+;; from the leaf, so a swapped argument in the leaf cannot pass.
+(def- op-trace ((op i64) (hs (list i64)) (n i64) (g i64)) -> str
+  (let* ((h0 (nth 0 hs)) (h1 (nth 1 hs)) (h2 (nth 2 hs)) (d (nth 3 hs))
+         (kind (if (fx>= g 2147483648) (fx- g 4294967296) g)))
+    (cond
+      ((fx= op 0) (call-str "add" (list h0 h1 d n)))
+      ((fx= op 1) (call-str "swiglu" (list h0 h1 d n)))
+      ((fx= op 2) (call-str "rmsnorm" (list h0 h1 d 3 n 500)))
+      ((fx= op 3) (call-str "softmax" (list h0 d 3 n)))
+      ((fx= op 4) (call-str "rope" (list h0 h1 h2 d 3 7 n 1)))
+      ((fx= op 5) (call-str "gemm" (list h0 h1 d 3 n 7 1 1)))
+      ((fx= op 6) (call-str "gemv" (list h0 h1 d n 7 1)))
+      ((fx= op 7) (call-str "q8" (list h0 h1 h2 d n 7)))
+      ((fx= op 8) (call-str "embed" (list h0 h1 d 3 n 7 kind)))
+      ((fx= op 9) (call-str "q4" (list h0 h1 h2 d n 7 g)))
+      ((fx= op 10) (call-str "sdpa" (list h0 h1 h2 d 11 13 17 3 n 19 7 2500 1)))
+      ((fx= op 11) (call-str "f32f16" (list h0 d n)))
+      ((fx= op 12) (call-str "f16f32" (list h0 d n)))
+      ((fx= op 13) (call-str "copy" (list h0 d 21 22 23 24 25 26 27 28 29)))
+      ((fx= op 14) (call-str "q4gemm" (list h0 h1 h2 d 3 n 7 g)))
+      (t ""))))
+
+;; One fallible step of the model: #(trace handle destination), where handle is the one
+;; an allocation creates, or 0 for a step that creates none.
+(type Step (tuple str i64 i64))
+
+;; Staging steps for inputs i..2, with their byte counts and host tags 65, 66 and 67.
+(def- stage-steps ((mask i64) (sizes (list i64)) (hs (list i64)) (i i64)) -> (list Step)
+  (cond
+    ((fx>= i 3) nil)
+    ((fx= (fxand mask (fxshl 1 i)) 0) (stage-steps mask sizes hs (fx+ i 1)))
+    (t (cons (vec (call-str "alloc" (list (nth i sizes))) (nth i hs) 0)
+             (cons (vec (call-str "upload" (list (nth i hs) (fx+ 65 i) (nth i sizes))) 0 0)
+                   (stage-steps mask sizes hs (fx+ i 1)))))))
+
+;; Every fallible step of a job that gets past the guards, in order. An unknown op makes
+;; no adapter call, and a job whose op fails never downloads.
+(def- steps-of ((mask i64) (sizes (list i64)) (seed bool) (out-bytes i64) (op-s str) (op-status i64)) -> (list Step)
+  (let* ((hs (handles-of mask 0 1 nil)) (d (nth 3 hs)))
+    (append (stage-steps mask sizes hs 0)
+            (append (list (vec (call-str "alloc" (list out-bytes)) d 1))
+                    (append (if seed (list (vec (call-str "upload" (list d 79 out-bytes)) 0 0)) nil)
+                            (append (if (equal op-s "") nil (list (vec op-s 0 0)))
+                                    (if (fx= op-status 0)
+                                      (list (vec (call-str "download" (list d 79 out-bytes)) 0 0)) nil)))))))
+
+;; Trace of the first n steps.
+(def- steps-trace ((steps (list Step)) (n i64) (i i64) (acc str)) -> str
+  (if (or (fx>= i n) (null steps)) acc
+    (steps-trace (cdr steps) n (fx+ i 1) (cat acc (at (car steps) 0)))))
+
+;; Frees after the first n steps all succeeded: the destination first, then the inputs.
+(def- frees-of ((steps (list Step)) (n i64) (i i64) (dst str) (ins str)) -> str
+  (cond
+    ((or (fx>= i n) (null steps)) (cat dst ins))
+    ((fx= (at (car steps) 1) 0) (frees-of (cdr steps) n (fx+ i 1) dst ins))
+    ((fx= (at (car steps) 2) 1)
+     (frees-of (cdr steps) n (fx+ i 1) (call-str "free" (list (at (car steps) 1))) ins))
+    (t (frees-of (cdr steps) n (fx+ i 1) dst (cat ins (call-str "free" (list (at (car steps) 1))))))))
+
+;; Expected #(status trace) for a job. A failure at step f keeps that step in the trace,
+;; frees only what earlier steps allocated, and returns the injected -7.
+(def- expected ((steps (list Step)) (op-status i64) (fail-at i64)) -> (pair i64 str)
+  (if (fx>= fail-at 0)
+    (cons -7 (cat (steps-trace steps (fx+ fail-at 1) 0 "") (frees-of steps fail-at 0 "" "")))
+    (cons op-status (cat (steps-trace steps (length steps) 0 "") (frees-of steps (length steps) 0 "" "")))))
+
+;; Writes a u32 byte by byte, so a value above i32 range needs no narrowing.
+(def- pu32! ((p int) (o i64) (u i64)) -> i64 !ffi
+  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))
+  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) 0)
+
+;; Fills the three inputs of job j from the buffers and sizes in ctx.
+(def- setup-inputs! ((ctx int) (j int) (mask i64) (sizes (list i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i 3)
+    0
+    (let ((base (fx+ 8 (fx* i 24))))
+      (ffi-write-u64 j base (ptr-at ctx (fx+ 48 (fx* i 8))))
+      (ffi-write-u64 j (fx+ base 8) (nth i sizes))
+      (ffi-write-u8 j (fx+ base 16) (if (fx= (fxand mask (fxshl 1 i)) 0) 0 1))
+      (setup-inputs! ctx j mask sizes (fx+ i 1)))))
+
+;; Builds one job at the header offsets for a 64-bit target. The output pointer
+;; is the output buffer unless out-p names another value, such as 0.
+(def- setup! ((ctx int) (op i64) (mask i64) (sizes (list i64)) (n i64) (out-bytes i64) (g i64) (out-p int)) -> i64 !ffi
+  (let ((j (ptr-at ctx 40)))
+    (c-memset j 0 208)
+    (pu32! j 0 op)
+    (setup-inputs! ctx j mask sizes 0)
+    (ffi-write-u64 j 80 out-p)
+    (ffi-write-u64 j 88 out-bytes)
+    (pu32! j 96 3) (pu32! j 100 n) (pu32! j 104 7)
+    (ffi-write-u8 j 108 1) (ffi-write-u8 j 109 1)
+    (pu32! j 112 1056964608)
+    (pu32! j 116 g)
+    (pu32! j 120 11) (pu32! j 124 13) (pu32! j 128 17) (pu32! j 132 19)
+    (pu32! j 136 1075838976)
+    (pu32! j 144 21) (pu32! j 148 22) (pu32! j 152 23)
+    (ffi-write-u64 j 160 24) (ffi-write-u64 j 168 25) (ffi-write-u64 j 176 26)
+    (ffi-write-u64 j 184 27) (ffi-write-u64 j 192 28) (ffi-write-u64 j 200 29)
+    0))
+
+;; Resets the recorder for one case and counts it.
+(def- fresh! ((ctx int) (fail-at i64)) -> i64 !ffi
+  (word! ctx 0 fail-at) (word! ctx 8 0) (word! ctx 16 1) (word! ctx 24 0)
+  (word! ctx 32 (fx+ (word ctx 32) 1))
+  (ffi-write-u8 (ptr-at ctx 72) 0 79)
+  0)
+
+;; Compares one finished case with its expected status and trace. The output buffer
+;; changes only when the download ran and succeeded.
+(def- judge! ((ctx int) (label str) (status i64) (want (pair i64 str))) -> bool !ffi
+  (let ((got (trace-of ctx 0 "")))
+    (chk! (cat label ": status " (str status) ", want " (str (car want))) (fx= status (car want)))
+    (chk! (cat label ": trace " got " want " (cdr want)) (equal got (cdr want)))
+    (chk! (cat label ": output buffer")
+          (fx= (ffi-read-u8 (ptr-at ctx 72) 0) (if (fx= status 0) 90 79)))))
+
+;; Runs one staged job: #(op mask sizes seed n out-bytes g op-status), failing step fail-at.
+(def- run-case! ((ctx int) (label str) (c (tuple i64 i64 (list i64) bool i64 i64 i64 i64)) (fail-at i64)) -> bool !ffi
+  (fresh! ctx fail-at)
+  (setup! ctx (at c 0) (at c 1) (at c 2) (at c 4) (at c 5) (at c 6) (ptr-at ctx 72))
+  (judge! ctx label (run-job ctx (ptr-at ctx 40))
+          (expected (steps-of (at c 1) (at c 2) (at c 3) (at c 5)
+                              (op-trace (at c 0) (handles-of (at c 1) 0 1 nil) (at c 4) (at c 6)) (at c 7))
+                    (at c 7) fail-at)))
+
+;; The usual staged case for an op: every input present, n=5, 44 output bytes. The real
+;; job check seeds only the strided copy and the odd-n cast with trailing bytes here.
+(def- usual ((op i64)) -> (tuple i64 i64 (list i64) bool i64 i64 i64 i64)
+  (vec op 7 (list 11 22 33) (or (fx= op 11) (fx= op 13)) 5 44 (if (fx= op 8) 2 32) 0))
+
+;; Every op, succeeding and failing at each of its fallible steps.
+(def- matrix! ((ctx int) (op i64) (fail-at i64)) -> bool !ffi
+  (cond
+    ((fx>= op 15) t)
+    ((fx> fail-at (if (or (fx= op 11) (fx= op 13)) 9 8)) (matrix! ctx (fx+ op 1) -1))
+    (t (run-case! ctx (cat "op " (str op) " fail " (str fail-at)) (usual op) fail-at)
+       (matrix! ctx op (fx+ fail-at 1)))))
+
+;; One usual-shaped case with the named fields changed.
+(def- variant! ((ctx int) (label str) (op i64) (mask i64) (sizes (list i64)) (seed bool)
+                (n i64) (out-bytes i64) (g i64) (op-status i64)) -> bool !ffi
+  (run-case! ctx label (vec op mask sizes seed n out-bytes g op-status) -1))
+
+;; Every present-input mask, succeeding and failing at its download. Absent inputs
+;; take no handle, so the later handles move down.
+(def- masks! ((ctx int) (mask i64)) -> bool !ffi
+  (if (fx>= mask 8)
+    t
+    (let* ((c (vec 0 mask (list 11 22 33) nil 5 44 32 0))
+           (n (length (steps-of mask (list 11 22 33) nil 44
+                                (op-trace 0 (handles-of mask 0 1 nil) 5 32) 0))))
+      (run-case! ctx (cat "mask " (str mask)) c -1)
+      (run-case! ctx (cat "mask " (str mask) " download fails") c (fx- n 1))
+      (masks! ctx (fx+ mask 1)))))
+
+;; Cases outside the matrix. Unknown ops still stage everything, because the job check
+;; doesn't reject them early, and a bad embed kind reaches the adapter and frees cleanly.
+(def- specials! ((ctx int)) -> bool !ffi
+  (let ((sizes (list 11 22 33)))
+    (variant! ctx "unknown op 15" 15 7 sizes nil 5 44 32 -2)
+    (variant! ctx "unknown op 100" 100 7 sizes nil 5 44 32 -2)
+    (variant! ctx "unknown op above i32" 4294967295 7 sizes nil 5 44 32 -2)
+    (variant! ctx "zero-length present input" 0 7 (list 0 22 33) nil 5 44 32 0)
+    (variant! ctx "embed kind 3" 8 7 sizes nil 5 44 3 -2)
+    (variant! ctx "embed kind 2147483648" 8 7 sizes nil 5 44 2147483648 -2)
+    (variant! ctx "embed kind 4294967295" 8 7 sizes nil 5 44 4294967295 -2)
+    (variant! ctx "odd cast, exact output, no seed" 11 7 sizes nil 3 6 32 0)
+    (variant! ctx "even cast, trailing bytes, no seed" 11 7 sizes nil 4 44 32 0)))
+
+;; A guard case that must make no adapter call at all.
+(def- guard! ((ctx int) (label str) (status i64) (want i64)) -> bool !ffi
+  (chk! (cat label ": status " (str status)) (fx= status want))
+  (chk! (cat label ": trace " (trace-of ctx 0 "")) (equal (trace-of ctx 0 "") ""))
+  (chk! (cat label ": output buffer") (fx= (ffi-read-u8 (ptr-at ctx 72) 0) 79)))
+
+;; Null pointers and the zero-length output, which is a no-op even for an unknown op.
+(def- guards! ((ctx int)) -> bool !ffi
+  (fresh! ctx -1)
+  (setup! ctx 0 7 (list 11 22 33) 5 44 32 (ptr-at ctx 72))
+  (guard! ctx "null context" (run-job 0 (ptr-at ctx 40)) -2)
+  (fresh! ctx -1)
+  (guard! ctx "null job" (run-job ctx 0) -2)
+  (fresh! ctx -1)
+  (setup! ctx 0 7 (list 11 22 33) 5 44 32 0)
+  (guard! ctx "null output" (run-job ctx (ptr-at ctx 40)) -2)
+  (fresh! ctx -1)
+  (setup! ctx 0 7 (list 11 22 33) 5 0 32 0)
+  (guard! ctx "zero output" (run-job ctx (ptr-at ctx 40)) 0)
+  (fresh! ctx -1)
+  (setup! ctx 99 7 (list 11 22 33) 5 0 32 0)
+  (guard! ctx "zero output, unknown op" (run-job ctx (ptr-at ctx 40)) 0))
+
+(def main () -> i64 (!io !ffi)
+  (let ((ctx (c-calloc 8192 1)))
+    (ffi-write-u64 ctx 40 (c-calloc 208 1))
+    (ffi-write-u64 ctx 48 (c-calloc 64 1))
+    (ffi-write-u64 ctx 56 (c-calloc 64 1))
+    (ffi-write-u64 ctx 64 (c-calloc 64 1))
+    (ffi-write-u64 ctx 72 (c-calloc 64 1))
+    (ffi-write-u8 (ptr-at ctx 48) 0 65)
+    (ffi-write-u8 (ptr-at ctx 56) 0 66)
+    (ffi-write-u8 (ptr-at ctx 64) 0 67)
+    (matrix! ctx 0 -1)
+    (masks! ctx 0)
+    (specials! ctx)
+    (guards! ctx)
+    (chk! (cat "case count " (str (word ctx 32))) (fx= (word ctx 32) 182))
+    (print (cat "C7C_DISPATCH_RECORDING_OK cases=" (str (word ctx 32))))
+    0))

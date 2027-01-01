@@ -1199,6 +1199,8 @@ ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_ops.c
 # prefix, so the leaf uses vkdisp_ names and each link binds them to the adapter symbols; the
 # operation list mirrors ml.vulkan_dispatch_build in lib/ml/vulkan_dispatch_build.aln.
 ML_VK_DISP_O := $(ML_RT_BUILD)/rt_vulkan_dispatch.o
+# Sidecar field 3 for the dispatch leaf: ML_LEAF_TARGET, plus MACOS_MINOS on Darwin where the build uses it.
+ML_VK_DISP_STAMP = $(ML_LEAF_TARGET)$(if $(DARWIN_HOST),-$(MACOS_MINOS),)
 ML_VK_DISP_OPS := alloc free upload download add_f32 swiglu_f32 rmsnorm_f32 softmax_f32 rope_f32 gemm_f32 gemv_f32 q8_0_gemv embed_f32 q4_g32_gemv sdpa_f32 cast_f32_to_f16 cast_f16_to_f32 copy_strided_f32 q4_g32_gemm
 ifdef DARWIN_HOST
 ML_VK_DISP_FLAGS := $(ML_VK_DISP_O) $(foreach o,$(ML_VK_DISP_OPS),-Wl,-alias,_rt_vulkan_$(o),_vkdisp_$(o)) -Wl,-alias,_vkdisp_run_job,_rt_vulkan_run_job
@@ -1932,7 +1934,7 @@ ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then ech
 ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi; if [ "$(ML_GEN_MSL)" = 1 ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
 ML_W4_VERIFY_ONE_SH = if [ -L "$$1" ] || [ ! -f "$$1" ] || [ -L "$$1.sha256" ] || [ ! -f "$$1.sha256" ]; then echo "ERROR: missing or symlinked leaf or sidecar: $$1" >&2; exit 1; fi; _exp=$$(cut -s -d: -f2 < "$$1.sha256"); _line=$$(if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$$1"; else shasum -a 256 -- "$$1"; fi); _got=$${_line%%[[:space:]]*}; if [ -z "$$_got" ] || [ "$$_exp" != "$$_got" ]; then echo "ERROR: tampered leaf object detected: $$1" >&2; exit 1; fi
-ML_W4_VERIFY_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); for _w in $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C1_METAL_OBJS) $(ML_C7A_RT_LIB_LEAVES_OBJS); do if command -v flock >/dev/null 2>&1; then if [ -L "$$_w.lock" ] || ( [ -e "$$_w.lock" ] && [ ! -f "$$_w.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $$_w.lock" >&2; exit 1; fi; flock -s "$$_w.lock" sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; else sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; fi; done
+ML_W4_VERIFY_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); for _w in $(ML_VK_DISP_O) $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C1_METAL_OBJS) $(ML_C7A_RT_LIB_LEAVES_OBJS); do if command -v flock >/dev/null 2>&1; then if [ -L "$$_w.lock" ] || ( [ -e "$$_w.lock" ] && [ ! -f "$$_w.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $$_w.lock" >&2; exit 1; fi; flock -s "$$_w.lock" sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; else sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; fi; done
 ML_CHECK_C1_LEAF_SRCS_SH = for _d in "$(ML_RT_DIR)/kernels" "$(ML_RT_DIR)/kernels/rt_cuda_mods"; do if [ -L "$$_d" ] || [ ! -d "$$_d" ]; then echo "ERROR: symlinked or missing C1 kernels dir refused: $$_d" >&2; exit 1; fi; done; for _k in $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln; do if [ -L "$$_k" ] || [ ! -f "$$_k" ]; then echo "ERROR: C1 leaf source symlinked or non-regular: $$_k" >&2; exit 1; fi; done
 ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_VK_DISP_O) $(ML_RT_METAL) $(ML_C1_METAL_OBJS) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C7A_RT_LIB_LEAVES_OBJS); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; $(ML_W4_VERIFY_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
@@ -2156,15 +2158,16 @@ $(ML_W2G_AWQ_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln 
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
 # Content-verified Wave 2 leaf .o integrity: detect tampered .o bytes even with restored mtime (touch -r). A W1C plain leaf
-# (ML_PLAIN_LEAVES_OBJS) must also record the current ML_LEAF_TARGET in sidecar field 3. A non-regular object or sidecar is
+# (ML_PLAIN_LEAVES_OBJS) and the Vulkan dispatch leaf must also record the current ML_LEAF_TARGET in sidecar field 3
+# (the dispatch stamp adds MACOS_MINOS on Darwin). A non-regular object or sidecar is
 # never opened (a FIFO cannot stall parsing); it just counts as tampered.
 .PHONY: ml-w2-force
 ml-w2-force:
 
-ML_W2_TAMPERED_OBJS := $(strip $(shell for o in $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS); do \
+ML_W2_TAMPERED_OBJS := $(strip $(shell for o in $(ML_VK_DISP_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS); do \
 	[ -e "$$o" ] || continue; \
 	chk='if [ -L "$$1" ] || [ ! -f "$$1" ] || [ -L "$$1.sha256" ] || [ ! -f "$$1.sha256" ]; then exit 1; fi; want=$$(cut -s -d: -f2 < "$$1.sha256" 2>/dev/null); line=$$(if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$$1" 2>/dev/null; else shasum -a 256 -- "$$1" 2>/dev/null; fi); got=$${line%%[[:space:]]*}; [ -n "$$want" ] && [ "$$want" = "$$got" ] && { [ -z "$${2+x}" ] || [ "$$(cut -s -d: -f3 < "$$1.sha256")" = "$$2" ]; }'; \
-	case " $(ML_PLAIN_LEAVES_OBJS) " in (*" $$o "*) set -- "$$o" "$(ML_LEAF_TARGET)";; (*) set -- "$$o";; esac; \
+	case "$$o" in ("$(ML_VK_DISP_O)") set -- "$$o" "$(ML_VK_DISP_STAMP)";; (*) case " $(ML_PLAIN_LEAVES_OBJS) " in (*" $$o "*) set -- "$$o" "$(ML_LEAF_TARGET)";; (*) set -- "$$o";; esac;; esac; \
 	if command -v flock >/dev/null 2>&1; then \
 		if [ -L "$$o.lock" ] || ( [ -e "$$o.lock" ] && [ ! -f "$$o.lock" ] ); then printf '%s ' "$$o"; continue; fi; \
 		flock -s "$$o.lock" sh -c "$$chk" w4chk "$$@" || printf '%s ' "$$o"; \
@@ -2231,6 +2234,7 @@ $(ML_W4C_OMNI_LEAVES_O): $(if $(filter $(ML_W4C_OMNI_LEAVES_O),$(ML_W2_TAMPERED_
 $(ML_W4C_MIG_LEAVES_O): $(if $(filter $(ML_W4C_MIG_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_W4C_Q3_LEAVES_O): $(if $(filter $(ML_W4C_Q3_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_OPS_PLAN_LEAVES_O): $(if $(filter $(ML_OPS_PLAN_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_VK_DISP_O): $(if $(filter $(ML_VK_DISP_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 endif
 
 ML_SPACE := $(empty) $(empty)
@@ -2428,15 +2432,30 @@ ml-c9e-leaves: $(ML_C9E_LEAVES_OBJS)
 $(ML_C9E_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c9e_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Vulkan job dispatch (hidden, extern-c adapter imports, verified IR).
+# Freestanding Typed Alien-S Vulkan job dispatch (hidden, extern-c adapter imports, verified IR). It gets the
+# same protection as the W1C plain leaf below: the object is staged in a private mktemp file, and its
+# plain:<sha256>:<target>: sidecar and the object are published under an exclusive flock on $@.lock.
+# ML_W2_TAMPERED_OBJS reads both under a shared lock, so flipped bytes or an ML_LEAF_TARGET switch force a
+# rebuild, and ML_W4_VERIFY_SH refuses a tampered object when a link consumes it.
 $(ML_VK_DISP_O): $(ML_RT_DIR)/kernels/rt_vulkan_dispatch.als $(ML_RT_DIR)/kernels/build_vulkan_dispatch.aln lib/ml/vulkan_dispatch_build.aln build/alien build/alien-run $(ML_RT_PACK_MODE) Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
-	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory dispatch object refused: $@" >&2; exit 1; fi; \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$@" ] || [ -d "$@" ] || [ -L "$@.sha256" ] || [ -d "$@.sha256" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_vulkan_dispatch.XXXXXX"); side=$$(mktemp "$(ML_RT_BUILD)/.rt_vulkan_dispatch.sha.XXXXXX"); trap 'rm -f -- "$$tmp" "$$side"' EXIT; \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_vulkan_dispatch.aln --alien build/alien \
-		--src $(ML_RT_DIR)/kernels/rt_vulkan_dispatch.als --out $@ --target "$(ML_LEAF_TARGET)" \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) >/dev/null
+		--src $(ML_RT_DIR)/kernels/rt_vulkan_dispatch.als --out "$$tmp" --target "$(ML_LEAF_TARGET)" \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) >/dev/null; \
+	line=$$(if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$$tmp"; else shasum -a 256 -- "$$tmp"; fi); \
+	printf 'plain:%s:%s:\n' "$${line%%[[:space:]]*}" "$(ML_VK_DISP_STAMP)" > "$$side"; chmod 0644 "$$side"; \
+	if command -v flock >/dev/null 2>&1; then \
+		if [ -L "$@.lock" ] || ( [ -e "$@.lock" ] && [ ! -f "$@.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $@.lock" >&2; exit 1; fi; \
+		flock -x "$@.lock" sh -eu -c '$(ML_PUBLISH_PAIR_SH)' publish "$$tmp" "$$side" "$@"; \
+	else \
+		sh -eu -c '$(ML_PUBLISH_PAIR_SH)' publish "$$tmp" "$$side" "$@"; \
+	fi; \
+	trap - EXIT
 
 # Freestanding Typed Alien-S Wave C7C leaves (Vulkan ops + dispatch, 17 hidden vkops_* symbols, standalone).
 $(ML_C7C_VK_OPS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln $(ML_FS_LEAF_DEPS)

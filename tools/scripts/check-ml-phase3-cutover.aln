@@ -68,8 +68,8 @@
 ;;; Limitation: let-bound written paths are resolved by a whole-source name lookup rather than per-function scope, so an
 ;;; unrelated binding with the same variable name elsewhere in the same source file can hide a missing module.
 ;;; Names that a source builds from literals with cat or path-join count as references in tests/ as everywhere else. Only
-;;; the eight fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_common.aln,
-;;; which plants them in a scratch tree. Limitation: those eight names are exempt everywhere in that one test file,
+;;; the nine fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_common.aln,
+;;; which plants them in a scratch tree. Limitation: those nine names are exempt everywhere in that one test file,
 ;;; including if anything in that file genuinely reads one of them.
 ;;; Scope of a [PASS]: a PASS from this gate is only a first static check, not proof that the cutover is complete.
 ;;; The cutover is complete only after every affected test suite (not just the fast CPU subset) has run and passed.
@@ -484,7 +484,7 @@
 ;; Pre-cutover C basenames, grouped by suffix. Bare includes must still be found after their files are gone.
 (def- c-groups () -> (list (pair str str))
   (list
-    (cons ".c" "ad_malloc_interpose ae_cuda_host_stub alien_ml_dlpack alien_ml_rt alien_ml_rt_lib alien_recsys_e2e dw_gate_z_preload h100_cu_driver mock_libcublas mock_libcuda mock_libnccl rt_cuda_hopper_soc rt_dw_stream")
+    (cons ".c" "ad_malloc_interpose ae_cuda_host_stub alien_ml_dlpack alien_ml_rt alien_ml_rt_lib alien_recsys_e2e dw_gate_z_preload h100_cu_driver mock_libcublas mock_libcuda mock_libnccl rt_cuda_hopper_soc rt_dw_stream rt_vulkan_dispatch")
     (cons ".cpp" "ad_cupti_gate")
     (cons ".h"
       (cat "alien_diffusion_cuda alien_dw_gpu_cuda alien_embed_cuda alien_h100_batch1 alien_h100_batch2 alien_moe_cuda "
@@ -530,7 +530,9 @@
                  (let ((nm (cat stem suffix)))
                    (map-put acc nm (cat "R" nm)))) m (s/split-char (cdr (car groups)) 32))))))
 
-;; Indexes deleted C (.c/.cpp) and leaf .o basenames for Makefile rule checking.
+;; Indexes deleted C (.c/.cpp) and leaf .o basenames for Makefile rule checking. One object name
+;; stays live: rt_vulkan_dispatch.o is built from the Typed Alien-S dispatch leaf now, so a Makefile
+;; may name that object while any reference to rt_vulkan_dispatch.c still fails through c-groups.
 (def- deleted-obj-map ((groups (list (pair str str))) (lstems (list str)) (files (list (pair str i64))))
   -> (map str str)
   (let* ((m0 (foldl (lambda ((acc (map str str)) (st str)) -> (map str str)
@@ -538,7 +540,7 @@
          (m1 (foldl (lambda ((acc (map str str)) (g (pair str str))) -> (map str str)
                       (if (or (equal (car g) ".c") (equal (car g) ".cpp"))
                         (foldl (lambda ((a (map str str)) (st str)) -> (map str str)
-                                 (map-put a (cat st ".o") (cat st (car g))))
+                                 (if (equal st "rt_vulkan_dispatch") a (map-put a (cat st ".o") (cat st (car g)))))
                                acc (s/split-char (cdr g) 32))
                         acc)) m0 groups)))
     (foldl (lambda ((acc (map str str)) (f (pair str i64))) -> (map str str)
@@ -546,7 +548,8 @@
                (if (or (equal cls "legacy_leaves")
                        (and (equal cls "legacy_c") (any-suffix-p rel (list ".c" ".cpp" ".m" ".mm"))))
                  (let ((st (drop-ext (sh/basename rel))))
-                   (map-put acc (cat (string-downcase st) ".o") (sh/basename rel)))
+                   (if (equal (string-downcase st) "rt_vulkan_dispatch") acc
+                     (map-put acc (cat (string-downcase st) ".o") (sh/basename rel))))
                  acc))) m1 files)))
 
 ;; The leaf build script that stays, because the mobile runtime and the VLM arena proof use it.
@@ -2611,7 +2614,7 @@
   (list
     (cons "tests/ml/rt_aln/core/p3_cutover_gate_common.aln"
           (cat "ad_cupti_leaves.aln rt_gone_leaves.aln rt_x_leaves.aln rt_y_leaves_b.aln w5a_cuda_plan_leaves.aln "
-               "alien_ml_rt.c rt_common.h rt_ops.h"))))
+               "alien_ml_rt.c rt_common.h rt_ops.h rt_vulkan_dispatch.c"))))
 
 ;; True when the file rel may build the name of the use u.
 (def- fixture-name-p ((rel str) (u str)) -> bool

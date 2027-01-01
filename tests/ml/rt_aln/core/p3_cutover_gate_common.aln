@@ -270,6 +270,32 @@
                       (usage-case repo "missing value after --root" (list "--root" "--report")
                                   "missing value after --root")))))))
 
+  ;; The deleted dispatch C file stays in the inventory, so a bare or full-path Makefile
+  ;; reference still shows up. Its object name alone is live, because the Alien-S leaf builds it.
+  ;; Runs --report on a scratch tree whose root Makefile has body.
+  (def- dispatch-ref-run ((repo str) (work str) (nm str) (body str)) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
+    (let ((tree (sh/path-join work nm)))
+      (sh/mkdir-p (sh/path-join tree "ext/ml"))
+      (put-file tree "Makefile" body)
+      (run-tool repo (list "--root" tree "--report"))))
+
+  (def- dispatch-ref-cases ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* (
+           (gone (cat "rt_vulkan_" "dispatch.c"))
+           (bare (dispatch-ref-run repo work "disp-bare" (cat "all:\n\t@cc " gone "\n")))
+           (full (dispatch-ref-run repo work "disp-full" (cat "all:\n\t@cc ext/ml/" gone "\n")))
+           (obj (dispatch-ref-run repo work "disp-obj"
+                  "all: ext/ml/build/rt_vulkan_dispatch.o\n\t@true\next/ml/build/rt_vulkan_dispatch.o:\n\t@true\n"))
+           (want (cat "[CHECKOUT-REFERENCE] Makefile needs " gone)))
+      (plus
+        (report "bare reference to the deleted dispatch C file"
+                (and (fx= (at bare 0) 0) (has-line (at bare 1) "checkout_references=1") (has-line (at bare 1) want)) bare)
+        (plus
+          (report "full-path reference to the deleted dispatch C file"
+                  (and (fx= (at full 0) 0) (has-line (at full 1) "checkout_references=1") (has-line (at full 1) want)) full)
+          (report "the dispatch object name may stay in a Makefile"
+                  (and (fx= (at obj 0) 0) (has-line (at obj 1) "checkout_references=0")) obj)))))
+
   ;; Path of the SPIR-V verifier leaves below a root.
   (def- spirv-leaves () -> str (leaf "emit_vision_mods/vulkan_spirv"))
 
@@ -1466,12 +1492,12 @@
                          (fx>= n 0) (fx>= (count-after (at t1 1) "\ncompanions files=") n))
                     t1))))
 
-  ;; Core suite (84 checks): tree, planted, report, spirv, test, generator, strict, build, repo, live cases.
+  ;; Core suite (87 checks): tree, planted, report, spirv, test, generator, strict, build, repo, live cases.
   (def run-core-suite ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
     (plus
       (plus (tree-cases repo work) (run-planted repo work (planted-cases) 0 (cons 0 0)))
       (plus
-        (plus (report-cases repo work) (plus (spirv-case repo work) (plus (test-cases repo work) (generator-cases repo work (generator-rows) 0 (cons 0 0)))))
+        (plus (report-cases repo work) (plus (dispatch-ref-cases repo work) (plus (spirv-case repo work) (plus (test-cases repo work) (generator-cases repo work (generator-rows) 0 (cons 0 0))))))
         (plus
           (plus (strict-trees repo work)
                 (build-cases repo work (list (list "-O2") (list "-O1") (list "-O1" "--gc-size" "65536")) "" (cons 0 0)))

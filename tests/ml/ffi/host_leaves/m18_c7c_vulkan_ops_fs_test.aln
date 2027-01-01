@@ -14,7 +14,9 @@
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
 ;;;   Gate 5: Pure-Alien parity driver: reference checks + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
 ;;;           dispatch leaf integration under GCC -fstack-protector-all, trapping UBSan, the configured
-;;;           compiler, and Valgrind Memcheck (0 errors, 0 definite leaks).
+;;;           compiler, and Valgrind Memcheck (0 errors, 0 definite leaks). A recording-mock driver also
+;;;           checks the dispatch trace for every op and every failure step, and the Makefile's sidecar
+;;;           for the dispatch object must catch a target switch and flipped bytes.
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -1050,10 +1052,44 @@
         (print "[SKIP] Gate 3: clang not found"))
       (chk! "dispatch leaf builds for every runtime target"
         (dispatch-targets-ok? tmp (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin")))
+      (gate3-dispatch-sidecar! tmp)
       (let ((cc (if (or gcc clang) (ch/compiler-command "CC" nil) (ch/cc-command))))
         (if (and cc (not (equal cc (list gcc))) (not (equal cc (list clang))))
           (progn (check-cc cc "host") (print "[OK] Gate 3: host C compiler #error and warning checks"))
           nil))
+      t)))
+
+;; One nested make of the dispatch object into a private build folder.
+(def- make-dispatch ((dir str) (target (? str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "make" "-o" "build/alien" "-o" "build/alien-run" (cat "ML_RT_BUILD=" dir))
+                       (append (if (null target) nil (list (cat "ML_LEAF_TARGET=" target)))
+                               (list (sh/path-join dir "rt_vulkan_dispatch.o")))) ""))
+
+;; The dispatch object's Makefile sidecar records its hash and target, like a plain leaf's.
+;; Switching ML_LEAF_TARGET must rebuild it for the new machine, and flipped bytes with a
+;; restored mtime must be rebuilt rather than linked. Linux only: the switch target is ELF,
+;; and a Darwin host passes its minimum version to the build.
+(def- gate3-dispatch-sidecar! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (or (null (sh/which "make")) (not (s/contains (ch/host-target) "linux")))
+    (progn (print "[SKIP] Gate 3: dispatch sidecar switch needs make on Linux") t)
+    (let* ((dir (sh/path-join tmp "mk_dispatch")) (obj (sh/path-join dir "rt_vulkan_dispatch.o"))
+           (r1 (make-dispatch dir nil))
+           (_1 (chk! (cat "make dispatch object: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0)))
+           (_s1 (verify-leaf-sidecar! obj))
+           (r2 (make-dispatch dir "aarch64-linux"))
+           (_2 (chk! (cat "make dispatch object for aarch64: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0)))
+           (_s2 (verify-leaf-sidecar! obj))
+           (good (read-file obj))
+           (_3 (chk! "target switch rebuilds the dispatch object as aarch64"
+                     (and (fx= (rd-u16-le good 18) 183)
+                          (s/contains (read-file (cat obj ".sha256")) ":aarch64-linux:"))))
+           (_w (write-file obj (patch-u32-le good 100 (fx- 4294967295 (rd-u32-le good 100)))))
+           (_t (sh/exec-cmd (list "touch" "-r" (cat obj ".sha256") obj) ""))
+           (r3 (make-dispatch dir "aarch64-linux")))
+      (chk! (cat "make after tampering: " (at r3 1) (at r3 2)) (fx= (at r3 0) 0))
+      (chk! "flipped dispatch bytes are rebuilt, not linked" (equal (read-file obj) good))
+      (verify-leaf-sidecar! obj)
+      (print "[OK] Gate 3: dispatch sidecar catches a target switch and flipped bytes")
       t)))
 
 ;; Compiles the driver w30_pure_drivers/<name>.aln to an object in tmp, failing with the compiler's output.
@@ -1098,6 +1134,17 @@
          (_rr (chk! (cat "run Pure-Alien C-ABI driver failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0)))
          (drv-o (compile-driver! tmp "c7c_parity_driver")))
     (print (s/trim-right (at rr 1)))
+    (let* ((rec-o (compile-driver! tmp "c7c_dispatch_recording_driver"))
+           (disp-o (sh/path-join tmp "rt_vulkan_dispatch_recording.o"))
+           (bd (vd/build-object (find-tool "alien") (vd/source-rel) disp-o (ch/host-target) "" t))
+           (_bd (chk! (cat "dispatch leaf for the recording driver: " (str (cdr bd))) (eq (car bd) 'ok)))
+           (bin (sh/path-join tmp "c7c_dispatch_recording"))
+           (rl2 (sh/exec-cmd (append cc (list rec-o disp-o leaf-o "-o" bin "-lm" "-lpthread")) ""))
+           (_rl2 (chk! (cat "link recording driver failed: " (at rl2 2)) (fx= (at rl2 0) 0)))
+           (rr2 (sh/exec-cmd (list bin) "")))
+      (chk! (cat "recording-mock dispatch suite failed: " (at rr2 1) (at rr2 2))
+            (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "C7C_DISPATCH_RECORDING_OK cases=182")))
+      (print "[OK] Gate 4b: recording-mock dispatch traces, 182 cases"))
     (if (stringp gcc)
       (let ((bin (build-parity! "GCC SSP" (list (str gcc) "-fstack-protector-all" "-D_FORTIFY_SOURCE=2")
                                 (sh/path-join tmp "c7c_gcc_ssp") drv-o leaf-o)))

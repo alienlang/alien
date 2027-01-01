@@ -605,8 +605,8 @@
   (def cpu-leaf-objs ((repo-root str)) -> (list str) (!fs !fs-ro !exec)
     (keep-if (lambda ((f str)) -> bool (not (s/starts-with f "-D"))) (ok-or-raise "cpu-leaf-objs: " (all-leaf-flags repo-root)) nil))
 
-  ;; Drops the object-file paths (*.o) from an overlay flag list, keeping the -D/-I flags. Overlay emitters append the host
-  ;; leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
+  ;; Drops the object-file paths (*.o) and every -Wl, linker flag from an overlay flag list, keeping the -D/-I flags.
+  ;; Overlay emitters append the host leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
   ;; non-runtime compile must splice this list; only a link that really needs the CPU verbs takes the full list.
   (def overlay-compile-flags ((flags (list str))) -> (list str)
     (keep-if (lambda ((f str)) -> bool (and (not (s/ends-with f ".o")) (not (s/starts-with f "-Wl,")))) flags nil))

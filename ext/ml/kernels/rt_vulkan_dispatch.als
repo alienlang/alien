@@ -22,7 +22,7 @@
 (extern-c vk-gemm ((ctx i64) (a u64) (b u64) (c u64) (m u32) (n u32) (k u32) (ta u32) (tb u32)) -> i32 "vkdisp_gemm_f32")
 (extern-c vk-gemv ((ctx i64) (a u64) (b u64) (y u64) (n u32) (k u32) (tb u32)) -> i32 "vkdisp_gemv_f32")
 (extern-c vk-q8 ((ctx i64) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)) -> i32 "vkdisp_q8_0_gemv")
-(extern-c vk-embed ((ctx i64) (tbl u64) (ids u64) (o u64) (tc u32) (d u32) (v u32) (kind i32)) -> i32 "vkdisp_embed_f32")
+(extern-c vk-embed ((ctx i64) (tbl u64) (ids u64) (o u64) (tc u32) (d u32) (v u32) (kind u32)) -> i32 "vkdisp_embed_f32")
 (extern-c vk-q4 ((ctx i64) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (g u32)) -> i32 "vkdisp_q4_g32_gemv")
 (extern-c vk-sdpa ((ctx i64) (q u64) (k u64) (v u64) (o u64) (b u32) (h u32) (hkv u32) (sq u32) (sk u32)
                    (cap u32) (d u32) (scale f32) (causal u32)) -> i32 "vkdisp_sdpa_f32")
@@ -31,8 +31,11 @@
 (extern-c vk-copy ((ctx i64) (s u64) (d u64) (c (ptr VkCopy3D))) -> i32 "vkdisp_copy_strided_f32")
 (extern-c vk-q4gemm ((ctx i64) (a u64) (w u64) (s u64) (c u64) (m u32) (n u32) (k u32) (g u32)) -> i32 "vkdisp_q4_g32_gemm")
 
-;; Runs the job's op over staged handles. Op numbers match RtVulkanOp in rt_vulkan_dispatch.h;
-;; vkops_job_check has already refused anything outside 0..14, so the fallthrough only guards drift.
+;; Runs the job's op over staged handles. Op numbers match RtVulkanOp in rt_vulkan_dispatch.h.
+;; vkops_job_check does not reject unknown ops before staging, to keep the C error precedence, so
+;; an op outside 0..14 reaches this fallthrough after staging and returns -2 with every handle freed.
+;; The embed kind stays u32 like the job field, so a value above i32 range forwards its bits to the
+;; adapter's bad-kind check instead of trapping here.
 (def- run-op ((ctx i64) (j (ptr VkJob)) (h0 u64) (h1 u64) (h2 u64) (dst u64)) -> i32
   (let ((op i64 (field-get VkJob op j)))
     (cond
