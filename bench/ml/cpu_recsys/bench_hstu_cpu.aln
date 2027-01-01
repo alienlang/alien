@@ -273,13 +273,12 @@
       (cdr v)
       (error (cat "bench: base daemon build failed: " (format-sexp (if (null v) (at r 1) v)))))))
 
-;; Orchestrator entry. Both workers come from bench_hstu_cpu_worker.aln, compiled against their
-;; own checkout's lib, while the daemons behind them are gated on bench-daemon-verbs.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((o (parse-opts (cdr (sys-argv)) (map)))
-         (alien (map-get-or o "--alien" "build/alien"))
+;; Runs the whole benchmark with its scratch files under tmp. Both workers come from
+;; bench_hstu_cpu_worker.aln, compiled against their own checkout's lib, while the daemons
+;; behind them are gated on bench-daemon-verbs.
+(def- bench-in-tmp! ((o (map str str)) (tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((alien (map-get-or o "--alien" "build/alien"))
          (script "bench/ml/cpu_recsys/bench_hstu_cpu_worker.aln")
-         (tmp (sh/mktemp-dir "bench-hstu-cpu"))
          (new-rt (must (rt/rt-build-daemon-requiring "." "bench_hstu_cpu" (bench-daemon-verbs) nil)
                        "rt-build-daemon-requiring"))
          (_b1 (build-worker! alien "lib" script (sh/path-join tmp "worker_new")))
@@ -303,7 +302,14 @@
          (threads (parse-int-list (s/split-char (map-get-or o "--threads" "1,8") ",") nil))
          (nrep (s/parse-int-strict (map-get-or o "--reps" "9")))
          (warm (s/parse-int-strict (map-get-or o "--warmup" "2"))))
-    (bench-all! cfgs threads threads bins (if py-ok py nil) tmp nrep warm)
-    (sh/rm-rf tmp)
+    (bench-all! cfgs threads threads bins (if py-ok py nil) tmp nrep warm)))
+
+;; Orchestrator entry. The options parse before any scratch exists, and sh/with-temp-dir owns
+;; the scratch directory from there: it removes the directory on the success path and on every
+;; abort alike, so a refused daemon (ALIEN_ML_PURE_RT=1 without the verbs above), a failed
+;; worker build, or a parity failure can't leave a bench-hstu-cpu directory behind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((o (parse-opts (cdr (sys-argv)) (map)))
+         (_r (sh/with-temp-dir "bench-hstu-cpu" (lambda ((tmp str)) (bench-in-tmp! o tmp)))))
     (print "BENCH_HSTU_CPU_DONE")
     0))

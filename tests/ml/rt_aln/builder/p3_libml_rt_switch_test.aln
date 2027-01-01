@@ -458,6 +458,22 @@
           ((equal verb "BROKEN") "GARBAGE not-a-v1-reply\n")
           ((equal verb "BADERR") "ERR not-a-v1-reply\n")
           ((equal verb "WRONGID") "ERR 999999 0 ERR_PARSE other request\n")
+          ((equal verb "TRUNCATED") (cat "ERR " rid " 0 ERR_PARSE\n"))
+          ((equal verb "EMPTYMSG") (cat "ERR " rid " 0 ERR_PARSE \n"))
+          ((equal verb "BADCODE1") (cat "ERR " rid " 0 ERR_1 bad code\n"))
+          ((equal verb "BADCODE2") (cat "ERR " rid " 0 ERR__ bad code\n"))
+          ((equal verb "TABFRAME") (cat "ERR\t" rid " 0 ERR_PARSE tabbed\n"))
+          ((equal verb "LEADFRAME") (cat " ERR " rid " 0 ERR_PARSE leading\n"))
+          ((equal verb "DOUBLE") (cat "ERR  " rid " 0 ERR_PARSE doubled\n"))
+          ((equal verb "BIGRC") (cat "ERR " rid " 9223372036854775808 ERR_PARSE too big\n"))
+          ((equal verb "SMALLRC") (cat "ERR " rid " -9223372036854775809 ERR_PARSE too small\n"))
+          ((equal verb "POISONED") (cat "ERR " rid " 0 ERR_SESSION_POISONED session is poisoned\n"))
+          ((equal verb "INNARDS") (cat "ERR " rid " 0 ERR_INTERNAL daemon blew up\n"))
+          ((equal verb "MAXRC") (cat "ERR " rid " 9223372036854775807 ERR_PARSE MAXRC expects arguments\n"))
+          ((equal verb "MINRC") (cat "ERR " rid " -9223372036854775808 ERR_PARSE MINRC expects arguments\n"))
+          ((equal verb "MENTION") (cat "ERR " rid " 0 ERR_PARSE ERR_UNSUPPORTED is only mentioned here\n"))
+          ((equal verb "MENTION2")
+           (cat "ERR " rid " 0 ERR_PARSE ERR_SESSION_POISONED and ERR_INTERNAL are only mentioned\n"))
           ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "UPLOAD"))
            (cat "ERR " rid " 0 ERR_UNSUPPORTED UPLOAD not supported on CPU\n"))
           ((and (or (equal scenario "missing") (equal scenario "verbs-only")) (equal verb "PLAN_RUN"))
@@ -538,6 +554,42 @@
     (error (cat "runtime switch: " label "\nexpected: " expected "got: " (car got)
                 "expected log: " log "\ngot log: " (cdr got)))))
 
+;; Require one malformed-frame case to refuse the probe and still stop the session. The request
+;; id inside the echoed frame is the client's own, so the case pins everything before it and
+;; everything after it instead of guessing a number.
+(def- check-frame-case ((label str) (pure str) (verb str) (head str) (tail str) (got (pair str str)))
+  -> nil !io
+  (let ((want (cat "err: switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure ": probing " verb
+                   " failed: rt-rpc: unexpected response: " head)))
+    (if (and (s/starts-with (car got) want) (s/ends-with (car got) (cat tail "\n"))
+             (equal (cdr got) "start\nshutdown\n"))
+      (progn (print (cat "[PASS] " label)) nil)
+      (error (cat "runtime switch: " label "\nwant prefix: " want "\nwant tail: " tail
+                  "\ngot: " (car got) "got log: " (cdr got))))))
+
+;; Run rt-build-daemon-requiring the way a real caller does, aborting on its error, and return
+;; [exit-code stdout stderr daemon-log]. A library error alone wouldn't show that a program
+;; actually refuses to start, so these cases need the process exit code as well.
+(def- requiring-exit-case ((self str) (cwd str) (root str) (bin str) (verbs str) (fields str))
+  -> (vec any) (!fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "rt"
+    (lambda ((dir str))
+      (let* ((cmd (list self "--call" "main" "--" "--requiring-strict" root verbs fields))
+             (r (sh/exec-in-dir cwd (cons (cons "ALIEN_ML_PURE_RT" "1") (fake-env bin dir "ok")) cmd "")))
+        (vec (at r 0) (at r 1) (at r 2) (fake-log dir))))))
+
+;; Require one fatal probe case to exit non-zero with the daemon's own error on stderr, print
+;; nothing on stdout, and still shut the throwaway session down.
+(def- check-fatal-case ((label str) (pure str) (verb str) (tail str) (got (vec any))) -> nil !io
+  (let ((want (cat "switch_fixture: ALIEN_ML_PURE_RT=1 daemon at " pure ": probing " verb
+                   " failed: ERR ")))
+    (if (and (not (fx= (at got 0) 0)) (equal (at got 1) "") (s/contains (at got 2) want)
+             (s/contains (at got 2) (cat tail "\n")) (equal (at got 3) "start\nshutdown\n"))
+      (progn (print (cat "[PASS] " label)) nil)
+      (error (cat "runtime switch: " label "\nwant: " want " ... " tail
+                  "\ngot rc: " (str (at got 0)) "\ngot stdout: " (at got 1)
+                  "got stderr: " (at got 2) "got log: " (at got 3))))))
+
 ;; Mode selection against the fake daemon checkout, before any probe runs. The checkout's entry
 ;; point has just changed, so a build that reached the Pure-Alien side would have to republish
 ;; it: the unchanged inode is what shows auto and mode 0 never touched that side at all.
@@ -615,6 +667,52 @@
       "err: ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"2\"\n"
       (requiring-case self cwd root tmp bin "bad" "ok" "2" verbs fields) "<absent>")))
 
+;; Error frames that aren't whole V1 replies, plus the two daemon states that must
+;; never read as a present verb. Each malformed reply answers this request's own id partway
+;; through a probe, so accepting any one of them would return the daemon path and the case
+;; would see an ok line where it wants a refusal. The fatal cases go through a caller that
+;; aborts on the library error, which is what makes the non-zero exit part of the check.
+(def- requiring-frame-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (pure str))
+  -> nil (!io !fs !fs-ro !exec !try)
+  (let ((fields (probe-fields)) (stopped "start\nshutdown\n"))
+    (check-frame-case "a truncated error frame with no message isn't a rejected argument"
+      pure "TRUNCATED" "ERR " " 0 ERR_PARSE"
+      (requiring-case self cwd root tmp bin "trunc" "ok" "1" "UPLOAD,TRUNCATED,SYNC" fields))
+    (check-frame-case "a trailing space doesn't turn an empty message into a message"
+      pure "EMPTYMSG" "ERR " " 0 ERR_PARSE "
+      (requiring-case self cwd root tmp bin "emptymsg" "ok" "1" "UPLOAD,EMPTYMSG,SYNC" fields))
+    (check-frame-case "an error code can't start with a digit after ERR_"
+      pure "BADCODE1" "ERR " " 0 ERR_1 bad code"
+      (requiring-case self cwd root tmp bin "badcode1" "ok" "1" "UPLOAD,BADCODE1,SYNC" fields))
+    (check-frame-case "an error code can't start with an underscore after ERR_"
+      pure "BADCODE2" "ERR " " 0 ERR__ bad code"
+      (requiring-case self cwd root tmp bin "badcode2" "ok" "1" "UPLOAD,BADCODE2,SYNC" fields))
+    (check-frame-case "a tab isn't a V1 field separator"
+      pure "TABFRAME" "ERR\t" " 0 ERR_PARSE tabbed"
+      (requiring-case self cwd root tmp bin "tab" "ok" "1" "UPLOAD,TABFRAME,SYNC" fields))
+    (check-frame-case "leading whitespace isn't V1 framing"
+      pure "LEADFRAME" " ERR " " 0 ERR_PARSE leading"
+      (requiring-case self cwd root tmp bin "lead" "ok" "1" "UPLOAD,LEADFRAME,SYNC" fields))
+    (check-frame-case "a doubled space between header fields isn't V1 framing either"
+      pure "DOUBLE" "ERR  " " 0 ERR_PARSE doubled"
+      (requiring-case self cwd root tmp bin "double" "ok" "1" "UPLOAD,DOUBLE,SYNC" fields))
+    (check-frame-case "an op index above signed 64 bits can't come from a daemon"
+      pure "BIGRC" "ERR " " 9223372036854775808 ERR_PARSE too big"
+      (requiring-case self cwd root tmp bin "bigrc" "ok" "1" "UPLOAD,BIGRC,SYNC" fields))
+    (check-frame-case "an op index below signed 64 bits can't either"
+      pure "SMALLRC" "ERR " " -9223372036854775809 ERR_PARSE too small"
+      (requiring-case self cwd root tmp bin "smallrc" "ok" "1" "UPLOAD,SMALLRC,SYNC" fields))
+    (check-case "both signed 64-bit ends pass, and a code named in a message classifies nothing"
+      (ok-line pure)
+      (requiring-case self cwd root tmp bin "bounds" "ok" "1" "MAXRC,MINRC,MENTION,MENTION2" fields)
+      stopped)
+    (check-fatal-case "a poisoned session fails the caller instead of counting the verb present"
+      pure "POISONED" " 0 ERR_SESSION_POISONED session is poisoned"
+      (requiring-exit-case self cwd root bin "UPLOAD,POISONED,SYNC" fields))
+    (check-fatal-case "an internal daemon failure fails the caller the same way"
+      pure "INNARDS" " 0 ERR_INTERNAL daemon blew up"
+      (requiring-exit-case self cwd root bin "UPLOAD,INNARDS,SYNC" fields))))
+
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (sys-unlink (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
@@ -674,6 +772,7 @@
     (cli-tests cwd root tmp bin)
     (requiring-build-tests self cwd root tmp bin out)
     (requiring-probe-tests self cwd root tmp bin out)
+    (requiring-frame-tests self cwd root tmp bin out)
     (fallback-test self cwd root bin)
     (wrapper-tests tmp)
     (print "[PASS] P3_LIBML_RT_SWITCH")
@@ -722,6 +821,10 @@
       ((equal mode "--requiring")
        (print-result (rt/rt-build-daemon-requiring (nth 1 args) "switch_fixture"
                        (csv (nth 2 args)) (csv (nth 3 args)))))
+      ((equal mode "--requiring-strict")
+       (let ((r (rt/rt-build-daemon-requiring (nth 1 args) "switch_fixture"
+                  (csv (nth 2 args)) (csv (nth 3 args)))))
+         (if (eq (car r) 'ok) (print-result r) (error (str (cdr r))))))
       ((not (stringp ld)) (print "[SKIP-SUITE] runtime switch: ld not found") 0)
       ((null (sh/which "strip")) (print "[SKIP-SUITE] runtime switch: strip not found") 0)
       (t (let ((self (sh/realpath-existing (car argv))) (cwd (sh/cwd)))

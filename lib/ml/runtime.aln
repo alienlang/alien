@@ -351,32 +351,61 @@
   (def rt-fast-raw-rpc! ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
     (if (or (fx= (len line) 0) (has-ctl-char-p line)) (cons 'err "rt-fast-raw-rpc!: expected one clean V1 line")
       (rt-raw-rpc sess line)))
-  ;; True when x is a canonical integer, negative allowed, as an ERR return code is.
+  ;; Lexicographic <= from byte i, which is numeric <= for equal-length digit strings.
+  (def- lex<=-p ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len a)) t) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+      (t (lex<=-p a b (fx+ i 1)))))
+  ;; True when canonical digits d fit under limit, compared as text so huge values can't wrap.
+  (def- digits-within-p ((d str) (limit str)) -> bool
+    (or (fx< (len d) (len limit)) (and (fx= (len d) (len limit)) (lex<=-p d limit 0))))
+  ;; True when x is a canonical signed 64-bit integer, as an ERR op index is.
   (def- rc-text-p ((x str)) -> bool
     (let* ((neg (and (fx> (len x) 1) (fx= (byte x 0) 45))) (d (if neg (sub x 1 (len x)) x)))
       (and (fx> (len d) 0) (not (equal x "-0"))
            (or (equal d "0") (not (fx= (byte d 0) 48)))
-           (s/digits-p d))))
+           (s/digits-p d)
+           (digits-within-p d (if neg "9223372036854775808" "9223372036854775807")))))
   ;; True when every byte from i on can sit in an error code.
   (def- err-code-chars-p ((x str) (i i64)) -> bool
     (or (fx>= i (len x))
         (let ((c (byte x i)))
           (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
                (err-code-chars-p x (fx+ i 1))))))
-  ;; True only for a whole V1 error frame answering id-str: "ERR <id> <rc> <CODE> ...",
-  ;; where the code carries ERR_ or is one of the closed legacy names. Anything shorter,
-  ;; like "ERR not-a-v1-reply" or a reply for another request, isn't a daemon error at
-  ;; all, so no caller can classify it as a missing verb or a rejected argument.
+  ;; True for a code the daemon really prints: ERR_ followed by a capital and code bytes, or
+  ;; one of the closed legacy names older op paths still answer with.
+  (def- err-code-p ((code str)) -> bool
+    (or (and (s/starts-with code "ERR_") (fx> (len code) 4)
+             (fx>= (byte code 4) 65) (fx<= (byte code 4) 90) (err-code-chars-p code 4))
+        (not (null (member code '("ALIAS_ERR" "ALLOC_FAIL" "BAD_ARG" "BAD_ARGS" "BAD_DTYPE"
+                                   "BAD_HANDLE" "BAD_OP" "BAD_SHAPE" "BATCH_FORBIDDEN" "DIV_ZERO"
+                                   "IO_ERROR" "NON_FINITE" "OOB" "OOM" "OVERFLOW" "SHAPE_MISMATCH"
+                                   "UNSUPPORTED" "UNSUPPORTED_BACKEND" "WPACK_ACTIVE"))))))
+  ;; True when every byte from i on is printable ASCII, which is all a reply line may hold.
+  (def- printable-from-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (and (fx>= (byte x i) 32) (fx<= (byte x i) 126) (printable-from-p x (fx+ i 1)))))
+  ;; The fields of a whole V1 error frame, or nil when resp isn't one. This keeps the shipped
+  ;; V1 parser's framing (ext/ml/rt_aln/builder/diff_oracle.aln): one printable ASCII line with
+  ;; no leading or trailing space, single ASCII spaces between the header fields (so tabs and
+  ;; doubled spaces leave an empty or glued field that can't match), and a known code. The op
+  ;; index must also fit in a signed 64-bit integer, since that's all a daemon can print. A
+  ;; frame also needs a non-empty message, because a daemon error always says what went wrong
+  ;; and a truncated "ERR <id> 0 ERR_PARSE" mustn't pass for a handler that rejected its
+  ;; arguments. Spaces inside the message itself stay free.
+  (def- v1-err-toks ((resp str)) -> (list str)
+    (let ((toks (s/split-char resp 32)))
+      (if (and (fx> (len resp) 0) (printable-from-p resp 0)
+               (not (fx= (byte resp 0) 32)) (not (fx= (byte resp (fx- (len resp) 1)) 32))
+               (fx>= (len toks) 5) (equal (nth 0 toks) "ERR") (fx> (len (nth 1 toks)) 0)
+               (rc-text-p (nth 2 toks)) (err-code-p (nth 3 toks)) (fx> (len (nth 4 toks)) 0))
+        toks
+        nil)))
+  ;; True only for a whole V1 error frame answering id-str. Anything else, like
+  ;; "ERR not-a-v1-reply" or a reply for another request, isn't a daemon error at all, so
+  ;; no caller can classify it as a missing verb or a rejected argument.
   (def- v1-err-p ((resp str) (id-str str)) -> bool
-    (let ((toks (s/split-ws resp)))
-      (and (fx>= (len toks) 4) (equal (nth 0 toks) "ERR") (equal (nth 1 toks) id-str)
-           (rc-text-p (nth 2 toks))
-           (let ((code (nth 3 toks)))
-             (or (and (s/starts-with code "ERR_") (fx> (len code) 4) (err-code-chars-p code 4))
-                 (not (null (member code '("ALIAS_ERR" "ALLOC_FAIL" "BAD_ARG" "BAD_ARGS" "BAD_DTYPE"
-                                            "BAD_HANDLE" "BAD_OP" "BAD_SHAPE" "BATCH_FORBIDDEN" "DIV_ZERO"
-                                            "IO_ERROR" "NON_FINITE" "OOB" "OOM" "OVERFLOW" "SHAPE_MISMATCH"
-                                            "UNSUPPORTED" "UNSUPPORTED_BACKEND" "WPACK_ACTIVE")))))))))
+    (let ((toks (v1-err-toks resp))) (and (not (null toks)) (equal (nth 1 toks) id-str))))
   ;; Exchanges a pre-framed clean line and extracts only the payload after matching its ID.
   (def- rt-rpc-framed ((sess RtSession) (id-str str) (line str)) -> (pair sym any) (!net !try)
     (let ((rr (rt-raw-rpc sess line)))
@@ -429,25 +458,34 @@
   ;; Sends INFO and returns a (map str str) of daemon status key-value pairs.
   (def rt-info ((sess RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess "INFO"))) (if (eq (car r) 'err) r (cons 'ok (parse-info (cdr r) (rtsession-dir sess))))))
-  ;; True when a daemon ERR reply says the verb itself isn't there, as opposed to a handler
-  ;; rejecting the arguments it was given. The Pure-Alien daemon answers ERR_UNSUPPORTED for a
-  ;; known but unported name and "unknown verb" for one it has never heard of.
-  (def- verb-unsupported-p ((msg str)) -> bool
-    (or (s/contains msg " ERR_UNSUPPORTED ") (s/ends-with msg " unknown verb")))
-  ;; The verbs in verbs that sess doesn't support, in the order given, or (err . msg) when the probe
-  ;; itself couldn't talk to the daemon. Each verb goes out bare on a throwaway session: a
-  ;; handler that exists rejects the missing arguments, which is exactly the evidence wanted,
-  ;; and nothing it might allocate outlives the session. Never probe a verb that's meaningful
-  ;; bare and changes the transport, SHM_ENTER above all, since the session can't go back.
+  ;; True when a parsed daemon ERR frame says the verb itself isn't there, as opposed to a
+  ;; handler rejecting the arguments it was given. The Pure-Alien daemon answers
+  ;; ERR_UNSUPPORTED for a known but unported name, and that classification reads the code
+  ;; field itself, so a handler error that merely mentions the code in its message doesn't
+  ;; count. A name it has never heard of comes back with an "unknown verb" message instead.
+  (def- verb-unsupported-p ((toks (list str))) -> bool
+    (let ((msg (string-join (cdr (cdr (cdr (cdr toks)))) " ")))
+      (or (equal (nth 3 toks) "ERR_UNSUPPORTED") (equal msg "unknown verb")
+          (s/ends-with msg " unknown verb"))))
+  ;; The verbs in verbs that sess doesn't support, in the order given, or (err . msg) when the
+  ;; probe itself couldn't talk to the daemon. Each verb goes out bare on a throwaway session:
+  ;; a handler that exists rejects the missing arguments, which is exactly the evidence wanted,
+  ;; and nothing it might allocate outlives the session. A poisoned session or an internal
+  ;; daemon failure isn't that evidence, though, since either one can answer for a verb the
+  ;; daemon doesn't have, so the probe stops there instead of counting the verb as present.
+  ;; Never probe a verb that's meaningful bare and changes the transport, SHM_ENTER above all,
+  ;; since the session can't go back.
   (def- missing-verbs ((sess RtSession) (verbs (list str)) (acc (list str))) -> (pair sym any) (!io !net !try)
     (if (null verbs) (cons 'ok (reverse acc))
-      (let ((r (rt-rpc sess (car verbs))))
+      (let* ((r (rt-rpc sess (car verbs)))
+             (msg (str (cdr r))) (toks (if (eq (car r) 'err) (v1-err-toks msg) nil)))
         (cond
           ((eq (car r) 'ok) (missing-verbs sess (cdr verbs) acc))
-          ((not (s/starts-with (str (cdr r)) "ERR "))
-           (cons 'err (cat "probing " (car verbs) " failed: " (str (cdr r)))))
+          ((or (null toks) (equal (nth 3 toks) "ERR_SESSION_POISONED")
+               (equal (nth 3 toks) "ERR_INTERNAL"))
+           (cons 'err (cat "probing " (car verbs) " failed: " msg)))
           (t (missing-verbs sess (cdr verbs)
-               (if (verb-unsupported-p (str (cdr r))) (cons (car verbs) acc) acc)))))))
+               (if (verb-unsupported-p toks) (cons (car verbs) acc) acc)))))))
   ;; The fields in fields that the INFO map doesn't carry, in the order given.
   (def- missing-info-fields ((info (map str str)) (fields (list str)) (acc (list str))) -> (list str)
     (if (null fields) (reverse acc)
