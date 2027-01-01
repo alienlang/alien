@@ -38,10 +38,6 @@
     (cdr res)
     (error (cat "ASSERT FAILED (" label "): " (format-sexp res)))))
 
-;; Returns t iff r is an ok result pair.
-(def- ok-p ((r any)) -> bool
-  (and (pairp r) (eq (car r) 'ok)))
-
 ;; Returns absolute value of f64.
 (def- abs-f64 ((x f64)) -> f64
   (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -362,37 +358,35 @@
                   (lr f64)) -> (list any) (!io !fs !net !try)
   (let* ((seed (fx+ 42 (fx* step-idx 1000)))
          (scfg (samp/make-samplingconfig 0.9 0 1.0 0.0 1.0 0.0 0.0 seed (list 15) nil))
-         (rfork (eng/infer-fork-rollouts! engine prompt-ids 4 adapter-id scfg 8)))
-    (assert-true (cat "step " (str step-idx) " fork ok") (ok-p rfork))
-    (let* ((fork-res (cdr rfork))
-           (eng2 (car fork-res))
-           (results (cdr fork-res))
-           (r0 (car results))
-           (shared (eng/rolloutresult-fork-shared-tokens r0))
-           (served-aver (eng/rolloutresult-adapter-ver r0))
-           (_cs (assert-true (cat "step " (str step-idx) " fork_shared > 0") (fx> shared 0)))
-           (_ca (assert-true (cat "step " (str step-idx) " served adapter_ver matches step")
-                  (fx= served-aver step-idx)))
-           (rewards (score-rollouts results nil))
-           (mean-r (list-mean rewards 0.0 0))
-           (advs (grpo-advantages rewards))
-           (ref-lps (compute-ref-log-probs llama-cfg base-params results 16 nil))
-           (upd (grpo-update llama-cfg base-params adapter-params lora-cfg
-                  opt-state results advs ref-lps beta lr 16))
-           (new-adapter (car upd))
-           (new-opt (car (cdr upd)))
-           (mean-kl (car (cdr (cdr upd))))
-           ;; Zero-serialization live publish: updates in-memory adapter snapshot directly
-           (rpub (eng/infer-publish-lora! eng2 adapter-id lora-cfg new-adapter t)))
-      (assert-true (cat "step " (str step-idx) " publish ok") (ok-p rpub))
-      (let ((eng3 (cdr rpub)))
-        (print (cat "  step=" (str step-idx)
-                    " adapter_ver=" (str served-aver)
-                    " mean_reward=" (format-f64-3 mean-r)
-                    " mean_k3_kl=" (format-f64-3 mean-kl)
-                    " fork_shared=" (str shared)
-                    " weight_sync_bytes=0"))
-        (list eng3 new-adapter new-opt mean-r)))))
+         (rfork (eng/infer-fork-rollouts! engine prompt-ids 4 adapter-id scfg 8))
+         (fork-res (assert-ok (cat "step " (str step-idx) " fork") rfork))
+         (eng2 (car fork-res))
+         (results (cdr fork-res))
+         (r0 (car results))
+         (shared (eng/rolloutresult-fork-shared-tokens r0))
+         (served-aver (eng/rolloutresult-adapter-ver r0))
+         (_cs (assert-true (cat "step " (str step-idx) " fork_shared > 0") (fx> shared 0)))
+         (_ca (assert-true (cat "step " (str step-idx) " served adapter_ver matches step")
+                (fx= served-aver step-idx)))
+         (rewards (score-rollouts results nil))
+         (mean-r (list-mean rewards 0.0 0))
+         (advs (grpo-advantages rewards))
+         (ref-lps (compute-ref-log-probs llama-cfg base-params results 16 nil))
+         (upd (grpo-update llama-cfg base-params adapter-params lora-cfg
+                opt-state results advs ref-lps beta lr 16))
+         (new-adapter (car upd))
+         (new-opt (car (cdr upd)))
+         (mean-kl (car (cdr (cdr upd))))
+         ;; Zero-serialization live publish: updates in-memory adapter snapshot directly
+         (rpub (eng/infer-publish-lora! eng2 adapter-id lora-cfg new-adapter t))
+         (eng3 (assert-ok (cat "step " (str step-idx) " publish") rpub)))
+    (print (cat "  step=" (str step-idx)
+                " adapter_ver=" (str served-aver)
+                " mean_reward=" (format-f64-3 mean-r)
+                " mean_k3_kl=" (format-f64-3 mean-kl)
+                " fork_shared=" (str shared)
+                " weight_sync_bytes=0"))
+    (list eng3 new-adapter new-opt mean-r)))
 
 ;; Runs the closed-loop RLVR loop for num-steps iterations.
 (def- rlvr-loop! ((engine eng/InferEngine)
@@ -419,14 +413,13 @@
 (def- evaluate-reward! ((engine eng/InferEngine) (adapter-id str)
                         (prompts (list (list i64)))) -> (list any) (!io !fs !net !try)
   (let* ((scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 0 (list 15) nil))
-         (rgen (eng/infer-generate-batch! engine prompts adapter-id scfg nil 8)))
-    (assert-true "eval generate ok" (ok-p rgen))
-    (let* ((gen-res (cdr rgen))
-           (eng2 (car gen-res))
-           (results (cdr gen-res))
-           (rewards (score-rollouts results nil))
-           (mean-r (list-mean rewards 0.0 0)))
-      (list eng2 mean-r))))
+         (rgen (eng/infer-generate-batch! engine prompts adapter-id scfg nil 8))
+         (gen-res (assert-ok "eval generate" rgen))
+         (eng2 (car gen-res))
+         (results (cdr gen-res))
+         (rewards (score-rollouts results nil))
+         (mean-r (list-mean rewards 0.0 0)))
+    (list eng2 mean-r)))
 
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
@@ -466,13 +459,23 @@
        (print-err (demo-usage))
        2))))
 
+;; Daemon verbs the demo's live inference engine actually drives: tensor upload and download,
+;; paged KV pools and attention, and the batch execution its Llama forward runs through.
+;; The Pure-Alien daemon doesn't have several of them yet, so ALIEN_ML_PURE_RT=auto keeps this
+;; demo on the legacy daemon and =1 fails up front, naming what's missing.
+(def- demo-daemon-verbs () -> (list str)
+  (list "UPLOAD_INLINE" "UPLOAD" "BLOB_ALLOC" "BLOB_ACK" "DOWNLOAD_INLINE" "KV_POOL_ALLOC"
+        "KV_POOL_APPLY" "PAGED_ATTN" "BATCH_INLINE" "BATCH_RUN" "EPOCH_KEEP" "CAST" "FREE"))
+
 ;; Runs the complete single-binary closed-loop online RLVR / GRPO demonstration.
 (def- run-demo! () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== Closed-Loop Online RLVR / GRPO Demo ===")
   (let* ((run-res
            (xa-try
              (lambda ()
-               (let* ((b-native (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+               (let* ((b-native (assert-ok "build daemon"
+                                   (rt/rt-build-daemon-requiring "." "rlvr_loop_demo"
+                                     (demo-daemon-verbs) (list "active_handles"))))
                       (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
                       (inner-res
                         (xa-try
@@ -483,11 +486,9 @@
                                    (adapter-params (lora/lora-init-adapters base-params lora-cfg 7))
                                    (adapter-id "rlvr")
                                    (rinit (eng/infer-engine-init-live! sess cfg base-params 'none 64 4 t)))
-                              (assert-true "engine init ok" (ok-p rinit))
-                              (let* ((engine (cdr rinit))
+                              (let* ((engine (assert-ok "engine init" rinit))
                                      (rpub (eng/infer-publish-lora! engine adapter-id lora-cfg adapter-params t)))
-                                (assert-true "initial lora publish ok" (ok-p rpub))
-                                (let* ((engine2 (cdr rpub))
+                                (let* ((engine2 (assert-ok "initial lora publish" rpub))
                                        (prompts (list (list 1 2 3) (list 4 5 6) (list 7 8 9) (list 1 4 7)))
                                        (base-eval (evaluate-reward! engine2 adapter-id prompts))
                                        (engine3 (car base-eval))

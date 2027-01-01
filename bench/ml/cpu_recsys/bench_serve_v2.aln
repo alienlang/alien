@@ -24,6 +24,7 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.recsys_serve :as rs)
 (import ml.serve_quant :as sq)
 
@@ -288,7 +289,7 @@
 ;; Creates a small executable shell wrapper that exports ALIEN_ML_THREADS=<threads> before execing rt-bin.
 (def- make-rt-threads-wrapper! ((scr str) (rt-bin str) (threads i64)) -> str (!fs !exec !try)
   (let ((wpath (sh/path-join scr (cat "rt_t" (str threads) ".sh"))))
-    (write-file wpath (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec \"" rt-bin "\" \"$@\"\n"))
+    (write-file wpath (rb/daemon-threads-wrapper-text rt-bin threads))
     (let ((rc (sh/exec-cmd (list "chmod" "+x" wpath) "")))
       (assert-true (cat "chmod wrapper failed: " (at rc 2)) (fx= (at rc 0) 0))
       wpath)))
@@ -620,6 +621,17 @@
 ;; Main Benchmark Driver
 ;; ---------------------------------------------------------------------------
 
+;; Daemon verbs the suite and the live server it launches actually drive: upload and download,
+;; quantized plan creation and replay, the embedding and interaction kernels behind the plans,
+;; and the SHM ring Part 2 measures (probed last, since a bare SHM_INIT may create the ring).
+;; The Pure-Alien daemon doesn't have several of them yet, so ALIEN_ML_PURE_RT=auto keeps the
+;; suite on the legacy daemon and =1 fails before any server or bundle work, naming what's missing.
+(def- bench-daemon-verbs () -> (list str)
+  (list "UPLOAD_INLINE" "UPLOAD" "BLOB_ALLOC" "BLOB_ACK" "DOWNLOAD_INLINE" "PLAN_CREATE_INLINE"
+        "PLAN_RUN" "PLAN_FREE" "TBE_FWD" "TBE_QUANT_FWD" "TBE_QUANT_PACK" "QUANT_PACK_W"
+        "QUANT_PACK_S" "QGEMM" "EMBEDDING_BAG" "BMM" "GEMM" "GEMM_EPI" "INTERACT_DOT_FWD"
+        "LAYERNORM_FWD" "CAST" "CONCAT2" "FREE" "SHM_INIT"))
+
 ;; Runs the CPU RecSys Serving v2.5 benchmark suite (Parts 1-3; 26x1M Part 1 with ALIEN_SERVE_BENCH_LARGE=1).
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (print "=== Alien-ML CPU RecSys Serving v2.5 Benchmark Suite ===")
@@ -638,9 +650,12 @@
          (mini-src (sh/path-join scr "mini_http.aln"))
          (mini-bin (sh/path-join scr "mini_http"))
          ;; The shared builder publishes this checkout's cached native daemon (its first pass is
-         ;; -O3 -march=native, so the AVX-512 / AVX-512_BF16 / VNNI paths stay in) and it follows
-         ;; ALIEN_ML_PURE_RT. Launch the path it returns, because a Pure-Alien build has its own name.
-         (rt-bin (sh/abs-path (assert-ok "build alien-ml-rt" (rt/rt-build-daemon "." nil))))
+         ;; -O3 -march=native, so the AVX-512 / AVX-512_BF16 / VNNI paths stay in). The suite's
+         ;; verbs gate the Pure-Alien daemon, as bench-daemon-verbs describes, and the benchmark
+         ;; launches the path the builder returns, because a Pure-Alien build has its own name.
+         (rt-bin (sh/abs-path (assert-ok "build alien-ml-rt"
+                                (rt/rt-build-daemon-requiring "." "bench_serve_v2"
+                                  (bench-daemon-verbs) (list "cpu_threads" "active_handles")))))
          (_c1 (assert-true "build serve_recsys -O2"
                            (fx= (at (sh/exec-timeout 180 nil
                                       (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"

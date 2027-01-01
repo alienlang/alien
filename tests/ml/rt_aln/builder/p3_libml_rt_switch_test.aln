@@ -450,6 +450,35 @@
         (and (equal (build self cwd env "auto" "--build" root) (ok-line out))
              (equal before (ino out)) (equal (run! (list out)) "Legacy fixture\n"))))))
 
+;; A daemon wrapper must exec the exact path the builder returned, whatever the checkout is
+;; called. The scratch directory holds a literal $HOME, a command substitution, both quote
+;; kinds, a backslash, a backtick, a semicolon and spaces, and HOME is set in the wrapper's
+;; environment, so a double-quoted path would expand $HOME, run the touch, and exec nothing.
+(def- wrapper-tests ((tmp str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "check$HOME out'\"\\`$(touch pwned);x"))
+         (daemon (sh/path-join dir "alien-ml-rt"))
+         (wrapper (sh/path-join tmp "rt_t7.sh")))
+    (sh/mkdir-p dir)
+    (write-file daemon
+      "#!/bin/sh\nprintf 'threads=%s args=%s|%s\n' \"$ALIEN_ML_THREADS\" \"$1\" \"$2\"\n")
+    (run! (list "chmod" "+x" "--" daemon))
+    (write-file wrapper (rb/daemon-threads-wrapper-text daemon 7))
+    (run! (list "chmod" "+x" "--" wrapper))
+    (let* ((argv (list wrapper "$HOME" "a b"))
+           (out (stdout! argv
+                  (sh/exec-in-dir tmp
+                    (list (cons "HOME" "/nonexistent-home") (cons "ALIEN_ML_THREADS" "1"))
+                    argv ""))))
+      (check "daemon wrapper execs a checkout path holding a literal $ and shell punctuation"
+        (and (equal out "threads=7 args=$HOME|a b\n")
+             (not (sh/file-p (sh/path-join tmp "pwned"))))))
+    (check "a capability-gated caller keeps auto on the legacy daemon and passes other modes through"
+      (and (equal (rb/capability-gated-mode "auto") "0")
+           (equal (rb/capability-gated-mode "") "")
+           (equal (rb/capability-gated-mode "0") "0")
+           (equal (rb/capability-gated-mode "1") "1")
+           (equal (rb/capability-gated-mode "yes") "yes")))))
+
 ;; Reuse a single foreign checkout and its script/artifact caches across checks.
 (def- suite ((self str) (cwd str) (tmp str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((root (sh/path-join tmp "b/checkout")) (out (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
@@ -465,6 +494,7 @@
     (legacy-publish-tests self cwd root bin)
     (cli-tests cwd root tmp bin)
     (fallback-test self cwd root bin)
+    (wrapper-tests tmp)
     (print "[PASS] P3_LIBML_RT_SWITCH")
     0))
 

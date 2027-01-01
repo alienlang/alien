@@ -15,7 +15,7 @@
   (import ml.runtime_build :as builder)
   (export RtSession rtsession-p rtsession-sock rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
-          rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
+          rt-build-daemon rt-build-daemon-requiring rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
           rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-session-invalidate! rt-session-invalidated?
@@ -403,6 +403,76 @@
   ;; Sends INFO and returns a (map str str) of daemon status key-value pairs.
   (def rt-info ((sess RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess "INFO"))) (if (eq (car r) 'err) r (cons 'ok (parse-info (cdr r) (rtsession-dir sess))))))
+  ;; True when a daemon ERR reply says the verb itself isn't there, as opposed to a handler
+  ;; rejecting the arguments it was given. The Pure-Alien daemon answers ERR_UNSUPPORTED for a
+  ;; known but unported name and "unknown verb" for one it has never heard of.
+  (def- verb-unsupported-p ((msg str)) -> bool
+    (or (s/contains msg " ERR_UNSUPPORTED ") (s/ends-with msg " unknown verb")))
+  ;; The verbs in verbs that sess doesn't support, in the order given, or (err . msg) when the probe
+  ;; itself couldn't talk to the daemon. Each verb goes out bare on a throwaway session: a
+  ;; handler that exists rejects the missing arguments, which is exactly the evidence wanted,
+  ;; and nothing it might allocate outlives the session. Never probe a verb that's meaningful
+  ;; bare and changes the transport, SHM_ENTER above all, since the session can't go back.
+  (def- missing-verbs ((sess RtSession) (verbs (list str)) (acc (list str))) -> (pair sym any) (!io !net !try)
+    (if (null verbs) (cons 'ok (reverse acc))
+      (let ((r (rt-rpc sess (car verbs))))
+        (cond
+          ((eq (car r) 'ok) (missing-verbs sess (cdr verbs) acc))
+          ((not (s/starts-with (str (cdr r)) "ERR "))
+           (cons 'err (cat "probing " (car verbs) " failed: " (str (cdr r)))))
+          (t (missing-verbs sess (cdr verbs)
+               (if (verb-unsupported-p (str (cdr r))) (cons (car verbs) acc) acc)))))))
+  ;; The fields in fields that the INFO map doesn't carry, in the order given.
+  (def- missing-info-fields ((info (map str str)) (fields (list str)) (acc (list str))) -> (list str)
+    (if (null fields) (reverse acc)
+      (missing-info-fields info (cdr fields) (if (has info (car fields)) acc (cons (car fields) acc)))))
+  ;; "<label> a, b" clauses for the non-empty lists, joined for one error message.
+  (def- missing-clauses ((verbs (list str)) (fields (list str))) -> str
+    (string-join
+      (append (if (null verbs) nil (list (cat "missing verbs: " (string-join verbs ", "))))
+              (if (null fields) nil (list (cat "missing INFO fields: " (string-join fields ", ")))))
+      "; "))
+  ;; Checks a built Pure-Alien daemon against what who needs, on a throwaway CPU session that's
+  ;; stopped on every path. Returns (ok . path) only when every verb has a handler and INFO
+  ;; carries every field, and otherwise an error naming what's missing, so a program never
+  ;; starts real work on a daemon that will refuse it partway through.
+  (def- check-pure-daemon ((who str) (path str) (verbs (list str)) (fields (list str))) -> (pair sym any)
+    (!io !fs !net !exec !try)
+    (let ((rs (rt-start path "cpu")))
+      (if (eq (car rs) 'err)
+        (cons 'err (cat who ": ALIEN_ML_PURE_RT=1 daemon at " path " won't start: " (str (cdr rs))))
+        (let* ((sess (cdr rs)) (ri (rt-info sess))
+               (rv (if (eq (car ri) 'err) ri (missing-verbs sess verbs nil)))
+               (_st (rt-stop sess)))
+          (cond
+            ((eq (car ri) 'err)
+             (cons 'err (cat who ": ALIEN_ML_PURE_RT=1 daemon at " path " won't answer INFO: " (str (cdr ri)))))
+            ((eq (car rv) 'err)
+             (cons 'err (cat who ": ALIEN_ML_PURE_RT=1 daemon at " path ": " (str (cdr rv)))))
+            (t
+             (let ((gone-v (cdr rv)) (gone-f (missing-info-fields (cdr ri) fields nil)))
+               (if (and (null gone-v) (null gone-f))
+                 (cons 'ok path)
+                 (cons 'err
+                       (cat who ": ALIEN_ML_PURE_RT=1 selects the Pure-Alien daemon at " path
+                            ", but it doesn't support what this program needs yet ("
+                            (missing-clauses gone-v gone-f)
+                            "). Unset ALIEN_ML_PURE_RT, or set it to 0 or auto, to run on the legacy daemon."))))))))))
+  ;; rt-build-daemon for a program that needs specific daemon verbs and INFO fields, which the
+  ;; Pure-Alien daemon may not have yet. An unset switch, "0" and, for this caller, "auto" all
+  ;; build the legacy daemon exactly as rt-build-daemon does, so the default can't regress when
+  ;; a checkout gains a Pure-Alien entry point. Only an explicit ALIEN_ML_PURE_RT=1 builds the
+  ;; Pure-Alien daemon, and that build is returned only after a throwaway session proves every
+  ;; verb and INFO field is there; otherwise the error names what's missing, before the caller
+  ;; has built servers, generated bundles or uploaded weights. The probe checks that handlers
+  ;; exist, not that they behave, so a caller still reports its own daemon errors in full.
+  (def rt-build-daemon-requiring ((out-or-repo str) (who str) (verbs (list str)) (fields (list str)))
+    -> (pair sym any) (!io !fs !fs-ro !net !exec !try)
+    (let* ((mode (builder/capability-gated-mode (builder/pure-rt-mode)))
+           (r (builder/build-daemon-in-mode out-or-repo nil mode)))
+      (if (and (equal mode "1") (eq (car r) 'ok))
+        (check-pure-daemon who (str (cdr r)) verbs fields)
+        r)))
   ;; Returns the cached PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80) with zero RPCs.
   (def rt-session-arch ((sess RtSession)) -> sym (rtsession-arch sess))
   ;; Returns t iff cuBLAS is active (cublas=1), cached from rt-start with zero RPCs.

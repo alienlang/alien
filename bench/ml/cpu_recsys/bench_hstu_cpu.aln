@@ -30,6 +30,7 @@
 (import ml.optim :as optim)
 (import ml.recsys :as rec)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.exec_rt :as ex)
 (import ml.fuse_rt :as frt)
 
@@ -404,9 +405,9 @@
 ;; Writes an executable wrapper running a daemon with ALIEN_ML_THREADS fixed.
 (def- thread-wrapper! ((dir str) (tag str) (rt-bin str) (nt i64)) -> str (!fs !exec)
   (let ((p (sh/path-join dir (cat "rt_" tag "_" (str nt) ".sh"))))
-    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " exec \"" rt-bin "\" \"$@\"\n"))
-    (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
-    p))
+    (write-file p (rb/daemon-threads-wrapper-text rt-bin nt))
+    (let ((rc (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
+      (if (fx= (at rc 0) 0) p (error (cat "bench: chmod daemon wrapper failed: " (at rc 2)))))))
 
 ;; Keeps the non-nil workers.
 (def- live-workers ((xs (list any)) (acc (list Worker))) -> (list Worker)

@@ -10,7 +10,8 @@
   (import san_probe :as sp)
   (import ml.runtime_build_cache :as rbc)
   (import ml.vulkan_dispatch_build :as vd)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
+  (export build-daemon build-daemon-in-mode pure-rt-mode capability-gated-mode shell-quote daemon-threads-wrapper-text
+          san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
           build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash kernel-source-files rt-lib-inputs repo-daemon-path repo-sidecar-path
           cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
 
@@ -902,18 +903,47 @@
                          (sh/path-join root (cat arg "-pure")))))
              (run-pure-builder root cli out ar mode))))))
 
+  ;; POSIX single-quoted form of text for embedding in an sh script. Single quotes stop every
+  ;; shell expansion, so a checkout path holding a literal $, backticks, spaces or double quotes
+  ;; reaches exec byte for byte; an embedded single quote becomes the standard '"'"' sequence.
+  (def shell-quote ((text str)) -> str
+    (cat "'" (s/replace-all text "'" "'\"'\"'") "'"))
+
+  ;; Script text of a wrapper that fixes ALIEN_ML_THREADS and execs rt-bin with its arguments.
+  ;; Callers that launch the path rt-build-daemon returned, which may sit under any checkout
+  ;; path, write this text instead of interpolating the path between double quotes, where the
+  ;; shell would expand a literal $ in it and exec a different, usually missing, file.
+  (def daemon-threads-wrapper-text ((rt-bin str) (threads i64)) -> str
+    (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec " (shell-quote rt-bin) " \"$@\"\n"))
+
+  ;; Raw ALIEN_ML_PURE_RT value, "" when the variable is unset.
+  (def pure-rt-mode () -> str !exec
+    (sh/getenv-or "ALIEN_ML_PURE_RT" ""))
+
+  ;; Mode a capability-gated caller builds in. Such a caller needs daemon verbs the Pure-Alien
+  ;; daemon may not have yet, so "auto" keeps the legacy daemon for it rather than selecting a
+  ;; daemon that can't run it. Only an explicit "1" asks for Pure-Alien, and the caller then
+  ;; checks the built daemon's verbs before it starts any real work.
+  (def capability-gated-mode ((mode str)) -> str
+    (if (equal mode "auto") "0" mode))
+
   ;; Unset, empty and "0" keep the C daemon. "auto" uses Pure-Alien only when available,
   ;; and a started Pure-Alien build never falls back to C, even on failure. The C build refuses an explicit
   ;; "-pure" output so it can never overwrite a Pure-Alien binary.
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let ((mode (sh/getenv-or "ALIEN_ML_PURE_RT" "")))
-      (cond
-        ((and (or (equal mode "") (equal mode "0"))
-              (s/ends-with out-or-repo "-pure") (not (pure-checkout-p out-or-repo)))
-         (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=0 refuses explicit Pure-Alien output path: " out-or-repo)))
-        ((or (equal mode "") (equal mode "0") (and asan-p (equal mode "auto")))
-         (legacy-build-daemon out-or-repo asan-p))
-        ((and asan-p (equal mode "1"))
-         (cons 'no-sanitizer "rt-build-daemon: ALIEN_ML_PURE_RT=1 selects the C-sanitizer-free Pure-Alien daemon; refusing the legacy C build"))
-        ((or (equal mode "1") (equal mode "auto")) (pure-build-daemon out-or-repo mode))
-        (t (cons 'err (cat "ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"" mode "\"")))))))
+    (build-daemon-in-mode out-or-repo asan-p (pure-rt-mode)))
+
+  ;; build-daemon with the ALIEN_ML_PURE_RT value given explicitly, so a capability-gated caller
+  ;; can build in capability-gated-mode without touching the process environment. Every other
+  ;; rule, the malformed-value error included, is build-daemon's own.
+  (def build-daemon-in-mode ((out-or-repo str) (asan-p bool) (mode str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (cond
+      ((and (or (equal mode "") (equal mode "0"))
+            (s/ends-with out-or-repo "-pure") (not (pure-checkout-p out-or-repo)))
+       (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=0 refuses explicit Pure-Alien output path: " out-or-repo)))
+      ((or (equal mode "") (equal mode "0") (and asan-p (equal mode "auto")))
+       (legacy-build-daemon out-or-repo asan-p))
+      ((and asan-p (equal mode "1"))
+       (cons 'no-sanitizer "rt-build-daemon: ALIEN_ML_PURE_RT=1 selects the C-sanitizer-free Pure-Alien daemon; refusing the legacy C build"))
+      ((or (equal mode "1") (equal mode "auto")) (pure-build-daemon out-or-repo mode))
+      (t (cons 'err (cat "ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"" mode "\""))))))
