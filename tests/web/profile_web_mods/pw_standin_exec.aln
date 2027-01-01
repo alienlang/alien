@@ -5,7 +5,7 @@
 
   (import sh :as sh)
   (import profile_web_mods.pw_common :only (StrList env-value lines nap running-p send! state-of tool! try-read users-of))
-  (import profile_web_mods.pw_standin_core :only (after-dashes await-end await-lines blanks chatter! fake-child field flood-err! install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park))
+  (import profile_web_mods.pw_standin_core :only (after-dashes await-end await-lines blanks chatter! fake-child field flood-err! install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park record-lines))
 
   ;; Server: leave processes behind, then act as SERVER says.
   (def- fake-server ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
@@ -85,8 +85,9 @@
         ((equal sub-cmd "report") (if (not (equal mode "empty")) (print "report 1\n\nreport 2")) 0)
         ((equal out "")
          (cond ((equal mode "helper")
-                (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "helper"))
-                (await-lines (cat dir "/kids") 1 500))
+                (let ((n (record-lines (cat dir "/kids"))))
+                  (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "helper"))
+                  (await-lines (cat dir "/kids") (fx+ n 1) 500)))
                ((equal mode "bare helper") (leave-helper! dir "helper"))
                ((equal mode "err-flood")
                 (leave-helper! dir "helper")
@@ -157,11 +158,14 @@
          "exec /usr/bin/strace \"$@\"\n"))
 
   ;; perf whose probe starts a child without a new pipe for its output and exits with status CODE. The child inherits both
-  ;; streams and holds the one that KEEP names open. PREFIX starts it without the tag or in a session of its own.
+  ;; streams and holds the one that KEEP names open. PREFIX starts it without the tag or in a session of its own. Like the
+  ;; stand-ins above, it waits for one complete line more than the record held before the child started.
   (def keeper-script () -> str
     (cat "#!/bin/sh\n"
+         "lines() { if [ -f \"$SCENARIO/kids\" ]; then wc -l < \"$SCENARIO/kids\"; else echo 0; fi; }\n"
+         "n=$(lines)\n"
          "/usr/bin/env $PREFIX \"$SCENARIO/child\" \"$KEEP\" &\n"
-         "while [ ! -s \"$SCENARIO/kids\" ]; do sleep 0.01; done\n"
+         "while [ \"$(lines)\" -le \"$n\" ]; do sleep 0.01; done\n"
          "exit \"$CODE\"\n"))
 
   ;; Script that mounts a 512 KiB tmpfs for TMPDIR, runs the profiler with a 30 s timeout, records any leftover entries

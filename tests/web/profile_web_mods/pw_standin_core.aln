@@ -1,10 +1,10 @@
 ;;; tests/web/profile_web_mods/pw_standin_core.aln -- Shared stand-in, /proc and helper-script utilities.
 
 (module profile_web_mods.pw_standin_core
-  (export after-dashes await-end await-line await-lines blanks chatter! fake-child field find-tag flood-err! graceful-script install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park script! tag-pid)
+  (export after-dashes await-end await-line await-lines blanks chatter! fake-child field find-tag flood-err! graceful-script install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park record-lines script! tag-pid)
 
   (import sh :as sh)
-  (import profile_web_mods.pw_common :only (StrList env-value lines nap running-p try-read))
+  (import profile_web_mods.pw_common :only (StrList env-value nap running-p try-read))
 
   ;; ---- Stand-ins ----
 
@@ -49,20 +49,31 @@
       (note! (own-dir) "kids" (cat (own-pid) " " role (if (equal (env-value "ALIEN_WEB_PROFILE_RUN") "") " untagged" " tagged")))
       (park)))
 
-  ;; Wait until a record has n lines.
+  ;; Newlines in a text from i on.
+  (def- newlines ((text str) (i i64) (n i64)) -> i64
+    (let ((nl (bytes-find-byte text i 10))) (if (fx< nl 0) n (newlines text (fx+ nl 1) (fx+ n 1)))))
+
+  ;; Complete lines of a record. Bytes without their newline are not a line yet, so a count taken before a process starts and
+  ;; a wait for one more name exactly the line that process wrote, however much of it a reader can see on the way.
+  (def record-lines ((path str)) -> i64 (!fs-ro !try)
+    (newlines (try-read path) 0 0))
+
+  ;; Wait until a record has n complete lines.
   (def await-lines ((path str) (n i64) (tries i64)) -> bool (!fs-ro !try !actors)
-    (cond ((fx>= (len (lines (try-read path) 0 nil)) n) t) ((fx<= tries 0) nil) (t (nap 10) (await-lines path n (fx- tries 1)))))
+    (cond ((fx>= (record-lines path) n) t) ((fx<= tries 0) nil) (t (nap 10) (await-lines path n (fx- tries 1)))))
 
   ;; Leave three processes behind, which share only one trait each with the server: a child in a session of its own, an orphan
   ;; in the server's session, and a daemon that is an orphan in another session but still carries the tag. The stubborn child
   ;; ignores SIGTERM, so only the list saved before SIGTERM names it once the server is gone. A server that exits by
   ;; itself keeps its child in its session, because nothing leads to an untagged process that has lost parent and session.
+  ;; The record already holds the processes of earlier servers and helpers, and a server that left none still has a servers
+  ;; line, so only the count from before these three start says when they have all recorded themselves.
   (def leave-kids! ((dir str) (mode str)) -> bool (!fs-ro !exec !try !actors)
-    (let ((n (len (lines (try-read (cat dir "/servers")) 0 nil))) (child (list (cat dir "/child") "child")))
+    (let ((n (record-lines (cat dir "/kids"))) (child (list (cat dir "/child") "child")))
       (proc-spawn (untagged (if (equal mode "stubborn") (list "--ignore-signal=TERM") nil) (if (equal mode "exit") child (cons "/usr/bin/setsid" child))))
       (proc-spawn (untagged nil (list (cat dir "/forker") "orphan")))
       (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "daemon"))
-      (await-lines (cat dir "/kids") (fx* n 3) 500)))
+      (await-lines (cat dir "/kids") (fx+ n 3) 500)))
 
   ;; Text of n zero digits for a power of two.
   (def noise ((n i64)) -> str
@@ -97,10 +108,13 @@
   (def last-word1 ((ls StrList)) -> str
     (cond ((null ls) "") ((null (cdr ls)) (sub (car ls) 0 (bytes-find-byte (car ls) 0 32))) (t (last-word1 (cdr ls)))))
 
-  ;; Leave an orphan with a role in the session of this process, without the tag of the run.
+  ;; Leave an orphan with a role in the session of this process, without the tag of the run, and wait for its own line of the
+  ;; record. A server has usually left three lines there already, so a wait for one line would end before this process starts
+  ;; and the caller could exit, and be cleaned up, before the orphan records itself.
   (def leave-helper! ((dir str) (role str)) -> bool (!fs-ro !exec !try !actors)
-    (progn (proc-spawn (untagged nil (list (cat dir "/forker") role)))
-           (await-lines (cat dir "/kids") 1 500)))
+    (let ((n (record-lines (cat dir "/kids"))))
+      (proc-spawn (untagged nil (list (cat dir "/forker") role)))
+      (await-lines (cat dir "/kids") (fx+ n 1) 500)))
 
   ;; Write n copies of block to stderr.
   (def flood-err! ((block str) (n i64)) -> bool !io

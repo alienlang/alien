@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- **The web profiler stand-ins wait for the process they just started:** each one counts the complete lines of the shared process record before it spawns a child or helper, then waits for that count plus the processes it started. A load that leaves a process holding its stderr open no longer treats the server's three earlier lines as proof that its own process has recorded itself, so cleanup can't kill that process before the check can see it. The waits keep their existing bounds, and the profiler itself doesn't change.
 - **Timing tests get a census and a conversion design:** the new [design](designs/compiler/timing-test-conversion-design.md) explains why single-sample timing can't gate a release, and it sequences work counts, deadline polling and variance-derived bounds. A Pure-Alien census script recomputes every count from the reviewed sites and requires each exact bound inside its anchored lines, so no threshold changes on trust.
 - **New features get offered an author-owned home first:** triage now reads the policy in `AGENTS.md`, which is
   where both the operations catalog and the review playbook already sent it, rather than in `CONTRIBUTING.md`.
