@@ -38,6 +38,15 @@
 ;;; detail a caller can paper over, since the runtime picks a pinned staging path when it
 ;;; finds those two symbols.
 ;;;
+;;; The deferred and extended drivers also reach into the C mock's internals: eight static
+;;; helpers and four data cells, which that builder renames to mbx_ names with -D. Their
+;;; definitions live in the test-only section at the bottom of this file, sharing the one state
+;;; block, and their export-c lines are commented at column zero, because the ABI test pins the
+;;; exact production surface. A test-variant builder drops the comment marker from those twelve
+;;; single lines, which is the inverse of without-optional in that test and needs no second
+;;; copy of the file. Once the twelve functions and cells resolve, those drivers link against
+;;; this DSO instead of compiling mock_libcuda.c.
+;;;
 ;;; Two C behaviours don't carry over exactly. A process that calls a mock entry point now
 ;;; gets an Alien thread context on that thread, and an uncaught trap answers the :on-error
 ;;; sentinel instead of the undefined behaviour the C shim had. The library pins itself with
@@ -1067,3 +1076,55 @@
 (export-c "cuMemGetInfo_v2" cu-mem-info ((free-out c-ptr) (total c-ptr)) -> i32 :on-error 2)
 (export-c "cuMemHostAlloc" cu-host-alloc ((pp c-ptr) (bytes u64) (flags u32)) -> i32 :on-error 2)
 (export-c "cuMemFreeHost" cu-host-free ((p c-ptr)) -> i32 :on-error 2)
+
+;; ---- Test-only mbx_ composability surface ----
+;;
+;; Deferred and extended drivers reach past the driver ABI into the C mock's internals: eight
+;; static helpers and four data cells, which tests/ml/fuzz/build_mock_cuda.aln renames to mbx_
+;; names at compile time (-D<name>=mbx_<name>). The production DSO must not export them: the
+;; ABI test pins the exact dynamic surface above. The twelve definitions below are the whole
+;; surface, kept in this file so every wrapper shares the one state block, and their export-c
+;; lines are commented at column zero. A builder that wants the test variant drops the comment
+;; marker, which is the inverse of that test's own without-optional replacement and therefore
+;; needs no second copy of the file. The commented lines stay single lines, and the defs stay
+;; referenced by them, so an edit can't quietly rename half of the surface.
+
+;; mock_log_call: records a C string name with the same flags and format as every other log line.
+(def mbx-log-call ((name int)) -> nil !ffi (log-call-ptr name))
+;; mock_capturing: true when s is the one stream the open capture owns.
+(def mbx-capturing ((s int)) -> i64 !ffi (if (capturing? (state) s) 1 0))
+;; mock_legacy_conflict: true when legacy-stream work would collide with the open capture.
+(def mbx-legacy-conflict () -> i64 !ffi (if (legacy-conflict? (state)) 1 0))
+;; mock_capture_violation: fails the call with code and invalidates the open capture.
+(def mbx-capture-violation ((code i64)) -> i64 !ffi (violation (state) code))
+;; mock_enqueue_host: host work in stream order, skipped by a null fn or an oversized block.
+(def mbx-enqueue-host ((s int) (fn int) (ctx int) (len int)) -> i64 !ffi (enqueue-host s fn ctx len))
+;; mock_memset_async: runs or records an asynchronous memset.
+(def mbx-memset-async ((dst int) (val i64) (elem i64) (cnt int) (s int)) -> i64 !ffi
+  (memset-async (state) dst val elem cnt s))
+;; mock_memset_exec: runs a memset now, with no stream to consult.
+(def mbx-memset-exec ((dst int) (val i64) (elem i64) (cnt int)) -> nil !ffi
+  (memset-exec (state) dst val elem cnt))
+;; mock_dispatch_kernel: runs one node through the leaf's CPU emulator.
+(def mbx-dispatch-kernel ((f int) (n int)) -> nil !ffi (dispatch-kernel (state) f n))
+;; The first stream created, the cell the C shim kept in g_stream.
+(def mbx-stream () -> int !ffi (+ (state) 8))
+;; The sticky context-fault word, the cell the C shim kept in g_mock_ctx_fault.
+(def mbx-ctx-fault () -> int !ffi (+ (state) 44))
+;; The open capture's graph pointer, the cell the C shim kept in g_capture.
+(def mbx-capture () -> int !ffi (+ (state) 24))
+;; The invalidated-capture flag, the cell the C shim kept in g_capture_invalid.
+(def mbx-capture-invalid () -> int !ffi (+ (state) 36))
+
+;; (export-c "mbx_mock_log_call" mbx-log-call ((name c-ptr)) -> void)
+;; (export-c "mbx_mock_capturing" mbx-capturing ((s c-ptr)) -> i32 :on-error 2)
+;; (export-c "mbx_mock_legacy_conflict" mbx-legacy-conflict () -> i32 :on-error 2)
+;; (export-c "mbx_mock_capture_violation" mbx-capture-violation ((code i32)) -> i32 :on-error 2)
+;; (export-c "mbx_mock_enqueue_host" mbx-enqueue-host ((s c-ptr) (fn c-ptr) (ctx c-ptr) (n u64)) -> i32 :on-error 2)
+;; (export-c "mbx_mock_memset_async" mbx-memset-async ((d u64) (v u32) (elem u32) (n u64) (s c-ptr)) -> i32 :on-error 2)
+;; (export-c "mbx_mock_memset_exec" mbx-memset-exec ((d u64) (v u32) (elem u32) (n u64)) -> void)
+;; (export-c "mbx_mock_dispatch_kernel" mbx-dispatch-kernel ((f c-ptr) (node c-ptr)) -> void)
+;; (export-c "mbx_stream" mbx-stream () -> c-ptr :on-error 0)
+;; (export-c "mbx_ctx_fault" mbx-ctx-fault () -> c-ptr :on-error 0)
+;; (export-c "mbx_capture" mbx-capture () -> c-ptr :on-error 0)
+;; (export-c "mbx_capture_invalid" mbx-capture-invalid () -> c-ptr :on-error 0)
