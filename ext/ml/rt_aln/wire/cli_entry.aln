@@ -45,6 +45,7 @@
 
 (import cpu.rt_iface :as rt)
 (import cpu.static_dispatch :as cpud)
+(import cpu.compat_tensor_quant :as tq)
 (import io.bulk_io :as bio)
 (import io.checkpoint :as ckpt)
 (import io.gguf :as gg)
@@ -451,6 +452,34 @@
 (def info-text ((dir str) (sock str)) -> str
   (cat "backend=cpu cpu=1 cuda=0 session_dir=" dir " cache_dir=" dir " sock=" sock))
 
+;; Group-4 CPU verbs the compat tensor family owns. The rest of that family stays
+;; with the fuller CPU and IO chain, so ALLOC and FILE_READ keep their owners here.
+(def- group4-cpu-verb? ((verb str)) -> bool
+  (member verb (list "BMM_EX" "QGEMM" "GEMM_EPI" "GEMV_ROWS" "EW_CHAIN" "QUANT_PACK_W" "QUANT_PACK_S"
+                     "QUANT_MATMUL" "QD_PACK_W" "QD_PACK_S" "QD_QUANTIZE" "QGATHER")))
+
+;; True when args[i..i+n) are all positive decimal dimensions that fit a signed 64-bit count.
+(def- fp8-dims-ok? ((args (list str)) (i i64) (n i64)) -> bool
+  (or (fx= n 0)
+      (let ((v (parse-req-id-dec (nth i args))))
+        (and (eq (car v) 'ok) (> (cdr v) 0) (<= (cdr v) 9223372036854775807)
+             (fp8-dims-ok? args (fx+ i 1) (fx- n 1))))))
+
+;; The five FP8 verbs run on the cuBLASLt engine and its auxiliary CUDA kernels, so a CPU
+;; daemon can only refuse them. Arity and dimensions still parse first, and a well-formed call then gets ERR_NO_CUDA rather than
+;; a silent success or a generic unsupported line. Nil for any other verb.
+(def- fp8-refusal ((verb str) (args (list str))) -> (? (pair sym any))
+  (let ((n (length args)) (bad (rt/err-val "ERR_PARSE" (cat "bad " verb " args")))
+        (no-cuda (rt/err-val "ERR_NO_CUDA" "FP8_LT requires CUDA session")))
+    (cond
+      ((equal verb "FP8_LT_PREPARE")
+       (if (or (fx= n 0) (and (fx= n 1) (eq (car (parse-req-id-dec (car args))) 'ok))) no-cuda bad))
+      ((equal verb "FP8_LT_GEMM") (if (and (or (fx= n 8) (fx= n 9)) (fp8-dims-ok? args 5 3)) no-cuda bad))
+      ((equal verb "FP8_QUANT_BF16") (if (and (fx= n 5) (fp8-dims-ok? args 3 2)) no-cuda bad))
+      ((equal verb "FP8_RESIDUAL_RMSNORM_BF16") (if (and (fx= n 8) (fp8-dims-ok? args 5 2)) no-cuda bad))
+      ((equal verb "FP8_SWIGLU_BF16") (if (and (fx= n 6) (fp8-dims-ok? args 3 3)) no-cuda bad))
+      (t nil))))
+
 ;; Known C daemon verbs that return ERR_UNSUPPORTED (never ERR_PARSE) when not
 ;; handled by the CPU/IO dispatcher. Implemented CPU/IO verbs are tried first,
 ;; so any name in this set that the CPU dispatcher handles succeeds via the CPU
@@ -504,8 +533,10 @@
     ((s/starts-with verb "GGUF_") (gg-dispatch st verb args))
     ((s/starts-with verb "CKPT_") (ck-dispatch st verb args))
     (t
-      (let ((r (cpud/cpu-dispatch-verb st verb args)))
+      (let ((r (cpud/cpu-dispatch-verb st verb args)) (fp8 (fp8-refusal verb args)))
         (cond
+          ((and (cpu-miss? r) (group4-cpu-verb? verb)) (tq/compat-tq-call st verb args))
+          ((and (cpu-miss? r) (not (null fp8))) fp8)
           ((and (cpu-miss? r) (unported-verb? verb))
             (rt/err-val "ERR_UNSUPPORTED" (cat verb " not supported on CPU")))
           ((cpu-miss? r) (rt/err-val "ERR_PARSE" "unknown verb"))
