@@ -13,7 +13,7 @@ HOST_ABS       := $(abspath $(HOST_BUILD_DIR))
 ALIEN_DEP      := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_DEP  := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
 VERIFIER_DEP   := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
-ALS_TOOL_KEY   := $(ALIEN_DEP)|$(VERIFIER_DEP)
+ALS_TOOL_KEY   := $(ALIEN_DEP)|$(ALIEN_RUN_DEP)|$(VERIFIER_DEP)
 ALS_TOOL_STAMP := $(HOST_BUILD_DIR)/.ad_als.tools
 ALS_DIR        := ../rt_aln/engines
 
@@ -308,12 +308,14 @@ test-audit-kernels: $(ALIEN_DEP) | $(HOST_BUILD_DIR)
 # Pure-Alien CUPTI subscribe surface (ad_cg_* exports): the old C shim is gone. The link below
 # still names -lcupti inside --no-as-needed, so --as-needed toolchains keep the linked libcupti
 # soname in DT_NEEDED and the loader maps that copy eagerly exactly as before. At subscribe time
-# the gate takes that already-loaded copy with RTLD_NOLOAD and doesn't search the disk at all, so
-# a shadowing libcupti.so or a newer version on a search path can't become the audited CUPTI.
-# ALIEN_IR_VERIFY travels with the other tools, as it does for the audit kernels above: the rule
-# depends on the resolved verifier and on the tool stamp, so changing either tool rebuilds the
-# gate with the verifier the caller actually named.
-$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) Makefile | $(BUILD_DIR)
+# the gate walks the loader's objects with dl_iterate_phdr, counting a copy when its loader name
+# or its own DT_SONAME matches, so a copy loaded under an unrelated file name still counts. One
+# loaded copy is the only candidate and gets no disk fallback when it can't serve, while two
+# copies at distinct base addresses refuse at -7 instead of letting soname order guess. The disk
+# search runs only when nothing is loaded at all. ALIEN_IR_VERIFY travels with the other tools, as
+# it does for the audit kernels above: the rule depends on the resolved tools and on the tool
+# stamp, so naming a different compiler, runner or verifier rebuilds the gate with those tools.
+$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_LIB)/str.aln $(ALIEN_LIB)/sh.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(ALS_TOOL_STAMP) Makefile | $(BUILD_DIR)
 	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" ALIEN_IR_VERIFY="$(abspath $(VERIFIER_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
 	  --lib-dir ext/ml/rt_aln/cuda ext/ml/diffusion/build_cupti_gate.aln "$(abspath $@)"
 

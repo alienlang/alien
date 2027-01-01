@@ -700,7 +700,11 @@
 ;; that's the chain a real build takes: Makefile, then build_cupti_gate.aln, then the compiler.
 ;; Without make, the same build script runs directly and the test says what it couldn't cover.
 ;; Either way, the compiler's recorded arguments have to carry --verify-ir and --ir-verify-bin
-;; with this exact verifier, and the verifier's own log has to show that the compiler ran it.
+;; with this exact verifier, and the verifier's own log has to show that the compiler ran it. The
+;; Makefile leg unsets ALIEN_IR_VERIFY in the environment and names the verifier only as a path
+;; relative to ext/ml/diffusion, because GNU make exports command-line variables as written: a
+;; recipe that stopped forwarding the resolved absolute path would hand that relative spelling
+;; to a build script running at the repository root, where it points at nothing.
 (def- check-verifier! ((alien str) (cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !ffi)
   (let* ((work (sh/path-join dir "verifier"))
          (wrapper (sh/path-join work "recording-alien"))
@@ -711,21 +715,29 @@
          (out (sh/path-join build "libad_cupti_gate.so"))
          (run (abs-tool (sh/getenv-or "ALIEN_RUN" "build/alien-run")))
          (make (sh/which "make"))
+         (rel-dir (cat "build/.ad-cupti-verify-" (sh/basename dir)))
+         (rel-verifier (cat rel-dir "/recording-ir-verify"))
+         (abs-verifier (sh/path-join (or (sh/cwd) ".") (cat "ext/ml/diffusion/" rel-verifier)))
+         (want-verifier (if make abs-verifier verifier))
          (env (list (cons "AD_CUPTI_TEST_ALIEN_LOG" alien-log)
                     (cons "AD_CUPTI_TEST_REAL_ALIEN" (abs-tool alien))
                     (cons "AD_CUPTI_TEST_VERIFIER_LOG" verifier-log)
                     (cons "AD_CUPTI_TEST_REAL_VERIFIER" (real-verifier alien))
-                    (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil))))
+                    (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "ALIEN_IR_VERIFY" nil))))
     (sh/mkdir-p work)
     (write-file alien-log "")
     (write-file verifier-log "")
     (recording-tool! wrapper "AD_CUPTI_TEST_ALIEN_LOG" "AD_CUPTI_TEST_REAL_ALIEN")
     (recording-tool! verifier "AD_CUPTI_TEST_VERIFIER_LOG" "AD_CUPTI_TEST_REAL_VERIFIER")
+    (if make
+      (progn (sh/mkdir-p (sh/path-join "ext/ml/diffusion" rel-dir))
+             (recording-tool! abs-verifier "AD_CUPTI_TEST_VERIFIER_LOG" "AD_CUPTI_TEST_REAL_VERIFIER"))
+      t)
     (expect "real verifier exists" (sh/exec-p (real-verifier alien)) t)
     (let ((r (if make
                (sh/exec-timeout 600 env
                  (list make "-C" "ext/ml/diffusion" (cat "ALIEN=" wrapper) (cat "ALIEN_RUN=" run)
-                       (cat "ALIEN_IR_VERIFY=" verifier) (cat "CC=" cc) (cat "BUILD_DIR=" build)
+                       (cat "ALIEN_IR_VERIFY=" rel-verifier) (cat "CC=" cc) (cat "BUILD_DIR=" build)
                        (cat "HOST_BUILD_DIR=" host) out) "")
                (progn (print "[SKIP] diffusion Makefile verifier chain: make not found")
                       (sh/mkdir-p build)
@@ -734,12 +746,13 @@
                                           (cons "CC" cc)))
                         (list run "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda"
                               "ext/ml/diffusion/build_cupti_gate.aln" out) "")))))
+      (if make (sh/rm-rf (sh/path-join "ext/ml/diffusion" rel-dir)) t)
       (expect "gate build with a named verifier" (list (at r 0) (at r 2)) (list 0 "")))
     (expect "named-verifier gate loads" (not (= (c-dlopen out 2) 0)) t)
     (let ((argv (read-file alien-log)) (ran (read-file verifier-log)))
       (expect "compiler got --verify-ir" (fx>= (string-find argv "--verify-ir\n" 0) 0) t)
       (expect "compiler got the named verifier"
-        (fx>= (string-find argv (cat "--ir-verify-bin\n" verifier "\n") 0) 0) t)
+        (fx>= (string-find argv (cat "--ir-verify-bin\n" want-verifier "\n") 0) 0) t)
       (expect "the named verifier actually ran" (fx>= (string-find ran "--strict-unpriv\n" 0) 0) t))))
 
 ;; Builds the gate objects for both ELF targets and runs the wrapper command the module header
