@@ -28,8 +28,10 @@
 ;;; session above it has closed. Close runs in stages and remembers which ones finished, since a
 ;;; stream the driver refused to destroy may still carry work and releasing its context anyway
 ;;; would be exactly the unsafe shortcut the refusal was warning about. A close that fails can
-;;; be called again, and it resumes where it stopped. After a fork the cell belongs to another
-;;; process, so close frees the cell and makes no CUDA call at all.
+;;; be called again, and it resumes where it stopped, including when the library unload is the
+;;; stage that failed. The device reads as closed once its context is gone, even while that last
+;;; stage is still pending. After a fork the cell belongs to another process, so close frees the
+;;; cell and makes no CUDA call at all.
 ;;;
 ;;; Two driver facts need care. RtContext holds its context in a fixnum, while the driver hands
 ;;; out 64 bits, so a context that doesn't fit is released again and reported instead of being
@@ -67,9 +69,12 @@
 
   ;; ---- The driver function core.context calls ----
 
-  ;; True when r says the driver lacks an optional symbol, as opposed to refusing the call.
+  ;; True when r says the driver lacks an optional symbol, as opposed to refusing the call. The
+  ;; wire code is what separates the two, because cu-err-rc also reports 801 for a present symbol
+  ;; that the driver itself answered with CUDA_ERROR_NOT_SUPPORTED, and that refusal must not open
+  ;; a device on an invented count or an invented current context.
   (def- missing? ((r (pair sym any))) -> bool
-    (and (not (e/rt-ok? r)) (fx= (cu/cu-err-rc r) 801)))
+    (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) (e/ERR-UNSUPPORTED))))
 
   ;; A context the session can hold. RtContext keeps it in a fixnum, so one that doesn't fit is
   ;; released on the device it came from and reported, never truncated.
@@ -146,7 +151,8 @@
   ;; full handle table isn't a reason to leak a stream and a context.
   (def- finish-open ((api cu/CuApi) (c ctx/RtContext) (stream int)) -> Reply !ffi
     (let ((cell (ffi-handle-new
-                  (map 'pid (c-getpid) 'ctx c 'stream stream 'stream-gone nil 'ctx-gone nil))))
+                  (map 'pid (c-getpid) 'ctx c 'stream stream 'stream-gone nil 'ctx-gone nil
+                       'close-err nil))))
       (if (fx> cell 0)
         (rt/ok-val (make-clicudalivedevice api cell (ctx/RtContext-dev c)
                      (smem-attr api 8 (ctx/RtContext-cu-dev c))
@@ -220,13 +226,14 @@
           (if (and (mapp m) (fx= (or (get m 'pid) 0) (c-getpid))) m nil))
         nil)))
 
-  ;; True after close finished, and in a process that forked away from the owner.
+  ;; True once the context is gone, and in a process that forked away from the owner. A pending
+  ;; library unload keeps the cell for a retried close, but it doesn't keep the device usable.
   (def cli-cuda-live-closed? ((x CliCudaLiveDevice)) -> bool !ffi
-    (null (cell-of x)))
+    (let ((m (cell-of x))) (or (null m) (not (null (get m 'ctx-gone))))))
 
   ;; The loaded driver the later adapters call through, or nil once it may be unloaded.
   (def cli-cuda-live-api ((x CliCudaLiveDevice)) -> (? cu/CuApi) !ffi
-    (if (cell-of x) (clicudalivedevice-api x) nil))
+    (let ((m (cell-of x))) (if (and m (not (get m 'ctx-gone))) (clicudalivedevice-api x) nil)))
 
   ;; What the probe learned about the device. Facts survive close, since they describe what
   ;; was opened rather than handing anything back.
@@ -286,18 +293,33 @@
                 (map "vram_free" (str (car (cdr r))) "vram_total" (str (cdr (cdr r))))
                 unknown)))))))
 
+  ;; The INFO fields this module owns outright: which device this is, whether a capture is open,
+  ;; and live VRAM. The capturing argument already decides whether the driver is asked for VRAM,
+  ;; so reporting a capturing field of 0 beside the suppressed VRAM would contradict the very
+  ;; fact the suppression rests on.
+  (def- own-fields ((x CliCudaLiveDevice) (m map) (capturing bool)) -> (map str str) !ffi
+    (let ((info (clicudalivedevice-info x)))
+      (map-merge (vram-fields x m capturing)
+        (map "backend" (str (dev/DeviceInfo-backend info))
+             "device_id" (str (dev/DeviceInfo-device-id info))
+             "device_name" (dev/DeviceInfo-name info)
+             "sm_arch" (dev/device-sm-arch info)
+             "cpu_fused" (if (dev/DeviceInfo-is-cuda info) "0" "1")
+             "capturing" (if capturing "1" "0")))))
+
   ;; The INFO payload of this device, with the caller's counters and paths laid over the facts
-  ;; the context knows. Telemetry wins where both have a field, except for VRAM, which only the
-  ;; driver can report and which a stale caller copy would quietly falsify. An unknown
-  ;; telemetry key raises in core.context, because that's a bug in the caller, not a session
-  ;; state a client should hear about.
+  ;; the context knows, and this module's own fields laid over both. Telemetry otherwise wins
+  ;; where it shares a field with the context, which would let a stale or mistaken caller copy
+  ;; report a CPU backend, another device, or a capture that isn't open. An unknown telemetry
+  ;; key raises in core.context, because that's a bug in the caller, not a session state a
+  ;; client should hear about.
   (def cli-cuda-live-info ((x CliCudaLiveDevice) (capturing bool) (telemetry (map str str)))
       -> Reply !ffi
     (let ((m (cell-of x)))
-      (if (null m)
+      (if (or (null m) (get m 'ctx-gone))
         (rt/err-val "ERR_CLOSED" "CUDA device is closed")
         (rt/ok-val (ctx/ctx-info-str-with (get m 'ctx)
-                     (map-merge telemetry (vram-fields x m capturing)))))))
+                     (map-merge telemetry (own-fields x m capturing)))))))
 
   ;; ---- Closing ----
 
@@ -321,23 +343,25 @@
 
   ;; Releases the context, keeping the one core.context returned. Its message says when the
   ;; release itself finished and only the unbinding failed, and that context must not be
-  ;; released twice, so the stage counts as done and the error still reaches the caller.
+  ;; released twice, so the stage counts as done. The error stays in the cell, because a library
+  ;; unload that fails after it must not let the retry report a clean close.
   (def- close-context! ((x CliCudaLiveDevice) (m map)) -> (pair sym any) !ffi
     (if (get m 'ctx-gone)
-      (e/rt-ok (cons m nil))
+      (e/rt-ok (cons m (get m 'close-err)))
       (let* ((c (get m 'ctx))
              (step (ctx/ctx-destroy!
                      (lambda (op a b)
                        (cu-call (clicudalivedevice-api x) (ctx/RtContext-cu-ctx c) op a b)) c))
              (r (ctx/ctxstep-res step))
              (released (or (e/rt-ok? r) (string-eq-at (e/rt-err-msg r) 0 "context released")))
-             (m (cell-put! x (put (put m 'ctx (ctx/ctxstep-ctx step)) 'ctx-gone released))))
-        (if released (e/rt-ok (cons m (if (e/rt-ok? r) nil r))) r))))
+             (m (cell-put! x (put (put (put m 'ctx (ctx/ctxstep-ctx step)) 'ctx-gone released)
+                               'close-err (if (and released (not (e/rt-ok? r))) r nil)))))
+        (if released (e/rt-ok (cons m (get m 'close-err))) r))))
 
   ;; Closes the device in the C daemon's order: default stream, context, then the library. The
   ;; caller closes the session above it first. A failure stops the walk and a later call
-  ;; resumes it, while a finished close and a forked child both answer success without touching
-  ;; the driver.
+  ;; resumes it, so the cell isn't freed until the unload itself succeeds, while a finished
+  ;; close and a forked child both answer success without touching the driver.
   (def cli-cuda-live-close! ((x CliCudaLiveDevice)) -> Reply !ffi
     (let ((cell (clicudalivedevice-cell x)) (m (cell-of x)))
       (cond
@@ -351,7 +375,7 @@
                    (as-reply context)
                    (let* ((kept (cdr (cdr context)))
                           (gone (cu/cu-unload! (clicudalivedevice-api x))))
-                     (ffi-handle-free cell)
+                     (if (e/rt-ok? gone) (ffi-handle-free cell) nil)
                      (cond
                        (kept (as-reply (with-cleanup kept "dlclose(libcuda)" gone)))
                        ((e/rt-ok? gone) (rt/ok-val 0))

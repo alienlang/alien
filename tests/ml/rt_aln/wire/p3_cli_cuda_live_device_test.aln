@@ -12,8 +12,10 @@
 ;;; what the device and the streams trait do, and the doubles answer just enough for a session
 ;;; to open and close around them. No verb of a doubled family runs here.
 ;;;
-;;; When TMPDIR names an empty directory at startup, the suite requires it to be empty at the
-;;; end too. A shared TMPDIR can't prove that, so the check stands down there.
+;;; When TMPDIR holds nothing at startup, or only the suite.bin the rt_aln runner compiles into
+;;; its per-suite TMPDIR before running it, the suite requires the same listing at the end. A
+;;; shared TMPDIR can't prove that, so the check stands down there, but it does run under the
+;;; runner, which an empty-directory condition never did.
 ;;;
 ;;; Run from the repository root with the rt_aln library directories, at -O2, linked against dl,
 ;;; pthread and m.
@@ -37,7 +39,7 @@
 ;; the session dispatch suite's log does. Words: 0 log bytes, 8 init rc, 16 device count,
 ;; 24 retain rc, 32 context handle, 40 set-current rc, 48 current context, 56 stream-create rc,
 ;; 64 next stream, 72 stream-destroy rc, 80 release rc, 88 sync rc, 96 event-create rc,
-;; 104 next event, 112 memory-info rc.
+;; 104 next event, 112 memory-info rc, 120 device-count rc, 128 current-context rc.
 (def- page () -> int 35184372092928)
 ;; One script word.
 (def- word ((at i64)) -> i64 !ffi (ffi-read-i64 (page) at))
@@ -62,7 +64,7 @@
 (def- reset! () -> i64 !ffi
   (word! 0 0) (word! 8 0) (word! 16 2) (word! 24 0) (word! 32 4096) (word! 40 0)
   (word! 48 0) (word! 56 0) (word! 64 8192) (word! 72 0) (word! 80 0) (word! 88 0)
-  (word! 96 0) (word! 104 601) (word! 112 0))
+  (word! 96 0) (word! 104 601) (word! 112 0) (word! 120 0) (word! 128 0))
 ;; Every symbol these checks don't pin.
 (def- cb-any () -> i64 0)
 ;; cuInit(flags).
@@ -70,7 +72,8 @@
 ;; cuDriverGetVersion(out).
 (def- cb-version ((o int)) -> i64 !ffi (note! "cuDriverGetVersion();") (ffi-write-i32 o 0 12090) 0)
 ;; cuDeviceGetCount(out).
-(def- cb-count ((o int)) -> i64 !ffi (note! "cuDeviceGetCount();") (ffi-write-i32 o 0 (word 16)) 0)
+(def- cb-count ((o int)) -> i64 !ffi
+  (note! "cuDeviceGetCount();") (if (fx= (word 120) 0) (ffi-write-i32 o 0 (word 16)) 0) (word 120))
 ;; cuDeviceGet(out, ordinal), where the handle is the ordinal itself.
 (def- cb-get ((o int) (a int)) -> i64 !ffi
   (note! (cat "cuDeviceGet(" (str a) ");")) (ffi-write-i32 o 0 a) 0)
@@ -96,7 +99,8 @@
   (note! (cat "cuCtxSetCurrent(" (str a) ");"))
   (if (fx= (word 40) 0) (word! 48 a) 0) (word 40))
 ;; cuCtxGetCurrent(out).
-(def- cb-current ((o int)) -> i64 !ffi (note! "cuCtxGetCurrent();") (ffi-write-u64 o 0 (word 48)) 0)
+(def- cb-current ((o int)) -> i64 !ffi
+  (note! "cuCtxGetCurrent();") (if (fx= (word 128) 0) (ffi-write-u64 o 0 (word 48)) 0) (word 128))
 ;; The next handle from a counter word.
 (def- next! ((at i64) (step i64)) -> int !ffi
   (let ((n (word at))) (word! at (+ n step)) n))
@@ -282,7 +286,12 @@
 
 ;; Refusals keep their separate meanings, and none of them hands back a CPU session. An absent
 ;; device, a broken installation, a bad ordinal and a configuration that never asked for CUDA
-;; are four different situations for the person reading the daemon's first line.
+;; are four different situations for the person reading the daemon's first line. A count call
+;; that's present and answers 801 belongs to the broken kind, not to the older driver that has
+;; no count symbol at all. The two configurations that do require CUDA carry a device id too
+;; wide for the runtime, which is what makes them prove the predicate without loading a driver:
+;; only a required configuration reaches that check, and a predicate forced to nil answers both
+;; with the backend refusal instead.
 (def- test-refusals () -> i64 (!ffi !fs-ro)
   (reset!)
   (let* ((none (live/cli-cuda-live-open-api (cu/cu-null-api) 0 4 nil nil 0))
@@ -293,12 +302,19 @@
          (_e (reset!))
          (past (live/cli-cuda-live-open-api (driver nil) 5 4 nil nil 0))
          (past-log (noted))
+         (_g (reset!)) (_h (word! 120 801))
+         (refused (live/cli-cuda-live-open-api (driver nil) 0 4 nil nil 0))
+         (refused-log (noted))
          (cpu (live/cli-cuda-live-open-cfg
                 (d/make-daemoncfg "cpu" 1 0 nil nil nil 0 nil nil nil) 4))
          (auto (live/cli-cuda-live-open-cfg
                  (d/make-daemoncfg "auto" 0 0 nil nil nil 0 nil nil nil) 4))
          (metal (live/cli-cuda-live-open-cfg
-                  (d/make-daemoncfg "metal" 3 0 t nil nil 0 nil nil nil) 4)))
+                  (d/make-daemoncfg "metal" 3 0 t nil nil 0 nil nil nil) 4))
+         (cuda (live/cli-cuda-live-open-cfg
+                 (d/make-daemoncfg "cuda" 2 4611686018427387904 nil nil nil 0 nil nil nil) 4))
+         (named (live/cli-cuda-live-open-cfg
+                  (d/make-daemoncfg "auto" 0 4611686018427387904 t nil nil 0 nil nil nil) 4)))
     (+ (check (cat "no driver: " (show none)) (failed? none "ERR_NO_CUDA" "not loaded"))
        (check (cat "no device stays absent: " (show absent)) (failed? absent "ERR_NO_CUDA" "cuInit failed: 100"))
        (check (cat "broken driver isn't absence: " (show broken))
@@ -307,9 +323,18 @@
               (failed? past "ERR_CUDA_INIT_FAIL" "out of range (device_count=2)"))
        (check "a bad ordinal retains nothing"
               (fx< (string-find past-log "cuDevicePrimaryCtxRetain" 0) 0))
+       (check (cat "present count answering 801: " (show refused))
+              (failed? refused "ERR_CUDA_INIT_FAIL" "cuDeviceGetCount failed: 801"))
+       (check "a refused count invents no device"
+              (and (fx< (string-find refused-log "cuDeviceGet(" 0) 0)
+                   (fx< (string-find refused-log "cuDevicePrimaryCtxRetain" 0) 0)))
        (check (cat "cpu config: " (show cpu)) (failed? cpu "ERR_INVALID_ARG" "--backend cpu"))
        (check (cat "bare auto: " (show auto)) (failed? auto "ERR_INVALID_ARG" "--backend auto"))
-       (check (cat "metal config: " (show metal)) (failed? metal "ERR_INVALID_ARG" "--backend metal")))))
+       (check (cat "metal config: " (show metal)) (failed? metal "ERR_INVALID_ARG" "--backend metal"))
+       (check (cat "cuda config requires cuda: " (show cuda))
+              (failed? cuda "ERR_INVALID_ARG" "must fit the runtime"))
+       (check (cat "auto with a named device requires cuda: " (show named))
+              (failed? named "ERR_INVALID_ARG" "must fit the runtime")))))
 
 ;; A failure after the context exists releases it again. The stream is the interesting case,
 ;; because the context is current by then and a leaked retain would outlive the daemon's error.
@@ -341,10 +366,14 @@
   (reset!)
   (let* ((x (open! nil 1)) (info (live/cli-cuda-live-info x nil
                                      (map "session_dir" "/tmp/sess" "cache_dir" "/tmp/cache"
-                                          "vram_free" "1" "active_handles" "3")))
+                                          "vram_free" "1" "active_handles" "3"
+                                          "backend" "cpu" "device_id" "99" "device_name" "cpu"
+                                          "sm_arch" "none" "cpu_fused" "1" "capturing" "1")))
          (text (if (eq (car info) 'ok) (cdr info) ""))
          (before (calls "cuMemGetInfo_v2"))
-         (captured (cdr (live/cli-cuda-live-info x t (map))))
+         (captured (cdr (live/cli-cuda-live-info x t
+                          (map "capturing" "0" "backend" "cpu" "device_id" "99"
+                               "vram_free" "7" "vram_total" "7"))))
          (g (rig-of x))
          (made (run g "STREAM_CREATE" nil)) (set (run g "STREAM_SET" '("1")))
          (got (run g "STREAM_GET" nil)) (active (gd/cli-cuda-active-stream (rig-s g)))
@@ -367,9 +396,17 @@
                (check "info keeps caller counters and paths"
                       (and (fx>= (string-find text " active_handles=3 " 0) 0)
                            (fx>= (string-find text "session_dir=/tmp/sess cache_dir=/tmp/cache" 0) 0)))
+               (check "telemetry can't rename the device or invent a capture"
+                      (and (fx= (string-find text "backend=cuda device_id=1 device_name=Mock_H100 sm_arch=sm_90 " 0) 0)
+                           (fx>= (string-find text " capturing=0 " 0) 0)
+                           (fx< (string-find text "device_id=99" 0) 0)))
                (check "capture info asks the driver nothing"
                       (and (fx>= (string-find captured " vram_free=0 vram_total=0 " 0) 0)
                            (fx= (calls "cuMemGetInfo_v2") before)))
+               (check "capture info says the capture is open"
+                      (and (fx>= (string-find captured " capturing=1 live_graphs=0 " 0) 0)
+                           (fx< (string-find captured " capturing=0 " 0) 0)
+                           (fx= (string-find captured "backend=cuda device_id=1 " 0) 0)))
                (expect "stream create" made "OK 1") (expect "stream set" set "OK ")
                (expect "stream get" got "OK 1")
                (check (cat "active stream is the driver's: " (str active)) (= active 8208))
@@ -423,7 +460,10 @@
 
 ;; Close stops where the driver refused and resumes on the next call. Releasing a context whose
 ;; stream wouldn't die is the shortcut this exists to prevent, so the log has to show the
-;; release waiting for the retry.
+;; release waiting for the retry. The library unload follows the same cell rule in the code,
+;; since the cell isn't freed until dlclose succeeds, but this suite can't script that failure:
+;; the callbacks own no library, and an invalid owned handle crashes the loader rather than
+;; answering with an error.
 (def- test-close-retry () -> i64 (!ffi !fs-ro)
   (reset!)
   (let* ((x (open! nil 0)) (_a (word! 72 700))
@@ -444,30 +484,50 @@
 
 ;; An older driver keeps working. Without a device count it has one device, as in C, and
 ;; without memory info or a current-context query INFO reports unknown VRAM while close still
-;; unbinds the context it made current itself.
+;; unbinds the context it made current itself. A current-context query that's present and
+;; answers 801 isn't that older driver, though: close releases the context, says the unbinding
+;; couldn't be checked, and doesn't claim a clean finish.
 (def- test-optional () -> i64 (!ffi !fs-ro)
   (reset!)
   (let* ((x (open! '("cuDeviceGetCount" "cuMemGetInfo_v2" "cuCtxGetCurrent") 0))
          (text (cdr (live/cli-cuda-live-info x nil (map))))
          (past (live/cli-cuda-live-open-api (driver '("cuDeviceGetCount")) 1 4 nil nil 0))
-         (done (live/cli-cuda-live-close! x)))
+         (done (live/cli-cuda-live-close! x))
+         (unbound (logged? "cuCtxSetCurrent(0);"))
+         (_a (reset!)) (y (open! nil 0)) (_b (word! 128 801))
+         (refused (live/cli-cuda-live-close! y)))
     (+ (check (cat "unknown vram: " text) (fx>= (string-find text " vram_free=0 vram_total=0 " 0) 0))
        (check (cat "one device without a count: " (show past))
               (failed? past "ERR_CUDA_INIT_FAIL" "device_count=1"))
        (expect "close without the query" done "OK 0")
-       (check (cat "context unbound: " (noted)) (logged? "cuCtxSetCurrent(0);")))))
+       (check "context unbound" unbound)
+       (check (cat "present query answering 801: " (show refused))
+              (failed? refused "ERR_CUDA" "context released, but cuCtxGetCurrent failed: 801"))
+       (check "the refused query still released the context once"
+              (and (live/cli-cuda-live-closed? y)
+                   (fx= (calls "cuDevicePrimaryCtxRelease_v2(0);") 1))))))
 
-;; TMPDIR when it names an empty directory, since only then can the end of the run prove much.
-(def- empty-tmpdir () -> (? str) (!ffi !fs-ro)
+;; TMPDIR and its starting listing, when that listing is one this run can answer for: empty, or
+;; the runner's own suite.bin and nothing else.
+(def- quiet-tmpdir () -> any (!ffi !fs-ro)
   (let ((v (ffi-read-cstr (x-getenv "TMPDIR") 4096)))
-    (if (and (stringp v) (fx> (len v) 0) (null (sys-readdir v))) v nil)))
+    (if (and (stringp v) (fx> (len v) 0))
+      (let ((names (sys-readdir v)))
+        (if (or (null names) (equal names (list "suite.bin"))) (cons v names) nil))
+      nil)))
 
 ;; Runs every section and prints the check count.
 (def main () -> i64 (!ffi !fs-ro !io)
-  (let* ((_m (x-mmap (page) 8192 3 1048610 -1 0)) (tmp (empty-tmpdir))
+  (let* ((_m (x-mmap (page) 8192 3 1048610 -1 0)) (tmp (quiet-tmpdir))
          (n (+ (test-refusals) (test-open-cleanup) (test-session) (test-errors)
                (test-close-retry) (test-optional)
                (check "callback page mapped" (= _m (page)))
-               (if tmp (check (cat "TMPDIR left empty: " tmp) (null (sys-readdir tmp))) 0))))
+               (if tmp
+                 (check (cat "TMPDIR left as it was found: " (car tmp))
+                        (equal (sys-readdir (car tmp)) (cdr tmp)))
+                 0))))
+    (if (fx= n (if tmp 69 68)) nil
+      (error (cat "p3_cli_cuda_live_device: check count " (str n)
+                  ", expected " (if tmp "69" "68"))))
     (print (cat "p3_cli_cuda_live_device: " (str n) " checks passed"))
     0))
