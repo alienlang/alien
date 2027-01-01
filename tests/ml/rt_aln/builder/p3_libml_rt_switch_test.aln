@@ -234,6 +234,10 @@
   (let ((st (fd-fstatat -100 path 1)))
     (if (vecp st) (at st 1) (error (cat "cannot stat " path)))))
 
+;; Permission bits of one path, without following a link.
+(def- mode-bits ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 4095))))
+
 ;; True when the artifact stamp binds the exact bytes the builder published.
 (def- pure-stamp-ok? ((out str)) -> bool !fs-ro
   (let* ((stamp (cat out ".pure.sha256")) (text (if (sh/file-p stamp) (read-file stamp) "")))
@@ -365,6 +369,23 @@
     (check "auto selects the same namespaced explicit output as mode 1"
       (and (equal (build self root relative "auto" "--build" arg) (ok-line pure))
            (not (sh/file-p (rb/legacy-gpu-companion-path pure)))))
+    ;; The daemon execs whatever sits at that name for GPU requests, so a stale
+    ;; companion beside a cached explicit output has to refuse the build, in
+    ;; auto and in mode 1 alike. It isn't removed either: this builder didn't
+    ;; publish it, and the error says where it is and what to do about it.
+    (let* ((stale (rb/legacy-gpu-companion-path pure)) (before (ino pure))
+           (_w (write-file stale "#!/bin/sh\necho stale companion\n"))
+           (_c (run! (list "chmod" "755" stale)))
+           (auto (build self root relative "auto" "--build" arg))
+           (one (build self root relative "1" "--build" arg)))
+      (check "a planted script companion refuses a cached explicit pure output in auto and mode 1"
+        (and (s/contains auto (cat "standalone Pure Alien daemon output " pure
+                                   " has a legacy GPU companion beside it at " stale))
+             (s/contains auto "the daemon would exec that companion for GPU requests, so remove it")
+             (s/contains one "has a legacy GPU companion beside it")
+             (sh/file-p stale) (equal before (ino pure))
+             (equal (run! (list pure)) "Pure Alien fixture\n")))
+      (sys-unlink stale))
     (seed-legacy! self root env "0" bin "." arg (cat arg ".rt_src.sha256"))
     (let* ((before (ino pure)) (bytes (read-file pure)) (stamp (read-file (cat pure ".pure.sha256")))
            (legacy-ino (ino legacy)) (built (build self root env "0" "--build" arg)))
@@ -387,7 +408,7 @@
     (default-test self root bin env "" "default-empty")))
 
 ;; Use the shipped CLI from a different cwd, exercising exact output spelling and the parser directly.
-(def- cli-tests ((cwd str) (root str) (tmp str) (bin str)) -> nil (!io !fs-ro !exec)
+(def- cli-tests ((cwd str) (root str) (tmp str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (let* ((cmd (list (sh/path-join cwd "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                     "--lib-dir" (sh/path-join root "ext/ml/rt_aln")
                     (sh/path-join root "ext/ml/rt_aln/builder/runtime_build.aln") "--repo" root "--out"))
@@ -400,7 +421,21 @@
            (s/starts-with (at bad 2) "usage:")))
     (check "CLI honors foreign --repo and preserves trailing whitespace in --out"
       (and (equal (stdout! cmd-ok (sh/exec-env env cmd-ok "")) (cat "[PASS] runtime build: " out "\n"))
-           (equal (run! (list out)) "Pure Alien fixture\n")))))
+           (equal (run! (list out)) "Pure Alien fixture\n")))
+    ;; A fresh explicit output gets the same refusal before anything is
+    ;; published, which a cached output alone couldn't show.
+    (let* ((fresh (sh/path-join tmp "cli-standalone")) (stale (cat fresh "-legacy-gpu"))
+           (_w (write-file stale "#!/bin/sh\necho stale companion\n"))
+           (_c (run! (list "chmod" "755" stale)))
+           (r (sh/exec-env env (append cmd (list fresh "--kind" "daemon")) "")))
+      (check "CLI refuses a fresh standalone daemon beside a planted script companion, and publishes nothing"
+        (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "has a legacy GPU companion beside it at " stale))
+             (not (sh/file-p fresh)) (not (sh/file-p (cat fresh ".pure.sha256"))) (sh/file-p stale)))
+      (sys-unlink stale))
+    (let ((r (sh/exec-env env (append cmd (list (sh/path-join tmp "cli-shared") "--kind" "shared"
+                                                "--with-legacy-gpu-companion")) "")))
+      (check "CLI won't let a shared library claim a legacy GPU companion"
+        (and (fx= (at r 0) 2) (s/starts-with (at r 2) "usage:"))))))
 
 ;; Fresh legacy artifacts, which the seeded cache cases can't show. The cold plain case is
 ;; the only one where production discovery may try and fail on system compiler names first,
@@ -756,7 +791,17 @@
       (check "a canonical rerun of the default keeps both inodes and the stamp"
         (and (equal (build self cwd env "canonical" "--build" root) (ok-line out))
              (equal before (ino out)) (equal gpu (ino (rb/legacy-gpu-companion-path out)))
-             (equal stamp (read-file (cat out ".pure.sha256"))))))))
+             (equal stamp (read-file (cat out ".pure.sha256"))))))
+    ;; The daemon won't exec a group-writable companion, so the builder can't
+    ;; leave one behind. A cache an earlier build made under a group-writable
+    ;; umask is the case that matters, since a fresh link is easy to get right.
+    (let ((gpu (rb/legacy-gpu-companion-path out)))
+      (run! (list "chmod" "775" gpu))
+      (check "a rerun strips group write from a cached companion and keeps it executable"
+        (and (fx= (mode-bits gpu) 509)
+             (equal (build self cwd env "canonical" "--build" root) (ok-line out))
+             (fx= (fxand (mode-bits gpu) 18) 0) (not (fx= (fxand (mode-bits gpu) 73) 0))
+             (equal (run! (list gpu)) "Legacy fixture\n"))))))
 
 ;; Auto and the default fall back when the entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)

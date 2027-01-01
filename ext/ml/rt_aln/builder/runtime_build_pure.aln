@@ -478,10 +478,26 @@
   (def- check-written-paths! ((root str) (paths (list str)) (allow-self (? str))) -> nil (!fs-ro !try)
     (if (null paths) nil (progn (check-written! root (car paths) allow-self) (check-written-paths! root (cdr paths) nil))))
 
+  ;; A standalone daemon must not have a legacy GPU companion beside it. The daemon execs
+  ;; <daemon>-legacy-gpu for every backend but cpu, so a companion left by an earlier default
+  ;; build, or a script somebody planted there, would quietly turn an explicit pure output
+  ;; into a split one. Refusing beats removing, because this builder didn't publish that file
+  ;; and shouldn't delete it, and the check runs before the lock and the cache, so a companion
+  ;; planted beside a cached daemon refuses too. Only a caller that publishes its own
+  ;; companion -- the default and the canonical build -- may say one belongs there.
+  (def- check-standalone! ((out str)) -> nil !fs-ro
+    (let ((companion (cat out "-legacy-gpu")))
+      (if (not (fx= (mode-kind companion) 0))
+        (error (cat "runtime build: standalone Pure Alien daemon output " out
+                    " has a legacy GPU companion beside it at " companion
+                    "; the daemon would exec that companion for GPU requests, so remove it, or build the default, which publishes its own"))
+        nil)))
+
   ;; Prepare the output directory and hold its artifact lock through verification and rename.
-  (def- build-absolute ((root str) (out str) (shared bool) (expected (list str)) (allow-self (? str))) -> BuildResult (!fs !fs-ro !exec !try)
+  (def- build-absolute ((root str) (out str) (shared bool) (expected (list str)) (allow-self (? str)) (companion bool)) -> BuildResult (!fs !fs-ro !exec !try)
     (let ((dir (sh/dirname out)))
       (check-written-paths! root (list out (cat out ".pure.sha256") (cat out ".pure.lock")) allow-self)
+      (if (or shared companion) nil (check-standalone! out))
       (check-output-dir! dir)
       (if (not (fx= (mode-kind (sh/path-join root (entry-file shared))) 32768))
         (error (cat "runtime build: missing Pure Alien entry point: " (entry-file shared))) nil)
@@ -489,8 +505,8 @@
       (with-build-lock (cat out ".pure.lock") (lambda () (build-locked root out shared expected)))))
 
   ;; Keep the caller's path spelling in successful results while tools receive absolute argv paths.
-  (def- build ((root str) (out str) (shared bool) (allow-self (? str))) -> BuildResult (!fs !fs-ro !exec !try)
-    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared nil allow-self)))))
+  (def- build ((root str) (out str) (shared bool) (allow-self (? str)) (companion bool)) -> BuildResult (!fs !fs-ro !exec !try)
+    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared nil allow-self companion)))))
       (if (eq (at r 0) 'ok)
         (let ((result (at r 1))) (if (eq (car result) 'ok) (cons 'ok out) result))
         (cons 'err (str (at r 1))))))
@@ -499,12 +515,12 @@
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> BuildResult (!fs !fs-ro !exec !try)
     (cond
       (asan-p (cons 'no-sanitizer "runtime build: the Pure Alien daemon does not use a C sanitizer build"))
-      ((sh/dir-p out-or-repo) (build out-or-repo (sh/path-join out-or-repo "ext/ml/build/alien-ml-rt") nil "daemon"))
-      (t (build "." out-or-repo nil nil))))
+      ((sh/dir-p out-or-repo) (build out-or-repo (sh/path-join out-or-repo "ext/ml/build/alien-ml-rt") nil "daemon" t))
+      (t (build "." out-or-repo nil nil nil))))
 
   ;; Build or reuse the shared ABI bridge at its canonical legacy-compatible output path.
   (def build-shared ((repo-root str)) -> BuildResult (!fs !fs-ro !exec !try)
-    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t "shared"))
+    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t "shared" nil))
 
   ;; Recognize only this builder's generation with the exact expected regular files; never adopt a user directory.
   (def- owned-pair? ((dir str)) -> bool !fs-ro
@@ -533,9 +549,9 @@
     (let* ((a (artifact-name nil)) (b (artifact-name t))
            (daemon (sh/path-join stage a)) (shared (sh/path-join stage b))
            (expected (source-manifest root (inputs root)))
-           (result (build-absolute root daemon nil expected nil)))
+           (result (build-absolute root daemon nil expected nil nil)))
       (if (eq (car result) 'err) result
-        (let* ((result (build-absolute root shared t expected nil)) (next (sh/path-join stage "next"))
+        (let* ((result (build-absolute root shared t expected nil nil)) (next (sh/path-join stage "next"))
                (checked (if (eq (car result) 'err) result (verify-pair daemon shared))))
           (cond ((eq (car checked) 'err) checked)
                 ((not (and (sh/mkdir-p next) (sys-rename daemon (sh/path-join next a))
@@ -562,9 +578,10 @@
   (def- usage () -> str
     (cat "usage: runtime_build.aln --verify --daemon PATH --lib PATH\n"
          "       runtime_build.aln --build REPO_ROOT OUT_DIR\n"
-         "       runtime_build.aln --repo ROOT --out PATH --kind daemon|shared\n"
+         "       runtime_build.aln --repo ROOT --out PATH --kind daemon|shared [--with-legacy-gpu-companion]\n"
          "       runtime_build.aln --canonical ROOT daemon|shared\n"
-         "--build publishes the verified pair in OUT_DIR/current."))
+         "--build publishes the verified pair in OUT_DIR/current. A daemon --out is standalone and refuses a "
+         "legacy GPU companion beside it, unless --with-legacy-gpu-companion says the caller publishes one."))
 
   ;; Use the same result and process exit convention for read-only verification and atomic publication.
   (def- show-result ((result BuildResult)) -> i64 !io
@@ -575,6 +592,11 @@
   (def- cli-path-p ((path str)) -> bool
     (and (not (equal path "")) (not (s/starts-with path "--"))))
 
+  ;; True when args are the --repo form with n words, the kind included.
+  (def- repo-args-p ((args (list str)) (n i64)) -> bool
+    (and (equal (car args) "--repo") (fx= (len args) n) (equal (nth 2 args) "--out") (equal (nth 4 args) "--kind")
+         (cli-path-p (nth 1 args)) (cli-path-p (nth 3 args)) (member (nth 5 args) '("daemon" "shared"))))
+
   ;; Dispatch the standalone command using the same build and verify functions. The canonical
   ;; command names only a checkout directory and a kind, because the builder owns both default
   ;; paths and their stamps; an explicit --out at either default still refuses.
@@ -584,9 +606,11 @@
             ((and (equal mode "--verify") (fx= (len args) 5) (equal (nth 1 args) "--daemon") (equal (nth 3 args) "--lib"))
              (show-result (verify-pair (nth 2 args) (nth 4 args))))
             ((and (equal mode "--build") (fx= (len args) 3)) (show-result (build-pair (nth 1 args) (nth 2 args))))
-            ((and (equal mode "--repo") (fx= (len args) 6) (equal (nth 2 args) "--out") (equal (nth 4 args) "--kind")
-                  (cli-path-p (nth 1 args)) (cli-path-p (nth 3 args)) (member (nth 5 args) '("daemon" "shared")))
-             (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared") nil)))
+            ((repo-args-p args 6)
+             (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared") nil nil)))
+            ((and (repo-args-p args 7) (equal (nth 5 args) "daemon")
+                  (equal (nth 6 args) "--with-legacy-gpu-companion"))
+             (show-result (build (nth 1 args) (nth 3 args) nil nil t)))
             ((and (equal mode "--canonical") (fx= (len args) 3) (cli-path-p (nth 1 args)) (sh/dir-p (nth 1 args))
                   (member (nth 2 args) '("daemon" "shared")))
              (show-result (if (equal (nth 2 args) "shared") (build-shared (nth 1 args)) (build-daemon (nth 1 args) nil))))

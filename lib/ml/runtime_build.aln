@@ -883,6 +883,21 @@
   ;; stem, because the cutover gate reads ext/ml/build and refuses stray extensions there.
   (def legacy-gpu-companion-path ((daemon str)) -> str (cat daemon "-legacy-gpu"))
 
+  ;; Strips group and world write and the special bits from a published companion,
+  ;; keeping every other bit the caller had. The daemon won't exec a companion
+  ;; somebody else can rewrite, and a group-writable umask would otherwise make
+  ;; exactly that file, on a fresh build and in a cache an earlier build left
+  ;; behind. The descriptor is opened without following a link and only for a
+  ;; regular file, so the mode lands on the file that was checked.
+  (def- strip-companion-mode ((out str)) -> bool (!fs !fs-ro)
+    (let ((fd (fd-open out 448 0)))
+      (if (fx< fd 0)
+        nil
+        (let* ((st (fd-fstat fd))
+               (ok (and (vecp st) (fx= (fd-fchmod fd (fxand (fxand (at st 3) 511) 493)) 0))))
+          (fd-close fd)
+          ok))))
+
   ;; Builds the legacy daemon that serves CUDA, auto, Metal and Vulkan for a default
   ;; Pure Alien daemon. The pure wire serves CPU only today, so the default isn't whole
   ;; without this companion, and a missing C compiler keeps its own no-cc answer rather
@@ -891,16 +906,23 @@
     (let* ((out (legacy-gpu-companion-path daemon)) (bdir (sh/path-join root "ext/ml/build")))
       (if (or (equal root "") (equal daemon "") (s/ends-with daemon "/") (sh/dir-p daemon))
         (cons 'err (cat "rt-build-daemon: invalid legacy GPU companion daemon path: " daemon))
-        (legacy-build-at root (sh/path-join root "ext/ml") bdir (equal (sh/dirname out) bdir)
-                         out ".sha256" ".lock" nil))))
+        (let ((built (legacy-build-at root (sh/path-join root "ext/ml") bdir (equal (sh/dirname out) bdir)
+                                      out ".sha256" ".lock" nil)))
+          (if (or (not (eq (car built) 'ok)) (strip-companion-mode out))
+            built
+            (cons 'err (cat "rt-build-daemon: cannot strip group and world write from the legacy GPU companion: " out)))))))
 
   ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
   ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.
-  (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str) (canonical bool)) -> (pair sym any) (!fs-ro !exec)
+  (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str) (canonical bool) (companion bool)) -> (pair sym any) (!fs-ro !exec)
     (let* ((r (sh/exec-cmd (append (list ar "--lib-dir" (sh/path-join root "lib")
                                 "--lib-dir" (sh/path-join root "ext/ml/rt_aln") cli)
-                                (if canonical (list "--canonical" root "daemon")
-                                  (list "--repo" root "--out" out "--kind" "daemon"))) ""))
+                                (cond (canonical (list "--canonical" root "daemon"))
+                                      ;; A standalone --out refuses a companion beside it, so
+                                      ;; only the default, which just published one, may say so.
+                                      (companion (list "--repo" root "--out" out "--kind" "daemon"
+                                                       "--with-legacy-gpu-companion"))
+                                      (t (list "--repo" root "--out" out "--kind" "daemon")))) ""))
            (prefix (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": Pure-Alien builder ")))
       (cond
         ((not (fx= (at r 0) 0))
@@ -944,11 +966,10 @@
                 ;; The companion goes first. A default daemon that appeared before its GPU
                 ;; half could be launched in between, and it would refuse CUDA instead of
                 ;; serving it. Explicit pure modes stay standalone, which is what they ask for.
-                (gpu (if (or (equal mode "default") (equal mode "canonical"))
-                       (build-legacy-gpu-companion root out)
-                       (cons 'ok out))))
+                (companion (or (equal mode "default") (equal mode "canonical")))
+                (gpu (if companion (build-legacy-gpu-companion root out) (cons 'ok out))))
            (if (eq (car gpu) 'ok)
-             (run-pure-builder root cli out ar mode canonical)
+             (run-pure-builder root cli out ar mode canonical companion)
              (cons (car gpu) (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode
                                   ": legacy GPU companion failed: " (str (cdr gpu))))))))))
 

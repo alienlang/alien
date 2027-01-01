@@ -42,7 +42,11 @@
 ;;; serves CPU only, because pure GPU dispatch hasn't got live core or
 ;;; attention drivers yet, so a default build puts a legacy GPU companion
 ;;; beside this binary and every backend but cpu execs it with the original
-;;; arguments. That's a transitional split rather than pure CUDA dispatch.
+;;; arguments, once it has checked that companion's owner and mode and
+;;; settled the mock CUDA override for cuda and auto. That's a transitional
+;;; split rather than pure CUDA dispatch. A mock the caller named either loads
+;;; and is announced or fails the startup by key and value, on auto exactly as
+;;; on cuda, and an authorization that isn't 1, 0, empty or unset fails too.
 ;;; Without a companion, gpu_bootstrap still probes CUDA so the refusal can
 ;;; name the real driver fault, but an opened CUDA context fails closed
 ;;; instead of serving CPU. Explicit Metal and Vulkan fail closed too, while
@@ -1179,30 +1183,47 @@
 (def- diag-value ((x (? str))) -> str
   (if (stringp x) (diag-text x 0 (len x) (strbuf-new (len x))) "<unset>"))
 
-;; The CUDA library the standalone bootstrap opens, with the loader's reason
-;; when an authorized mock won't load. When ALIEN_ML_ALLOW_MOCK is 1 and
-;; ALIEN_ML_CUDA_LIB names a library, that library is the only candidate,
-;; exactly as in ffi.cuda_driver and the C daemon, so a bad mock path fails
-;; instead of quietly probing a real GPU. The warning comes before the load,
-;; again like C, because a test library in a production-shaped process is
-;; worth saying out loud even when it then refuses. Overrides that can't take
-;; effect get named too. Each lookup is one dlsym. 4098 is the
+;; One mock the caller authorized and named, loaded here and checked for
+;; cuInit without calling it. Saying the mock is active only after that check
+;; keeps a missing or wrong library from looking loaded, and a failure names
+;; ALIEN_ML_CUDA_LIB, its exact value and the loader's reason. The serving
+;; daemon still validates the rest of the driver surface itself. 4098 is the
 ;; RTLD_NOW|RTLD_NODELETE word, and handles are deliberately never released.
-(def- cuda-lib () -> (pair int str) (!ffi !io)
+(def- mock-cuda-load ((mock str) (mock-raw (? str))) -> (pair sym any) (!ffi !io)
+  (let ((h (c-dlopen mock 4098)))
+    (cond
+      ((= h 0)
+       (let* ((e (ffi-read-cstr (c-dlerror) 4096)) (why (if (stringp e) e "unknown loader error")))
+         (cons 'fail (cat "ALIEN_ML_CUDA_LIB=" (diag-value mock-raw)
+                          " (ALIEN_ML_ALLOW_MOCK=1) failed to load: "
+                          (diag-text why 0 (len why) (strbuf-new (len why)))))))
+      ((= (c-dlsym h "cuInit") 0)
+       (cons 'fail (cat "ALIEN_ML_CUDA_LIB=" (diag-value mock-raw)
+                        " (ALIEN_ML_ALLOW_MOCK=1) loaded but has no cuInit; it isn't a CUDA driver library")))
+      (t (print-err (cat "[alien-ml-rt] WARNING: test mock CUDA lib is active from ALIEN_ML_CUDA_LIB="
+                         (diag-value mock-raw) " (ALIEN_ML_ALLOW_MOCK=1)\n"))
+         (cons 'mock h)))))
+
+;; The mock override for one cuda or auto request, settled before either half
+;; of the daemon serves it. This has to run before the default execs its
+;; legacy companion, because the companion ignores an inexact authorization,
+;; truncates a bad path without naming its key, and lets auto choose CPU when
+;; a named mock won't load. An authorization that isn't 1, 0, empty or unset
+;; is therefore a startup failure here, and so is a named mock that won't
+;; load, on auto exactly as on cuda: the caller named that library, so a CPU
+;; session isn't the session they asked for. Overrides that can't take effect
+;; still get named. Nothing calls into the mock, so its log records only the
+;; serving daemon's calls, and the system driver isn't opened here at all.
+(def- mock-cuda-override () -> (pair sym any) (!ffi !io)
   (let* ((allow (ffi-read-cstr (c-getenv "ALIEN_ML_ALLOW_MOCK") 4096))
          (mock-raw (ffi-read-cstr (c-getenv "ALIEN_ML_CUDA_LIB") 4096))
          (mock (if (stringp mock-raw) mock-raw "")))
     (cond
-      ((and (equal allow "1") (fx> (len mock) 0))
-       (print-err (cat "[alien-ml-rt] WARNING: loading test mock CUDA lib from ALIEN_ML_CUDA_LIB="
-                    (diag-value mock-raw) " (ALIEN_ML_ALLOW_MOCK=1)\n"))
-       (let ((h (c-dlopen mock 4098)))
-         (if (= h 0)
-           (let* ((e (ffi-read-cstr (c-dlerror) 4096)) (why (if (stringp e) e "unknown loader error")))
-             (cons 0 (cat "ALIEN_ML_CUDA_LIB=" (diag-value mock-raw)
-                          " (ALIEN_ML_ALLOW_MOCK=1) failed to load: "
-                          (diag-text why 0 (len why) (strbuf-new (len why))))))
-           (cons h ""))))
+      ((and (stringp allow) (not (member allow (list "" "0" "1"))))
+       (cons 'fail (cat "invalid ALIEN_ML_ALLOW_MOCK=" (diag-value allow)
+                        " (expected 1, 0, empty or unset); ALIEN_ML_CUDA_LIB="
+                        (diag-value mock-raw) " won't be loaded")))
+      ((and (equal allow "1") (fx> (len mock) 0)) (mock-cuda-load mock mock-raw))
       (t (progn
            (cond
              ((equal allow "1")
@@ -1211,15 +1232,21 @@
               (print-err (cat "[alien-ml-rt] WARNING: ignoring ALIEN_ML_CUDA_LIB=" (diag-value mock-raw)
                            " because ALIEN_ML_ALLOW_MOCK=" (diag-value allow) ", not 1\n")))
              (t nil))
-           (let ((h (c-dlopen "libcuda.so.1" 4098)))
-             (cons (if (not (= h 0)) h (c-dlopen "libcuda.so" 4098)) "")))))))
+           (cons 'system nil))))))
 
-;; Why there's no CUDA library. An absent system driver is the ordinary
-;; no-GPU answer, while a mock the caller authorized and named is a broken
-;; startup, so it keeps the key, the value and the loader's reason.
-(def- cuda-unavailable ((why str)) -> (pair sym any)
-  (if (equal why "") (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable")
-    (e/rt-err "ERR_CUDA_INIT_FAIL" why)))
+;; The CUDA library the standalone bootstrap opens: the mock already loaded
+;; above, or the system driver. A default daemon never reaches this, so a
+;; real libcuda is still opened only by the process that will use it.
+(def- cuda-lib ((override (pair sym any))) -> int !ffi
+  (if (eq (car override) 'mock)
+    (cdr override)
+    (let ((h (c-dlopen "libcuda.so.1" 4098)))
+      (if (not (= h 0)) h (c-dlopen "libcuda.so" 4098)))))
+
+;; Why there's no CUDA library. Only an absent system driver reaches this,
+;; because a named mock that won't load already failed the startup above.
+(def- cuda-unavailable () -> (pair sym any)
+  (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable"))
 
 ;; One driver entry point resolved from a handle, or 0 when absent.
 (def- cuda-fn ((h int) (name str)) -> int !ffi (c-dlsym h name))
@@ -1275,22 +1302,20 @@
            (if (fx= rc 0) (e/rt-ok 0) (cu-err name rc)))))))
 
 ;; A real CUDA driver function for gpu_bootstrap, over one libcuda handle.
-;; When the system library is absent, every answer is ERR_NO_CUDA. A named
-;; mock that wouldn't load answers with its own startup failure instead.
-(def- make-cuda-api-handle ((lib (pair int str))) -> (fn (sym i64 i64) (pair sym any) !ffi) (!ffi !dyn)
-  (let ((h (car lib)) (load-err (cdr lib)))
+;; When the system library is absent, every answer is ERR_NO_CUDA.
+(def- make-cuda-api-handle ((h int)) -> (fn (sym i64 i64) (pair sym any) !ffi) (!ffi !dyn)
   (lambda ((op sym) (a i64) (b i64))
     (case op
       ((init)
-        (cond ((= h 0) (cuda-unavailable load-err))
+        (cond ((= h 0) (cuda-unavailable))
           (t (let ((fn (cuda-fn h "cuInit")))
                (cond ((= fn 0) (rt/err-val "ERR_NO_CUDA" "cuInit not found in libcuda"))
                  (t (let ((rc (call-c-fn (c-fn (u32) -> i32) fn 0)))
                       (if (fx= rc 0) (e/rt-ok 0) (cu-err "cuInit" rc)))))))))
-      ((device-count) (if (= h 0) (cuda-unavailable load-err) (cu-call-i h "cuDeviceGetCount" 0 0)))
-      ((device-get) (if (= h 0) (cuda-unavailable load-err) (cu-call-i h "cuDeviceGet" a 0)))
+      ((device-count) (if (= h 0) (cuda-unavailable) (cu-call-i h "cuDeviceGetCount" 0 0)))
+      ((device-get) (if (= h 0) (cuda-unavailable) (cu-call-i h "cuDeviceGet" a 0)))
       ((device-name)
-        (if (= h 0) (cuda-unavailable load-err)
+        (if (= h 0) (cuda-unavailable)
             (let ((fn (cuda-fn h "cuDeviceGetName")))
               (if (= fn 0)
                 (rt/err-val "ERR_NO_CUDA" "cuDeviceGetName not found in libcuda")
@@ -1301,16 +1326,16 @@
                       (if (fx= rc 0)
                         (progn (let ((s (cu-name-read buf))) (c-free buf) (e/rt-ok s)))
                         (progn (c-free buf) (cu-err "cuDeviceGetName" rc))))))))))
-      ((device-attr) (if (= h 0) (cuda-unavailable load-err) (cu-call-i h "cuDeviceGetAttribute" a b)))
-      ((device-total-mem) (if (= h 0) (cuda-unavailable load-err) (cu-call-u64 h "cuDeviceTotalMem_v2" a)))
-      ((driver-version) (if (= h 0) (cuda-unavailable load-err) (cu-call-i h "cuDriverGetVersion" 0 0)))
-      ((ctx-retain) (if (= h 0) (cuda-unavailable load-err) (cu-call-u64 h "cuDevicePrimaryCtxRetain" a)))
+      ((device-attr) (if (= h 0) (cuda-unavailable) (cu-call-i h "cuDeviceGetAttribute" a b)))
+      ((device-total-mem) (if (= h 0) (cuda-unavailable) (cu-call-u64 h "cuDeviceTotalMem_v2" a)))
+      ((driver-version) (if (= h 0) (cuda-unavailable) (cu-call-i h "cuDriverGetVersion" 0 0)))
+      ((ctx-retain) (if (= h 0) (cuda-unavailable) (cu-call-u64 h "cuDevicePrimaryCtxRetain" a)))
       ((ctx-release)
-        (if (= h 0) (cuda-unavailable load-err) (cu-call-onei h "cuDevicePrimaryCtxRelease_v2" a)))
+        (if (= h 0) (cuda-unavailable) (cu-call-onei h "cuDevicePrimaryCtxRelease_v2" a)))
       ((ctx-set-current)
-        (if (= h 0) (cuda-unavailable load-err) (cu-call-oneu h "cuCtxSetCurrent" a)))
-      ((ctx-get-current) (if (= h 0) (cuda-unavailable load-err) (cu-call-u64 h "cuCtxGetCurrent" 0)))
-      (else (e/rt-err "ERR_INVALID_ARG" (cat "gpu_bootstrap: unknown cu-api op " (str op))))))))
+        (if (= h 0) (cuda-unavailable) (cu-call-oneu h "cuCtxSetCurrent" a)))
+      ((ctx-get-current) (if (= h 0) (cuda-unavailable) (cu-call-u64 h "cuCtxGetCurrent" 0)))
+      (else (e/rt-err "ERR_INVALID_ARG" (cat "gpu_bootstrap: unknown cu-api op " (str op)))))))
 
 ;; The standalone device probe. It answers an exit code when startup has
 ;; already refused, and whether CUDA really opened when it hasn't. Keeping
@@ -1320,15 +1345,15 @@
 ;; exists for either one.
 (def- int->i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
 
-(def- boot-gpu ((cfg d/DaemonCfg)) -> (pair (? i64) bool) (!fs-ro !ffi !dyn !io)
+(def- boot-gpu ((cfg d/DaemonCfg) (override (pair sym any))) -> (pair (? i64) bool) (!fs-ro !ffi !dyn !io)
   (cond
     ((fx= (d/daemoncfg-backend-id cfg) 2)
-     (let ((r (gb/gpu-open-cuda (make-cuda-api-handle (cuda-lib)) (int->i64 (d/daemoncfg-device-id cfg)) 8 (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg) (int->i64 (d/daemoncfg-pool-cap-bytes cfg)))))
+     (let ((r (gb/gpu-open-cuda (make-cuda-api-handle (cuda-lib override)) (int->i64 (d/daemoncfg-device-id cfg)) 8 (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg) (int->i64 (d/daemoncfg-pool-cap-bytes cfg)))))
        (if (eq (car r) 'ok) (cons nil t) (cons (emit-boot-fail r) nil))))
     ((fx= (d/daemoncfg-backend-id cfg) 3) (cons (emit-backend-fail 'metal "Metal unavailable") nil))
     ((fx= (d/daemoncfg-backend-id cfg) 4) (cons (emit-backend-fail 'vulkan-unavailable "Vulkan unavailable") nil))
     ((fx= (d/daemoncfg-backend-id cfg) 0)
-     (let ((r (gb/gpu-open-auto (make-cuda-api-handle (cuda-lib)) (int->i64 (d/daemoncfg-device-id cfg)) (d/daemoncfg-device-set cfg)
+     (let ((r (gb/gpu-open-auto (make-cuda-api-handle (cuda-lib override)) (int->i64 (d/daemoncfg-device-id cfg)) (d/daemoncfg-device-set cfg)
                  (not (d/daemoncfg-deterministic cfg))
                  (lambda () -> (pair sym any) (e/rt-err "ERR_NO_VULKAN" "Vulkan unavailable"))
                  8 (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg) (int->i64 (d/daemoncfg-pool-cap-bytes cfg)))))
@@ -1360,17 +1385,41 @@
   (let ((self (sys-readlink "/proc/self/exe")))
     (if (and (stringp self) (s/starts-with self "/")) (cat self "-legacy-gpu") nil)))
 
+;; Permission bits in the octal spelling chmod and ls use, special bits included.
+(def- mode-octal ((mode i64)) -> str
+  (let ((m (fxand mode 4095)))
+    (cat (str (fx/ m 512)) (str (fxmod (fx/ m 64) 8))
+         (str (fxmod (fx/ m 8) 8)) (str (fxmod m 8)))))
+
 ;; Whether the companion is absent, ready, or present in a shape this daemon
-;; won't exec. A link or a world-writable file isn't the artifact the builder
-;; published, and treating it as absent would hide a broken installation.
-(def- legacy-gpu-state ((path str)) -> sym !fs-ro
-  (let ((st (sys-lstat path)))
+;; won't exec, with the reason in the second half. A link isn't the artifact
+;; the builder published, and neither is a file somebody else can rewrite: a
+;; group- or world-writable companion, one carrying setuid, setgid or sticky
+;; bits, or one owned by neither this process nor root could be replaced by
+;; whoever those bits let in, and this daemon would exec the result with its
+;; own credentials. Treating any of them as absent would hide a broken
+;; installation instead. The builder strips the writable and special bits
+;; from what it publishes, so a group-writable umask doesn't make a companion
+;; this check then refuses. fd-fstatat doesn't follow a link and, unlike
+;; sys-lstat, it carries the owner.
+(def- legacy-gpu-state ((path str)) -> (pair sym str) (!ffi !fs-ro)
+  (let ((st (fd-fstatat -100 path 1)))
     (cond
-      ((null st) 'absent)
-      ((and (fx= (fxand (nth 2 st) 61440) 32768)
-            (not (fx= (fxand (nth 2 st) 73) 0))
-            (fx= (fxand (nth 2 st) 2) 0)) 'ready)
-      (t 'unsafe))))
+      ((not (vecp st))
+       (if (or (fx= st -2) (fx= st -20))
+         (cons 'absent "")
+         (cons 'unsafe (cat "can't be checked: errno " (str (fx- 0 st))))))
+      ((not (fx= (fxand (at st 3) 61440) 32768))
+       (cons 'unsafe "isn't a regular file"))
+      ((not (fx= (fxand (at st 3) 18) 0))
+       (cons 'unsafe (cat "has mode " (mode-octal (at st 3)) ", which is group- or world-writable")))
+      ((not (fx= (fxand (at st 3) 3584) 0))
+       (cons 'unsafe (cat "has mode " (mode-octal (at st 3)) ", with setuid, setgid or sticky bits")))
+      ((fx= (fxand (at st 3) 73) 0) (cons 'unsafe "isn't executable"))
+      ((not (or (fx= (at st 2) (c-geteuid)) (fx= (at st 2) 0)))
+       (cons 'unsafe (cat "is owned by uid " (str (at st 2)) ", neither this process (uid "
+                          (str (c-geteuid)) ") nor root")))
+      (t (cons 'ready "")))))
 
 ;; Copies args to C strings at argv from entry i on, with a null after the last.
 (def- store-exec-args! ((argv int) (i i64) (args (list str))) -> bool !ffi
@@ -1397,29 +1446,40 @@
           (cat "legacy GPU companion " (diag-text path 0 (len path) (strbuf-new (len path)))
                " could not be started: errno " (str (ffi-read-i32 (c-errno-loc) 0))))))))
 
-;; One GPU or auto request. The companion takes it before this process probes
-;; anything, so a mock log records the serving daemon's calls and nobody
-;; else's. Standing alone, the probe still names a driver fault in the usual
-;; shape, an opened CUDA context refuses, and only auto without CUDA reaches
-;; the CPU wire, because that's the session auto actually chose.
+;; One GPU or auto request. An untrusted companion refuses first, then the
+;; mock override is settled for cuda and auto, and only then does the
+;; companion take the request. That order is the point: execing first left
+;; every mock diagnostic to the legacy daemon, which doesn't make them. The
+;; override check loads a named mock without calling it and never opens the
+;; system driver, so a mock log still records the serving daemon's calls and
+;; nobody else's. Metal and Vulkan skip it, because no CUDA library belongs
+;; to those requests. Standing alone, the probe still names a driver fault
+;; in the usual shape, an opened CUDA context refuses, and only auto without
+;; CUDA reaches the CPU wire, because that's the session auto actually chose.
 (def- serve-gpu-request ((cfg d/DaemonCfg) (args (list str))) -> i64
   (!actors !ffi !dyn !try !fs !fs-ro !exec !io)
-  (let* ((path (legacy-gpu-path)) (state (if (stringp path) (legacy-gpu-state path) 'absent)))
-    (cond
-      ((eq state 'ready) (exec-legacy-gpu cfg (or path "") args))
-      ((eq state 'unsafe)
-       (emit-gpu-unserved cfg
-         (cat "legacy GPU companion " (diag-value path)
-              " isn't a regular executable file this daemon can trust")))
-      (t (let ((boot (boot-gpu cfg)))
-           (cond
-             ((not (null (car boot))) (or (car boot) 1))
-             ((cdr boot)
-              (emit-gpu-unserved cfg
-                (cat "Pure Alien GPU dispatch hasn't got live drivers yet, and the legacy GPU companion "
-                     (if (stringp path) (diag-value path) "beside this daemon")
-                     " isn't there; refusing to serve CUDA on CPU")))
-             (t (serve-cpu cfg))))))))
+  (let* ((path (legacy-gpu-path))
+         (state (if (stringp path) (legacy-gpu-state path) (cons 'absent ""))))
+    (if (eq (car state) 'unsafe)
+      (emit-gpu-unserved cfg
+        (cat "legacy GPU companion " (diag-value path) " " (cdr state)
+             "; refusing to exec a companion this daemon can't trust"))
+      (let ((override (if (or (fx= (d/daemoncfg-backend-id cfg) 0)
+                              (fx= (d/daemoncfg-backend-id cfg) 2))
+                        (mock-cuda-override)
+                        (cons 'system nil))))
+        (cond
+          ((eq (car override) 'fail) (emit-backend-fail 'cuda-init-fail (cdr override)))
+          ((eq (car state) 'ready) (exec-legacy-gpu cfg (or path "") args))
+          (t (let ((boot (boot-gpu cfg override)))
+               (cond
+                 ((not (null (car boot))) (or (car boot) 1))
+                 ((cdr boot)
+                  (emit-gpu-unserved cfg
+                    (cat "Pure Alien GPU dispatch hasn't got live drivers yet, and the legacy GPU companion "
+                         (if (stringp path) (diag-value path) "beside this daemon")
+                         " isn't there; refusing to serve CUDA on CPU")))
+                 (t (serve-cpu cfg))))))))))
 
 ;; Daemon entrypoint. Ignores SIGPIPE; TERM/INT are blocked + signalfd in serve-cpu.
 (def main () -> i64 (!actors !ffi !dyn !try !fs !fs-ro !exec !io)

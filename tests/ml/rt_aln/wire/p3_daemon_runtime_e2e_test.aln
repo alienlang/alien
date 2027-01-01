@@ -109,7 +109,7 @@
 ;; the session base on hosts where /dev/shm would otherwise win over TMPDIR.
 (def- clean-env ((tmpdir str)) -> (list str)
   (list (cat "TMPDIR=" tmpdir) (cat "ALIEN_ML_TMPDIR=" tmpdir) "ALIEN_ML_PATH_ROOTS="
-        "ALIEN_ML_CU_POOL_MAX_MB="))
+        "ALIEN_ML_CU_POOL_MAX_MB=" "ALIEN_ML_ALLOW_MOCK=" "ALIEN_ML_CUDA_LIB="))
 
 ;; An environment that pins nothing, for the checks about relative values.
 (def- rel-env ((tmpdir str) (configured str)) -> (list str)
@@ -1697,9 +1697,11 @@
     (expect-contains "help EXT_MULTI" (at r 1) "EXT_MULTI")
     (expect-contains "help SHM" (at r 1) "SHM_INIT, SHM_ENTER, SHM_DETACH")))
 
-;; One daemon invocation that should answer on its pipes rather than serve.
+;; One daemon invocation that should answer on its pipes rather than serve. The
+;; timeout matters: a request that wrongly reaches a CPU session would
+;; otherwise hang the suite instead of failing the row that named it.
 (def- daemon-run ((exe str) (tmp str) (envs (list str)) (args (list str))) -> any !exec
-  (sh/exec-cmd (append (list "/usr/bin/env")
+  (sh/exec-cmd (append (list "timeout" "10" "/usr/bin/env")
                  (append (clean-env tmp) (append envs (cons exe args)))) ""))
 
 ;; True when the companion fixture got exactly these arguments.
@@ -1712,6 +1714,10 @@
 ;; context has to refuse rather than become a CPU session whose INFO lies about
 ;; the request. A companion takes cuda, auto, Metal and Vulkan with the
 ;; original arguments, while cpu stays in this binary even when one is there.
+;; Every mock row runs on both shapes, because the default is the one that used
+;; to exec first and leave the diagnostics to a legacy daemon that doesn't make
+;; them: an inexact authorization was silent there, auto claimed to load a
+;; missing mock and then served CPU, and a bad path never named its key.
 (def- mock-cuda-startup ((exe str) (tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
   (let* ((dir (sh/path-join tmp "mock-cuda")) (so (sh/path-join dir "libmock_cuda.so"))
          (missing (sh/path-join dir "missing.so")) (companion (cat exe "-legacy-gpu"))
@@ -1719,35 +1725,48 @@
          (built (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
                                    "ext/ml/kernels/build_mock_libcuda.aln" "--out" so) "")))
     (check (cat "mock CUDA builds: " (at built 1) (at built 2)) (fx= (at built 0) 0))
-    (let ((mock (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" so))))
+    (let ((mock (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" so)))
+          (bad (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" missing)))
+          (active (cat "WARNING: test mock CUDA lib is active from ALIEN_ML_CUDA_LIB=" so
+                       " (ALIEN_ML_ALLOW_MOCK=1)"))
+          (bad-path (cat "ERR_CUDA_INIT_FAIL: ALIEN_ML_CUDA_LIB=" missing
+                         " (ALIEN_ML_ALLOW_MOCK=1) failed to load:")))
       (let ((r (daemon-run exe tmp mock (list "--backend" "cuda"))))
         (check "a standalone daemon refuses an opened mock CUDA context, and says the mock is active"
-          (and (fx= (at r 0) 1)
-               (s/contains (at r 2) (cat "WARNING: loading test mock CUDA lib from ALIEN_ML_CUDA_LIB=" so
-                                          " (ALIEN_ML_ALLOW_MOCK=1)"))
+          (and (fx= (at r 0) 1) (s/contains (at r 2) active)
                (s/contains (at r 1) "refusing to serve CUDA on CPU")
                (s/contains (at r 1) companion)
                (not (s/contains (at r 1) "READY")))))
       (let ((r (daemon-run exe tmp mock (list "--backend" "auto"))))
         (check "auto with a mock device refuses too, rather than choosing CPU after CUDA opened"
-          (and (fx= (at r 0) 1) (s/contains (at r 1) "refusing to serve CUDA on CPU")
+          (and (fx= (at r 0) 1) (s/contains (at r 2) active)
+               (s/contains (at r 1) "refusing to serve CUDA on CPU")
                (not (s/contains (at r 1) "READY")))))
-      (let ((r (daemon-run exe tmp (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" missing))
-                    (list "--backend" "cuda"))))
+      (let ((r (daemon-run exe tmp bad (list "--backend" "cuda"))))
         (check "a bad mock path names its key, its value and the loader reason"
-          (and (fx= (at r 0) 1)
-               (s/contains (at r 1) (cat "ERR_CUDA_INIT_FAIL: ALIEN_ML_CUDA_LIB=" missing
-                                          " (ALIEN_ML_ALLOW_MOCK=1) failed to load:"))
-               (s/contains (at r 2) (cat "WARNING: loading test mock CUDA lib from ALIEN_ML_CUDA_LIB=" missing))
+          (and (fx= (at r 0) 1) (s/contains (at r 1) bad-path) (s/contains (at r 2) bad-path)
+               (not (s/contains (at r 2) "is active")) (not (s/contains (at r 2) "loading test mock"))
                (not (s/contains (at r 1) "READY")))))
+      (let ((r (daemon-run exe tmp bad (list "--backend" "auto"))))
+        (check "auto with a missing mock fails by key and value, rather than serving CPU"
+          (and (fx= (at r 0) 1) (s/contains (at r 1) bad-path)
+               (not (s/contains (at r 2) "is active")) (not (s/contains (at r 1) "READY")))))
       (let ((r (daemon-run exe tmp (list "ALIEN_ML_ALLOW_MOCK=yes" (cat "ALIEN_ML_CUDA_LIB=" so))
                     (list "--backend" "cuda"))))
-        (check "an override without the exact authorization is named and ignored"
+        (check "an inexact authorization is refused by name, with the library it won't load"
+          (and (fx= (at r 0) 1)
+               (s/contains (at r 1) (cat "invalid ALIEN_ML_ALLOW_MOCK=yes (expected 1, 0, empty or unset); "
+                                          "ALIEN_ML_CUDA_LIB=" so " won't be loaded"))
+               (not (s/contains (at r 1) "READY")))))
+      (let ((r (daemon-run exe tmp (list "ALIEN_ML_ALLOW_MOCK=0" (cat "ALIEN_ML_CUDA_LIB=" so))
+                    (list "--backend" "cuda"))))
+        (check "an override the caller didn't authorize is named and ignored"
           (and (not (fx= (at r 0) 0))
                (s/contains (at r 2) (cat "ignoring ALIEN_ML_CUDA_LIB=" so
-                                          " because ALIEN_ML_ALLOW_MOCK=yes, not 1")))))
+                                          " because ALIEN_ML_ALLOW_MOCK=0, not 1")))))
       ;; The companion fixture only reports its arguments. The ML suites prove
-      ;; the real legacy daemon serves CUDA; this row proves who gets asked.
+      ;; the real legacy daemon serves CUDA; these rows prove who gets asked,
+      ;; and that the mock is settled before that exec rather than after it.
       (write-file companion "#!/bin/sh\nprintf 'companion:%s\n' \"$*\"\nexit 7\n")
       (check "companion fixture is executable"
         (fx= (at (sh/exec-cmd (list "chmod" "755" companion) "") 0) 0))
@@ -1757,22 +1776,58 @@
                (companion-route? exe tmp nil "")
                (companion-route? exe tmp (list "--backend" "metal") "--backend metal")
                (companion-route? exe tmp (list "--backend" "vulkan") "--backend vulkan")))
+      (let ((r (daemon-run exe tmp mock (list "--backend" "cuda"))))
+        (check "the default announces an active mock by key and value, then execs the companion"
+          (and (fx= (at r 0) 7) (equal (at r 1) "companion:--backend cuda\n")
+               (s/contains (at r 2) active))))
+      (let ((r (daemon-run exe tmp (list "ALIEN_ML_ALLOW_MOCK=yes" (cat "ALIEN_ML_CUDA_LIB=" so))
+                    (list "--backend" "cuda"))))
+        (check "the default refuses an inexact authorization instead of execing the companion"
+          (and (fx= (at r 0) 1) (s/contains (at r 1) "invalid ALIEN_ML_ALLOW_MOCK=yes")
+               (s/contains (at r 1) (cat "ALIEN_ML_CUDA_LIB=" so))
+               (not (s/contains (at r 1) "companion:")) (not (s/contains (at r 1) "READY")))))
+      (let ((r (daemon-run exe tmp bad (list "--backend" "auto"))))
+        (check "the default fails auto with a missing mock, rather than claiming a load and serving CPU"
+          (and (fx= (at r 0) 1) (s/contains (at r 1) bad-path) (s/contains (at r 2) bad-path)
+               (not (s/contains (at r 2) "is active")) (not (s/contains (at r 2) "loading test mock"))
+               (not (s/contains (at r 1) "companion:")) (not (s/contains (at r 1) "READY")))))
+      (let ((r (daemon-run exe tmp bad (list "--backend" "cuda"))))
+        (check "the default names ALIEN_ML_CUDA_LIB and the exact bad path for an explicit request"
+          (and (fx= (at r 0) 1) (s/contains (at r 1) bad-path)
+               (not (s/contains (at r 1) "companion:")) (not (s/contains (at r 1) "READY")))))
+      (let ((r (daemon-run exe tmp (list "ALIEN_ML_ALLOW_MOCK=1") (list "--backend" "cuda"))))
+        (check "the default says an authorized mock with no library probes the system driver"
+          (and (fx= (at r 0) 7)
+               (s/contains (at r 2) "ALIEN_ML_ALLOW_MOCK=1 but ALIEN_ML_CUDA_LIB is empty or unset"))))
       (let* ((spq (spawn-env exe (clean-env tmp))) (proc (car spq)) (parts (cdr spq))
              (fd (connect-sock (nth 1 parts))))
         (expect-line "cpu stays in the Pure Alien daemon beside a companion"
           (rpc fd "V1 1 PING") "OK 1 PONG")
         (finish-daemon "cpu beside companion" proc parts fd 2))
+      ;; A companion somebody else can rewrite isn't one this daemon may exec
+      ;; with its own credentials, whichever writable bit lets them in.
+      (check "group-writable and world-writable companions are refused by mode, and neither runs"
+        (and (fx= (at (sh/exec-cmd (list "chmod" "775" companion) "") 0) 0)
+             (let ((r (daemon-run exe tmp nil (list "--backend" "cuda"))))
+               (and (fx= (at r 0) 1)
+                    (s/contains (at r 1) (cat companion " has mode 0775, which is group- or world-writable"))
+                    (s/contains (at r 1) "refusing to exec a companion this daemon can't trust")
+                    (not (s/contains (at r 1) "companion:")) (not (s/contains (at r 1) "READY"))))
+             (fx= (at (sh/exec-cmd (list "chmod" "757" companion) "") 0) 0)
+             (let ((r (daemon-run exe tmp nil (list "--backend" "auto"))))
+               (and (fx= (at r 0) 1) (s/contains (at r 1) "has mode 0757, which is group- or world-writable")
+                    (not (s/contains (at r 1) "companion:")) (not (s/contains (at r 1) "READY"))))))
       (sys-unlink companion)
       (check "companion link fixture"
         (fx= (at (sh/exec-cmd (list "ln" "-s" so companion) "") 0) 0))
       (let ((r (daemon-run exe tmp nil (list "--backend" "cuda"))))
         (check "a linked companion isn't trusted or treated as absent"
           (and (fx= (at r 0) 1)
-               (s/contains (at r 1) "isn't a regular executable file this daemon can trust")
+               (s/contains (at r 1) (cat companion " isn't a regular file"))
+               (s/contains (at r 1) "refusing to exec a companion this daemon can't trust")
                (not (s/contains (at r 1) "READY")))))
       (sys-unlink companion)
       t)))
-
 ;; Entry point. The build tree exists before building starts, so the unwind
 ;; guard covers a build failure too, and success verifies the removal.
 (def main () -> i64 (!actors !ffi !io !fs !fs-ro !exec !net !try)
