@@ -50,7 +50,9 @@
          (n (chk n "default min-free" (= (mp/CUDA-POOL-DEFAULT-MIN-FREE-MIB) 4096))))
     n))
 
-;; One reader case per row: raw value, default and cap, then enabled, MiB and explicit.
+;; One reader case per row: raw value, default and cap, then enabled, MiB and explicit. The last rows use
+;; the fixnum ceiling (2^60 - 1) and the first MiB count past it shifted by 20 bits as caps, because a
+;; digit scan that only stopped past its cap used to wrap there and hand back a small or negative limit.
 (def- parse-rows () -> (list any)
   (list
        (list "unset" nil 2 3 t 2 nil)
@@ -74,6 +76,12 @@
        (list "space after sign" "  - 1" 2 3 t 2 nil)
        (list "blanks then negative" "  -1" 2 3 nil 0 nil)
        (list "trailing space" "1 " 2 3 t 2 nil)
+       (list "byte-safe ceiling under an fxmax cap" "1099511627775" 2 1152921504606846975 t 1099511627775 t)
+       (list "one MiB past byte-safe at its own cap" "1099511627776" 2 1099511627776 nil 0 nil)
+       (list "fxmax raw under an fxmax cap" "1152921504606846975" 2 1152921504606846975 nil 0 nil)
+       (list "fxmax times ten under an fxmax cap" "11529215046068469750" 2 1152921504606846975 nil 0 nil)
+       (list "huge digits under an fxmax cap" "999999999999999999999999" 2 1152921504606846975 nil 0 nil)
+       (list "default past byte-safe" nil 1152921504606846975 1152921504606846975 nil 0 nil)
        ))
 
 ;; One decision per row: pool bytes, both raw limits and max-bytes, then code, soft cap and
@@ -147,6 +155,7 @@
 ;; Environments the registry used to refuse outright. A negative limit still turns trimming
 ;; off, a malformed one still takes the default path with its 16 GiB floor, and a leading tab
 ;; or a value past the old registry ceiling reaches the policy instead of failing the parse.
+;; Whether that last value trims anything is the byte cap's call, so both answers appear below.
 (def- test-env ((n0 i64)) -> i64
   (let* ((mx (ec/CUDA-POOL-MAX-MIB-NAME))
          (mn (ec/CUDA-POOL-MIN-FREE-MIB-NAME))
@@ -156,7 +165,9 @@
          (n (env-case n "env negative min" 2147483649 (BIG) (map mx "1024" mn "-5") 1 1073741824 0))
          (n (env-case n "env malformed keeps the floor" 12884901889 (BIG) (map mx "abc") 2 2147483648 4294967296))
          (n (env-case n "env leading tab is explicit" 6442450945 (BIG) (map mx (cat (bytes-byte 9) "1024")) 1 1073741824 4294967296))
-         (n (env-case n "env past the old ceiling disables" 2147483649 (BIG) (map mx "16777217") 0 0 0)))
+         (n (env-case n "env past the old ceiling, over this byte cap" 2147483649 (BIG) (map mx "16777217") 0 0 0))
+         (n (env-case n "env past the old ceiling, under a larger byte cap" 17592187092993 35184372088832
+                      (map mx "16777217") 2 17592187092992 4294967296)))
     n))
 
 ;; Runs every group and prints the count, so a dropped group can't pass quietly.

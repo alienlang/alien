@@ -535,35 +535,50 @@
       (pool-mb-skip-ws s (fx+ i 1) limit)
       i))
 
-  ;; Scans digits of s from i, accumulating acc with saturation once it passes max-mb.
-  ;; Returns (acc . ndigits); the value is exact while it stays at or below max-mb.
-  (def- pool-mb-digits ((s str) (i i64) (acc i64) (ndig i64) (max-mb i64) (limit i64)) -> (pair i64 i64)
+  ;; Largest MiB count whose byte count still fits a fixnum: (2^60 - 1) shifted by 20 bits.
+  ;; A caller's cap can name more, the fixnum ceiling included, but no caller can use more.
+  (def- POOL-MB-BYTE-SAFE () -> i64 (fx/ (FX-MAX) 1048576))
+
+  ;; The default limit, unless the default itself couldn't become a byte count. An overflowing
+  ;; value disables the limit here, and a default past the byte-safe ceiling is one of those.
+  (def- pool-mb-default ((default-mib i64)) -> PoolLimit
+    (if (and (fx>= default-mib 0) (fx<= default-mib (POOL-MB-BYTE-SAFE)))
+      (make-poollimit t default-mib nil)
+      (make-poollimit nil 0 nil)))
+
+  ;; Scans digits of s from i in exact integers, freezing acc once it passes max-mb.
+  ;; The step that crosses the cap therefore can't wrap, however large the cap or the digits
+  ;; are, and a hostile run of digits stays linear because frozen digits add nothing.
+  (def- pool-mb-digits ((s str) (i i64) (acc int) (ndig i64) (max-mb i64) (limit i64)) -> (pair int i64)
     (if (or (fx>= i limit) (let ((d (fx- (byte s i) 48))) (or (fx< d 0) (fx> d 9))))
       (cons acc ndig)
       (let* ((d (fx- (byte s i) 48))
-             (n (if (fx> acc max-mb) acc (fx+ (fx* acc 10) d))))
+             (n (if (> acc max-mb) acc (+ (* acc 10) d))))
         (pool-mb-digits s (fx+ i 1) n (fx+ ndig 1) max-mb limit))))
 
   ;; Reads one CUDA pool limit in MiB the way the leaf does: leading blanks, an optional
   ;; sign and then digits. Unset or malformed gives the default without the explicit
-  ;; mark, and a negative or overflowing value disables the limit.
+  ;; mark, and a negative or overflowing value disables the limit. The caller's cap only
+  ;; lowers the byte-safe ceiling, since a limit above that ceiling would wrap the byte
+  ;; count its caller is about to make from it.
   (def cuda-pool-limit-mb ((raw (? str)) (default-mib i64) (max-mb i64)) -> PoolLimit
-    (let ((limit (if (null raw) 0 (pool-mb-nul raw 0))))
+    (let* ((limit (if (null raw) 0 (pool-mb-nul raw 0)))
+           (cap (if (fx> max-mb (POOL-MB-BYTE-SAFE)) (POOL-MB-BYTE-SAFE) max-mb)))
       (if (or (null raw) (fx= limit 0))
-        (make-poollimit t default-mib nil)
+        (pool-mb-default default-mib)
         (let* ((i0 (pool-mb-skip-ws raw 0 limit))
                (c0 (if (fx< i0 limit) (byte raw i0) 0))
                (neg (fx= c0 45))  ; '-'
                (ds (if (or neg (fx= c0 43)) (fx+ i0 1) i0))  ; '+' = 43
-               (r (pool-mb-digits raw ds 0 0 max-mb limit))
+               (r (pool-mb-digits raw ds 0 0 cap limit))
                (acc (car r))
                (ndig (cdr r))
                (end (fx+ ds ndig)))
           (cond
-            ((or (fx= ndig 0) (fx< end limit)) (make-poollimit t default-mib nil))
-            ((fx> acc max-mb) (make-poollimit nil 0 nil))
-            ((and neg (not (fx= acc 0))) (make-poollimit nil 0 nil))
-            (t (make-poollimit t acc t)))))))
+            ((or (fx= ndig 0) (fx< end limit)) (pool-mb-default default-mib))
+            ((> acc cap) (make-poollimit nil 0 nil))
+            ((and neg (not (= acc 0))) (make-poollimit nil 0 nil))
+            (t (make-poollimit t (fx-of acc) t)))))))
 
   ;; The CUDA pool auto-trim decision of dlp_as_pool_trim_decision, in fixnums, from the two
   ;; raw limits core.env_config stores (nil or "" when unset). Both byte counts must be
