@@ -654,7 +654,7 @@
 (def- serial-fixture-p ((name str)) -> bool
   (not (null (member name
                (list "t02_cpu_hog_fairness" "t04_recv_match_timers" "t09_work_stealing"
-                     "t20_acr_hardening_regress" "t39_acr_chaos"
+                     "t20_acr_hardening_regress" "t29_acr_ws_https" "t39_acr_chaos"
                      "t46_acr_rt_qos" "t48_acr_http_fastpath" "t49_acr_reactor_inline_timers"
                      "t52_acr_timers_mbox_scale" "t53_acr_tls_crypto_perf" "t54_acr_dio_hol_isolation"
                      "t57_acr_wire_raft_perf" "t59_acr_ring_handoff"

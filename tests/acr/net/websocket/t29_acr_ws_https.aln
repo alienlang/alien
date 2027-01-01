@@ -8,6 +8,13 @@
 ;;;      fragmented control frame (1002), non-zero RSV bits (1002), >max-frame-bytes fail-closed (1009),
 ;;;      non-minimal 16/64-bit lengths (1002), invalid UTF-8 text/fragmented/close (1007),
 ;;;      non-canonical Sec-WebSocket-Key & empty/missing Host rejected (400), empty Close echoed as empty
+;;;      Pong credit window: Ping pairs in one TCP write under finite and infinite receives, and a writer
+;;;      stuck on a peer that isn't reading (buffered text and Close 1000, text 200 ms later, repeated
+;;;      finite receives, empty-socket polls, frames split across socket slices, a 60,000-fragment
+;;;      message in front of 2,048 queued receives, 16,384 polls queued behind one long receive, and
+;;;      a message of 66,000-byte fragments refilling the socket in front of 8,192 polls, idle and
+;;;      with a Pong queued in each case, three Pings coalescing to the latest payload, and a queued
+;;;      Pong making progress during a continuous fragmented upload)
 ;;;   5. Unified acr_http HTTPS routed server + pinned HTTPS client (GET, POST, prefix, 404, SSE,
 ;;;      wrong-pin rejection, multi-request TLS 1.3 HTTP/1.1 keep-alive session, invalid-input cleanup)
 ;;;   6. Lifecycle, stream timeout/orphan cleanup & zero-nonce-reuse crash cleanup:
@@ -561,6 +568,626 @@
       (fx+ 16 smug))))
 
 ;; ---------------------------------------------------------------------------
+;; Pong credit window: paired Pings in one write, and a writer stuck on a peer
+;; ---------------------------------------------------------------------------
+
+;; Write every byte of bytes to fd in one call, failing with label unless the whole write lands.
+(def- raw-write ((label str) (fd i64) (bytes str)) -> bool !io
+  (let ((nw (net/acr-tcp-write-opt fd bytes 5000)))
+    (assert-ok label (and (not (null nw)) (fx= nw (len bytes))))))
+
+;; Read at least want raw bytes from fd starting from buf, with ms for each read.
+(def- raw-read-at-least-within ((label str) (fd i64) (buf str) (want i64) (ms i64)) -> str !io
+  (if (fx>= (len buf) want)
+    buf
+    (let ((chunk (require-val label (net/acr-tcp-read-opt fd 4096 ms))))
+      (assert-ok (cat label "-nonempty") (fx> (len chunk) 0))
+      (raw-read-at-least-within label fd (cat buf chunk) want ms))))
+
+;; Build an unmasked server WebSocket frame with a 7-bit length (< 126).
+(def- raw-server-frame ((b0 i64) (payload str)) -> str
+  (cat (bytes-byte b0) (bytes-byte (len payload)) payload))
+
+;; Send n pairs of masked Pings, each pair in a single TCP write, and require both Pongs of every pair
+;; within a finite client timeout, returning any bytes past the last pair.
+;; One write per pair encourages the reader to parse the second Ping from the same buffer, before the
+;; writer can have acknowledged the first Pong, so the second Pong takes the queued slot of the credit
+;; window. TCP doesn't promise to keep a write together, though, and it doesn't need to here: a split
+;; pair still owes both Pongs before this client sends anything more, while eight pairs on loopback give
+;; a reader that waits only on the socket ample chance to strand a queued one. Buf carries any bytes
+;; past the Pongs of the last pair.
+(def- paired-pings-raw ((label str) (fd i64) (buf str) (i i64) (n i64)) -> str !io
+  (if (fx>= i n)
+    buf
+    (let* ((a (cat "pair-a-" (str i)))
+           (b (cat "pair-b-" (str i)))
+           (_w (raw-write (cat label "-write-" (str i)) fd (cat (raw-masked-frame 137 a) (raw-masked-frame 137 b))))
+           (want (cat (raw-server-frame 138 a) (raw-server-frame 138 b)))
+           (got (raw-read-at-least-within (cat label "-pongs-" (str i)) fd buf (len want) 3000)))
+      (assert-ok (cat label "-pongs-exact-" (str i)) (string-eq-at got 0 want))
+      (paired-pings-raw label fd (sub got (len want) (len got)) (fx+ i 1) n))))
+
+;; Check paired Pings against a live echo server whose handler stays in one long receive.
+(def- check-paired-pings () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (srv (require-val "ws-pair-srv" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (ws-echo-loop conn me)))))
+         (hs (raw-ws-handshake (ws/acr-ws-port srv))))
+    (paired-pings-raw "ws-pair" (car hs) (cdr hs) 0 8)
+    (net/acr-tcp-close (car hs))
+    (assert-ok "ws-pair-stop" (ws/acr-ws-stop srv))))
+
+;; Echo text until Close, with every handler receive waiting forever for the next message.
+(def- ws-infinite-echo-loop ((conn ws/WsConn) (parent (pid (list (or sym i64 str))))) -> bool !actors
+  (let ((msg (ws/acr-ws-recv-timeout conn -1)))
+    (if (null msg)
+      nil
+      (let ((k (ws/wsmessage-kind msg)) (d (ws/wsmessage-data msg)) (c (ws/wsmessage-code msg)))
+        (cond
+          ((eq k 'text)
+           (ws/acr-ws-send-text conn d)
+           (ws-infinite-echo-loop conn parent))
+          ((eq k 'close)
+           (send parent (list 'infinite-closed c d))
+           t)
+          (t nil))))))
+
+;; Paired Pings under an infinite receive must still get both Pongs: slicing an unbounded socket wait is
+;; the only way the reader can dispatch the queued Pong, since no deadline will ever end that wait. The
+;; finite client reads in paired-pings-raw fail if the second Pong needs another incoming frame, and the
+;; text and Close sent afterwards show the same infinite receive still finishes the session cleanly.
+(def- check-paired-pings-infinite () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (srv (require-val "ws-infinite-pair-srv"
+                (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (ws-infinite-echo-loop conn me)))))
+         (hs (raw-ws-handshake (ws/acr-ws-port srv)))
+         (fd (car hs))
+         (buf1 (paired-pings-raw "ws-infinite-pair" fd (cdr hs) 0 8))
+         (_wt (raw-write "ws-infinite-text-write" fd (raw-masked-frame 129 "after-infinite-pongs")))
+         (echo (raw-server-frame 129 "after-infinite-pongs"))
+         (got1 (raw-read-at-least-within "ws-infinite-echo" fd buf1 (len echo) 3000))
+         (_ce (assert-ok "ws-infinite-echo-exact" (string-eq-at got1 0 echo)))
+         (close-payload (cat (octets (list 3 232) nil) "bye"))
+         (_wc (raw-write "ws-infinite-close-write" fd (raw-masked-frame 136 close-payload)))
+         (close-frame (raw-server-frame 136 close-payload))
+         (got2 (raw-read-at-least-within "ws-infinite-close" fd (sub got1 (len echo) (len got1)) (len close-frame) 3000)))
+    (assert-ok "ws-infinite-close-exact" (string-eq-at got2 0 close-frame))
+    (assert-ok "ws-infinite-srv-saw-close-1000"
+      (recv-match ((list 'infinite-closed code reason) (and (fx= code 1000) (equal reason "bye"))) ((:after 5000) nil)))
+    (net/acr-tcp-close fd)
+    (assert-ok "ws-infinite-pair-stop" (ws/acr-ws-stop srv))))
+
+;; Repeat seed by doubling until it holds at least n bytes, then slice it to exactly n.
+(def- repeat-doubling ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n) (sub seed 0 n) (repeat-doubling (cat seed seed) n)))
+
+;; A client whose writer is stuck sending to a raw peer that isn't reading: listener, raw peer, and client.
+(struct StuckConn (lfd i64) (fd i64) (conn ws/WsConn))
+
+;; Accept one raw client on lfd, answer its Upgrade with a 101, and hand the socket to parent.
+(def- stuck-handshake ((lfd i64) (parent (pid (list (or sym i64 bool))))) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null cfd)
+      nil
+      (let* ((req (raw-read-until cfd "" "\r\n\r\n"))
+             (kp (string-find req "Sec-WebSocket-Key: " 0))
+             (key (if (fx>= kp 0) (sub req (fx+ kp 19) (string-find req "\r\n" (fx+ kp 19))) ""))
+             (resp (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: " (ws/acr-ws-accept-key key) "\r\n\r\n")))
+        (net/acr-tcp-write-opt cfd resp 5000)
+        (send parent (list 'stuck-fd cfd))
+        t))))
+
+;; Connect a client with a max-frame cap to a raw peer, so a check controls every byte the reader sees.
+(def- raw-client-start-max ((label str) (max-frame i64)) -> StuckConn (!io !fs-ro !actors)
+  (let* ((me (self))
+         (lp (require-val (cat label "-listen") (net/acr-tcp-listen-opt 0)))
+         (lfd (car lp))
+         (_hs (spawn (lambda () (stuck-handshake lfd me)) nil))
+         (opts (ws/make-wsopts max-frame 30000 15000 100))
+         (conn (require-val (cat label "-connect") (ws/acr-ws-connect-opts "127.0.0.1" (cdr lp) "/stuck" opts)))
+         (fd (recv-match ((list 'stuck-fd f) f) ((:after 5000) (error (cat "t29 FAIL: " label " fd timeout"))))))
+    (make-stuckconn lfd fd conn)))
+
+;; Connect a client to a raw peer, so a check controls every byte the reader sees and when it arrives.
+(def- raw-client-start ((label str)) -> StuckConn (!io !fs-ro !actors) (raw-client-start-max label 4194304))
+
+;; Connect a client with a max-frame cap to a raw peer and wedge its writer on a 16 MiB binary frame the peer
+;; won't read. Reading the first 4 KiB proves the writer is inside that write, and the sender still being out
+;; 50 ms later proves the rest doesn't fit the socket buffers, so no Pong acknowledgement can arrive.
+(def- stuck-start-max ((label str) (max-frame i64)) -> StuckConn (!io !fs-ro !actors)
+  (let* ((me (self))
+         (s (raw-client-start-max label max-frame))
+         (conn (stuckconn-conn s))
+         (big (repeat-doubling "0123456789abcdef" 16777216))
+         (_snd (spawn (lambda () (let ((ok (ws/acr-ws-send-binary conn big))) (send me (list 'stuck-sent ok)) t)) nil))
+         (first (require-val (cat label "-writer-started") (net/acr-tcp-read-opt (stuckconn-fd s) 4096 5000))))
+    (assert-ok (cat label "-writer-writing") (fx> (len first) 0))
+    (assert-ok (cat label "-writer-stuck") (recv-match ((list 'stuck-sent _) nil) ((:after 50) t)))
+    s))
+
+;; Connect a client to a raw peer and wedge its writer, with the usual 4 MiB cap.
+(def- stuck-start ((label str)) -> StuckConn (!io !fs-ro !actors) (stuck-start-max label 4194304))
+
+;; Release a stuck session: closing the raw peer fails the wedged write, then the client closes cleanly.
+(def- stuck-end ((label str) (s StuckConn)) -> bool (!io !actors)
+  (net/acr-tcp-close (stuckconn-fd s))
+  (assert-ok (cat label "-sender-released") (recv-match ((list 'stuck-sent _) t) ((:after 10000) nil)))
+  (ws/acr-ws-close (stuckconn-conn s) 1000 "")
+  (net/acr-tcp-close (stuckconn-lfd s))
+  t)
+
+;; Two unmasked Pings, so the second Pong takes the queued slot while the writer can't acknowledge.
+(def- stuck-pings () -> str
+  (cat (raw-server-frame 137 "stuck-p1") (raw-server-frame 137 "stuck-p2")))
+
+;; Receive with tmo and require kind, data and code in under max-ms, which a reader that waits on the
+;; writer acknowledgement can't meet: it burns the whole tmo before it looks at the socket at all.
+(def- stuck-expect ((label str) (conn ws/WsConn) (tmo i64) (max-ms i64) (kind sym) (data str) (code i64)) -> bool (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (m (require-val label (ws/acr-ws-recv-timeout conn tmo)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-ok (cat label "-kind") (eq (ws/wsmessage-kind m) kind))
+    (assert-ok (cat label "-data") (equal (ws/wsmessage-data m) data))
+    (assert-ok (cat label "-code") (fx= (ws/wsmessage-code m) code))
+    (assert-ok (cat label "-prompt (elapsed=" (str ms) "ms)") (fx< ms max-ms))))
+
+;; Frames already in the reader's buffer must not wait on the writer: text and Close 1000 behind two Pings.
+(def- check-stuck-buffered () -> bool (!io !fs-ro !actors)
+  (let ((s (stuck-start "stuck-text")))
+    (raw-write "stuck-text-write" (stuckconn-fd s) (cat (stuck-pings) (raw-server-frame 129 "hello-stuck")))
+    (stuck-expect "stuck-text" (stuckconn-conn s) 4000 2000 'text "hello-stuck" 0)
+    (stuck-end "stuck-text" s))
+  (let ((s (stuck-start "stuck-close")))
+    (raw-write "stuck-close-write" (stuckconn-fd s)
+      (cat (stuck-pings) (raw-server-frame 136 (cat (octets (list 3 232) nil) "bye"))))
+    (stuck-expect "stuck-close" (stuckconn-conn s) 4000 2000 'close "bye" 1000)
+    (stuck-end "stuck-close" s)))
+
+;; Text that arrives 200 ms after two Pings must land when it arrives, not at the receive deadline.
+(def- check-stuck-later () -> bool (!io !fs-ro !actors)
+  (let* ((s (stuck-start "stuck-later"))
+         (fd (stuckconn-fd s)))
+    (raw-write "stuck-later-pings" fd (stuck-pings))
+    (spawn (lambda () (recv-match ((:after 200) (raw-write "stuck-later-text" fd (raw-server-frame 129 "later-text"))))) nil)
+    (stuck-expect "stuck-later" (stuckconn-conn s) 4000 2000 'text "later-text" 0)
+    (stuck-end "stuck-later" s)))
+
+;; Repeated finite receives must keep reading the socket, and polls must never wait. Each receive here
+;; carries a queued Pong, so a reader that settles the acknowledgement first would burn every timeout
+;; and never reach the text at all.
+(def- check-stuck-repeated () -> bool (!io !fs-ro !actors)
+  (let ((s (stuck-start "stuck-repeat")))
+    (raw-write "stuck-repeat-pings" (stuckconn-fd s) (stuck-pings))
+    (assert-ok "stuck-repeat-nil-1" (null (ws/acr-ws-recv-timeout (stuckconn-conn s) 200)))
+    (assert-ok "stuck-repeat-nil-2" (null (ws/acr-ws-recv-timeout (stuckconn-conn s) 200)))
+    (raw-write "stuck-repeat-text" (stuckconn-fd s) (raw-server-frame 129 "after-timeouts"))
+    (stuck-expect "stuck-repeat" (stuckconn-conn s) 4000 2000 'text "after-timeouts" 0)
+    (stuck-end "stuck-repeat" s))
+  (let ((s (stuck-start "stuck-poll")))
+    (raw-write "stuck-poll-pings" (stuckconn-fd s) (stuck-pings))
+    (recv-match ((:after 100) t))
+    ;; The first two polls don't prove anything about an empty socket, because each one consumes a Ping
+    ;; that had already arrived. They do leave a Pong queued behind the stuck writer, though, and that's
+    ;; the state the next five polls need.
+    (assert-ok "stuck-poll-ping-1-nil" (null (ws/acr-ws-recv-timeout (stuckconn-conn s) 0)))
+    (assert-ok "stuck-poll-ping-2-nil" (null (ws/acr-ws-recv-timeout (stuckconn-conn s) 0)))
+    ;; Nothing is buffered and nothing is on the wire now, so each poll has to ask the socket and come
+    ;; straight back. A poll that took a 25 ms slice instead would spend at least 125 ms across the five,
+    ;; so a 100 ms bound catches it with more room for a busy host than three polls under 50 ms had, and
+    ;; a poll that waited indefinitely wouldn't return at all.
+    (let* ((t0 (sys-time-ns))
+           (p3 (ws/acr-ws-recv-timeout (stuckconn-conn s) 0))
+           (p4 (ws/acr-ws-recv-timeout (stuckconn-conn s) 0))
+           (p5 (ws/acr-ws-recv-timeout (stuckconn-conn s) 0))
+           (p6 (ws/acr-ws-recv-timeout (stuckconn-conn s) 0))
+           (p7 (ws/acr-ws-recv-timeout (stuckconn-conn s) 0))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok "stuck-poll-empty-1-nil" (null p3))
+      (assert-ok "stuck-poll-empty-2-nil" (null p4))
+      (assert-ok "stuck-poll-empty-3-nil" (null p5))
+      (assert-ok "stuck-poll-empty-4-nil" (null p6))
+      (assert-ok "stuck-poll-empty-5-nil" (null p7))
+      (assert-ok (cat "stuck-poll-never-waits (elapsed=" (str ms) "ms)") (fx< ms 100)))
+    (raw-write "stuck-poll-text" (stuckconn-fd s) (raw-server-frame 129 "polled-text"))
+    (recv-match ((:after 100) t))
+    (stuck-expect "stuck-poll" (stuckconn-conn s) 0 500 'text "polled-text" 0)
+    (stuck-end "stuck-poll" s)))
+
+;; Send rest 200 ms from now and require the text it completes. The partial frame is already with the
+;; reader, which carries a queued Pong, so the receive crosses several 25 ms socket slices before the
+;; rest arrives. Taking well over one slice proves it really waited there; arriving intact, rather than
+;; as a 1002, proves the bytes gathered before the slices weren't dropped between them.
+(def- stuck-split-expect ((label str) (s StuckConn) (rest str) (data str)) -> bool (!io !actors)
+  (let ((fd (stuckconn-fd s)) (t0 (sys-time-ns)))
+    (spawn (lambda () (recv-match ((:after 200) (raw-write (cat label "-rest") fd rest)))) nil)
+    (stuck-expect label (stuckconn-conn s) 4000 2000 'text data 0)
+    (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok (cat label "-crossed-slices (elapsed=" (str ms) "ms)") (fx>= ms 100)))))
+
+;; A text frame split across socket slices must survive them, whether the split falls in its payload or
+;; in its header. The first write carries both Pings with the partial frame, so the Pong is queued before
+;; the reader starts waiting for the rest.
+(def- check-stuck-split () -> bool (!io !fs-ro !actors)
+  (let* ((s (stuck-start "stuck-split"))
+         (fd (stuckconn-fd s))
+         (frame (raw-server-frame 129 "split-across-slice"))
+         (frame2 (raw-server-frame 129 "header-across-slice")))
+    (raw-write "stuck-split-pings-partial" fd (cat (stuck-pings) (sub frame 0 5)))
+    (stuck-split-expect "stuck-split-payload" s (sub frame 5 (len frame)) "split-across-slice")
+    (raw-write "stuck-split-header-byte" fd (sub frame2 0 1))
+    (stuck-split-expect "stuck-split-header" s (sub frame2 1 (len frame2)) "header-across-slice")
+    (stuck-end "stuck-split" s)))
+
+;; Report the fragmented backlog message to parent as its length, whether it's exact, and whether its kind fits.
+(def- backlog-first ((conn ws/WsConn) (parent (pid (list (or sym i64 bool)))) (want str) (kind sym)) -> bool !actors
+  (let ((m (ws/acr-ws-recv-timeout conn 20000)))
+    (if (null m)
+      (send parent (list 'backlog-done -1 nil nil))
+      (send parent (list 'backlog-done (len (ws/wsmessage-data m)) (equal (ws/wsmessage-data m) want)
+                         (eq (ws/wsmessage-kind m) kind))))
+    t))
+
+;; Queue one poll behind the reader's current receive, announcing it to parent first, then report its nil.
+(def- backlog-poller ((conn ws/WsConn) (parent (pid (list (or sym i64 bool))))) -> bool !actors
+  (send parent (list 'backlog-queued))
+  (send parent (list 'backlog-poll (null (ws/acr-ws-recv-timeout conn 0))))
+  t)
+
+;; Spawn n backlog pollers.
+(def- backlog-spawn ((conn ws/WsConn) (parent (pid (list (or sym i64 bool)))) (n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (spawn (lambda () (backlog-poller conn parent)) nil) (backlog-spawn conn parent (fx- n 1)))))
+
+;; Wait for n backlog announcements, so the polls really are queued before any frame arrives.
+(def- backlog-await-queued ((label str) (n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (progn (recv-match ((list 'backlog-queued) t)
+             ((:after 10000) (error (cat "t29 FAIL: " label "-queue timeout"))))
+           (backlog-await-queued label (fx- n 1)))))
+
+;; Drain n backlog polls, each of which must find an empty socket once the fragmented message has gone.
+(def- backlog-await-polls ((label str) (n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (let ((ok (recv-match ((list 'backlog-poll o) o) ((:after 10000) nil))))
+      (assert-ok (cat label "-poll-nil") ok)
+      (backlog-await-polls label (fx- n 1)))))
+
+;; Deliver a 60,000-fragment message to the receive that's already waiting, with 2,048 polls queued in the
+;; reader's mailbox behind it and prefix ahead of the fragments. A reader that scans that mailbox for a
+;; writer acknowledgement on every frame does work proportional to fragments times backlog, which took
+;; well over a second on a fast host and far longer on a busy one. Reading the wire alone takes about ten
+;; milliseconds, so half a second leaves a wide margin on both sides. The polls are announced
+;; before the write and given a moment to enqueue, so they can't drift in afterwards.
+(def- backlog-deliver ((label str) (s StuckConn) (prefix str)) -> bool (!io !actors)
+  (let* ((me (self))
+         (conn (stuckconn-conn s))
+         (want (repeat-doubling "x" 60000))
+         (wire (cat prefix (raw-server-frame 1 "x") (repeat-doubling (raw-server-frame 0 "x") (fx* 59998 3))
+                    (raw-server-frame 128 "x"))))
+    (spawn (lambda () (backlog-first conn me want 'text)) nil)
+    (recv-match ((:after 100) t))
+    (backlog-spawn conn me 2048)
+    (backlog-await-queued label 2048)
+    (recv-match ((:after 250) t))
+    (let* ((t0 (sys-time-ns))
+           (nw (net/acr-tcp-write-opt (stuckconn-fd s) wire 30000))
+           (_w (assert-ok (cat label "-write") (and (not (null nw)) (fx= nw (len wire)))))
+           (got (recv-match ((list 'backlog-done n exact textp) (list n exact textp))
+                  ((:after 15000) (list -2 nil nil))))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok (cat label "-prompt (elapsed=" (str ms) "ms)") (fx< ms 500))
+      (assert-ok (cat label "-len") (fx= (car got) 60000))
+      (assert-ok (cat label "-exact") (car (cdr got)))
+      (assert-ok (cat label "-text") (car (cdr (cdr got)))))
+    (backlog-await-polls label 2048)))
+
+;; A deep receive backlog must not tax the frames in front of it, with no Pong outstanding or with one
+;; queued behind a stuck writer. The second case matters just as much: credit gets freed at socket waits,
+;; so buffered fragments don't pay for the backlog merely because two Pings came first.
+(def- check-receive-backlog () -> bool (!io !fs-ro !actors)
+  (let ((s (raw-client-start "backlog-idle")))
+    (backlog-deliver "backlog-idle" s "")
+    (net/acr-tcp-close (stuckconn-fd s))
+    (ws/acr-ws-close (stuckconn-conn s) 1000 "")
+    (net/acr-tcp-close (stuckconn-lfd s)))
+  (let ((s (stuck-start "backlog-pong")))
+    (backlog-deliver "backlog-pong" s (stuck-pings))
+    (stuck-end "backlog-pong" s)))
+
+;; Count n drained backlog polls as (list polls-that-found-nothing polls-that-got-a-message), so a deep
+;; drain can require exact totals instead of trusting that the reports it happened to see were all of them.
+(def- backlog-count-polls ((label str) (n i64) (empty i64) (handed i64)) -> (list i64) !actors
+  (if (fx<= n 0) (list empty handed)
+    (let ((o (recv-match ((list 'backlog-poll o) o)
+               ((:after 15000) (error (cat "t29 FAIL: " label "-poll timeout"))))))
+      (if o (backlog-count-polls label (fx- n 1) (fx+ empty 1) handed)
+        (backlog-count-polls label (fx- n 1) empty (fx+ handed 1))))))
+
+;; Queue 16,384 polls behind one long receive, then send prefix and one text frame and drain everything.
+;; Returns how long the write, the text and the whole drain took. The long receive has to get the text
+;; exactly once, every poll has to report an empty socket, and nothing else may arrive afterwards, because
+;; a drain that's fast merely because reports went missing wouldn't prove anything about the backlog. The
+;; polls are announced before the write and given a moment to enqueue, as in backlog-deliver.
+(def- backlog-deep-drain ((label str) (s StuckConn) (prefix str)) -> i64 (!io !actors)
+  (let* ((me (self)) (conn (stuckconn-conn s)) (want "deep-poll-text") (wire (cat prefix (raw-server-frame 129 want))))
+    (spawn (lambda () (backlog-first conn me want 'text)) nil)
+    (recv-match ((:after 100) t))
+    (backlog-spawn conn me 16384)
+    (backlog-await-queued label 16384)
+    (recv-match ((:after 250) t))
+    (let* ((t0 (sys-time-ns))
+           (nw (net/acr-tcp-write-opt (stuckconn-fd s) wire 30000))
+           (got (recv-match ((list 'backlog-done n exact textp) (list n exact textp))
+                  ((:after 15000) (list -2 nil nil))))
+           (counts (backlog-count-polls label 16384 0 0))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok (cat label "-write") (and (not (null nw)) (fx= nw (len wire))))
+      (assert-ok (cat label "-len") (fx= (car got) (len want)))
+      (assert-ok (cat label "-exact") (car (cdr got)))
+      (assert-ok (cat label "-text") (car (cdr (cdr got))))
+      (assert-ok (cat label "-polls-empty=" (str (car counts))) (fx= (car counts) 16384))
+      (assert-ok (cat label "-polls-handed=" (str (car (cdr counts)))) (fx= (car (cdr counts)) 0))
+      (assert-ok (cat label "-no-extra")
+        (not (recv-match ((list 'backlog-poll _) t) ((list 'backlog-done _ _ _) t)
+               ((list 'backlog-queued) t) ((:after 100) nil))))
+      ms)))
+
+;; Draining queued polls must stay linear in the backlog while a Pong is queued behind a stuck writer. A
+;; reader that scans its mailbox for the writer acknowledgement before every poll walks all the receives
+;; still queued behind that poll, so 16,384 polls cost the square of the backlog and the drain ran well
+;; over ten times the idle one. Polls don't block, so they don't need the scan: the reader's top-level
+;; acknowledgement clause dispatches the queued Pong once the polls clear. The idle session drains the
+;; same 16,384 polls and the same text with no Pings, which is what makes the bound worth anything on a
+;; busy host. A flat bound would have to guess how fast that host schedules 16,384 actors, while twice
+;; the idle drain plus 250 ms leaves the queued case far more room than it needs and still refuses a
+;; quadratic scan many times over.
+(def- check-deep-poll-drain () -> bool (!io !fs-ro !actors)
+  (let* ((idle-ms
+           (let* ((s (raw-client-start "deep-poll-idle"))
+                  (ms (backlog-deep-drain "deep-poll-idle" s "")))
+             (net/acr-tcp-close (stuckconn-fd s))
+             (ws/acr-ws-close (stuckconn-conn s) 1000 "")
+             (net/acr-tcp-close (stuckconn-lfd s))
+             ms))
+         (pong-ms
+           (let* ((s (stuck-start "deep-poll-pong"))
+                  (ms (backlog-deep-drain "deep-poll-pong" s (stuck-pings))))
+             (stuck-end "deep-poll-pong" s)
+             ms)))
+    (assert-ok (cat "deep-poll-linear (idle=" (str idle-ms) "ms pong=" (str pong-ms) "ms)")
+      (fx< pong-ms (fx+ (fx* idle-ms 2) 250)))))
+
+;; Build an unmasked server WebSocket frame with a 64-bit length.
+(def- raw-server-frame64 ((b0 i64) (payload str)) -> str
+  (let ((n (len payload)))
+    (cat (bytes-byte b0) (bytes-byte 127)
+         (octets (list (fxand (fxshr n 56) 255) (fxand (fxshr n 48) 255) (fxand (fxshr n 40) 255) (fxand (fxshr n 32) 255)
+                       (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 8) 255) (fxand n 255)) nil)
+         payload)))
+
+;; The wire bytes and exact payload of a binary message in n distinct 66,000-byte fragments, from fragment i.
+(def- refill-wire-want ((i i64) (n i64) (wire (list str)) (want (list str))) -> (pair str str)
+  (if (fx>= i n)
+    (cons (bytes-concat (reverse wire)) (bytes-concat (reverse want)))
+    (let* ((payload (repeat-doubling (cat "refill-" (str i) "|") 66000))
+           (b0 (cond ((fx= i 0) 2) ((fx= i (fx- n 1)) 128) (t 0))))
+      (refill-wire-want (fx+ i 1) n (cons (raw-server-frame64 b0 payload) wire) (cons payload want)))))
+
+;; Deliver 480 fragments of 66,000 bytes to the receive that's already waiting, with 8,192 polls queued in the
+;; reader's mailbox behind it and prefix ahead of the fragments. Returns how long the write and the reassembled
+;; message took, and drains the polls untimed afterwards, because their drain costs the same either way and would
+;; only dilute the comparison. Every fragment is larger than the 65,536 bytes one socket read may ask for, so a
+;; header read and at least one body read refill each one while the whole message is already on its way.
+(def- backlog-refill-deliver ((label str) (s StuckConn) (prefix str)) -> i64 (!io !actors)
+  (let* ((me (self))
+         (conn (stuckconn-conn s))
+         (pair (refill-wire-want 0 480 nil nil))
+         (want (cdr pair))
+         (wire (cat prefix (car pair))))
+    (spawn (lambda () (backlog-first conn me want 'binary)) nil)
+    (recv-match ((:after 100) t))
+    (backlog-spawn conn me 8192)
+    (backlog-await-queued label 8192)
+    (recv-match ((:after 250) t))
+    (let* ((t0 (sys-time-ns))
+           (nw (net/acr-tcp-write-opt (stuckconn-fd s) wire 30000))
+           (got (recv-match ((list 'backlog-done n exact kindp) (list n exact kindp))
+                  ((:after 15000) (list -2 nil nil))))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (assert-ok (cat label "-write") (and (not (null nw)) (fx= nw (len wire))))
+      (assert-ok (cat label "-len") (fx= (car got) (len want)))
+      (assert-ok (cat label "-exact") (car (cdr got)))
+      (assert-ok (cat label "-binary") (car (cdr (cdr got))))
+      (backlog-await-polls label 8192)
+      ms)))
+
+;; Refills that find data ready may scan the receive backlog at most once every 25 ms while a Pong is queued
+;; behind a stuck writer. Nothing can be dispatched between those refills, since the writer can't acknowledge,
+;; yet a reader that looks for the acknowledgement before every socket read walks all 8,192 queued polls each
+;; time. The idle session delivers the same message in front of the same polls with no Pings. Twice that delivery plus 75 ms leaves a
+;; busy host far more room than the queued case needs, and it still refuses the per-refill scan.
+(def- check-refill-backlog () -> bool (!io !fs-ro !actors)
+  (let* ((idle-ms
+           (let* ((s (raw-client-start-max "refill-idle" 33554432))
+                  (ms (backlog-refill-deliver "refill-idle" s "")))
+             (net/acr-tcp-close (stuckconn-fd s))
+             (ws/acr-ws-close (stuckconn-conn s) 1000 "")
+             (net/acr-tcp-close (stuckconn-lfd s))
+             ms))
+         (pong-ms
+           (let* ((s (stuck-start-max "refill-pong" 33554432))
+                  (ms (backlog-refill-deliver "refill-pong" s (stuck-pings))))
+             (stuck-end "refill-pong" s)
+             ms)))
+    (assert-ok (cat "refill-backlog-linear (idle=" (str idle-ms) "ms pong=" (str pong-ms) "ms)")
+      (fx< pong-ms (fx+ (fx* idle-ms 2) 75)))))
+
+;; Wedge this connection's writer on a 16 MiB binary frame, report the marker text that follows three Pings, and
+;; then stay in a long receive. That last receive is what makes the reader's sliced socket wait, rather than some
+;; later frame, dispatch the queued Pong once the writer finally acknowledges the first one.
+(def- ping-coalesce-handler ((conn ws/WsConn) (parent (pid (list (or sym bool str))))) -> bool !actors
+  (spawn (lambda ()
+           (let ((ok (ws/acr-ws-send-binary conn (repeat-doubling "0123456789abcdef" 16777216))))
+             (send parent (list 'coal-sent ok))
+             t))
+    nil)
+  (let ((m (ws/acr-ws-recv-timeout conn 10000)))
+    (send parent (list 'coal-text (if (null m) "" (ws/wsmessage-data m)))))
+  (ws/acr-ws-recv-timeout conn 10000)
+  t)
+
+;; Read and discard exactly rem bytes from fd, returning any bytes the last read carried past them.
+(def- raw-drain-exact ((label str) (fd i64) (rem i64)) -> str !io
+  (if (fx<= rem 0)
+    ""
+    (let ((chunk (require-val label (net/acr-tcp-read-opt fd 65536 10000))))
+      (assert-ok (cat label "-nonempty") (fx> (len chunk) 0))
+      (if (fx<= (len chunk) rem)
+        (raw-drain-exact label fd (fx- rem (len chunk)))
+        (sub chunk rem (len chunk))))))
+
+;; Three masked Pings in one write behind a wedged writer must coalesce to the latest payload. The first Pong is
+;; already in flight to a writer that can't acknowledge it, so the second Ping takes the queued slot and the
+;; third has to replace it (RFC 6455 5.5.3). Marker text proves all three were parsed before the client drains
+;; the 16 MiB frame and releases the writer, and the exact bytes afterwards are the first and third Pongs only.
+(def- check-ping-coalescing () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (srv (require-val "ws-coal-srv" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (ping-coalesce-handler conn me)))))
+         (hs (raw-ws-handshake (ws/acr-ws-port srv)))
+         (fd (car hs))
+         (initial (raw-read-at-least-within "ws-coal-writer-started" fd (cdr hs) 4096 5000)))
+    (assert-ok "ws-coal-big-header" (string-eq-at initial 0 (octets (list 130 127 0 0 0 0 1 0 0 0) nil)))
+    (assert-ok "ws-coal-writer-stuck" (recv-match ((list 'coal-sent _) nil) ((:after 50) t)))
+    (raw-write "ws-coal-pings" fd
+      (cat (raw-masked-frame 137 "coalesce-first") (raw-masked-frame 137 "coalesce-second")
+           (raw-masked-frame 137 "coalesce-third")))
+    (raw-write "ws-coal-marker" fd (raw-masked-frame 129 "after-three-pings"))
+    (assert-ok "ws-coal-marker-text"
+      (recv-match ((list 'coal-text d) (equal d "after-three-pings")) ((:after 5000) nil)))
+    ;; Give the handler a moment to enter its long receive, so the queued Pong is waiting on a socket slice
+    ;; and not on the reader's top-level acknowledgement clause when the writer is released.
+    (recv-match ((:after 100) t))
+    (let* ((rest (raw-drain-exact "ws-coal-drain" fd (fx- 16777226 (len initial))))
+           (want (cat (raw-server-frame 138 "coalesce-first") (raw-server-frame 138 "coalesce-third")))
+           (got (raw-read-at-least-within "ws-coal-pongs" fd rest (len want) 5000)))
+      (assert-ok "ws-coal-latest-wins" (string-eq-at got 0 want))
+      (assert-ok "ws-coal-no-second-pong" (fx= (len got) (len want)))
+      (assert-ok "ws-coal-nothing-after" (null (net/acr-tcp-read-opt fd 4096 150)))
+      (assert-ok "ws-coal-sent" (recv-match ((list 'coal-sent ok) ok) ((:after 5000) nil))))
+    (net/acr-tcp-close fd)
+    (assert-ok "ws-coal-stop" (ws/acr-ws-stop srv))))
+
+;; Wedge this connection's writer on a 16 MiB binary frame, report the fragmented upload that follows, and
+;; then stay in a long receive. Keeping one receive open across the whole upload is the point: the reader
+;; can't dispatch a queued Pong from its top-level acknowledgement clause until that message is complete.
+(def- cont-upload-handler ((conn ws/WsConn) (parent (pid (list (or sym bool str i64))))) -> bool !actors
+  (spawn (lambda ()
+           (let ((ok (ws/acr-ws-send-binary conn (repeat-doubling "0123456789abcdef" 16777216))))
+             (send parent (list 'cont-sent ok))
+             t))
+    nil)
+  (let ((m (ws/acr-ws-recv-timeout conn 10000)))
+    (send parent (list 'cont-text (if (null m) "" (ws/wsmessage-data m)))))
+  (ws/acr-ws-recv-timeout conn 10000)
+  t)
+
+;; Send one non-final continuation every 2 ms until parent asks for the finish, then send 250 more (about
+;; 500 ms of upload) and the final continuation. Every fragment carries one "u", and sent counts the first
+;; fragment too, so the caller can require the exact reassembled message. A negative rem means no finish
+;; has been asked for yet.
+(def- cont-upload-loop ((fd i64) (parent (pid (list (or sym bool str i64)))) (sent i64) (rem i64)) -> bool (!io !actors)
+  (if (fx= rem 0)
+    (progn
+      (raw-write "ws-cont-final" fd (raw-masked-frame 128 "u"))
+      (send parent (list 'cont-upload-done (fx+ sent 1)))
+      t)
+    (recv-match
+      ((list 'cont-upload-finish) (cont-upload-loop fd parent sent 250))
+      ((:after 2)
+       (raw-write "ws-cont-fragment" fd (raw-masked-frame 0 "u"))
+       (cont-upload-loop fd parent (fx+ sent 1) (if (fx> rem 0) (fx- rem 1) rem))))))
+
+;; Read through the third Pong, allowing the second one first, and return any bytes past it. Which of
+;; those the reader sends depends on where the writer's acknowledgement falls against the 25 ms gate: the
+;; gate may dispatch the second before the third Ping is parsed, or the third Ping may replace it in the
+;; queued slot. Nothing else may arrive, and the second may not arrive twice.
+(def- cont-read-through-third ((fd i64) (buf str) (saw-second bool)) -> str !io
+  (let* ((second (raw-server-frame 138 "upload-p2"))
+         (third (raw-server-frame 138 "upload-p3"))
+         (got (raw-read-at-least-within "ws-cont-queued-pong" fd buf (len third) 5000)))
+    (cond
+      ((string-eq-at got 0 third) (sub got (len third) (len got)))
+      ((and (not saw-second) (string-eq-at got 0 second))
+       (cont-read-through-third fd (sub got (len second) (len got)) t))
+      (t (assert-ok "ws-cont-pong-exact" nil) got))))
+
+;; Collect the uploader's fragment count and the handler's reassembled text in whichever order they land.
+(def- cont-await-upload ((count i64) (data str)) -> (pair i64 str) !actors
+  (if (and (fx>= count 0) (fx> (len data) 0))
+    (cons count data)
+    (recv-match
+      ((list 'cont-upload-done n) (cont-await-upload n data))
+      ((list 'cont-text d) (cont-await-upload count d))
+      ((:after 10000) (error "t29 FAIL: ws-cont upload timeout")))))
+
+;; A queued Pong must make progress while fragments keep arriving, not wait for the upload to go quiet. Two
+;; Pings behind a wedged writer put one Pong in flight and the next in the queued slot, and then non-final
+;; fragments arrive every 2 ms, so no 25 ms socket slice ever times out. Draining the 16 MiB frame frees
+;; the writer and brings the first Pong; the third Ping goes out right behind it, with about 500 ms of
+;; upload still to come. A reader that refreshes the acknowledgement only on a quiet slice therefore holds
+;; the queued Pong until the final fragment ends the receive, while the 25 ms gate on Ping replacements and
+;; data-ready refills dispatches it in a few tens of milliseconds. Requiring the third Pong in under 200 ms
+;; leaves a busy host plenty of room and still sits well inside the remaining upload.
+(def- check-continuous-upload-pong () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (srv (require-val "ws-cont-srv" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (cont-upload-handler conn me)))))
+         (hs (raw-ws-handshake (ws/acr-ws-port srv)))
+         (fd (car hs))
+         (initial (raw-read-at-least-within "ws-cont-writer-started" fd (cdr hs) 4096 5000)))
+    (assert-ok "ws-cont-big-header" (string-eq-at initial 0 (octets (list 130 127 0 0 0 0 1 0 0 0) nil)))
+    (assert-ok "ws-cont-writer-stuck" (recv-match ((list 'cont-sent _) nil) ((:after 50) t)))
+    (raw-write "ws-cont-pings" fd
+      (cat (raw-masked-frame 137 "upload-p1") (raw-masked-frame 137 "upload-p2")))
+    ;; Let both Pings settle into the credit window before the upload starts, so the second Pong really is
+    ;; queued behind a writer that can't acknowledge the first.
+    (recv-match ((:after 100) t))
+    (raw-write "ws-cont-first-fragment" fd (raw-masked-frame 1 "u"))
+    (let ((uploader (spawn (lambda () (cont-upload-loop fd me 1 -1)) nil)))
+      (recv-match ((:after 20) t))
+      (let* ((rest (raw-drain-exact "ws-cont-drain" fd (fx- 16777226 (len initial))))
+             (first (raw-server-frame 138 "upload-p1"))
+             (got1 (raw-read-at-least-within "ws-cont-first-pong" fd rest (len first) 5000))
+             (_f (assert-ok "ws-cont-first-pong-exact" (string-eq-at got1 0 first)))
+             (t0 (sys-time-ns))
+             (_p (raw-write "ws-cont-third-ping" fd (raw-masked-frame 137 "upload-p3")))
+             (_s (send uploader (list 'cont-upload-finish)))
+             (rest2 (cont-read-through-third fd (sub got1 (len first) (len got1)) nil))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (assert-ok (cat "continuous-upload-pong-progress (elapsed=" (str ms) "ms)") (fx< ms 200))
+        (let* ((done (cont-await-upload -1 "")) (count (car done)))
+          (assert-ok "ws-cont-upload-length" (fx>= count 252))
+          (assert-ok "ws-cont-upload-exact" (equal (cdr done) (repeat-doubling "u" count)))
+          (assert-ok "ws-cont-nothing-past-pong" (fx= (len rest2) 0))
+          (assert-ok "ws-cont-nothing-after" (null (net/acr-tcp-read-opt fd 4096 150)))
+          (assert-ok "ws-cont-sent" (recv-match ((list 'cont-sent ok) ok) ((:after 5000) nil))))))
+    (net/acr-tcp-close fd)
+    (assert-ok "ws-cont-stop" (ws/acr-ws-stop srv))))
+
+;; Run the Pong credit-window checks: paired Pings under finite and infinite receives, then every stuck-writer case.
+(def- run-pong-window () -> i64 (!io !fs-ro !actors !dyn)
+  (check-paired-pings)
+  (check-paired-pings-infinite)
+  (check-stuck-buffered)
+  (check-stuck-later)
+  (check-stuck-repeated)
+  (check-stuck-split)
+  (check-receive-backlog)
+  (check-deep-poll-drain)
+  (check-refill-backlog)
+  (check-ping-coalescing)
+  (check-continuous-upload-pong)
+  16)
+
+;; ---------------------------------------------------------------------------
 ;; Phase 5: Unified acr_http HTTPS Routed Server + Pinned Client + Keep-Alive + SSE
 ;; ---------------------------------------------------------------------------
 
@@ -869,6 +1496,7 @@
          (p2 (run-phase-2-ws-echo))
          (p3 (run-phase-3-pubsub))
          (p4 (run-phase-4-proto-violations))
+         (pong (run-pong-window))
          (p5 (run-phase-5-https))
          (p6 (run-phase-6-lifecycle-and-crash))
          (t1 (sys-time-ns))
@@ -877,6 +1505,7 @@
                 " echo=" (str p2)
                 " pubsub_delivered=" (str p3)
                 " proto_rejects=" (str p4)
+                " pong_checks=" (str pong)
                 " https_checks=" (str p5)
                 " lifecycle_checks=" (str p6)
                 " total_ms=" (str total-ms)))

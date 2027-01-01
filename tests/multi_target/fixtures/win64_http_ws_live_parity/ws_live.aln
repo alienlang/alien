@@ -124,8 +124,9 @@
         (cons (fx+ head (if masked 4 0))
               (cond ((fx< small 126) small) ((fx= small 126) (be-at buf 2 2 0)) (t (be-at buf 2 8 0))))))))
 
-;; Read one whole frame, returning it with whatever arrived behind it.
-(def- read-frame ((fd i64) (buf str)) -> (pair Frame str) !io
+;; Read one whole frame, returning it with whatever arrived behind it. Each socket read gets ms, and a
+;; read that times out fails under label.
+(def- read-frame-within ((label str) (fd i64) (buf str) (ms i64)) -> (pair Frame str) !io
   (let ((shape (frame-shape buf)))
     (if (and (not (null shape)) (fx>= (len buf) (fx+ (car shape) (cdr shape))))
       (let* ((masked (fx> (fxand (byte buf 1) 128) 0))
@@ -133,8 +134,12 @@
         (cons (make-frame (fx> (fxand (byte buf 0) 128) 0) (fxand (byte buf 0) 15) masked (sub buf 0 (car shape))
                 (if masked (apply-mask payload (sub buf (fx- (car shape) 4) (car shape))) payload))
               (sub buf (fx+ (car shape) (cdr shape)) (len buf))))
-      (let ((part (w/must "frame read" (net/acr-tcp-read-opt fd 65536 (timeout)))))
-        (if (equal part "") (error "the server closed inside a frame") (read-frame fd (cat buf part)))))))
+      (let ((part (w/must label (net/acr-tcp-read-opt fd 65536 ms))))
+        (if (equal part "") (error "the server closed inside a frame") (read-frame-within label fd (cat buf part) ms))))))
+
+;; Read one whole frame under the usual timeout.
+(def- read-frame ((fd i64) (buf str)) -> (pair Frame str) !io
+  (read-frame-within "frame read" fd buf (timeout)))
 
 ;; What a frame prints, with a large payload reduced to its digest after it was compared whole.
 (def- frame-of ((f Frame)) -> any
@@ -214,6 +219,46 @@
       (w/check "close answer" (list (frame-of (car closing)) rest)
         (list (list t 8 nil (cat (u16be 1000) "raw done")) ""))
       (w/check "raw ending" (ending) (list 'closed "/raw?n=1" 1000 "raw done")))))
+
+;; Pairs i to n of masked Pings, each pair in a single TCP write. Both exact Pongs of a pair have to
+;; arrive before the client sends anything more, because a reader that only waits on the socket can
+;; strand the second Pong in its credit window until another frame wakes it. Each client read gets ten
+;; seconds, a third of the handler's own receive, so the handler's timeout can't rescue a stranded
+;; Pong either. TCP doesn't promise to keep a write together, and it doesn't need to here: eight pairs
+;; on loopback give such a reader ample chance to strand one, while a split pair still owes both Pongs.
+(def- paired-pings ((fd i64) (buf str) (i i64) (n i64)) -> (pair str str) !io
+  (if (fx>= i n) (cons "" buf)
+    (let* ((a (cat "pair-a-" (str i)))
+           (b (cat "pair-b-" (str i)))
+           (_sent (write-all fd (cat (frame-wire 9 t t a) (frame-wire 9 t t b))))
+           (first (read-frame-within (cat "paired pong " (str i)) fd buf 10000))
+           (second (read-frame-within (cat "paired pong " (str i)) fd (cdr first) 10000))
+           (line (w/check (cat "two pings in one write, pair " (str i))
+                   (list (frame-head (car first)) (frame-of (car first))
+                     (frame-head (car second)) (frame-of (car second)))
+                   (list (bytes-of (list 138 8)) (list t 10 nil a)
+                     (bytes-of (list 138 8)) (list t 10 nil b))))
+           (rest (paired-pings fd (cdr second) (fx+ i 1) n)))
+      (cons (cat line (car rest)) (cdr rest)))))
+
+;; Eight pairs of Pings on their own raw connection, then a clean close the server reports. A fresh
+;; connection puts every pair inside one handler receive that has just started, with no data message
+;; in between that could carry a queued Pong out with it.
+(def- paired-cases ((port i64)) -> str (!io !actors)
+  (let* ((fd (connect port))
+         (_sent (write-all fd (upgrade-wire "/paired" "13" "")))
+         (head (read-head fd ""))
+         (greeting (read-frame fd (cdr head)))
+         (pairs (paired-pings fd (cdr greeting) 0 8))
+         (closing (raw-round fd (cdr pairs) 8 t (cat (u16be 1000) "paired done")))
+         (rest (read-to-close fd (cdr closing))))
+    (net/acr-tcp-close fd)
+    (cat
+      (w/check "paired greeting" (frame-of (car greeting)) (list t 1 nil "ready /paired none server"))
+      (car pairs)
+      (w/check "paired close answer" (list (frame-of (car closing)) rest)
+        (list (list t 8 nil (cat (u16be 1000) "paired done")) ""))
+      (w/check "paired ending" (ending) (list 'closed "/paired" 1000 "paired done")))))
 
 ;; One refused upgrade, as the whole answer the server sends before it closes.
 (def- refused-upgrade ((port i64) (wire str)) -> str !io
@@ -350,8 +395,8 @@
       (send-fragments conn (cdr parts) nil))))
 
 ;; Fragmentation, including a character split across two fragments, and pings of the smallest and
-;; largest sizes a control frame allows. Each ping is answered before the next goes out, because the reader
-;; bounds the pongs it owes and a client that races them may lawfully be answered only once.
+;; largest sizes a control frame allows. Each ping is answered before the next goes out, which keeps the
+;; transcript to the sizes themselves; the raw paired case above covers pings sent in pairs.
 (def- fragment-cases ((conn ws/WsConn)) -> str !actors
   (let* ((body (w/pattern 90001 11))
          (parts (list (sub body 0 1) "" (sub body 1 40000) (sub body 40000 40001) (sub body 40001 90001)))
@@ -523,7 +568,7 @@
   (let* ((me (self))
          (srv (w/must "websocket listen" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (handler conn me)))))
          (port (ws/acr-ws-port srv))
-         (cases (cat (raw-cases port) (refusal-cases port) (order-cases port) (close-cases port)
+         (cases (cat (raw-cases port) (paired-cases port) (refusal-cases port) (order-cases port) (close-cases port)
                   (held-cases port) (actor-cases port)))
          (stopped (w/expect "websocket stop" (ws/acr-ws-stop srv) t))
          (gone (rebound-on-port? port 25))
