@@ -564,40 +564,69 @@
     (reverse acc)
     (distinct-notes (cdr dfs) fails (cons (fail-note (car dfs) fails) acc))))
 
+;; First k elements of xs, in order (all of xs when fewer). Tail-recursive, effect-free.
+(def- take-first (xs k acc)
+  (if (or (null xs) (fx<= k 0))
+    (reverse acc)
+    (take-first (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
 ;; All peer failures plus timeouts, in one diagnostic. nil when every peer is clean. Every captured
-;; failure is listed (identical repeats counted) and timeouts are counted separately, so neither can
-;; mask the other. Each drained late reply absorbs one timeout slot: the raw timeout count minus
-;; the drained count is the true missing count, so a late reply never reads as missing (it may
-;; still fail the separate latency check). Kept short (the runner truncates failure stderr) yet
-;; always carrying replies=, missing= and failures= when anything went wrong.
+;; failure is counted (identical repeats counted, distinct failures summarized) and timeouts are
+;; counted separately, so neither can mask the other. Each drained late reply absorbs one timeout
+;; slot: the raw timeout count minus the drained count (never below zero -- a drain that somehow
+;; over-counts cannot read as negative missing) is the true missing count, so a late reply never
+;; reads as missing (it may still fail the separate latency check). The whole line is bounded by
+;; construction (see the budget note at conc-stop): at most 2 distinct failure notes are spelled
+;; out, the rest collapse into " (+K more)" so the count is never lost.
 (def- peer-evidence (reps n)
   (let* ((raw-missing (count-timeouts reps 0))
          (drained (fx- (len reps) n))
-         (missing (fx- raw-missing drained))
+         (missing0 (fx- raw-missing drained))
+         (missing (if (fx< missing0 0) 0 missing0))
          (fails (peer-failures reps nil)))
     (if (and (fx= missing 0) (null fails))
       nil
-      (let ((replies (count-replies reps 0))
-            (fstr (if (null fails) "" (string-join (distinct-notes (distinct-failures fails nil) fails nil) "; "))))
+      (let* ((replies (count-replies reps 0))
+             (notes (distinct-notes (distinct-failures fails nil) fails nil))
+             (shown (take-first notes 2 nil))
+             (extra (fx- (len notes) (len shown)))
+             (fstr (if (null fails)
+                       ""
+                       (cat (string-join shown "; ")
+                            (if (fx> extra 0) (cat " (+" (str extra) " more)") "") ""))))
         (cat "replies=" (str replies) " missing=" (str missing)
              (if (null fails) "" (cat " failures=[" fstr "]")))))))
 
-;; One peer's compact timing segment (p=<id>:<dur>, dur in milliseconds, 'missing' for a timeout).
-;; Compact by design so the full peer list survives the runner's stderr truncation. Effect-free.
+;; One peer's compact timing segment (p=<id>:<dur>, dur in milliseconds, 'missing' for a true
+;; missing reply -- absorbed timeout placeholders never reach here, see peer-timing-segs).
+;; Compact by design so the peer list survives the runner's stderr truncation. Effect-free.
 (def- peer-timing-one (x)
   (if (eq x 'TIMEOUT)
     "missing"
     (cat "p=" (pid-short (nth 0 x)) ":" (str (/ (- (nth 2 x) (nth 1 x)) 1000000)))))
 
-;; Segments for every report, in arrival order. Tail-recursive, effect-free.
-(def- peer-timing-segs (xs acc)
-  (if (null xs)
-    (reverse acc)
-    (peer-timing-segs (cdr xs) (cons (peer-timing-one (car xs)) acc))))
+;; Segments for every report, in arrival order, except that `absorbed` TIMEOUT placeholders are
+;; dropped rather than printed as "missing": each is already counted inside missing= (a drained
+;; late reply filled that slot), so spelling it out again would contradict missing=0. Tail-recursive,
+;; effect-free.
+(def- peer-timing-segs (xs absorbed acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (fx> absorbed 0) (eq (car xs) 'TIMEOUT))
+     (peer-timing-segs (cdr xs) (fx- absorbed 1) acc))
+    (t
+     (peer-timing-segs (cdr xs) absorbed (cons (peer-timing-one (car xs)) acc)))))
 
-;; Format every collected peer timing (compact p=<id>:<dur> list, dur in milliseconds) for diagnostics.
-(def- fmt-peer-timings (reps)
-  (string-join (peer-timing-segs reps nil) ";"))
+;; Format the collected peer timings (compact p=<id>:<dur> list, dur in milliseconds) for
+;; diagnostics. Absorbed timeout placeholders are dropped (see peer-timing-segs) and at most 4
+;; segments are spelled out, the rest collapse into ";+K more" so the full count survives.
+(def- fmt-peer-timings (reps n)
+  (let* ((segs (peer-timing-segs reps (fx- (len reps) n) nil))
+         (shown (take-first segs 4 nil))
+         (extra (fx- (len segs) (len shown))))
+    (if (fx> extra 0)
+      (cat (string-join shown ";") ";+" (str extra) " more")
+      (string-join shown ";"))))
 
 ;; Stop srv twice in a row: both succeed, the second within 250 ms, with no stale notices and no descriptor leak.
 (def- seq-double-stop (label srv fds0) (!io !actors !dyn !fs-ro)
@@ -626,10 +655,20 @@
     (assert-ok self-label (http/acr-http-stop srv))
     ;; One reverse at the boundary puts reps in arrival order; elapsed is taken before any
     ;; diagnostic formatting so formatting time never inflates the measured stop latency.
+    ;; Whole-line budget by construction (the runner keeps at most 240 bytes of a failure's
+    ;; stderr head when stdout is present, 280 otherwise; the "LispError: t58 FAIL: " prefix is
+    ;; 21 bytes and the self-label worst is "conc double-stop self" 21 bytes): peer-evidence
+    ;; spells out at most 2 distinct failure notes (each at most 33 bytes: "raise:"+10 tail,
+    ;; optionally "+stale:"+10 tail) plus " (+K more)", so it is at most 110 bytes; the timings
+    ;; drop absorbed timeout placeholders and spell out at most 4 segments of at most 13 bytes
+    ;; (5-digit id, up to 4-digit duration) plus ";+K more", so they are at most 63 bytes. A
+    ;; failing self line is therefore at most 21 + 21 + 2 + 110 + 8 + 63 + 1 = 226 bytes, under
+    ;; both 240 and 280, so no count, failure, or timing is ever cut by the runner -- both are
+    ;; summarized with "+K more" instead. The fast line is shorter still.
     (let* ((reps (reverse (drain-stoppers (await-stoppers n 2000 nil))))
            (ms (/ (- (sys-time-ns) t0) 1000000))
            (bad (peer-evidence reps n))
-           (timings (fmt-peer-timings reps)))
+           (timings (fmt-peer-timings reps n)))
       (assert-ok (cat self-label ": " (if (null bad) "clean" bad) " peers=[" timings "]")
         (null bad))
       (assert-ok (cat fast-label " fast (" (str ms) " ms) peers=[" timings "]") (< ms 1000))))
