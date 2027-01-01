@@ -1643,9 +1643,10 @@
               ((fx= r -997) (vec (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
               (t (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))))))
 
-;; /bin/sh single-quoted form of s: every byte is literal except ' itself, which becomes '\''.
+;; /bin/sh single-quoted form of s: the whole string is single-quoted, so every byte is literal except ' itself,
+;; which becomes '\'' (close, escaped quote, reopen). Handles spaces, quotes, $, backticks and backslashes.
 (def- sh-quote ((s str) (i i64) (acc str)) -> str
-  (if (fx>= i (len s)) acc
+  (if (fx>= i (len s)) (cat acc "'")
     (let ((c (byte s i)))
       (sh-quote s (fx+ i 1) (if (fx= c 39) (cat acc "'\\''") (cat acc (sub s i (fx+ i 1))))))))
 
@@ -1655,7 +1656,7 @@
 ;; reads /proc/<pid>/task/[0-9]*/stat. Only built-in locks: no flock binary is needed. Returns (ok . skipped).
 (def- mt-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((relay (cat base "/mt-node"))
-         (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec " (sh-quote exe 0 "") " --call main -- --mt-node \"$@\"\n")))
+         (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec " (sh-quote exe 0 "'") " --call main -- --mt-node \"$@\"\n")))
          (_c (sh-run (list "chmod" "700" relay)))
          (bad (mt-locked-many relay base 0 10 (vec 0 0 0))))
     (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str (at bad 0)) " of 10 still held it, " (str (at bad 1)) " setup failures, " (str (at bad 2)) " post-kill I/O errors")
@@ -1698,14 +1699,43 @@
 ;; is still reaped. Runs the kill inside this same binary under prlimit (a tight descriptor limit), because the
 ;; running suite's own process has hundreds of thousands of slots to fill.
 (def- emfile-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
-  (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v prlimit") "") 0) 0))
-    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 under EMFILE: prlimit not found") (cons t t))
+  (if (or (not (fx= (at (sys-exec (list "sh" "-c" "command -v prlimit") "") 0) 0))
+          (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0)))
+    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 under EMFILE: prlimit or flock not found") (cons t t))
     (let* ((scr (cat base "/emfile-node"))
            (_w (write-file scr "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat 2>/dev/null || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
            (_c (sh-run (list "chmod" "700" scr)))
            (r (sh-run (list "prlimit" "--nofile=64" exe "--call" "main" "--" "--emfile-kill" scr (cat base "/ek")))))
       (cons (check (cat "kill -9 with no free slots answers -1 and still reaps the wrapper: " (cdr r))
         (and (fx= (car r) 0) (fx>= (string-find (cdr r) "EMFILE-CHECK ok" 0) 0))) nil))))
+
+;; Child for the masked-/proc check: launches a node that holds a lock the way a database does, then kills it with an
+;; empty /proc (mounted over it by the parent's unshare). The group scan cannot see the unreaped leader, so the kill
+;; must answer -1 and still reap the wrapper. Prints one MASKED-CHECK line and exits 0 only then. The reaped check
+;; waits the handle again: a reaped handle errors, a live one would answer here.
+(def- maskproc-kill-child ((scr str) (dir str)) -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch scr dir 1 0 1 1 nil 1024)))
+         (h (da/danproc-handle (must-proc (da/dist-alnr-proc cl 0 0))))
+         (held (fx= (probe-held (cat scr ".lock")) -11))
+         (k (da/dist-alnr-kill9 cl 0 0))
+         (reaped (match (res/from-try (xa-try (lambda () -> i64 (proc-wait h)))) ((res/Ok _) nil) ((res/Err _) t)))
+         (ok (and held (fx= (cdr k) -1) reaped)))
+    (progn (print (cat "MASKED-CHECK " (if ok "ok" "bad") " held=" (if held "t" "nil") " rc=" (str (cdr k)) " reaped=" (if reaped "t" "nil")))
+           (if ok 0 1))))
+
+;; dist-alnr-kill9 must not answer 137 from a scan that never saw the leader: with /proc masked (an empty tmpfs
+;; mounted over it in a user+mount namespace), the leader is an unreaped child of ours that /proc ought to show, and
+;; not seeing it must fail the teardown check (-1), never pass on the end of stdout. Skipped when unshare, mount or
+;; flock is unavailable.
+(def- maskproc-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (if (not (fx= (at (sys-exec (list "unshare" "-rm" "/bin/sh" "-c" "mount -t tmpfs none /proc && command -v flock") "") 0) 0))
+    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 with masked /proc: unshare, mount or flock unavailable") (cons t t))
+    (let* ((scr (cat base "/maskproc-node"))
+           (_w (write-file scr "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat 2>/dev/null || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
+           (_c (sh-run (list "chmod" "700" scr)))
+           (r (sh-run (list "unshare" "-rm" "/bin/sh" "-c" (cat "mount -t tmpfs none /proc && exec " (sh-quote exe 0 "'") " --call main -- --maskproc-kill " (sh-quote scr 0 "'") " " (sh-quote (cat base "/mp") 0 "'"))))))
+      (cons (check (cat "kill -9 with masked /proc answers -1 and still reaps the wrapper: " (cdr r))
+        (and (fx= (car r) 0) (fx>= (string-find (cdr r) "MASKED-CHECK ok" 0) 0))) nil))))
 
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
@@ -1714,7 +1744,8 @@
          (lk (locked-phase base))
          (mt (mt-phase exe base))
          (em (emfile-phase exe base))
-         (lp (and (car np) (car ig) (car lk) (car mt) (car em) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
+         (mp (maskproc-phase exe base))
+         (lp (and (car np) (car ig) (car lk) (car mt) (car em) (car mp) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1729,7 +1760,7 @@
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
     (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw wp fr (car fp) (car fd))
-          (or (cdr np) (cdr ig) (cdr lk) (cdr mt) (cdr em) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
+          (or (cdr np) (cdr ig) (cdr lk) (cdr mt) (cdr em) (cdr mp) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 ;; The final pkill sweep matches by command line on the unique mktemp path (regex-escaped via re-esc-from).
@@ -1779,6 +1810,8 @@
           ((and (not (null args)) (equal (car args) "--mt-node")) (mt-node-main (cdr args)))
           ((and (fx= (len args) 3) (equal (car args) "--emfile-kill"))
            (emfile-kill-child (nth 1 args) (nth 2 args)))
+          ((and (fx= (len args) 3) (equal (car args) "--maskproc-kill"))
+           (maskproc-kill-child (nth 1 args) (nth 2 args)))
           ((and (fx= (len args) 2) (equal (car args) "--dir-fresh"))
            (dir-fresh-child (sys-readlink "/proc/self/exe") (nth 1 args)))
           ((and (fx= (len args) 1) (equal (car args) "--chattr-dash"))
