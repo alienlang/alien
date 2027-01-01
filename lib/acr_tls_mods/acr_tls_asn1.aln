@@ -98,11 +98,21 @@
       ((r/Err _) nil)))
 
   ;; Load the conventional system CA bundle, preferring Debian-style then Red Hat-style paths.
+  ;; Try conventional system CA bundle paths in order, returning the first non-empty file.
+  (def- try-ca-paths ((paths (list str))) -> str (!fs-ro !try)
+    (if (null paths)
+      ""
+      (let ((res (xa-try (lambda () (read-file (car paths))))))
+        (if (and (eq (at res 0) 'ok) (fx> (len (at res 1)) 0))
+          (at res 1)
+          (try-ca-paths (cdr paths))))))
+
+  ;; Load the conventional system CA bundle (Debian, RHEL, macOS/BSD/Alpine, openSUSE).
   (def pem-load-system-ca () -> str (!fs-ro !try)
-    (let ((first (xa-try (lambda () (read-file "/etc/ssl/certs/ca-certificates.crt")))))
-      (if (eq (at first 0) 'ok) (at first 1)
-        (let ((second (xa-try (lambda () (read-file "/etc/pki/tls/certs/ca-bundle.crt")))))
-          (if (eq (at second 0) 'ok) (at second 1) "")))))
+    (try-ca-paths (list "/etc/ssl/certs/ca-certificates.crt"
+                        "/etc/pki/tls/certs/ca-bundle.crt"
+                        "/etc/ssl/cert.pem"
+                        "/etc/ssl/ca-bundle.pem")))
 
   ;; Convert a parsed x509/X509PrivateKey into the TLS key pair ('p256/'ed25519/'mldsaNN . raw-secret).
   (def- map-private-key ((k x509/X509PrivateKey)) -> (? (pair sym str))
