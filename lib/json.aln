@@ -1493,12 +1493,6 @@
     (let ((sd (if (fx< start-depth 0) 0 start-depth)))
       (write-top val sd nil)))
 
-  ;; Normalize JSON in map key order and reject duplicate decoded keys at every depth.
-  ;; Fractions and exponents use binary64. This does not implement RFC 8785.
-  (def normalize-unique ((s str)) -> (pair bool str)
-    (let ((parsed (parse-unique s)))
-      (if (car parsed) (try-stringify-at-depth (cdr parsed) 0) (cons nil (json-node (cdr parsed))))))
-
   ;; Serializes any Alien value to RFC 8259 JSON (non-finite floats -> null, depth <= 128, coerced keys deduplicated).
   (def (stringify a) ((val a)) -> str
     (let ((res (write-top val 0 nil))) (if (car res) (cdr res) (error (cdr res)))))
@@ -1722,4 +1716,10 @@
 
   ;; Cold helper converting prefix vector vs into reversed list for obj-arr-end (0 hot-path alloc/code).
   (def- (vec-to-rev-list v) ((vs (vec v)) (i i64) (n i64) (acc (list v))) -> (list v)
-    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc)))))
+    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc))))
+
+  ;; Normalize JSON in map key order and reject duplicate decoded keys at every depth.
+  ;; Fractions and exponents use binary64. This does not implement RFC 8785.
+  (def normalize-unique ((s str)) -> (pair bool str)
+    (let ((parsed (parse-unique s)))
+      (if (car parsed) (try-stringify-at-depth (cdr parsed) 0) (cons nil (json-node (cdr parsed)))))))
