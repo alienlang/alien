@@ -1433,7 +1433,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **DELETE** (628 lines). Anchor: `pairwise_distinct_disjoint` at line 197.
 
-- Target: `ext/ml/moe/moe_plan_leaves.aln`.
+- Target: `ext/ml/rt_aln/engines/engine_moe_plan.als`.
 - Existing check: `tests/ml/llm/m39_moe_cuda_pure_aln_test.aln`.
 - ABI and launch controls exist. Enumerate aligned and overflowing region products, compare each workspace
   interval and high-water mark with widened arithmetic, and require undersized storage rejection.
