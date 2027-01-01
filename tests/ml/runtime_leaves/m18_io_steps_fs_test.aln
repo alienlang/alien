@@ -33,14 +33,15 @@
     (check! (cat label " (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (at r 1)))
 
-;; Objects of ext/ml/build except the two modules this suite builds privately and the FFI-only ones.
+;; Objects of ext/ml/build except the two modules this suite builds privately, the FFI-only ones, and the
+;; Vulkan dispatch object, whose vkdisp_* imports only resolve through the alias flags its builders add.
 (def- other-objs ((rem (list str)) (acc (list str))) -> (list str)
   (if (null rem) acc
     (let ((nm (car rem)))
       (other-objs (cdr rem)
                   (if (and (s/ends-with nm ".o") (not (superseded-w3a? nm)) (not (s/contains nm "rt_st_bulkio_leaves"))
                            (not (s/contains nm "rt_w8e_io_ckpt_leaves_")) (not (s/contains nm "rt_dlpack_leaves"))
-                           (not (s/contains nm "rt_dw_stream_leaves")))
+                           (not (equal nm "rt_vulkan_dispatch.o")) (not (s/contains nm "rt_dw_stream_leaves")))
                     (cons (sh/path-join "ext/ml/build" nm) acc)
                     acc)))))
 

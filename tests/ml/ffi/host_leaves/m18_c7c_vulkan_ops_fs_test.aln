@@ -24,9 +24,10 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.vulkan_dispatch_build :as vd)
+(import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
-(import ml_ffi_pure_helpers :only (rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
+(import ml_ffi_pure_helpers :only (count-lines-loop rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
 (import ml_ffi_str_pure_helpers :only (collect-elf-globals))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
@@ -969,9 +970,11 @@
 ;; Pins the dispatch version script and the auditor that reads its result back.
 ;; The checked-in script must match the text derived from the operation list, hidden
 ;; ELF links must carry it in both builders, and a visible driver link must not.
-(def- dispatch-version-script! () -> bool (!io !fs-ro)
+(def- dispatch-version-script! () -> bool (!io !fs !fs-ro !exec)
   (let* ((mk (read-file "Makefile"))
-         (flag (cat "-Wl,--version-script=" (vd/version-script-rel))))
+         (flag (cat "-Wl,--version-script=" (vd/version-script-rel)))
+         (wrapped (rb/with-cpu-leaves (list "cc" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+                                            "ext/ml/alien_ml_rt.c" flag "-o" "x"))))
     (chk! "dispatch operation list still has 19 adapter aliases" (fx= (len (vd/ops)) 19))
     (chk! "checked-in version script matches the operation list exactly"
           (equal (read-file (vd/version-script-rel)) (vd/version-script-text)))
@@ -980,6 +983,11 @@
     (chk! "visible driver and Darwin links take no version script"
           (and (null (member flag (vd/link-flags nil "d.o" "")))
                (null (member flag (vd/link-flags t "d.o" (vd/version-script-rel))))))
+    ;; The caller spelled the script relative to the checkout and the builder hangs its own off
+    ;; the absolute root, so this only holds when flag identity compares version scripts by name.
+    (chk! "wrapping an argv that already carries the dispatch script keeps exactly one version script"
+          (and (s/contains (string-join wrapped " ") "rt_vulkan_dispatch.o")
+               (fx= (count-lines-loop wrapped "--version-script=" 0) 1)))
     (chk! "Makefile dispatch object keeps the leaf-object variable shape"
           (and (s/contains mk "ML_VK_DISP_LEAVES_O :=")
                (not (s/contains mk "$(ML_VK_DISP_O)"))

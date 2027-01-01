@@ -76,13 +76,14 @@
       (if (fx< (length objs) 50) (error "the runtime objects are not built: run make ml-runtime")
         (objects-of (rb/with-cpu-leaves (append cc (append (rb/cpu-leaf-defs) (cons "ext/ml/alien_ml_rt.c" objs))))))))
 
-  ;; The objects among names, as paths, last first.
+  ;; The objects among names, as paths, last first. The Vulkan dispatch object stays out, because its
+  ;; vkdisp_* imports only resolve through the alias flags its builders add.
   (def- kept ((names (list str)) (acc (list str))) -> (list str)
     (if (null names) acc
       (let ((nm (car names)))
         (kept (cdr names)
           (if (and (s/ends-with nm ".o") (not (s/contains nm "rt_dlpack_leaves")) (not (s/contains nm "rt_dw_stream_leaves"))
-                   (not (superseded-w3a? nm)))
+                   (not (equal nm "rt_vulkan_dispatch.o")) (not (superseded-w3a? nm)))
             (cons (sh/path-join "ext/ml/build" nm) acc) acc)))))
   ;; The object files of a compiler command.
   (def- objects-of ((argv (list str))) -> (list str)

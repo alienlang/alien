@@ -483,7 +483,8 @@
       (print "[SKIP] Gate 2: no C compiler found"))
     t))
 
-;; Collects all built freestanding leaf .o files from the runtime build directory.
+;; Collects all built freestanding leaf .o files from the runtime build directory. The Vulkan dispatch
+;; object stays out, because its vkdisp_* imports only resolve through the alias flags its builders add.
 (def- collect-ml-objs ((dir str) (names (list str)) (acc (list str))) -> (list str)
   (if (null names)
     (reverse acc)
@@ -491,6 +492,7 @@
       (if (and (s/ends-with nm ".o")
                (not (s/starts-with nm "."))
                (not (equal nm "rt_c7b_recsys_e2e_leaves.o"))
+               (not (equal nm "rt_vulkan_dispatch.o"))
                (not (equal nm "rt_recsys_e2e_leaves.o")))
         (collect-ml-objs dir (cdr names) (cons (sh/path-join dir nm) acc))
         (collect-ml-objs dir (cdr names) acc)))))

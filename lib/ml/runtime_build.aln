@@ -637,9 +637,14 @@
       (t (splice-after-first-c (cdr argv) flags (cons (car argv) acc)))))
 
   ;; Identity of a flag for already-wired checks: an object file by its basename (every leaf object has a unique name, and
-  ;; the same object may be spelled with a relative or an absolute path), any other flag by itself.
+  ;; the same object may be spelled with a relative or an absolute path), a version script by the basename of its path (a
+  ;; caller may spell the dispatch script relative to the checkout while this builder hangs it off the absolute root, and
+  ;; two anonymous scripts in one link don't survive GNU BFD), any other flag by itself.
   (def- flag-key ((flag str)) -> str !fs-ro
-    (if (s/ends-with flag ".o") (sh/basename flag) flag))
+    (let* ((mark "--version-script=") (i (s/index-of flag mark)))
+      (cond ((s/ends-with flag ".o") (sh/basename flag))
+            ((fx>= i 0) (cat mark (sh/basename (sub flag (fx+ i (len mark)) (len flag)))))
+            (t flag))))
 
   ;; Keeps the flags whose key argv lacks, so wrapping an argv that wires some leaves is idempotent.
   (def- unwired-flags ((flags (list str)) (argv (list str))) -> (list str) !fs-ro
