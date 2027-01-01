@@ -18,6 +18,14 @@
 ;;; set up run directly: a truncated mapping, which must answer ERR_IO instead of SIGBUS, and a
 ;;; CUDA, poisoned or blob-full session.
 ;;;
+;;; Transfers and KV pools get a daemon of their own, with values read back byte for byte rather
+;;; than handles and metadata alone. All six are meaningful without a device: the transfers stage
+;;; host bytes through inline hex or a session blob, and the C daemon makes the KV pair CPU-only.
+;;; 512 bytes stay inline and 513 spill, 4096 upload inline and 4097 refuse before the hex, and a
+;;; sparse blob past 4 GiB refuses without anyone writing 4 GiB. Two things a socket client can't
+;;; set up run directly: a truncated mapping, which must answer ERR_IO instead of SIGBUS, and a
+;;; CUDA, poisoned or blob-full session.
+;;;
 ;;; Later daemons cover what one session can't. A batch that poisons the session ends it, the
 ;;; startup pool cap and the FILE_READ roots come from the environment, a killed daemon's
 ;;; directory and blob have to go at the next start, a relative TMPDIR has to be ignored,
