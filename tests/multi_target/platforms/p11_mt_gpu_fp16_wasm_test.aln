@@ -733,7 +733,7 @@
                 (p11-run (append (list cc "-std=c99" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                                        "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" gen-dir)
                                        "-Iext/ml" csrc "ext/ml/rt_vulkan_ops.c")
-                                 (vd/link-flags (equal (s/trim (nth 1 (p11-run (list "uname" "-s")))) "Darwin") disp-o)
+                                 (vd/link-flags (equal (s/trim (nth 1 (p11-run (list "uname" "-s")))) "Darwin") disp-o (vd/version-script-rel))
                                  (list spv-o vkops-o "-o" exe "-ldl" "-lm")))
                 (list 1 "" (str (cdr bd)))))
            (s0 (p11-check s-em "Vulkan C99 -Wall -Wextra -Werror harness build (rt_vulkan_ops.c + dispatch leaf)"

@@ -48,7 +48,8 @@
   (def kernel-source-files ((kdir str)) -> (list str) !fs-ro
     (if (sh/dir-p kdir) (s/sort-strings (keep-if mp/alien-source-p (mp/library-files kdir) nil)) nil))
 
-  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, the ext/ml/kernels sources and their topic folders, complete
+  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, the ext/ml/kernels sources and their topic folders plus
+  ;; the dispatch version script when the tree carries one, complete
   ;; emitter/builder lib deps, resolved leaf tools, safe-discovered host C compilers + subtools + env, mode, the W1C
   ;; CPU leaf recipe, and host ISA.
   (def compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
@@ -69,6 +70,10 @@
            (parts (cons mode-tag
                         (append (rbc/hash-rt-sources-loop src-dir "" c-h-files nil)
                                 (rbc/hash-rt-sources-loop kdir "kernels/" k-files nil)
+                                ;; The version script localizes the dispatch aliases, so editing it changes the
+                                ;; linked daemon even though it isn't a kernel source. A tree that predates the
+                                ;; dispatch leaf has no script, and the loop simply leaves it out.
+                                (rbc/hash-rt-sources-loop kdir "kernels/" (list "rt_vulkan_dispatch.map") nil)
                                 (rbc/hash-lib-deps repo-root lib-deps)
                                 (rbc/leaf-tool-entries (rbc/leaf-toolchain repo-root))
                                 (rbc/host-toolchain-entries asan-p)))))
@@ -227,14 +232,19 @@
   ;; Builds the Vulkan dispatch leaf into ptx-dir with the resolved alien of tc: (ok . link-flags),
   ;; (ok . nil) for a tree that predates the leaf, or (err . msg) when the header needs it and it is gone.
   (def- vulkan-dispatch-flags ((repo-root str) (tc any) (ptx-dir str)) -> (pair sym any) (!fs-ro !exec)
-    (let ((src (sh/path-join repo-root (vd/source-rel))) (hdr (sh/path-join repo-root "ext/ml/rt_vulkan_dispatch.h")))
+    (let ((src (sh/path-join repo-root (vd/source-rel))) (hdr (sh/path-join repo-root "ext/ml/rt_vulkan_dispatch.h"))
+          (script (sh/path-join repo-root (vd/version-script-rel))))
       (cond
         ((and (not (sh/file-p src)) (not (sh/file-p hdr))) (cons 'ok nil))
         ((not (sh/file-p src)) (cons 'err (cat "emit-ptx-overlays: " hdr " needs the dispatch leaf, but " src " is missing")))
+        ;; Without the script an ELF shared library would export every --defsym alias, so a
+        ;; tree with the leaf but no script fails here instead of linking a wider surface.
+        ;; The path hangs off repo-root, because a caller can build another checkout.
+        ((not (sh/file-p script)) (cons 'err (cat "emit-ptx-overlays: " src " needs its version script, but " script " is missing")))
         ((null (at tc 1)) (cons 'err "emit-ptx-overlays: alien required for the Vulkan dispatch leaf"))
         (t (let* ((obj (sh/path-join ptx-dir "rt_vulkan_dispatch.o"))
                   (r (vd/build-object (str (at tc 1)) src obj "" "" t)))
-             (if (eq (car r) 'ok) (cons 'ok (vd/link-flags (darwin-host-p) obj)) r))))))
+             (if (eq (car r) 'ok) (cons 'ok (vd/link-flags (darwin-host-p) obj script)) r))))))
 
   ;; Emits Pure-Alien PTX overlays and/or freestanding W2/W4 leaf objects into an existing non-symlink directory out-dir.
   ;; Callers union several single-batch leaf-only selectors, so those never carry the CPU leaves; "w2", "w2+w4" and every
@@ -742,53 +752,58 @@
       (if (not (eq (car ov) 'ok))
         ov
         (let* ((ptx-dir (car (cdr ov)))
-               (disp (vulkan-dispatch-flags repo-root (rbc/leaf-toolchain repo-root) ptx-dir))
-               (ptx-flags (if (eq (car disp) 'ok) (append (cdr (cdr ov)) (cdr disp)) (cdr (cdr ov))))
-               (tok (s/bytes-to-hex (sys-random-bytes 8)))
-               (tmp-out (cat out-path ".tmp." tok))
-               (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
-               (r1 (try-compile-pass ccs src-path tmp-out asan-p t t ptx-flags "no compiler succeeded"))
-               (canonical-p (eq (car r1) 'ok))
-               (r2 (if (or canonical-p asan-p) r1
-                     (try-compile-pass ccs src-path tmp-out asan-p t nil ptx-flags (str (cdr r1)))))
-               (res (if (eq (car r2) 'ok) r2
-                      (try-compile-pass ccs src-path tmp-out asan-p nil nil ptx-flags (str (cdr r2)))))
-               (_uo (sys-unlink tmp-obj))
-               (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
-          (cond
-            ((not (eq (car disp) 'ok)) (sys-unlink tmp-out) disp)
-            ((not (eq (car res) 'ok)) (sys-unlink tmp-out) res)
-            (t
-             (let ((post-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p)))
-               (if (not (equal post-hash src-hash))
-                 (progn (sys-unlink tmp-out)
-                        (cons 'err "rt-build-daemon: sources or compiler changed during build; refusing to publish mixed-version daemon"))
-                 (let ((bin-hash (rbc/safe-file-sha256-hex tmp-out)))
-                   (cond
-                     ((not (stringp bin-hash))
-                      (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: cannot hash built binary " tmp-out))))
-                     ((not canonical-p)
-                      ;; Fallback portable/-O2 pass: publish binary for this run without writing a permanent canonical sidecar
-                      ;; so a transient -O3/-march=native failure never poisons the cache key permanently.
-                      (if (sys-rename tmp-out out-path)
-                        (progn (sys-unlink sidecar-path) (cons 'ok out-path))
-                        (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))
-                     (t
-                      (let ((tmp-sc (rbc/stage-sidecar-tmp sidecar-path (cat src-hash ":" (str bin-hash) "\n"))))
-                        (cond
-                          ((not (stringp tmp-sc))
-                           (sys-unlink tmp-out)
-                           (cons 'err (cat "rt-build-daemon: failed to stage sidecar " sidecar-path)))
-                          ((not (sys-rename (str tmp-sc) sidecar-path))
-                           (sys-unlink (str tmp-sc)) (sys-unlink tmp-out)
-                           (cons 'err (cat "rt-build-daemon: atomic sidecar rename failed for " sidecar-path)))
-                          ((not (sys-rename tmp-out out-path))
-                           (sys-unlink tmp-out) (sys-unlink sidecar-path)
-                           (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))
-                          (t
-                           (rbc/sweep-stale-tmps out-path sidecar-path is-repo)
-                           (if is-repo (rbc/prune-old-repo-daemons (sh/dirname out-path) out-path asan-p) nil)
-                           (cons 'ok out-path)))))))))))))))
+               (disp (vulkan-dispatch-flags repo-root (rbc/leaf-toolchain repo-root) ptx-dir)))
+          ;; A dispatch failure ends the build here. The old shape compiled the daemon
+          ;; without the leaf first and only reported the error afterward, so a broken
+          ;; leaf still paid for up to three full compiler passes on a daemon it then
+          ;; threw away.
+          (if (not (eq (car disp) 'ok))
+            (progn (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil) disp)
+            (let* ((ptx-flags (append (cdr (cdr ov)) (cdr disp)))
+                   (tok (s/bytes-to-hex (sys-random-bytes 8)))
+                   (tmp-out (cat out-path ".tmp." tok))
+                   (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
+                   (r1 (try-compile-pass ccs src-path tmp-out asan-p t t ptx-flags "no compiler succeeded"))
+                   (canonical-p (eq (car r1) 'ok))
+                   (r2 (if (or canonical-p asan-p) r1
+                         (try-compile-pass ccs src-path tmp-out asan-p t nil ptx-flags (str (cdr r1)))))
+                   (res (if (eq (car r2) 'ok) r2
+                          (try-compile-pass ccs src-path tmp-out asan-p nil nil ptx-flags (str (cdr r2)))))
+                   (_uo (sys-unlink tmp-obj))
+                   (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
+              (cond
+                ((not (eq (car res) 'ok)) (sys-unlink tmp-out) res)
+                (t
+                 (let ((post-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p)))
+                   (if (not (equal post-hash src-hash))
+                     (progn (sys-unlink tmp-out)
+                            (cons 'err "rt-build-daemon: sources or compiler changed during build; refusing to publish mixed-version daemon"))
+                     (let ((bin-hash (rbc/safe-file-sha256-hex tmp-out)))
+                       (cond
+                         ((not (stringp bin-hash))
+                          (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: cannot hash built binary " tmp-out))))
+                         ((not canonical-p)
+                          ;; Fallback portable/-O2 pass: publish binary for this run without writing a permanent canonical sidecar
+                          ;; so a transient -O3/-march=native failure never poisons the cache key permanently.
+                          (if (sys-rename tmp-out out-path)
+                            (progn (sys-unlink sidecar-path) (cons 'ok out-path))
+                            (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))
+                         (t
+                          (let ((tmp-sc (rbc/stage-sidecar-tmp sidecar-path (cat src-hash ":" (str bin-hash) "\n"))))
+                            (cond
+                              ((not (stringp tmp-sc))
+                               (sys-unlink tmp-out)
+                               (cons 'err (cat "rt-build-daemon: failed to stage sidecar " sidecar-path)))
+                              ((not (sys-rename (str tmp-sc) sidecar-path))
+                               (sys-unlink (str tmp-sc)) (sys-unlink tmp-out)
+                               (cons 'err (cat "rt-build-daemon: atomic sidecar rename failed for " sidecar-path)))
+                              ((not (sys-rename tmp-out out-path))
+                               (sys-unlink tmp-out) (sys-unlink sidecar-path)
+                               (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))
+                              (t
+                               (rbc/sweep-stale-tmps out-path sidecar-path is-repo)
+                               (if is-repo (rbc/prune-old-repo-daemons (sh/dirname out-path) out-path asan-p) nil)
+                               (cons 'ok out-path)))))))))))))))))
 
   ;; Single-flight miss path: holds an exclusive O_NOFOLLOW/CLOEXEC flock on lock-path (mode 0666 masked by umask so
   ;; group-writable checkouts cooperate cleanly), rechecks src-hash and cache under lock, selects compilers under lock,

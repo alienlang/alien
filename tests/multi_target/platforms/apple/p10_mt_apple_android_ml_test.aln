@@ -293,8 +293,11 @@
               (let ((r (vd/build-object al (vd/source-rel) (cat tmp "/p10disp.o") (native-target) "" nil)))
                 (list (if (eq (car r) 'ok) 0 1) "" (if (eq (car r) 'ok) "" (str (cdr r)))))
               o))
+         ;; The dispatch leaf above is visible and this link takes -rdynamic with no
+         ;; version script, because the audit below reads rt_vulkan_run_job out of the
+         ;; dynamic table the way a loader would.
          (l (if (and (fx= (nth 0 da) 0) (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
-              (p10-run (append (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o")) (vd/link-flags (equal (native-target) "aarch64-apple-darwin") (cat tmp "/p10disp.o")) (list spv-o vkops-o neon-o)
+              (p10-run (append (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o")) (vd/link-flags (equal (native-target) "aarch64-apple-darwin") (cat tmp "/p10disp.o") "") (list spv-o vkops-o neon-o)
                                (append (if (equal (native-target) "aarch64-apple-darwin") nil (list "-rdynamic" "-Wl,--hash-style=both"))
                                        (list "-o" exe "-ldl" "-lm" "-pthread"))))
               (list 1 "" ""))))

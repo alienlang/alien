@@ -8,7 +8,8 @@
 ;;;           exact 17/17 vkops_* census (ELF64 HIDDEN + Mach-O 64 LC_SYMTAB N_PEXT), 0 w3_* leaks.
 ;;;   Gate 2: --batch-w2 c7c / vk-ops emits -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + .o;
 ;;;           --batch-w2 w1b omits it; runtime binary freshness + .o.sha256 sidecar +
-;;;           17/17 .symtab + 0/17 .dynsym leaks in libalien_ml_rt.so & alien-ml-rt.
+;;;           17/17 .symtab + 0 .dynsym leaks in libalien_ml_rt.so & alien-ml-rt, where
+;;;           the dynamic audit covers vkops_*, every vkdisp_* alias and rt_vulkan_run_job.
 ;;;   Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES -> #error on
 ;;;           ext/ml/rt_vulkan_ops.c, the dispatch leaf on four targets, plus GCC/Clang -Werror matrix.
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
@@ -207,9 +208,10 @@
         (s4 (path-mtime "ext/ml/kernels/rt_vulkan_dispatch.als"))
         (s5 (path-mtime "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln"))
         (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
-        (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
-    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0) (fx<= s7 0)
-        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6) (fx< mt s7))))
+        (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln"))
+        (s8 (path-mtime "ext/ml/kernels/rt_vulkan_dispatch.map")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0) (fx<= s7 0) (fx<= s8 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6) (fx< mt s7) (fx< mt s8))))
 
 ;; Verifies a built leaf .o object matches its sibling .o.sha256 sidecar on disk.
 (def- verify-leaf-sidecar! ((obj str)) -> bool (!fs-ro !exec)
@@ -263,6 +265,12 @@
                 (new-loc (if bind-ok (put loc-m nm t) loc-m)))
            (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
 
+;; True when nm must never appear in a dynamic table: an ops leaf, any dispatch alias,
+;; or the dispatch entry itself. The --defsym aliases aren't in the leaf object at all,
+;; so an audit that only knew vkops_* once let all of them into the shared library.
+(def- dyn-leak-p ((nm str)) -> bool
+  (or (s/starts-with nm "vkops_") (s/starts-with nm "vkdisp_") (equal nm "rt_vulkan_run_job")))
+
 ;; Scans one ELF64 symbol table section (sh_type 11 SHT_DYNSYM or 2 SHT_SYMTAB) in Pure Alien.
 ;; Returns (cons err-msg sym-map) where sym-map collects defined matching symbols.
 (def- elf-scan-symsec ((b str) (soff i64) (ssz i64) (entsz i64) (stroff i64) (strlim i64)
@@ -277,14 +285,16 @@
              (bind (fxshr st-info 4))
              (vis (fxand st-other 3))
              (defd (not (fx= st-shndx 0)))
-             (raw-nm (if (and defd (fx< (fx+ stroff st-name) strlim))
+             ;; An undefined dynamic entry counts too, so the name is read either way.
+             ;; A runtime that imported a dispatch name would be just as wrong.
+             (raw-nm (if (fx< (fx+ stroff st-name) strlim)
                        (rd-cstr b (fx+ stroff st-name) strlim (fx+ stroff st-name)) ""))
              (nm (if (s/contains raw-nm "@") (car (s/split-str raw-nm "@")) raw-nm)))
         (cond
           ((and defd (s/starts-with nm "spv_as_vk_"))
            (cons (cat "ELF64 contains dead spv_as_vk_* symbol: " nm) acc))
-          ((and is-dyn defd (s/starts-with nm "vkops_"))
-           (cons (cat "ELF64 .dynsym leaks vkops_* symbol: " nm) acc))
+          ((and is-dyn (dyn-leak-p nm))
+           (cons (cat "ELF64 .dynsym leaks hidden symbol: " nm) acc))
           (t
            (let* ((ok (and (not is-dyn) defd
                            (if want-local (fx= bind 0) (or (fx= bind 0) (fx= vis 2)))))
@@ -371,6 +381,8 @@
                              (cond
                                ((not (fx= (at rn 0) 0)) (cat "nm -D failed on " bin))
                                ((s/contains (at rn 1) "vkops_") (cat bin " nm -D leaks vkops_*"))
+                               ((s/contains (at rn 1) "vkdisp_") (cat bin " nm -D leaks vkdisp_*"))
+                               ((s/contains (at rn 1) "rt_vulkan_run_job") (cat bin " nm -D leaks rt_vulkan_run_job"))
                                ((s/contains (at rn 1) "spv_as_vk_") (cat bin " nm -D leaks spv_as_vk_*"))
                                (t ""))))))))))))))))))
 
@@ -944,8 +956,48 @@
     (print "[OK] Gate 1: 3-target x86-64 ELF64 + AArch64 ELF64 + AArch64 Mach-O64 (17/17 vkops_* HIDDEN/N_PEXT, 0 UND, 0 relocs)")
     (cons host-o mac-o)))
 
+;; One synthetic ELF64 dynamic entry for nm, defined when shndx isn't zero, with its
+;; string table right behind it. This lets Gate 2 prove the auditor refuses a dispatch
+;; name even on a host where no runtime artifact has been built yet.
+(def- synth-dyn-err ((nm str) (shndx i64)) -> str
+  (let* ((strtab (cat (s/hex-to-bytes "00") nm (s/hex-to-bytes "00")))
+         (ent (cat (u32-le-bytes 1) (s/hex-to-bytes "1200") (sub (u32-le-bytes shndx) 0 2)
+                   (s/hex-to-bytes "00000000000000000000000000000000")))
+         (b (cat ent strtab)))
+    (car (elf-scan-symsec b 0 24 24 24 (len b) t t 0 (map)))))
+
+;; Pins the dispatch version script and the auditor that reads its result back.
+;; The checked-in script must match the text derived from the operation list, hidden
+;; ELF links must carry it in both builders, and a visible driver link must not.
+(def- dispatch-version-script! () -> bool (!io !fs-ro)
+  (let* ((mk (read-file "Makefile"))
+         (flag (cat "-Wl,--version-script=" (vd/version-script-rel))))
+    (chk! "dispatch operation list still has 19 adapter aliases" (fx= (len (vd/ops)) 19))
+    (chk! "checked-in version script matches the operation list exactly"
+          (equal (read-file (vd/version-script-rel)) (vd/version-script-text)))
+    (chk! "hidden ELF link flags carry the version script as one linker word"
+          (not (null (member flag (vd/link-flags nil "d.o" (vd/version-script-rel))))))
+    (chk! "visible driver and Darwin links take no version script"
+          (and (null (member flag (vd/link-flags nil "d.o" "")))
+               (null (member flag (vd/link-flags t "d.o" (vd/version-script-rel))))))
+    (chk! "Makefile dispatch object keeps the leaf-object variable shape"
+          (and (s/contains mk "ML_VK_DISP_LEAVES_O :=")
+               (not (s/contains mk "$(ML_VK_DISP_O)"))
+               (not (s/contains mk "ML_VK_DISP_O :="))))
+    (chk! "Makefile ELF dispatch flags pair the aliases with the version script"
+          (s/contains mk "-Wl,--defsym=rt_vulkan_run_job=vkdisp_run_job -Wl,--version-script=$(ML_VK_DISP_MAP)"))
+    (chk! "dynamic auditor refuses defined and undefined dispatch names"
+          (and (s/contains (synth-dyn-err "vkdisp_alloc" 1) ".dynsym leaks hidden symbol: vkdisp_alloc")
+               (s/contains (synth-dyn-err "vkdisp_alloc" 0) ".dynsym leaks hidden symbol: vkdisp_alloc")
+               (s/contains (synth-dyn-err "rt_vulkan_run_job" 1) ".dynsym leaks hidden symbol: rt_vulkan_run_job")
+               (s/contains (synth-dyn-err "vkops_job_check" 1) ".dynsym leaks hidden symbol: vkops_job_check")
+               (equal (synth-dyn-err "alien_ml_ffi_create" 1) "")))
+    (print "[OK] Gate 2 (version script): script matches the 19 aliases plus both entries, hidden links carry it, and the dynamic auditor refuses vkdisp_*/rt_vulkan_run_job")
+    t))
+
 ;; Gate 2: verifies --batch-w2 c7c / vk-ops / w1b selectors and magic-byte runtime binary audit.
 (def- gate2-batch-and-rt-audit! ((tmp str) (mac-o str)) -> bool (!io !fs !fs-ro !exec !try)
+  (dispatch-version-script!)
   (let* ((ar (find-tool "alien-run"))
          (al (find-tool "alien"))
          (comp (find-tool "alien-compiler"))
@@ -1004,18 +1056,18 @@
         (print "[SKIP] Gate 2 (runtime exe): ext/ml/build/alien-ml-rt missing or stale")
         (progn
           (audit-rt-bin! rt nil syms)
-          (print "[OK] Gate 2 (runtime exe): ext/ml/build/alien-ml-rt audited cleanly (17/17 hidden vkops_*, 0 dynamic leaks, 0 spv_as_vk_*)")))
+          (print "[OK] Gate 2 (runtime exe): ext/ml/build/alien-ml-rt audited cleanly (17/17 hidden vkops_*, 0 vkops_*/vkdisp_*/rt_vulkan_run_job dynamic leaks, 0 spv_as_vk_*)")))
       (if (artifact-stale-p so)
         (print "[SKIP] Gate 2 (shared lib): ext/ml/build/libalien_ml_rt.so missing or stale")
         (progn
           (audit-rt-bin! so t syms)
-          (print "[OK] Gate 2 (shared lib): ext/ml/build/libalien_ml_rt.so audited cleanly (17/17 hidden vkops_*, 0 dynamic leaks, 0 spv_as_vk_*)")))
+          (print "[OK] Gate 2 (shared lib): ext/ml/build/libalien_ml_rt.so audited cleanly (17/17 hidden vkops_*, 0 vkops_*/vkdisp_*/rt_vulkan_run_job dynamic leaks, 0 spv_as_vk_*)")))
       (if (sh/file-p dylib)
         (if (artifact-stale-p dylib)
           (print "[SKIP] Gate 2 (optional dylib): ext/ml/build/libalien_ml_rt.dylib is stale")
           (progn
             (audit-rt-bin! dylib t syms)
-            (print "[OK] Gate 2 (optional dylib): ext/ml/build/libalien_ml_rt.dylib audited cleanly (17/17 hidden vkops_*, 0 dynamic leaks, 0 spv_as_vk_*)")))
+            (print "[OK] Gate 2 (optional dylib): ext/ml/build/libalien_ml_rt.dylib audited cleanly (17/17 hidden vkops_*, 0 vkops_*/vkdisp_*/rt_vulkan_run_job dynamic leaks, 0 spv_as_vk_*)")))
         nil)
       (print "[OK] Gate 2: --batch-w2 c7c/vk-ops/w1b selectors + independent per-artifact runtime audit completed"))
     t))
@@ -1101,14 +1153,15 @@
     obj))
 
 ;; Links the parity driver with the adapter, the visible dispatch leaf and the ops leaves.
-;; -rdynamic exports rt_vulkan_* for dlsym.
+;; -rdynamic exports rt_vulkan_* for dlsym, so this link takes no version script: the
+;; driver looks rt_vulkan_run_job up by name, and localizing it would hide the entry.
 (def- build-parity! ((tag str) (cc (list str)) (bin str) (drv-o str) (leaf-o str)) -> str (!fs-ro !exec)
   (let* ((disp-o (sh/path-join (sh/dirname bin) "rt_vulkan_dispatch_visible.o"))
          (bd (vd/build-object (find-tool "alien") (vd/source-rel) disp-o (ch/host-target) "" nil))
          (_bd (chk! (cat tag " dispatch leaf: " (str (cdr bd))) (eq (car bd) 'ok)))
          (r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
                                          "-I." "-Iext/ml" "-rdynamic" drv-o "ext/ml/rt_vulkan_ops.c")
-                                 (vd/link-flags (s/contains (ch/host-target) "darwin") disp-o)
+                                 (vd/link-flags (s/contains (ch/host-target) "darwin") disp-o "")
                                  (list leaf-o "-o" bin "-ldl" "-lm")) "")))
     (chk! (cat tag " parity build failed: " (at r 2)) (fx= (at r 0) 0))
     bin))

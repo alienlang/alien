@@ -1,0 +1,24 @@
+{
+  local:
+    vkdisp_alloc;
+    vkdisp_free;
+    vkdisp_upload;
+    vkdisp_download;
+    vkdisp_add_f32;
+    vkdisp_swiglu_f32;
+    vkdisp_rmsnorm_f32;
+    vkdisp_softmax_f32;
+    vkdisp_rope_f32;
+    vkdisp_gemm_f32;
+    vkdisp_gemv_f32;
+    vkdisp_q8_0_gemv;
+    vkdisp_embed_f32;
+    vkdisp_q4_g32_gemv;
+    vkdisp_sdpa_f32;
+    vkdisp_cast_f32_to_f16;
+    vkdisp_cast_f16_to_f32;
+    vkdisp_copy_strided_f32;
+    vkdisp_q4_g32_gemm;
+    vkdisp_run_job;
+    rt_vulkan_run_job;
+};

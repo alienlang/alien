@@ -1,8 +1,11 @@
 ;;; Builds the Vulkan dispatch leaf and prints its link flags, one per line.
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_vulkan_dispatch.aln --alien build/alien \
-;;;     --src ext/ml/kernels/rt_vulkan_dispatch.als --out <obj> [--target <t>] [--minos <v>] [--darwin]
+;;;     --src ext/ml/kernels/rt_vulkan_dispatch.als --out <obj> [--target <t>] [--minos <v>] [--darwin] [--visible]
+;;; A hidden ELF build prints the version script beside the source along with the aliases;
+;;; --visible leaves it out for a driver that finds the entry through dlsym.
 
 (import ml.vulkan_dispatch_build :as vd)
+(import sh :as sh)
 (import str :as s)
 
 ;; Value after flag in args, or "".
@@ -17,8 +20,10 @@
 
 (def xa-cli-main () -> i64 (!io !exec)
   (let* ((args (cdr (sys-argv))) (out (opt args "--out")) (target (opt args "--target"))
+         (src (opt args "--src")) (visible (not (null (member "--visible" args))))
          (darwin (or (not (null (member "--darwin" args))) (s/contains target "darwin")))
-         (r (vd/build-object (opt args "--alien") (opt args "--src") out target (opt args "--minos") (null (member "--visible" args)))))
+         (r (vd/build-object (opt args "--alien") src out target (opt args "--minos") (not visible))))
     (if (eq (car r) 'ok)
-      (progn (print-flags (vd/link-flags darwin out)) 0)
+      (progn (print-flags (vd/link-flags darwin out
+                            (if visible "" (sh/path-join (sh/dirname src) "rt_vulkan_dispatch.map")))) 0)
       (progn (print-err (str (cdr r))) 1))))

@@ -741,7 +741,7 @@
             (disp-o (sh/path-join dir "rt_vulkan_dispatch.o"))
             (bd (vd/build-object (if (sh/exec-p "./build/alien") "./build/alien" "alien") (vd/source-rel) disp-o "" "" t))
             (disp (if (eq (car bd) 'ok)
-                    (vd/link-flags (equal (strx/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin") disp-o)
+                    (vd/link-flags (equal (strx/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin") disp-o (vd/version-script-rel))
                     (error (str (cdr bd)))))
             (r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
