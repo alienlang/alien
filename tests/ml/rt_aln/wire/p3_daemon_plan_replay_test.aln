@@ -14,6 +14,9 @@
 ;;;   PLAN_INFO. Creation and layout verbs capture as well as math does.
 ;;; - Nested capture, replay during capture and meta/admin/file steps answer
 ;;;   ERR_CAPTURE, while unknown or compiled plans keep cpu.plan's refusals.
+;;;   The five fused verbs the legacy w7cf_verb_is_plan allowlist refuses
+;;;   (WPACK, POOL_PIN, QD_PACK_FILE, LLAMA_VERIFY_F32, LLAMA_SPEC_RUN)
+;;;   refuse capture here as well.
 ;;; - Both caps get tested from both sides: 16384 steps land and the next one
 ;;;   doesn't, 255 plans land and the next one doesn't until a free, and 4096
 ;;;   parameters are fine where 4097 aren't.
@@ -278,7 +281,7 @@
           "SAFETENSORS_LOAD" "GGUF_LOAD" "NPY_LOAD" "NPZ_LOAD" "DLPACK_EXPORT" "TOK_ENCODE"
           "PARQUET_OPEN" "BULK_FILE_READ" "WIRE_FRAME_ENCODE" "FILE_READ" "TBE_MMAP_OPEN"
           "CPU_QD_PACK_FILE" "CPU_SET_THREADS" "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE"
-          "QDECODE_PACK_FILE" "CPU_POOL_PIN" "CPU_POOL_INFO" "HYBRID_TBE_CREATE"
+          "QDECODE_PACK_FILE" "CPU_POOL_PIN" "CPU_WPACK" "CPU_LLAMA_VERIFY_F32" "CPU_LLAMA_SPEC_RUN" "CPU_POOL_INFO" "HYBRID_TBE_CREATE"
           "HYBRID_TBE_SYNC" "HYBRID_TBE_FLUSH" "HYBRID_TBE_DESTROY" "HYBRID_TBE_FREE"
           "DYN_EMB_EXPORT" "DYN_EMB_IMPORT" "DYN_EMB_DESTROY" "DYN_EMB_FREE"
           "DYN_EMB_TEARDOWN_ALL" "ARROW_OPEN" "ARROW_SCHEMA" "ARROW_CLOSE"

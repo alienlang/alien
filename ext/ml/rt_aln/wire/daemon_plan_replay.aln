@@ -120,6 +120,12 @@
   (def- meta-verbs () -> (list str)
     (list "PING" "VERSION" "INFO" "QUIT" "SHUTDOWN" "SYNC" "SLOT_INFO" "FREE" "GET"
           "RESET_PEAK" "EXT_MULTI" "FILE_READ" "CPU_QD_PACK_FILE" "QDECODE_PACK_FILE"
+          ;; The legacy plan allowlist (w7cf_verb_is_plan) refuses the five
+          ;; indices 23-27: WPACK, POOL_PIN, QD_PACK_FILE, LLAMA_VERIFY_F32 and
+          ;; LLAMA_SPEC_RUN. Pool pinning and file packing were already here;
+          ;; the resident weight pack and both Llama driver verbs now refuse
+          ;; capture too, so a plan never runs them the legacy daemon rejects.
+          "CPU_WPACK" "CPU_LLAMA_VERIFY_F32" "CPU_LLAMA_SPEC_RUN"
           "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE" "ANN_PQ_CREATE" "DYN_EMB_CREATE"
           "UL_RUN_DL" "GRAD_GUARD_SCALE_SET" "GRAD_GUARD_STEP_ADVANCE" "GRAD_FINITE_INIT"
           "OPTIM_STATE_NEW" "OPTIM_STATE_SET" "OPTIM_STATE_RESTORE" "CPU_SET_THREADS" "CPU_POOL_PIN"
