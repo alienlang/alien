@@ -1,0 +1,11 @@
+#!/usr/bin/env alien-run
+;;; Builds the CUPTI gate shared object libad_cupti_gate.so from the Pure Alien module in
+;;; ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln. Run it from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda ext/ml/diffusion/build_cupti_gate.aln OUT.so
+;;; ALIEN and CC name the tools. This replaces the old C shim: the gate now dlopens libcupti by
+;;; name at subscribe time instead of linking it.
+
+(import ad_cupti_gate_pure :as g)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (g/run-cli (cdr (sys-argv))))

@@ -16,6 +16,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   them. The policy also tells triage to say plainly that `alien-deps` is young; its hosted CI is green on
   `8152d7888705`, but that isn't a mature ecosystem yet.
 - **The Vulkan job dispatch leaves C:** `ext/ml/rt_vulkan_dispatch.c` is deleted, and a freestanding Typed Alien-S leaf stages each job's slices, runs its operation through the retained SDK adapter, and frees every handle on success and failure alike. Typed Alien-S reserves the `rt_` symbol prefix, so the leaf uses `vkdisp_` names and each link binds them to the adapter symbols, exactly as the pure Vulkan drivers already did. A recording-mock suite in the C7C test checks the exact adapter trace for 200 cases, covering every operation, a failure at every step, every input mask, every transpose-flag pair, a free that fails, unknown ops, and bad embed kinds above i32 range. The leaf is bigger and a little slower than the C it replaces: its exact `.text` section is 2,038 bytes against 1,174 at `-O2` (+74%) and 1,675 against 957 at `-Os` (+75%, GCC 14 with `-fPIC` on x86-64), while dispatch overhead measured about 31 ns against about 27 ns. An earlier draft of this bullet compared `size` totals instead, which fold the C object's `.eh_frame` and `.rodata` into its text column and flatter the leaf, since the leaf carries neither section. It builds for x86-64 and AArch64 Linux, Android, and Darwin, though the Darwin `ld64 -alias` link itself wasn't executed, because this work ran on Linux.
+- **The Android mobile ML audit needs a real `sdot` instruction now:** the check searched the whole disassembly for the
+  substring `sdot`, so a symbol called `neon_as_sdot_i8_i64` could pass a library that contained no DotProd instruction at
+  all. The matcher now requires an address field, the exact mnemonic in the instruction column, and a vector destination,
+  and planted controls run even without an NDK: a symbol-only listing fails, while the LLVM, GNU, raw-word, indexed and
+  64-bit instruction forms each pass. A dead duplicate of the diffusion CUPTI classification kernel goes in the same change,
+  because every build and test already uses the shipped Typed Alien-S copy.
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.

@@ -97,7 +97,7 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     `B=2 S=195`, `B=2 S=256`) against exact CPU FP64 oracle and `sm_80` FA2. (Full
     `libalien_diffusion_cuda.so` E2E was certified on A100; historical Wave 2 real-checkpoint A100/H100
     numbers are preserved in the sections below.)
-- **Zero-Allocation Replay Gate (`ad_malloc_interpose.als` hooks + freestanding `engine_diffusion_interpose.als`, Pure-Alien driver `ad_cupti_gate.aln` + thin `ad_cupti_gate.cpp` CUPTI shim)**:
+- **Zero-Allocation Replay Gate (`ad_malloc_interpose.als` hooks + freestanding `engine_diffusion_interpose.als`, Pure-Alien driver `ad_cupti_gate.aln` + Pure-Alien CUPTI gate `libad_cupti_gate.so` from `ad_cupti_gate_pure.aln`)**:
   - `ad_malloc_interpose.als`, built without any C by `build_interpose.aln`, interposes all 7/7 libc host
     allocator families (`malloc`, `calloc`, `realloc`, `posix_memalign`, `aligned_alloc`, `mmap`, `sbrk`). All policy (acquire/release atomic one-time init
     state, relaxed per-family hit counters, CAS bootstrap carve, `libcuda.*`/`libcupti.*` caller filter via
@@ -124,8 +124,10 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     failures (each early exit unsubscribes CUPTI), a `cudaMalloc` control that records a hit but returns an
     error, a missed CUPTI control, missed host controls, and an allocating replay. `HOST_BUILD_DIR` may be
     relative or absolute.
-  - Pure-Alien `ad_cupti_gate.aln` (CUPTI callback classification and counters stay in the thin
-    `ad_cupti_gate.cpp` shim because the callback ids are header-defined enums and run on driver threads)
+  - Pure-Alien `ad_cupti_gate.aln` (the subscribe side is the Pure-Alien gate
+    [`ad_cupti_gate_pure.aln`](../../ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln), built as
+    `libad_cupti_gate.so` by `build_cupti_gate.aln`, which resolves callback ids by CUPTI name
+    because the callback runs on driver threads)
     audits 12/12 CUDA APIs across 10/10 families plus 7/7 host allocator families on both the `graph_e2e`
     and `graph_step` replay windows; every failure path now exits non-zero. Historical Wave 2 GPU baseline:
     0/10 CUDA + 0/7 host hits across 100 replays of DiT `N=4`/`N=65` and FLUX `N=4`; the Pure-Alien driver

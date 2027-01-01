@@ -1,6 +1,6 @@
 ;;; ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln -- Pure Alien builder for the diffusion CUPTI gate.
 ;;;
-;;; This module replaces the subscribe surface of ext/ml/diffusion/ad_cupti_gate.cpp without keeping
+;;; This module replaces the old C subscribe surface without keeping
 ;;; any legacy source text. It builds one shared object from the existing freestanding classification
 ;;; kernel in engine_diffusion_cupti.als, the Typed Alien-S leaves below, and the ELF thunks of
 ;;; lib/abi_thunks.aln. The callback must stay freestanding because CUPTI runs it on driver threads,

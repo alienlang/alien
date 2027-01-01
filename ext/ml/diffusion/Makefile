@@ -305,16 +305,21 @@ test-audit-kernels: $(ALIEN_DEP) | $(HOST_BUILD_DIR)
 	  --link-exe $(HOST_BUILD_DIR)/test_audit_kernels --link-lib dl
 	cd ../../.. && ALIEN="$(abspath $(ALIEN_DEP))" P3_ENGINE_KERNELS=diffusion $(HOST_ABS)/test_audit_kernels
 
-$(BUILD_DIR)/ad_cupti_shim.o: ad_cupti_gate.cpp | $(BUILD_DIR)
-	g++ -O2 -std=c++17 -I$(CUDA_ROOT)/include -I$(CUDA_ROOT)/extras/CUPTI/include -c ad_cupti_gate.cpp -o $@
+# Pure-Alien CUPTI subscribe surface (ad_cg_* exports): the old C shim is gone, and the gate
+# dlopens libcupti by name at subscribe time. The link below still names -lcupti inside
+# --no-as-needed so --as-needed toolchains keep libcupti.so in DT_NEEDED and the runtime
+# library still loads eagerly exactly as before.
+$(BUILD_DIR)/libad_cupti_gate.so: build_cupti_gate.aln ../rt_aln/cuda/ad_cupti_gate_pure.aln ../rt_aln/engines/engine_diffusion_cupti.als $(ALIEN_LIB)/devtools_mods/abi_thunks.aln $(ALIEN_DEP) $(ALIEN_RUN_DEP) Makefile | $(BUILD_DIR)
+	cd "$(AD_ROOT)" && ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib \
+	  --lib-dir ext/ml/rt_aln/cuda ext/ml/diffusion/build_cupti_gate.aln "$(abspath $@)"
 
 $(BUILD_DIR)/ad_cupti_gate_aln.o: ad_cupti_gate.aln ad_slab_c_bridge.aln diff_slab.aln | $(BUILD_DIR)
 	"$(ALIEN)" -O2 --lib-dir . --lib-dir "$(ALIEN_LIB)" --out-obj "$@" --file ad_cupti_gate.aln
 
-$(BUILD_DIR)/ad_cupti_gate: $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti.o $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
-	g++ -O2 $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/ad_cupti_shim.o $(HOST_BUILD_DIR)/ad_cupti.o -L$(BUILD_DIR) -L$(CUDA_LIB) -L$(CUDA_ROOT)/extras/CUPTI/lib64 \
+$(BUILD_DIR)/ad_cupti_gate: $(BUILD_DIR)/ad_cupti_gate_aln.o $(BUILD_DIR)/libad_cupti_gate.so $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
+	g++ -O2 $(BUILD_DIR)/ad_cupti_gate_aln.o -L$(BUILD_DIR) -L$(CUDA_LIB) -L$(CUDA_ROOT)/extras/CUPTI/lib64 \
 	    -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB) -Wl,-rpath,$(CUDA_ROOT)/extras/CUPTI/lib64 \
-	    -lalien_diffusion_cuda -lcudart -lcuda -lcupti -ldl -lpthread -o $@
+	    -lad_cupti_gate -lalien_diffusion_cuda -lcudart -lcuda -Wl,--no-as-needed -lcupti -Wl,--as-needed -ldl -lpthread -o $@
 
 gpu-all: $(BUILD_DIR)/alien-diffusion $(BUILD_DIR)/test_gpu_gates $(HOST_BUILD_DIR)/libad_malloc_interpose.so ptx-check
 

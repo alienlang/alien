@@ -199,7 +199,7 @@
                     "a name built by concatenation surfaces as its prefix rather than vanishing"))
          (n (chk-eq n (scan-src "char a = '\\''; \"ALIEN_ML_AFTER_ESCAPE\"" 0 nil) '("ALIEN_ML_AFTER_ESCAPE")
                     "an escaped quote in a character literal doesn't swallow the next string"))
-         (n (chk-eq n (list (runtime-file? "rt_metal_ops.m") (runtime-file? "ad_cupti_gate.cpp")
+         (n (chk-eq n (list (runtime-file? "rt_metal_ops.m") (runtime-file? "probe_gate.cpp")
                             (runtime-file? "mock_libcuda.c") (runtime-file? "kernels.aln"))
                     '(t t nil nil) "Objective-C and C++ count, mocks and Alien sources don't")))
     (chk-eq n (unknown '("ALIEN_ML_NEW" "TMPDIR") '("TMPDIR") nil) '("ALIEN_ML_NEW")
@@ -215,9 +215,11 @@
          (missing (unknown names (c/env-var-names) nil))
          (n (chk n0 (fx> (Scan-files sc) 0)
                  (cat "the walk covered only " (str (Scan-files sc)) " runtime sources")))
+         ;; No .cpp source remains under ext/ml (the CUPTI gate went pure), so the sentinel covers the
+         ;; three languages still present; the classifier checks above keep the C++ case covered.
          (n (chk n (and (fx> (Scan-c-files sc) 0) (fx> (Scan-h-files sc) 0)
-                        (fx> (Scan-m-files sc) 0) (fx> (Scan-cpp-files sc) 0))
-                 "the walk covered .c, .h, .m and .cpp sources"))
+                        (fx> (Scan-m-files sc) 0))
+                 "the walk covered .c, .h and .m sources"))
          (n (chk n (fx>= (len names) 126)
                  (cat "the walk found only " (str (len names)) " environment names")))
          (n (chk-eq n missing nil "0 unregistered active environment variables in ext/ml"))

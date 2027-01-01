@@ -1,7 +1,7 @@
 ;;; ext/ml/rt_aln/core/alloc_family.aln -- Exact allocator-family table shared by the diffusion engine and the media serve module.
 ;;;
 ;;; Family of a symbol that the zero-allocation replay gate audits, or -1. Host families run 0..6 as the interposer
-;;; numbered them, and those of the CUPTI table k_tab in ext/ml/diffusion/ad_cupti_gate.cpp come back offset by ten,
+;;; numbered them, and those of the retired CUPTI table (k_tab of the old shim) come back offset by ten,
 ;;; so one integer names either side without colliding. A CUDA name may carry its ABI version, as in cuMemAlloc_v2.
 ;;; The table below holds the 37 CUDA names of k_tab, copied symbol for symbol, plus the 7 libc names from
 ;;; ext/ml/diffusion/ad_malloc_interpose.als, whose hooks ext/ml/diffusion/build_interpose.aln:12 names in code.

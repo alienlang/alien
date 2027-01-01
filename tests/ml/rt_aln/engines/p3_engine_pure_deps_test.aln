@@ -43,7 +43,7 @@
 ;; public. The one leaf file serves the host test of dw_guards.h, which goes when that header does.
 (def- legacy-rows () -> (list (list str))
   '(("audio_gpu")
-    ("diffusion" "../hopper/h100_cu_driver.c" "ad_cupti_gate.cpp")
+    ("diffusion" "../hopper/h100_cu_driver.c")
     ("dw_gpu" "../hopper/h100_cu_driver.c" "alien_dw_gpu_cuda.h" "dw_abi_types.h" "dw_guards.h"
               "../kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln"
               "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln")

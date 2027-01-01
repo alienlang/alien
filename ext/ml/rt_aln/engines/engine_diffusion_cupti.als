@@ -1,5 +1,6 @@
-;;; Freestanding callback classification and hit counters of the diffusion CUPTI gate. ext/ml/diffusion/ad_cupti_gate.cpp
-;;; calls it on CUDA driver threads with a table it builds from the CUPTI header, so the header stays the authority for ids.
+;;; Freestanding callback classification and hit counters of the diffusion CUPTI gate. The Pure-Alien gate
+;;; (ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln) calls it on CUDA driver threads with a table it matches by CUPTI
+;;; name, so CUPTI itself stays the authority for ids.
 ;;; State words (u64) in the 88-byte slice: [0] armed, [1..10] hits of the ten CUDA families. Table entries are 12 bytes:
 ;;; u32 domain class (0 runtime API, 1 driver API), u32 callback id, u32 family.
 

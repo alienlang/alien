@@ -436,7 +436,7 @@
 (def- picks ((xs (list i64)) (k i64)) -> (list i64) (if (null xs) nil (cons (m/media-pick-lm-bucket (fx+ (car xs) k)) (picks (cdr xs) k))))
 (def- families ((xs (list str))) -> (list i64) (if (null xs) nil (cons (m/media-alloc-family (car xs)) (families (cdr xs)))))
 
-;; Names by family, copied from k_tab in ext/ml/diffusion/ad_cupti_gate.cpp; libc comes first.
+;; Names by family, copied from the retired CUPTI table k_tab; libc comes first.
 (def- alloc-names () -> (list (pair i64 (list str)))
   (list (cons 0 (list "malloc")) (cons 10 (list "cudaMalloc" "cudaMallocPitch" "cudaMalloc3D" "cudaMallocArray" "cudaMalloc3DArray" "cudaMallocMipmappedArray" "cudaMallocManaged"))
     (cons 11 (list "cudaFree" "cudaFreeArray" "cudaFreeMipmappedArray")) (cons 12 (list "cudaHostAlloc" "cudaMallocHost")) (cons 13 (list "cudaFreeHost"))

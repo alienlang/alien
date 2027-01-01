@@ -236,6 +236,90 @@
                    (and ex-ok (elf-16k-aligned-p re so-a64) (elf-16k-aligned-p re so-x64)))))
         s2))))
 
+;; True when s[i..n) holds only lower-case hexadecimal digits.
+(def- sdot-hex-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (byte s i)))
+      (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+           (sdot-hex-p s (fx+ i 1) n)))))
+
+;; True when s[i..n) holds only decimal digits.
+(def- sdot-digits-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (byte s i)))
+      (and (fx>= c 48) (fx<= c 57) (sdot-digits-p s (fx+ i 1) n)))))
+
+;; True when s is an instruction address field, hexadecimal digits followed by a colon.
+(def- sdot-addr-p ((s str)) -> bool
+  (and (fx>= (len s) 2) (fx= (byte s (fx- (len s) 1)) 58) (sdot-hex-p s 0 (fx- (len s) 1))))
+
+;; True when s is a 64-bit or 128-bit signed-word vector destination such as v12.4s, or v3.2s.
+(def- sdot-dest-p ((s str)) -> bool
+  (let ((d (string-find s "." 0)))
+    (and (fx> d 1)
+         (fx= (byte s 0) 118)
+         (sdot-digits-p s 1 d)
+         (if (member (sub s d (len s)) (list ".2s" ".2s," ".4s" ".4s,")) t nil))))
+
+;; True when one lower-cased objdump line holds a real sdot instruction. The line needs an address
+;; field first, then the exact mnemonic in the instruction column (after the 8-digit raw word when a
+;; listing carries one), then a vector destination. A symbol or label line, a branch to a symbol with
+;; sdot in its name, usdot or sudot, and a comment therefore cannot satisfy the audit.
+(def- sdot-line-p ((ln str)) -> bool
+  (let* ((ws (s/split-ws ln))
+         (rest
+           (cond
+             ((and (fx>= (length ws) 2)
+                   (fx= (len (nth 1 ws)) 8)
+                   (sdot-hex-p (nth 1 ws) 0 8))
+              (cdr (cdr ws)))
+             ((null ws) nil)
+             (t (cdr ws)))))
+    (and (pairp ws)
+         (sdot-addr-p (car ws))
+         (fx>= (length rest) 2)
+         (equal (car rest) "sdot")
+         (sdot-dest-p (nth 1 rest)))))
+
+;; True when any line of the objdump output dis is a real sdot instruction (see sdot-line-p).
+(def- disasm-has-sdot-p ((dis str)) -> bool
+  (let ((ls (s/split-lines (string-downcase dis))))
+    (sdot-lines-p ls)))
+
+;; True when any line in ls is a real sdot instruction.
+(def- sdot-lines-p ((ls (list str))) -> bool
+  (and (pairp ls) (or (sdot-line-p (car ls)) (sdot-lines-p (cdr ls)))))
+
+;; Planted controls for the sdot audit, run with or without an NDK. The negative listing is the shape
+;; that used to pass: every sdot in it is a symbol, a label, a longer mnemonic, a comment, or a line
+;; that carries no instruction column. Each positive form has to pass on its own, so a matcher that
+;; accepts only one objdump layout cannot hide behind the others.
+(def- sdot-audit-canaries-p () -> bool
+  (and (not (disasm-has-sdot-p
+              (cat "Disassembly of section .text:\n\n"
+                   "0000000000001234 <neon_as_sdot_i8_i64>:\n"
+                   "    1234:       ret\n"
+                   "    1238:       bl      0x1234 <neon_as_sdot_i8_i64>\n"
+                   "    123c:       bl      0x2000 <ml_neon_q8_sdot_gemv_f32>\n"
+                   "0000000000001240 <sdot>:\n"
+                   "\t1240:\tusdot\tv0.4s, v1.16b, v2.16b\n"
+                   "\t1244:\tsudot\tv0.4s, v1.16b, v2.4b[0]\n"
+                   "\t1248:\tsdotx\tv0.4s, v1.16b, v2.16b\n"
+                   "    124c:       sdot\n"
+                   "    1250:       sdot    x0, x1, x2\n"
+                   "    1254:       .word   0x4e809400  // sdot v0.4s, v1.16b, v2.16b\n"
+                   "    1258:       b       0x1240 <sdot>\n"
+                   "sdot v0.4s, v1.16b, v2.16b\n"
+                   "xyz: sdot v0.4s, v1.16b, v2.16b\n")))
+       (disasm-has-sdot-p "    1a2c:       sdot    v0.4s, v1.16b, v2.16b\n")
+       (disasm-has-sdot-p "    1a2c:\tsdot\tv12.4s, v13.16b, v14.16b\n")
+       (disasm-has-sdot-p "    1a2c: 4e809400      sdot    v0.4s, v1.16b, v2.16b\n")
+       (disasm-has-sdot-p "    1a2c:       sdot    v1.4s, v2.16b, v3.4b[1]\n")
+       (disasm-has-sdot-p "    1a2c:       sdot    v1.2s, v2.8b, v3.8b\n")
+       (disasm-has-sdot-p "    1A2C:       SDOT    V0.4S, V1.16B, V2.16B\n")))
+
 ;; Section 2b: cross-compile mobile_ml_kernel_bench.aln + mobile_ml_neon_shim.c as Android JNI .so and audit sdot + 16 KiB.
 (def run-android-so-step ((st (list i64)) (tmp str) (bench-aln str) (shim-c str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
   (let* ((adir (cat tmp "/android_so"))
@@ -274,9 +358,10 @@
          (s2 (tally3-check s1 "Android NDK: bench .so (arm64-v8a + x86_64) have 16 KiB PT_LOAD alignment"
                (and (elf-16k-aligned-p re so-a64) (elf-16k-aligned-p re so-x64))))
          (syms (at (sh/exec-cmd (list nm "-D" "--defined-only" so-a64) "") 1))
-         (dis (string-downcase (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" so-a64) "") 1)))
+         (dis-r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" so-a64) ""))
          (s3 (tally3-check s2 "Android NDK: arm64-v8a .so emits sdot instructions and exports C ABI + JNI entrypoints"
-               (and (has-substr-p dis "sdot")
+               (and (fx= (at dis-r 0) 0)
+                    (disasm-has-sdot-p (at dis-r 1))
                     (has-substr-p syms "mobile_ml_run_parity")
                     (has-substr-p syms "mobile_ml_decode_step_q8")
                     (has-substr-p syms "Java_dev_alien_ml_MobileMlBridge_runParity")
@@ -405,7 +490,10 @@
              (bench-aln "tests/multi_target/fixtures/mobile_ml_kernel_bench.aln")
              (shim-c "tests/multi_target/fixtures/mobile_ml_neon_shim.c")
              (cc (ch/cc-command))
-             (st1 (run-host-native-tests (list 0 0 0) tmp sampler-aln bench-aln shim-c cc))
+             (st0 (tally3-check (list 0 0 0)
+                    "sdot audit: symbol-only listing rejected, real sdot instructions accepted"
+                    (sdot-audit-canaries-p)))
+             (st1 (run-host-native-tests st0 tmp sampler-aln bench-aln shim-c cc))
              (st2 (run-android-ndk-tests st1 tmp sampler-aln bench-aln shim-c))
              (st3 (run-apple-xcf-tests st2 tmp sampler-aln bench-aln shim-c cc)))
         (print (cat "=== Summary: " (str (nth 0 st3)) " PASS, " (str (nth 1 st3)) " FAIL, " (str (nth 2 st3)) " SKIP ==="))

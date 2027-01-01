@@ -1,6 +1,8 @@
-;;; ext/ml/diffusion/test_cupti_leaves.aln -- Host checks for the CUPTI classification leaves (ad_cupti_leaves.aln).
-;;; The test builds a table in the exact (domain class, callback id, family) u32 layout ad_cupti_gate.cpp
-;;; builds from the CUPTI header, including ids that collide across the two domains.
+;;; ext/ml/diffusion/test_cupti_leaves.aln -- Host checks for the CUPTI classification kernel
+;;; (ext/ml/rt_aln/engines/engine_diffusion_cupti.als).
+;;; The test builds a table in the exact (domain class, callback id, family) u32 layout the
+;;; Pure-Alien gate builds from CUPTI's own callback names, including ids that collide across
+;;; the two domains.
 
 (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c cgl-arm "ad_cgl_arm" ((st c-ptr) (n i64)) -> i64)
