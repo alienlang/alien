@@ -127,8 +127,10 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
   - Pure-Alien `ad_cupti_gate.aln` (the subscribe side is the Pure-Alien gate
     [`ad_cupti_gate_pure.aln`](../../ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln), built as
     `libad_cupti_gate.so` by `build_cupti_gate.aln`, which resolves callback ids by CUPTI name
-    because the callback runs on driver threads; the gate takes the already-loaded `DT_NEEDED`
-    libcupti with `RTLD_NOLOAD`, so a shadowing copy on a search path can't become the audited one)
+    because the callback runs on driver threads; the gate walks the loader's mapped objects with
+    `dl_iterate_phdr` and takes the already-loaded `DT_NEEDED` libcupti by base address, so a
+    shadowing copy on a search path can't become the audited one and two loaded copies refuse at
+    `-7` even when they share a soname)
     audits 12/12 CUDA APIs across 10/10 families plus 7/7 host allocator families on both the `graph_e2e`
     and `graph_step` replay windows; every failure path now exits non-zero. Historical Wave 2 GPU baseline:
     0/10 CUDA + 0/7 host hits across 100 replays of DiT `N=4`/`N=65` and FLUX `N=4`; the Pure-Alien driver

@@ -23,7 +23,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   64-bit instruction forms each pass. A dead duplicate of the diffusion CUPTI classification kernel goes in the same change,
   because every build and test already uses the shipped Typed Alien-S copy. The Pure-Alien CUPTI gate that replaced the C
   shim also audits through the libcupti the program actually linked, since a search path could otherwise shadow that copy
-  with an unversioned or newer one, and its Makefile rule passes the caller's `ALIEN_IR_VERIFY` to the compiler.
+  with an unversioned or newer one, and its Makefile rule passes the caller's `ALIEN_IR_VERIFY` to the compiler. The gate
+  counts loaded objects by base address rather than probing names, so two separately loaded copies refuse at `-7` even
+  when they share a soname, which the suite proves with a renamed byte copy a name probe couldn't see.
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.

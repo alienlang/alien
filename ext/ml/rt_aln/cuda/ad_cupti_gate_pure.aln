@@ -26,12 +26,15 @@
 ;;; AD_CUPTI_GATE_LIBRARY, when it's set to a nonempty path, names the only library the gate tries.
 ;;; The test uses it for its mock and for a path that doesn't exist, and the variable grants no
 ;;; privilege that the process environment didn't already have through the loader. Without that
-;;; explicit path, the gate first asks the loader, with RTLD_NOLOAD, for a libcupti that's already
-;;; in the process. The diffusion program links libcupti with --no-as-needed, so its DT_NEEDED copy
+;;; explicit path, the gate first walks the objects the loader already mapped, through
+;;; dl_iterate_phdr. The diffusion program links libcupti with --no-as-needed, so its DT_NEEDED copy
 ;;; is the one the gate audits through, whatever unversioned or newer copy a search path would have
 ;;; shadowed it with. An already-loaded copy gets no disk fallback when it can't serve, and two
-;;; distinct loaded copies fail with -7 rather than letting soname order guess which one the program
-;;; meant. The disk search runs only for a gate consumer that linked no libcupti at all.
+;;; loaded copies at distinct base addresses fail with -7 rather than letting soname order guess
+;;; which one the program meant. The walk counts objects rather than probing names with
+;;; RTLD_NOLOAD, because a name probe returns just one of two separately loaded copies that share
+;;; a soname, and that's exactly the ambiguity the gate has to refuse. The disk search runs only
+;;; for a gate consumer that linked no libcupti at all.
 ;;;
 ;;; Subscribe, unsubscribe, and host init aren't thread-safe, as they weren't before. The caller
 ;;; runs them from one thread while no replay is in flight. Arming, disarming, and the callback use
@@ -99,8 +102,9 @@
           (cons "ad_cg_verdict" "() -> i64")))
 
   ;; Typed Alien-S forms of the gate. Words of cg_real hold the subscriber, the library, the four
-  ;; CUPTI functions, the three host functions, the last error, one out-parameter scratch word, an
-  ;; unused word, the policy, and whether both domains actually enabled. That last flag matters
+  ;; CUPTI functions, the three host functions, the last error, one out-parameter scratch word, the
+  ;; loader's name for a loaded copy the walk found, the policy, whether both domains actually
+  ;; enabled, and that copy's base address with the walk's count of distinct copies. The enabled flag matters
   ;; because a handle kept for an unsubscribe retry must never certify a window. That word list is the injectable driver function table, and
   ;; the mock in the test fills it through the same dlopen path that a real libcupti would take.
   (def cupti-leaf-src () -> any
@@ -109,12 +113,14 @@
       (extern-leaf c_dlclose "dlclose" ((handle i64)) -> i32)
       (extern-leaf c_getenv "getenv" ((name i64)) -> i64)
       (extern-leaf c_strcmp "strcmp" ((a i64) (b i64)) -> i32)
+      (extern-leaf c_dl_iterate_phdr "dl_iterate_phdr" ((cb i64) (data i64)) -> i32)
       ;; Calls fn with six argument words. Words that a shorter function doesn't expect are harmless.
       (extern-leaf cg_call ((fn i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
       ;; Address of string i of the builder: libraries, symbols, environment names, then callbacks.
       (extern-leaf cg_name ((i i64)) -> i64)
       ;; Addresses of the callback and of cg_real, as numbers that C functions can use.
       (extern-leaf cg_cb_at () -> i64)
+      (extern-leaf cg_phdr_at () -> i64)
       (extern-leaf cg_real_at () -> i64)
 
       ;; Counter state of the classification kernel, its callback table, one found byte per entry,
@@ -216,7 +222,9 @@
         (if (!= (call-leaf word 1) 0) (call-leaf c_dlclose (call-leaf word 1)))
         (let ((i i64 1))
           (while (< i 6) (progn (call-leaf set_word i 0) (set! i (+ i 1)))))
-        (call-leaf set_word 11 0))
+        (call-leaf set_word 11 0)
+        (call-leaf set_word 14 0)
+        (call-leaf set_word 15 0))
 
       ;; Tries one opened library: 1 when its four functions and all 37 names are there, else the
       ;; negative reason. A library that doesn't yield a complete gate gets closed here, so a
@@ -237,28 +245,140 @@
             (progn (call-leaf release_lib) (return -3)))
           (return 1)))
 
-      ;; The libcupti the loader already has in this process, 0 when there is none, and -7 when
-      ;; two distinct copies are mapped. Flags 5 are RTLD_LAZY and RTLD_NOLOAD on Linux, so these
-      ;; probes can't load a file: a hit can only be the DT_NEEDED copy the program linked, or a
-      ;; copy some dependency brought in before the subscribe. Versioned sonames come before the
-      ;; unversioned spelling, because a DT_NEEDED entry carries the linked library's soname, and
-      ;; CUDA 11.8 spells that soname libcupti.so.11.8 rather than libcupti.so.11. One object can
-      ;; answer to two names, as a libcupti.so.12 loaded as libcupti.so does, so the handles are
-      ;; compared before anything counts as a second copy. The caller owns the one kept reference.
+      ;; Little-endian fields at an address the caller has already established is mapped.
+      (def- u16_at ((addr i64)) -> i64
+        (let ((s (slice u8) (slice-from-addr addr 2))) (return (load-u16 s 0))))
+      (def- u32_at ((addr i64)) -> i64
+        (let ((s (slice u8) (slice-from-addr addr 4))) (return (load-u32 s 0))))
+      (def- u64_at ((addr i64)) -> i64
+        (let ((s (slice u8) (slice-from-addr addr 8))) (return (load-u64 s 0))))
+
+      ;; 1 when s spells one of the four libcupti names exactly. CUDA 11.8 spells its soname
+      ;; libcupti.so.11.8 rather than libcupti.so.11, which is why that spelling is in the list.
+      (def- known_name ((s i64)) -> i64
+        (if (= s 0) (return 0))
+        (let ((i i64 0) (found i64 0))
+          (while (< i 4)
+            (if (= (call-leaf c_strcmp s (call-leaf cg_name i)) 0) (set! found 1))
+            (set! i (+ i 1)))
+          (return found)))
+
+      ;; The last component of the loader's name s, or 0 when it doesn't end within a generous
+      ;; bound. Only the last component can spell a libcupti name, since the directories in front
+      ;; of it say where a copy came from and the gate counts copies without preferring one.
+      (def- basename_at ((s i64)) -> i64
+        (if (= s 0) (return 0))
+        (let ((i i64 0) (start i64 0) (done i64 0))
+          (while (and (= done 0) (< i 65536))
+            (let ((b i64 (call-leaf byte_at (+ s i))))
+              (if (= b 0)
+                (set! done 1)
+                (progn (if (= b 47) (set! start (+ i 1))) (set! i (+ i 1))))))
+          (return (if (= done 1) (+ s start) 0))))
+
+      ;; 1 when the n virtual bytes at va sit inside one file-backed PT_LOAD of the object whose
+      ;; Elf64_Phdr array is phdr. Every address the walk takes out of an object's own headers
+      ;; passes this first, so a header that points outside its mapping yields no soname instead
+      ;; of a read through a pointer the loader never promised.
+      (def- in_loads ((phdr i64) (phnum i64) (va i64) (n i64)) -> i64
+        (if (or (< va 0) (<= n 0)) (return 0))
+        (let ((i i64 0) (found i64 0))
+          (while (< i phnum)
+            (let ((p i64 (+ phdr (* i 56))))
+              (if (= (call-leaf u32_at p) 1)
+                (let ((v i64 (call-leaf u64_at (+ p 16))) (sz i64 (call-leaf u64_at (+ p 32))))
+                  (if (and (>= v 0) (>= sz n) (>= va v) (<= (- va v) (- sz n))) (set! found 1)))))
+            (set! i (+ i 1)))
+          (return found)))
+
+      ;; The DT_SONAME string of the object mapped at base, or 0 when the object doesn't carry a
+      ;; well-formed one. Reading the soname itself is what catches a copy that somebody loaded
+      ;; under an unrelated file name, which its loader name would never give away. The walk
+      ;; accepts one PT_DYNAMIC, a whole number of 16-byte entries ending in DT_NULL, and each of
+      ;; DT_STRTAB, DT_STRSZ, and DT_SONAME at most once. Some loaders leave DT_STRTAB as the
+      ;; virtual address from the file while others relocate it in place, so either spelling
+      ;; counts as long as the string table lands in a PT_LOAD, and the soname still has to end
+      ;; inside that table before strcmp ever sees it.
+      (def- soname_at ((base i64) (phdr i64) (phnum i64)) -> i64
+        (if (< base 0) (return 0))
+        (let ((i i64 0) (dyn i64 -1) (dyn_sz i64 0) (bad i64 0))
+          (while (< i phnum)
+            (let ((p i64 (+ phdr (* i 56))))
+              (if (= (call-leaf u32_at p) 2)
+                (if (>= dyn 0)
+                  (set! bad 1)
+                  (progn (set! dyn (call-leaf u64_at (+ p 16)))
+                         (set! dyn_sz (call-leaf u64_at (+ p 32)))))))
+            (set! i (+ i 1)))
+          (if (or (!= bad 0) (< dyn 0) (< dyn_sz 16) (> dyn_sz 65536) (!= (mod dyn_sz 16) 0)
+                  (= (call-leaf in_loads phdr phnum dyn dyn_sz) 0))
+            (return 0))
+          (let ((j i64 0) (strtab i64 -1) (strsz i64 -1) (off i64 -1) (done i64 0))
+            (while (and (= done 0) (< j (/ dyn_sz 16)))
+              (let ((e i64 (+ (+ base dyn) (* j 16))))
+                (let ((tag i64 (call-leaf u64_at e)) (val i64 (call-leaf u64_at (+ e 8))))
+                  (cond ((= tag 0) (set! done 1))
+                        ((= tag 5) (if (>= strtab 0) (set! bad 1) (set! strtab val)))
+                        ((= tag 10) (if (>= strsz 0) (set! bad 1) (set! strsz val)))
+                        ((= tag 14) (if (>= off 0) (set! bad 1) (set! off val))))))
+              (set! j (+ j 1)))
+            (if (or (!= bad 0) (= done 0) (< strtab 0) (<= strsz 0) (> strsz 16777216)
+                    (< off 0) (>= off strsz))
+              (return 0))
+            (let ((str_addr i64 0) (k i64 off) (ended i64 0))
+              (cond ((!= (call-leaf in_loads phdr phnum strtab strsz) 0) (set! str_addr (+ base strtab)))
+                    ((and (>= strtab base) (!= (call-leaf in_loads phdr phnum (- strtab base) strsz) 0))
+                     (set! str_addr strtab)))
+              (if (= str_addr 0) (return 0))
+              (while (and (= ended 0) (< k strsz))
+                (if (= (call-leaf byte_at (+ str_addr k)) 0) (set! ended 1) (set! k (+ k 1))))
+              (return (if (= ended 1) (+ str_addr off) 0))))))
+
+      ;; dl_iterate_phdr reports one loaded object, with dlpi_addr, dlpi_name, dlpi_phdr, and
+      ;; dlpi_phnum at 0, 8, 16, and 24 of its dl_phdr_info. An object counts as a libcupti when
+      ;; its loader name's last component or its own DT_SONAME spells one of the four names, so
+      ;; one object that answers to two names still counts once, while a renamed copy can't hide
+      ;; behind its file name. Identity is dlpi_addr alone: the walk keeps the first copy's base
+      ;; and name, and any later copy at another base makes the count two, whether the copies
+      ;; share a soname or not. Nothing here calls back into the loader, which holds its lock for
+      ;; the whole walk, and the callback always answers 0 so the walk sees every object.
+      (def cg_on_phdr ((info i64) (size i64) (data i64)) -> i32
+        (if (or (= info 0) (< size 26)) (return 0))
+        (let ((base i64 (call-leaf u64_at info)) (name i64 (call-leaf u64_at (+ info 8)))
+              (phdr i64 (call-leaf u64_at (+ info 16))) (phnum i64 (call-leaf u16_at (+ info 24))))
+          (let ((mine i64 (call-leaf known_name (call-leaf basename_at name))))
+            (if (and (= mine 0) (!= phdr 0) (> phnum 0) (<= phnum 512))
+              (set! mine (call-leaf known_name (call-leaf soname_at base phdr phnum))))
+            (if (!= mine 0)
+              (cond ((= (call-leaf word 15) 0)
+                     (progn (call-leaf set_word 11 name) (call-leaf set_word 14 base)
+                            (call-leaf set_word 15 1)))
+                    ((!= base (call-leaf word 14)) (call-leaf set_word 15 2))))))
+        (return 0))
+
+      ;; The libcupti the loader already has in this process, 0 when there is none, -7 when two
+      ;; copies are mapped at distinct base addresses, and -2 when the walk found the only copy
+      ;; but the loader won't hand it back. Probing the sonames instead couldn't see the second
+      ;; copy of a pair that shares one, since a name probe returns a single handle, so the count
+      ;; comes from the objects themselves and the name probes only recover a handle afterwards.
+      ;; Flags 5 are RTLD_LAZY and RTLD_NOLOAD on Linux, so neither the loader's own name for the
+      ;; copy nor the four spellings can load a file here. The caller owns the one kept reference.
       (def- linked_lib () -> i64
-        (let ((k i64 0) (found i64 0) (ambiguous i64 0))
+        (call-leaf set_word 11 0)
+        (call-leaf set_word 14 0)
+        (call-leaf set_word 15 0)
+        (call-leaf c_dl_iterate_phdr (call-leaf cg_phdr_at) 0)
+        (if (>= (call-leaf word 15) 2) (return -7))
+        (if (= (call-leaf word 15) 0) (return 0))
+        (let ((name i64 (call-leaf word 11)) (k i64 0))
+          (if (and (!= name 0) (!= (call-leaf byte_at name) 0))
+            (let ((lib i64 (call-leaf c_dlopen name 5)))
+              (if (!= lib 0) (return lib))))
           (while (< k 4)
             (let ((lib i64 (call-leaf c_dlopen (call-leaf cg_name (if (< k 3) (+ k 1) 0)) 5)))
-              (if (!= lib 0)
-                (if (= found 0)
-                  (set! found lib)
-                  (progn
-                    (if (!= lib found) (set! ambiguous 1))
-                    (call-leaf c_dlclose lib)))))
+              (if (!= lib 0) (return lib)))
             (set! k (+ k 1)))
-          (if (= ambiguous 0) (return found))
-          (call-leaf c_dlclose found)
-          (return -7)))
+          (return -2)))
 
       ;; Resolves a library, its functions, and its callback table for this subscribe. An explicit
       ;; path and an already-loaded copy are both exclusive, since auditing through any other
@@ -417,7 +537,7 @@
       (append (list "--verify-ir")
         (append (if (equal verifier "") nil (list "--ir-verify-bin" verifier))
                 (list "--allow-static-mut" "--allow-extern-leaf"
-                      "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_real_at:0")))))
+                      "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,dl_iterate_phdr:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_phdr_at:0,cg_real_at:0")))))
 
   ;; Compiles the gate leaves and thunks for target into dir, with --verify-ir on the leaves, and
   ;; answers the objects. The classification kernel comes from its shipped file rather than a
@@ -431,7 +551,8 @@
         (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_cupti.als" src) (leaf-flags)))
         (append (export-thunks)
                 (list (th/call "cg_call") (th/names "cg_name" (strings))
-                      (th/addr "cg_cb_at" "cg_on_call" nil) (th/addr "cg_real_at" "cg_real" nil))))))
+                      (th/addr "cg_cb_at" "cg_on_call" nil) (th/addr "cg_phdr_at" "cg_on_phdr" nil)
+                      (th/addr "cg_real_at" "cg_real" nil))))))
 
   ;; Builds the gate shared object at out, using dir for intermediates. The linker refuses
   ;; undefined symbols, so a missing thunk stops the build instead of surfacing as a load

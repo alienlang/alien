@@ -18,7 +18,10 @@
 ;;; Child processes also put a libcupti.so.12 in the process before the gate loads, while a working
 ;;; libcupti.so.13 shadows it on LD_LIBRARY_PATH under both the unversioned and the newer name. The
 ;;; gate has to audit through the loaded copy, refuse a loaded copy that can't serve instead of
-;;; falling back, and refuse two loaded copies outright. The build checks name a recording
+;;; falling back, and refuse two loaded copies outright. Two of those children load a byte copy of
+;;; the libcupti.so.12 mock under an unrelated file name, so they share the exact soname while
+;;; their names give nothing away: alone, the gate has to find that copy by its DT_SONAME, and
+;;; beside the linked one it has to refuse both at -7, which a soname probe couldn't even see. The build checks name a recording
 ;;; verifier through ALIEN_IR_VERIFY and drive the diffusion Makefile rule when make is present, so
 ;;; the compiler invocation and the verifier's own log both have to show that exact tool.
 ;;; A GPU run still has to prove that a real CUPTI spells these names the same way. This test proves
@@ -586,6 +589,43 @@
        (gate-void! r "ad_cg_unsubscribe")
        t))))
 
+;; A child that loads a byte copy of the linked mock under an unrelated name. The copy keeps the
+;; same DT_SONAME and the same bytes, so the loader maps a second object at another base address
+;; while every name probe still returns a single handle. "alone" requires the gate to audit
+;; through that renamed copy rather than the shadow on the search path. "both" adds the real
+;; DT_NEEDED consumer first and requires -7 with neither copy even scanned, after which closing
+;; the twin has to leave the linked copy usable again instead of sticking at the refusal.
+(def- child-twin! ((r Rig) (linked str) (twin str) (shadow str) (how str) (consumer str)) -> bool (!io !fs-ro !ffi)
+  (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+  (if (equal how "both")
+    (expect "DT_NEEDED consumer loads" (not (= (c-dlopen consumer 2) 0)) t)
+    t)
+  (let ((b (c-dlopen twin 2)))
+    (expect "renamed twin loads" (not (= b 0)) t)
+    (cond
+      ((equal how "both")
+       (let ((a (c-dlopen linked 2)))
+         (expect "same soname, two distinct loaded objects"
+           (list (not (= a 0)) (not (= a b)) (mapped? linked) (mapped? twin)) (list t t t t))
+         (c-dlclose a))
+       (refused! r "two loaded copies with the same soname" -7)
+       (let ((a (c-dlopen linked 2)))
+         (expect "neither same-soname copy was scanned or subscribed"
+           (list (word-of a 19) (word-of a 6) (word-of b 19) (word-of b 6)) '(0 0 0 0))
+         (c-dlclose a))
+       (c-dlclose b)
+       (subscribe! r "linked copy serves once the twin closes" 0 0)
+       (expect "shadow stayed unmapped after the -7" (mapped? shadow) nil)
+       (gate-void! r "ad_cg_unsubscribe")
+       t)
+      (t
+       (subscribe! r "subscribe through the renamed loaded copy" 0 0)
+       (expect "shadow stayed unmapped beside the twin" (mapped? shadow) nil)
+       (expect "renamed copy did the work" (list (word-of b 6) (word-of b 19) (word-of b 10)) '(1 8192 21))
+       (gate-void! r "ad_cg_unsubscribe")
+       (c-dlclose b)
+       t))))
+
 ;; One child-process check. "default" subscribes with no library variable set and expects the
 ;; search to settle on the working spelling its argument names, having closed every symbol-poor
 ;; candidate in front of it, then fires a record through that library. "host" loads an
@@ -597,6 +637,8 @@
     (cond
       ((equal (car args) "linked")
        (child-linked! r (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
+      ((equal (car args) "twin")
+       (child-twin! r (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
       ((equal (car args) "default")
        (let ((winner (nth 3 args)))
          (library! (nth 2 args))
@@ -760,9 +802,9 @@
             (cons "AD_CUPTI_GATE_POLICY" nil))
       (list "default" gate partial "libcupti.so.11.8"))
     ;; The program linked libcupti.so.12, while LD_LIBRARY_PATH offers a working
-    ;; libcupti.so.13 under both names the old disk search tried first. The three children cover
-    ;; the loaded copy winning, a short loaded copy refusing without a fallback, and two loaded
-    ;; copies refusing outright.
+    ;; libcupti.so.13 under both names the old disk search tried first. The children cover the
+    ;; loaded copy winning, a short loaded copy refusing without a fallback, and two loaded copies
+    ;; refusing outright, including a renamed byte copy that shares the linked soname exactly.
     (sh/mkdir-p linked-dir)
     (sh/mkdir-p shadow)
     (let ((linked (sh/path-join linked-dir "libcupti.so.12")))
@@ -782,7 +824,18 @@
         (child! "two loaded CUPTI copies refuse"
           (list (cons "LD_LIBRARY_PATH" shadow)
                 (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
-          (list "linked" gate linked shadow "ambiguous" consumer rival))))
+          (list "linked" gate linked shadow "ambiguous" consumer rival))
+        (sh/mkdir-p (sh/path-join dir "twin"))
+        (let ((twin (sh/path-join dir "twin/libprofiling_twin.so")))
+          (sh/cp-file linked twin)
+          (child! "renamed loaded CUPTI found by its soname"
+            (list (cons "LD_LIBRARY_PATH" shadow)
+                  (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+            (list "twin" gate linked twin shadow "alone" ""))
+          (child! "two loaded CUPTI copies with the same soname refuse"
+            (list (cons "LD_LIBRARY_PATH" shadow)
+                  (cons "AD_CUPTI_GATE_LIBRARY" nil) (cons "AD_CUPTI_GATE_POLICY" nil))
+            (list "twin" gate linked twin shadow "both" consumer)))))
     (child! "partial interposer" nil (list "host" gate host))
     (let ((r (make-rig (c-dlopen gate 2) (c-dlopen mock 2) mock partial dir gate host short)))
       (expect "libraries load" (list (not (= (rig-gate r) 0)) (not (= (rig-mock r) 0))) (list t t))
