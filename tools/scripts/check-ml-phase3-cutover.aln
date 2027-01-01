@@ -12,6 +12,11 @@
 ;;; and they must be those of a fixed contract for each library and platform (sdk-contract). No function name is taken
 ;;; from the text of a C declaration, and no C code is generated.
 ;;; Strict mode needs alien, alien-run, cc, make, nm and tar: a missing one is a violation, never a skip.
+;;; Real builds run only when the verdict still depends on them. A tree that the static checks or the
+;;; document link check already rejects, or a run outside --dry-run with a missing tool, fails with
+;;; those violations alone, so copying the checkout and building it can't change the result. Every
+;;; statically clean tree still gets every real build, and a dry run still runs each check whose tool
+;;; exists, because there a missing tool is no verdict yet.
 ;;; Off macOS no compiler can type-check the Apple branch of rt_metal_ops.m, so there it gets a check
 ;;; of its declarations and delimiters only, and the verdict says so.
 ;;; The checkout is only read. The programs of build/ are copied into the scratch copy, not linked, so a
@@ -1381,13 +1386,30 @@
                                                 "exec \"$@\" --check-only --lib --file \"$f\"") "sh" f) cmd)
                    nil tree nil) acc)))))
 
+;; CPUs this checker may use for parallel builds. $ALIEN_POOL_MAX_WORKERS is the caller's CPU share for the
+;; whole process, so a test that runs checkers side by side can keep their inner builds inside that share
+;; instead of letting every checker claim the machine again. Anything else means the machine.
+(def- build-jobs () -> i64 (!fs-ro !exec)
+  (let* ((n (sh/nproc)) (v (share-value (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "") 0 0 n)))
+    (if (fx< v 1) n v)))
+
+;; Value of a CPU share, capped at limit as the digits come in, or 0 when text isn't a plain number.
+;; The general integer parser returns a bigint past 18 digits, which the fixnum comparisons can't take.
+(def- share-value ((text str) (i i64) (acc i64) (limit i64)) -> i64
+  (if (fx>= i (len text))
+    acc
+    (let ((d (fx- (byte text i) 48)))
+      (if (or (fx< d 0) (fx> d 9))
+        0
+        (share-value text (fx+ i 1) (if (fx>= acc limit) limit (let ((v (fx+ (fx* acc 10) d))) (if (fx< v limit) v limit))) limit)))))
+
 ;; Runs jobs in parallel and names each that failed.
 (def- run-specs ((tag str) (specs (list (tuple str (list str) (? (list (pair str str))) str (? i64)))))
   -> (list str) (!io !fs-ro !exec !actors !try)
   (foldl (lambda ((acc (list str)) (r (tuple str i64 str str i64))) -> (list str)
            (if (fx= (at r 1) 0) acc
              (cons (cat "[" tag "] " (at r 0) ": " (cause-line (cat (at r 3) "\n" (at r 2)) (list "rror"))) acc)))
-         nil (sh/run-parallel (sh/nproc) specs)))
+         nil (sh/run-parallel (build-jobs) specs)))
 
 ;; The sources that a checked source reaches through imports, from the pending names.
 (def- reach ((pending (list str)) (by-name (map str KeptSrc)) (seen (map str bool))) -> (map str bool)
@@ -2748,7 +2770,9 @@
              (find-refs root wf files)))))
 
 ;; --strict-post-cutover: full post-cutover verification with manifests, allowlist, O(N) links and the real builds.
-;; A missing tool is a violation. Only a dry run may skip its checks, and that never prints [PASS].
+;; A missing tool is a violation, and only a dry run may skip its checks, which never prints [PASS]. Violations
+;; known before the builds settle the verdict, so the builds run only on a tree that could still pass (or, in a
+;; dry run, one whose available checks could still find a violation).
 (def- run-strict ((root str) (files (list (pair str i64))) (errs (list str)) (alien-bin (? str)) (dry bool))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((mode "--strict-post-cutover")
@@ -2757,11 +2781,12 @@
          (sdk (sdk-scan root files (legacy-c-names files (map)) t nil))
          (tl (find-tools root alien-bin))
          (missing (missing-tools tl))
-         (real (real-build-errs root (at whole 0) tl))
-         (all (append (static-errs root files errs sdk whole docs)
-                (append (sync-doc-links-errs root (at tl 1))
-                  (append (at real 0)
-                    (if dry nil (foldl (lambda ((acc (list str)) (m str)) -> (list str) (cons (cat "[TOOL-MISSING] " m) acc)) nil missing))))))
+         (known (append (static-errs root files errs sdk whole docs) (sync-doc-links-errs root (at tl 1))))
+         (settled (or (not (null known)) (and (not dry) (not (null missing)))))
+         (real (if settled (vec nil 0 0) (real-build-errs root (at whole 0) tl)))
+         (all (append known
+                (append (at real 0)
+                  (if dry nil (foldl (lambda ((acc (list str)) (m str)) -> (list str) (cons (cat "[TOOL-MISSING] " m) acc)) nil missing)))))
          (sorted (s/uniq-sorted (s/sort-strings all))))
     (if (and dry (null sorted) (not (null missing)))
       (progn

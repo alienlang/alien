@@ -712,6 +712,44 @@
   ;; Job specs of the checker, as sh/run-parallel takes them.
   (type Specs (list (tuple str (list str) (? (list (pair str str))) str (? i64))))
 
+  ;; CPUs this suite may use in total: the caller's $ALIEN_POOL_MAX_WORKERS share when there is one,
+  ;; otherwise the machine.
+  (def- cpu-share () -> i64 (!fs-ro !exec)
+    (let* ((n (sh/nproc)) (v (share-value (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "") 0 0 n)))
+      (if (fx< v 1) n v)))
+
+  ;; Value of a CPU share, capped at limit as the digits come in, or 0 when text isn't a plain number.
+  ;; The general integer parser returns a bigint past 18 digits, which the fixnum comparisons can't take.
+  (def- share-value ((text str) (i i64) (acc i64) (limit i64)) -> i64
+    (if (fx>= i (len text))
+      acc
+      (let ((d (fx- (byte text i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          0
+          (share-value text (fx+ i 1)
+                       (if (fx>= acc limit) limit (let ((v (fx+ (fx* acc 10) d))) (if (fx< v limit) v limit)))
+                       limit)))))
+
+  ;; Gives each job the share of the CPUs that its checker may use, as $ALIEN_POOL_MAX_WORKERS.
+  (def- budget-specs ((specs Specs) (share i64)) -> Specs
+    (if (null specs)
+      nil
+      (let ((sp (car specs)))
+        (cons (vec (at sp 0) (at sp 1)
+                   (append (or (at sp 2) nil) (list (cons "ALIEN_POOL_MAX_WORKERS" (str share))))
+                   (at sp 3) (at sp 4))
+              (budget-specs (cdr specs) share)))))
+
+  ;; Runs one wave of checkers inside the CPU budget. The wave takes as many cases side by side as the
+  ;; budget and the pool allow, and each checker gets what's left of the budget for its own real builds
+  ;; and compiler threads, so nested pools don't claim an 8-CPU runner several times over.
+  (def- run-wave ((specs Specs)) -> (list (tuple str i64 str str i64)) (!io !fs-ro !exec !actors !try)
+    (let* ((cpus (cpu-share))
+           (jobs (let ((n (if (fx< cpus 16) cpus 16)))
+                   (if (fx< (length specs) n) (if (fx< (length specs) 1) 1 (length specs)) n)))
+           (share (let ((n (fx/ cpus jobs))) (if (fx< n 1) 1 n))))
+      (sh/run-parallel jobs (budget-specs specs share))))
+
   ;; Copies the tree after the deletion once for each case and makes its change.
   (def- case-specs ((repo str) (work str) (post str) (prefix str) (cases (list (vec str))) (i i64) (acc Specs))
     -> Specs (!io !fs !fs-ro !exec !actors !try)
@@ -735,7 +773,7 @@
   ;; must fail by itself and name the violated rule.
   (def- run-cases ((repo str) (work str) (post str) (prefix str) (cases (list (vec str)))) -> (pair i64 i64)
     (!io !fs !fs-ro !exec !actors !try)
-    (let* ((specs (case-specs repo work post prefix cases 0 nil)) (runs (sh/run-parallel (sh/nproc) specs)))
+    (let* ((specs (case-specs repo work post prefix cases 0 nil)) (runs (run-wave specs)))
       (sh/exec-cmd (list "sh" "-c" "chmod -R u+rwX \"$1\"/\"$2\"* && rm -rf \"$1\"/\"$2\"*" "sh" work prefix) "")
       (judge-all cases runs (cons 0 0))))
 
@@ -1128,7 +1166,9 @@
   (def- r4-tail-judge-env ((clcc str) (ex (list (tuple i64 str str)))) -> (pair i64 i64) !io
     (let ((tal (nth 12 ex)) (tcc (nth 13 ex)) (tmk (nth 14 ex)) (tnm (nth 15 ex))
           (alone (nth 16 ex)) (dry (nth 17 ex)) (dry-bad (nth 18 ex)) (full (nth 19 ex))
-          (hid (nth 20 ex)) (scc (nth 21 ex)) (ssp (nth 22 ex)) (sfv (nth 23 ex)) (snm (nth 24 ex)))
+          (hid (nth 20 ex)) (scc (nth 21 ex)) (ssp (nth 22 ex)) (sfv (nth 23 ex)) (snm (nth 24 ex))
+          (settled (nth 25 ex)) (dry-make (nth 26 ex))
+          (missing-make (nth 27 ex)) (huge (nth 28 ex)))
       (plus
         (plus
           (plus (judge "H3: strict mode without the Alien compiler" "[TOOL-MISSING] alien not found" tal)
@@ -1141,7 +1181,7 @@
                                    (not (s/contains (at dry 1) "[PASS]"))) dry))
                 (plus (judge "H3: a dry run still fails on a violation" "[LEGACY-C] 1 C files left" dry-bad)
                       (judge "H3: a dry run with every tool runs every check" "" full))))
-        (plus
+        (plus (plus
           (plus (judge (cat "H1: strict mode with CC=" (sh/basename clcc)) "" scc)
                 (judge "H1: strict mode with a scratch folder whose path has a space" "" ssp))
           (plus (plus (report "H2: make builds the libraries with CFLAGS=-fvisibility=hidden, and they export nothing"
@@ -1149,12 +1189,37 @@
                       (judge "H2: strict mode with CFLAGS=-fvisibility=hidden"
                              "[SDK-SYMBOLS] libalien_ml_vulkan does not define rt_vulkan_add_f32, which the " sfv))
                 (judge "L1: an nm that lists every symbol and then fails"
-                       (cat "[SDK-SYMBOLS] nm of " (ext "rt_aln/core/vulkan_as_helpers.als") ": exit 3") snm))))))
+                       (cat "[SDK-SYMBOLS] nm of " (ext "rt_aln/core/vulkan_as_helpers.als") ": exit 3") snm)))
+        (plus (report "a static violation settles the verdict, so broken builds don't run"
+                      (and (fx= (at settled 0) 1) (s/contains (at settled 2) "[FAIL] [LEGACY-C] 1 C files left")
+                           (not (s/contains (at settled 2) "[SDK-BUILD]"))
+                           (not (s/contains (at settled 2) "[MAKE-CHECK]"))
+                           (not (s/contains (at settled 2) "[ALIEN-CHECK]"))) settled)
+              (plus (judge "a dry run without a C compiler still runs the Makefile checks"
+                           "[MAKE-CHECK] Makefile: " dry-make)
+                    (plus (report "a missing tool settles the verdict, so broken builds don't run"
+                                  (and (fx= (at missing-make 0) 1)
+                                       (s/contains (at missing-make 2) "[FAIL] [TOOL-MISSING] cc not found")
+                                       (not (s/contains (at missing-make 2) "[SDK-BUILD]"))
+                                       (not (s/contains (at missing-make 2) "[MAKE-CHECK]"))
+                                       (not (s/contains (at missing-make 2) "[ALIEN-CHECK]"))) missing-make)
+                          (plus (judge "a CPU share far past the machine still builds a clean tree" "" huge)
+                                (report "the share parser caps huge values and rejects anything else"
+                                        (and (fx= (share-value "999999999999999999999999999999" 0 0 8) 8)
+                                             (fx= (share-value "9999999999999999999" 0 0 8) 8)
+                                             (fx= (share-value "0008" 0 0 16) 8)
+                                             (fx= (share-value "0" 0 0 8) 0)
+                                             (fx= (share-value "" 0 0 8) 0)
+                                             (fx= (share-value "-8" 0 0 8) 0)
+                                             (fx= (share-value "+8" 0 0 8) 0)
+                                             (fx= (share-value "8x" 0 0 8) 0)
+                                             (fx= (share-value " 8" 0 0 8) 0))
+                                        (vec 0 "" ""))))))))))
 
   ;; Collects the extra-case command results from all-runs starting at offset pass-n, substituting setup errors rc/gb.
   (def- r4-tail-extra-results ((runs (list (tuple str i64 str str i64))) (off i64) (rc (tuple i64 str str)) (gb (tuple i64 str str))
                                (k i64) (acc (list (tuple i64 str str)))) -> (list (tuple i64 str str))
-    (if (fx= k 25) (reverse acc)
+    (if (fx= k 29) (reverse acc)
       (let* ((raw (par-res (nth (fx+ off k) runs)))
              (r (cond ((and (or (fx= k 10) (fx= k 11)) (not (fx= (at rc 0) 0))) rc)
                       ((and (fx= k 16) (not (fx= (at gb 0) 0))) gb)
@@ -1180,12 +1245,19 @@
            (gb (sh/exec-cmd (list (built repo "alien") "--lib-dir" (sh/path-join repo "lib") "--file" (sh/path-join repo (tool-rel)) "--link-exe" gbin) ""))
            (bare (list "env" "-u" "ALIEN_BIN" "-u" "ALIEN_RUN_BIN" "-u" "ALIEN_SCRIPT_PATH" "PATH=/usr/bin:/bin" (cat "HOME=" work) gbin))
            (dbad (sh/path-join work "dry-bad")) (htree (sh/path-join work "hidden")) (fnm (sh/path-join work "failing-nm"))
+           (stree (sh/path-join work "settled")) (dmtree (sh/path-join work "dry-make"))
            (clcc (clang-like work)) (spaced (sh/path-join work "a b"))
            (hid-cmd (list "env" "MAKEFLAGS=" "CFLAGS=-fvisibility=hidden" "sh" "-c"
                           (cat "make -C \"$1/ext/ml\" sdk-adapters SDK_OUT=build/hidden ALIEN=\"$2\" ALIEN_RUN=\"$3\" >&2 || exit 1\n"
                                "s=$(nm -g -P \"$1\"/ext/ml/build/hidden/libalien_ml_vulkan.*) || exit 1\nprintf '%s\\n' \"$s\" | grep 'rt_vulkan_.* T '\nexit 0")
                           "sh" htree (built repo "alien") (built repo "alien-run"))))
       (r4-tail-stage! repo work post mtree ptree pout utree otree clog ccc ctmp vtree mtl vk ftree fown fbad rtree rown dbad htree fnm spaced)
+      (sh/copy-tree post stree)
+      (put-file stree (ext "rt_a.c") "1")
+      (put-file stree (ext "rt_vulkan_ops.c") "!\n")
+      (put-file stree "Makefile" "!\n")
+      (sh/copy-tree post dmtree)
+      (put-file dmtree "Makefile" "!\n")
       (let* ((pbefore (listing ptree)) (fbefore (listing fown))
              (c1 (copy-programs repo obuild progs)) (c2 (tool-home repo (sh/path-join work "overwrite-home") progs))
              (rc (tool-home repo (sh/path-join work "renamed-home")
@@ -1217,8 +1289,15 @@
                      (vec "sdk-cc" (env-cmd repo (list (cat "CC=" clcc)) pargs) nil repo nil)
                      (vec "sdk-sp" (env-cmd repo (list (cat "TMPDIR=" spaced)) pargs) nil repo nil)
                      (vec "sdk-fv" (env-cmd repo (list "CFLAGS=-fvisibility=hidden") pargs) nil repo nil)
-                     (vec "sdk-nm" (env-cmd repo (list (cat "NM=" fnm)) pargs) nil repo nil)))
-             (all-runs (sh/run-parallel (sh/nproc) (append pass-specs extra-specs)))
+                     (vec "sdk-nm" (env-cmd repo (list (cat "NM=" fnm)) pargs) nil repo nil)
+                     (vec "settled" (append (tool-command repo) (list "--root" stree "--strict-post-cutover")) nil repo nil)
+                     (vec "dry-make" (env-cmd repo (list (cat "CC=" none))
+                                              (list "--root" dmtree "--strict-post-cutover" "--dry-run")) nil repo nil)
+                     (vec "missing-make" (env-cmd repo (list (cat "CC=" none))
+                                                  (list "--root" dmtree "--strict-post-cutover")) nil repo nil)
+                     (vec "huge-share" (env-cmd repo (list "ALIEN_POOL_MAX_WORKERS=999999999999999999999999999999") pargs)
+                          nil repo nil)))
+             (all-runs (run-wave (append pass-specs extra-specs)))
              (ex (r4-tail-extra-results all-runs pass-n rc gb 0 nil)))
         (sh/exec-cmd (list "chmod" "-R" "u+rwX" utree) "")
         (plus (judge-all pass-cases all-runs (cons 0 0))
@@ -1272,7 +1351,6 @@
       (let ((r (run-tool repo (list "--root" tree "--report"))))
         (report "H3: live pre-cutover reference is reported honestly"
                 (and (fx= (at r 0) 0) (has-line (at r 1) "[CHECKOUT-REFERENCE] Makefile needs rt_a.h")) r))))
-
 
   ;; Builds the checker with each set of flags and runs all modes on both trees. The output must be that
   ;; of the first run.
@@ -1406,7 +1484,7 @@
             (plus (r2-positive-cases repo work post)
                   (plus (m5-cases repo work post) (r2-pre-report repo work))))))
 
-  ;; Build suite (94 checks): build/script regressions, passing cases, tool and SDK environment cases.
+  ;; Build suite (99 checks): build/script regressions, passing cases, tool and SDK environment cases.
   (def run-build-suite ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
     (let ((post (post-tree repo (sh/path-join work "post"))))
       (plus (run-cases repo work post "r4-" (r4-cases))
