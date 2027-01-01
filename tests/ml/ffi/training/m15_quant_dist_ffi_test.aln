@@ -32,6 +32,7 @@
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join lib-dir "libmock_cuda.so"))
          (mock-nc-o (sh/path-join tmp "mock_libnccl_fs.o"))
+         (mock-nc-dso-o (sh/path-join tmp "mock_libnccl_dso.o"))
          (mock-nc (sh/path-join tmp "mock_libnccl.so"))
          (test-obj (sh/path-join tmp "m15_quant_dist_cabi_test.o"))
          (test-bin (sh/path-join tmp "m15_quant_dist_cabi_test"))
@@ -76,11 +77,15 @@
                           (list alien-bin "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                                 "--lib-dir" "lib" "--out-obj" mock-nc-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln")
                           nil nil))
-         (ok3 (and ok3a
+         (ok3b (run-step! "build mock_libnccl_dso.o"
+                          (list alien-bin "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libnccl_"
+                                "--out-obj" mock-nc-dso-o "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln")
+                          nil nil))
+         (ok3 (and ok3a ok3b
                    (run-step! "build mock_libnccl.so"
                               (append cc-base
-                                      (append (list "-fPIC" "-shared" "-Iext/ml")
-                                              (append ldf (append (list "ext/ml/mock_libnccl.c" mock-nc-o "-o" mock-nc "-lm") ldlibs))))
+                                      (append (list "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Iext/ml")
+                                              (append ldf (append (list mock-nc-dso-o mock-nc-o "-o" mock-nc "-ldl" "-pthread" "-lm") ldlibs))))
                               nil nil)))
          (ok4a (run-step! "compile Pure-Alien m15_quant_dist_cabi_test.aln"
                           (list alien-bin "--target" target "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"

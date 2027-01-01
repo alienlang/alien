@@ -1,7 +1,7 @@
 ;;; ext/ml/kernels/mock_libnccl_fs.aln -- Zero-UND --lib --freestanding C-ABI core
-;;; for ext/ml/mock_libnccl.c (zero GC, zero libc, zero TC; safe on any OS thread).
+;;; for ext/ml/rt_aln/ffi/mock_libnccl_dso.aln (zero GC, zero libc, zero TC; safe on any OS thread).
 
-;; MockComm flat layout (8 bytes, 4-byte aligned; pinned by _Static_assert in mock_libnccl.c):
+;; MockComm flat layout (8 bytes, 4-byte aligned; the DSO allocates 8 bytes and the leaf writes both words):
 ;;   +0: nranks (i32)
 ;;   +4: rank   (i32)
 

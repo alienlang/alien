@@ -44,11 +44,10 @@
 ;;; matching Alien declaration would only prove the DSO agrees with itself.
 ;;;
 ;;; The ncclGroupEnd export below is a single line at column zero, because the
-;;; fault-injection build needs to rename it. That build still passes
-;;; -DncclGroupEnd=mock_base_ncclGroupEnd to the C mock and links
-;;; tests/ml/w68_pure_drivers/nccl_faults.als in front of it; after the cutover,
-;;; editing the export name in a copy of this file does the same job, and the test
-;;; builds that variant to keep the seam honest.
+;;; fault-injection build needs to rename it. The tests that inject group-end
+;;; failures link tests/ml/w68_pure_drivers/nccl_faults.als in front of a variant
+;;; whose export in a copy of this file is renamed to mock_base_ncclGroupEnd,
+;;; which is what -DncclGroupEnd=mock_base_ncclGroupEnd did while the C mock lived.
 ;;;
 ;;; A few C behaviours don't carry over exactly. A process that calls a mock entry
 ;;; point now gets an Alien thread context on that thread, and an uncaught trap

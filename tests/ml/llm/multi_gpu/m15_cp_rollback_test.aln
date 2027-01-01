@@ -111,7 +111,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Mock CUDA / cuBLAS Build & Zero-Shell Env/SHM-CP Proxy Launcher
 
-;; Compiles mock_libcuda.so, mock_libcublas.so, and mock_libnccl.so with strict C11 -Wall -Wextra -Werror.
+;; Compiles mock_libcuda.so, mock_libcublas.so with strict C11 -Wall -Wextra -Werror; the NCCL DSO is Pure-Alien (alien -Os strict-c-abi).
 (def- build-mock-libs! ((tmpdir str)) -> (list str) (!fs !fs-ro !exec !try)
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
@@ -134,8 +134,13 @@
                r2fs))
          (r3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                                   "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") ""))
-         (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-fPIC" "-shared" "-Iext/ml" "-o" nc-so "ext/ml/mock_libnccl.c" nc-fs-o) "")))
+         (r3dso (sh/exec-cmd (list alien-bin "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libnccl_"
+                                 "--out-obj" (sh/path-join tmpdir "mock_libnccl_dso.o") "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln") ""))
+         (r3 (if (fx= (at r3dso 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Iext/ml" "-o" nc-so
+                                (sh/path-join tmpdir "mock_libnccl_dso.o") nc-fs-o "-ldl" "-pthread" "-lm") "")
+               r3dso)))
     (check (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0))
     (check (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0))
     (check (cat "build mock_libnccl_fs.o: " (at r3fs 2)) (fx= (at r3fs 0) 0))

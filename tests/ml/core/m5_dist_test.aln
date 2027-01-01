@@ -907,9 +907,15 @@
                                                    "--out-obj" mock-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln")
                                              ""))
                         (_fs (assert-eq (cat "build mock_libnccl_fs.o failed: " (at fs-res 2)) 0 (at fs-res 0)))
+                        (mock-dso-o (sh/path-join tmpdir "mock_libnccl_dso.o"))
+                        (dso-res (sh/exec-cmd (list "build/alien" "-Os" "--lib" "--caps" "all" "--strict-c-abi"
+                                                   "--lib-prefix" "mock_libnccl_" "--out-obj" mock-dso-o
+                                                   "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln")
+                                             ""))
+                        (_dso (assert-eq (cat "build mock_libnccl_dso.o failed: " (at dso-res 2)) 0 (at dso-res 0)))
                         (mock-so (sh/path-join tmpdir "mock_libnccl.so"))
-                        (cc-res (sh/exec-cmd (list "cc" "-O2" "-fPIC" "-shared"
-                                                   "-o" mock-so "ext/ml/mock_libnccl.c" mock-fs-o)
+                        (cc-res (sh/exec-cmd (list "cc" "-O2" "-fPIC" "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs"
+                                                   "-o" mock-so mock-dso-o mock-fs-o "-ldl" "-pthread" "-lm")
                                              ""))
                         (_cc (assert-eq (cat "build mock_libnccl.so failed: " (at cc-res 2)) 0 (at cc-res 0)))
                         (worker-bin (sh/path-join tmpdir "m5_dist_worker"))

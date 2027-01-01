@@ -1,4 +1,4 @@
-;;; Fault injection in front of ext/ml/mock_libnccl.c, for tests/ml/gpu/plan/m39_plan_optim_prof_test.aln. The build renames
+;;; Fault injection in front of the Pure-Alien mock NCCL DSO (ext/ml/rt_aln/ffi/mock_libnccl_dso.aln), for tests/ml/gpu/plan/m39_plan_optim_prof_test.aln. The build renames
 ;;; ncclGroupEnd of the mock to mock_base_ncclGroupEnd, and the one here takes its place.
 
 (extern-leaf base_group_end "mock_base_ncclGroupEnd" () -> i32)

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_c7e_mock_cuda_fs_test.aln
-;;; Wave C7E Pure-Alien C-ABI differential + trapping-UBSan + GCC/Clang NCCL regression suite
+;;; Wave C7E Pure-Alien C-ABI differential + Pure-Alien NCCL DSO + GCC/Clang NCCL regression suite
 ;;; for freestanding zero-UND Typed Alien-S mock driver leaves:
 ;;;   - ext/ml/kernels/emit_vision_mods/mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln) <-> ext/ml/mock_libcuda.c
 ;;;   - ext/ml/kernels/emit_vision_mods/mock_libcublas_fs.aln <-> ext/ml/rt_aln/ffi/mock_libcublas_dso.aln
@@ -13,13 +13,13 @@
 ;;;   3. Direct C-ABI differential & edge checks across all Pass-2 CUDA, cuBLAS, and NCCL
 ;;;      leaves (out-of-range env wrap/saturation, >2^53 event-elapsed-ms, dispatch plan,
 ;;;      snapshot_params, memset_sync_check, node_init_*, validate_event_stream, end-cap 401).
-;;;   4. Fail-closed trapping-UBSan E2E verification + GCC & Clang mock_libnccl first=ab test.
+;;;   4. Pure-Alien NCCL DSO behavior (aligned + misaligned cells) + sanitized CUDA/cuBLAS E2E + GCC & Clang first=ab test.
 
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import valgrind_support :as vgs)
-(import ml_ffi_test_helpers :only (check! find-tool signal-crash-rc?))
+(import ml_ffi_test_helpers :only (check! find-tool))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien exact little-endian binary readers & ULEB128 decoder
@@ -1094,7 +1094,7 @@
       "    (c-free modp) (c-free fnp) (c-free stp) (c-free gp) (c-free gep) (c-free e1p) (c-free e2p)"
       "    (c-free h) (c-free uid) (c-free buf) (c-free buf2) (c-free tmap) (c-free gd) (c-free bd) (c-free es) (c-free A) (c-free B) (c-free C)"
       "    (c-free al) (c-free be) (c-free ptx) (c-free knm))"
-      "  (print \"[PASS] m18_c7e_mock_cuda_fs: trapping-UBSan E2E mock driver suite verified\") 0)")
+      "  (print \"[PASS] m18_c7e_mock_cuda_fs: sanitized E2E + pure DSO mock driver suite verified\") 0)")
     "\n"))
 
 ;; Compiles pure_drivers/mock_nccl_driver.aln, whose calls the UBSan probe and the ncclSend check share, and returns the object.
@@ -1110,34 +1110,47 @@
 (def- link-nccl-driver! ((tmp str) (cc-cmd (list str)) (drv-o str) (so str)) -> any !exec
   (sh/exec-cmd (append cc-cmd (list drv-o so (cat "-Wl,-rpath," tmp) "-lm" "-o" (cat so ".driver"))) ""))
 
-;; True when cc-cmd really builds with trapping UBSan. In ext/ml/mock_libnccl.c compiled with flags, a store through a pointer
-;; that is no multiple of 4 must end the process with a signal, and the same store through an aligned one must not. A wrapper
-;; that drops -fsanitize flags lets both through. Flags that do not build at all are no error: there are others to try.
-(def- probe-ubsan-flags! ((tmp str) (cc-cmd (list str)) (flags (list str)) (nc-o str) (drv-o str)) -> bool (!io !exec)
-  (let ((so (sh/path-join tmp "mock_libnccl_probe.so")))
-    (if (not (and (fx= (at (sh/exec-cmd (mock-so-argv cc-cmd flags "ext/ml/mock_libnccl.c" nc-o so) "") 0) 0)
-                  (fx= (at (link-nccl-driver! tmp cc-cmd drv-o so) 0) 0)))
+;; Builds the Pure-Alien mock NCCL DSO: the DSO object with alien and the hidden
+;; freestanding leaf are linked with cc-cmd. Returns out-so.
+(def- build-nccl-dso! ((alien str) (tmp str) (cc-cmd (list str)) (leaf-o str) (out-so str)) -> str (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "mock_libnccl_dso_probe.o"))
+         (r (sh/exec-cmd (list alien "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libnccl_"
+                               "--out-obj" obj "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln") "")))
+    (check! (cat "compile mock_libnccl_dso: " (at r 2)) (fx= (at r 0) 0))
+    (let ((lr (sh/exec-cmd (append cc-cmd (list "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" obj leaf-o "-o" out-so "-ldl" "-pthread" "-lm")) "")))
+      (check! (cat "link mock NCCL DSO: " (at lr 2)) (fx= (at lr 0) 0)))
+    out-so))
+
+;; True when the DSO answers both the aligned and the misaligned async-error cell with
+;; success and the driver prints both markers. The deleted C shim had undefined behaviour
+;; on the second store, which trapping UBSan killed; the Pure-Alien DSO writes with
+;; unaligned-safe stores and accepts it, answering ncclSuccess as the :on-error sentinel
+;; would for an actual trap.
+(def- probe-nccl-dso! ((tmp str) (alien str) (cc-cmd (list str)) (nc-o str) (drv-o str)) -> bool (!io !fs-ro !exec)
+  (let* ((so (build-nccl-dso! alien tmp cc-cmd nc-o (sh/path-join tmp "mock_libnccl_probe.so")))
+         (lr (link-nccl-driver! tmp cc-cmd drv-o so)))
+    (if (not (fx= (at lr 0) 0))
       nil
       (let* ((bin (cat so ".driver")) (target (ch/host-target))
              (ok (sh/exec-cmd (list bin target "aligned") "")) (bad (sh/exec-cmd (list bin target "misaligned") "")))
         (and (fx= (at ok 0) 0) (s/contains (at ok 1) "MOCK_NCCL_aligned")
-             (signal-crash-rc? (at bad 0)) (not (s/contains (at bad 1) "MOCK_NCCL_misaligned")))))))
+             (fx= (at bad 0) 0) (s/contains (at bad 1) "MOCK_NCCL_misaligned"))))))
 
-;; Resolves a working trapping-UBSan (cc-cmd . flags) pair respecting MOCK_CUDA_CC/CC.
-;; When strict-cc is true (explicit MOCK_CUDA_CC), fails closed without falling back to another compiler.
-(def- resolve-trapping-ubsan! ((tmp str) (cc-cmd (list str)) (strict-cc bool) (nc-o str) (drv-o str))
+;; Resolves a (cc-cmd . flags) pair for the CUDA/cuBLAS sanitized E2E build, after
+;; verifying the Pure-Alien NCCL DSO toolchain (alien object, cc link, driver) works.
+;; NCCL no longer has alignment undefined behaviour to trap, so no compiler is probed for
+;; trapping; the E2E just needs flags that compile and run clean. When strict-cc is true
+;; (explicit MOCK_CUDA_CC), fails closed without falling back to another compiler.
+(def- resolve-e2e-flags! ((tmp str) (alien str) (cc-cmd (list str)) (strict-cc bool) (nc-o str) (drv-o str))
   -> (pair (list str) (list str)) (!io !fs-ro !exec)
   (let ((f1 (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-        (f2 (list "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error"))
         (clang (if strict-cc nil (sh/which "clang"))))
     (cond
-      ((probe-ubsan-flags! tmp cc-cmd f1 nc-o drv-o) (cons cc-cmd f1))
-      ((probe-ubsan-flags! tmp cc-cmd f2 nc-o drv-o) (cons cc-cmd f2))
+      ((probe-nccl-dso! tmp alien cc-cmd nc-o drv-o) (cons cc-cmd f1))
       (strict-cc
-       (error "FAIL: explicit MOCK_CUDA_CC failed trapping-UBSan verification probe"))
-      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f1 nc-o drv-o)) (cons (list clang) f1))
-      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f2 nc-o drv-o)) (cons (list clang) f2))
-      (t (error "FAIL: no trapping-UBSan compiler available (probed -fsanitize-trap=undefined and -fsanitize-undefined-trap-on-error)")))))
+       (error "FAIL: explicit MOCK_CUDA_CC failed the mock NCCL DSO toolchain probe"))
+      ((and (not (null clang)) (probe-nccl-dso! tmp alien (list clang) nc-o drv-o)) (cons (list clang) f1))
+      (t (error "FAIL: no working mock NCCL DSO toolchain (alien object, cc link and driver)")))))
 
 ;; Command that compiles one mock shared library (-dynamiclib on Darwin, -shared on Linux).
 (def- mock-so-argv ((cc-cmd (list str)) (xflags (list str)) (c-src str) (leaf-o str) (out-so str)) -> (list str) !exec
@@ -1159,10 +1172,11 @@
 (def- want-send-log () -> str
   (cat "ncclGetUniqueId\nncclCommInitRank nranks=2 rank=0\nncclSend count=4 datatype=0 peer=1 first=ab\nncclCommDestroy\n"))
 
-;; Compiles mock_libnccl.c with cc-cmd and sends four bytes, under Memcheck too when there is a Valgrind. The log must name the
+;; Builds the Pure-Alien mock NCCL DSO, links the driver with cc-cmd and sends four bytes, under Memcheck too when there is a Valgrind. The log must name the
 ;; first byte, ab: reading it in the same argument list as the send that stores it was undefined and gave first=00.
 (def- verify-nccl-send-first-ab! ((tmp str) (tag str) (cc-cmd (list str)) (nc-o str) (drv-o str)) -> bool (!io !fs-ro !exec)
-  (let* ((so (build-mock-so! cc-cmd nil "ext/ml/mock_libnccl.c" nc-o (sh/path-join tmp (cat "mock_libnccl_" tag ".so")) "ncclSend"))
+  (let* ((so (build-nccl-dso! (find-tool "alien") tmp cc-cmd nc-o (sh/path-join tmp (cat "mock_libnccl_" tag ".so"))))
+         (_aud (audit-shlib-exports! so "ncclSend"))
          (lr (link-nccl-driver! tmp cc-cmd drv-o so))
          (_kl (check! (cat "link the ncclSend driver (" tag "): " (at lr 2)) (fx= (at lr 0) 0)))
          (run (list (cat so ".driver") (ch/host-target) "send"))
@@ -1185,7 +1199,7 @@
     (check! (cat "ncclSend does not log first=00 under " tag) (not (s/contains log-txt "first=00")))
     (check! (cat "calls logged under " tag " (got: " log-txt ")") (equal log-txt (want-send-log)))))
 
-;; Runs all Wave C7E cross-target audits, direct C-ABI differential checks, trapping-UBSan E2E, and NCCL first=ab.
+;; Runs all Wave C7E cross-target audits, direct C-ABI differential checks, pure DSO behavior, sanitized E2E, and NCCL first=ab.
 (def- run-all! ((cc-cmd (list str)) (strict-cc bool) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (selftest-binary-parsers!)
   (let* ((target (ch/host-target))

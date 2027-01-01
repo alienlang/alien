@@ -375,6 +375,18 @@
     (assert-true (cat "build mock_libnccl_fs.o failed: " (at res 2)) (fx= (at res 0) 0))
     out))
 
+;; Compiles the Pure-Alien mock NCCL DSO object with alien and links it with the hidden fs leaf into out-so (plain cc, documented link).
+(def- build-nccl-dso! ((tmpdir str) (out-so str)) -> str (!fs-ro !exec)
+  (let* ((alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (obj (sh/path-join tmpdir "mock_libnccl_dso.o"))
+         (r (sh/exec-cmd (list alien-bin "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libnccl_"
+                               "--out-obj" obj "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln") "")))
+    (assert-true (cat "compile mock_libnccl_dso failed: " (at r 2)) (fx= (at r 0) 0))
+    (let ((lr (sh/exec-cmd (list "cc" "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" obj
+                                 (sh/path-join tmpdir "mock_libnccl_fs.o") "-o" out-so "-ldl" "-pthread" "-lm") "")))
+      (assert-true (cat "link mock NCCL DSO failed: " (at lr 2)) (fx= (at lr 0) 0)))
+    out-so))
+
 ;; Compiles one mock shared library from src (with optional extra object files) into out.
 (def- build-mock-so-extra! ((out str) (src str) (extra (list str))) -> bool !exec
   (let ((res (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out) "") (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) ""))))
@@ -467,7 +479,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate M7-2b: GPU driver / cuBLAS / NCCL ABI under ASan + UBSan (-fsanitize=function)
+;; Gate M7-2b: GPU driver / cuBLAS ABI under ASan + UBSan (-fsanitize=function); NCCL is the Pure-Alien DSO (uninstrumented)
 ;; ---------------------------------------------------------------------------
 
 ;; Returns the clang used for the sanitizer ABI gate (ALIEN_ML_SAN_CC, else clang on PATH) when its ASan+UBSan
@@ -546,7 +558,7 @@
       (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt-ubsan"))
              (cuda-so (sh/path-join tmpdir "mock_libcuda_ubsan.so"))
              (cublas-so (sh/path-join tmpdir "mock_libcublas_ubsan.so"))
-             (nccl-so (sh/path-join tmpdir "mock_libnccl_ubsan.so"))
+             (nccl-so (sh/path-join tmpdir "mock_libnccl_pure.so"))
              (nccl-fs-o (build-mock-nccl-fs-obj! tmpdir))
              (_b0 (build-ubsan-artifact! clang "ext/ml/alien_ml_rt.c" rt-bin nil))
              (_b1 (build-ubsan-artifact! clang "ext/ml/mock_libcuda.c" cuda-so t))
@@ -1028,7 +1040,7 @@
   (let* ((me (self))
          (nccl-fs-o (build-mock-nccl-fs-obj! tmpdir))
          (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
-         (_cc (build-mock-so-extra! nccl-so "ext/ml/mock_libnccl.c" (list nccl-fs-o)))
+         (_cc (build-nccl-dso! tmpdir nccl-so))
          (nccl-log (sh/path-join tmpdir "m7_mock_nccl.log"))
          (launcher (build-launcher! tmpdir "mock_nccl_half_launcher" rt-bin
                      (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_NCCL_LIB=" nccl-so) (cat "ALIEN_ML_MOCK_NCCL_LOG=" nccl-log))))

@@ -1738,9 +1738,17 @@
          (_fs (must-run! "compile mock_nc_fs.o"
                 (list (alien-bin) "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                       "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln")))
-         (nc-o (renamed-mock! "ext/ml/mock_libnccl.c" '("ncclGroupEnd") (sh/path-join tmpdir "mock_nc_f.o")))
+         (nc-src (read-file "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln"))
+         (nc-var (sh/path-join tmpdir "mock_libnccl_variant.aln"))
+         (_w (write-file nc-var (s/replace-all nc-src "\n(export-c \"ncclGroupEnd\"" "\n(export-c \"mock_base_ncclGroupEnd\"")))
+         (nc-o (let ((o (sh/path-join tmpdir "mock_nc_f.o")))
+                 (must-run! "compile mock_libnccl_dso variant"
+                   (list (alien-bin) "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_nccl_fault_"
+                         "--out-obj" o "--file" nc-var))
+                 o))
          (nc-so (link-so! (sh/path-join tmpdir "mock_libnccl_f.so")
-                          (append (list nc-o nc-fs-o) (als-inputs! tmpdir "nccl_faults" nil)))))
+                          (append (append (list nc-o nc-fs-o "-Wl,-z,nodelete" "-Wl,-z,defs" "-ldl" "-pthread" "-lm")
+                                         (als-inputs! tmpdir "nccl_faults" nil))))))
     (build-launcher! tmpdir "m39_nccl_launcher" rt-bin
       (append (mock-env tmpdir cu-so)
               (list (cat "ALIEN_ML_NCCL_LIB=" nc-so) (cat "ALIEN_ML_MOCK_CUDA_LOG=" cu-log) (cat "M39_FAIL_GROUP_END=" ge-flag)
