@@ -1,0 +1,248 @@
+;;; tests/ml/rt_aln/submods/p3_gpu_bootstrap_test.aln -- Tests of ext/ml/rt_aln/submods_gpu_dispatch/gpu_bootstrap.aln
+;;;
+;;; The bootstrap is pure Alien over injected drivers, so every named backend
+;;; is exercised without a GPU: CUDA through a mock cu-api function, Metal
+;;; and Vulkan through the gpu_dispatch_tape drivers (status -1 is the
+;;; absence of the platform library or device), and the no-CUDA family
+;;; session through minimal trait mocks. Checks cover selection, fail-closed
+;;; startup shape, mock-available open/dispatch/close, and the C daemon's
+;;; statuses; no case here may pass by silently using the CPU backend.
+;;;
+;;; Usage: the run_ml_tests runner compiles this suite with --lib-dir lib and
+;;; the rt_aln subdirectories of ext/ml/rt_aln.
+(import gpu_bootstrap :as gb)
+(import gpu_dispatch_core :as c)
+(import gpu_dispatch_metal :as m)
+(import gpu_dispatch_vk :as vk)
+(import gpu_dispatch_tape :as tape)
+(import core.error :as e)
+(import core.device :as dv)
+(import submods_daemon_cli :as d)
+(import sh :as sh)
+
+;; One check; a failure raises with its name.
+(def- check ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "gpu_bootstrap: " label))))
+
+;; One exact check, showing the expected and the actual value.
+(def- same ((label str) (got any) (want any)) -> i64
+  (check (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want)))
+
+;; A counter in a foreign handle, so a pre-passing lambda can report calls.
+(struct Memo (cell i64))
+
+;; A zero counter.
+(def- memo-new () -> Memo !ffi (make-memo (ffi-handle-new 0)))
+
+;; The counter value.
+(def- memo-get ((m Memo)) -> i64 !ffi (ffi-handle-get (memo-cell m)))
+
+;; One more call, returning the new count.
+(def- memo-bump ((m Memo)) -> i64 !ffi
+  (let ((n (+ (ffi-handle-get (memo-cell m)) 1))) (ffi-handle-set (memo-cell m) n) n))
+
+;; ---- A mock CUDA driver function (capability probe plus context) -------------
+
+;; One function giving every cu-api probe call of core.device and
+;; core.context its scripted answer. mode names the one fault to inject; in
+;; "ok" mode the driver holds 4 "MockX9" devices, retains context 4096 and
+;; has it current.
+(def- make-cu-api ((mode sym)) -> (fn (sym i64 i64) (pair sym any))
+  (lambda ((op sym) (a i64) (b i64))
+    (case op
+      ((init) (if (eq mode 'init-fail)
+                (e/rt-err (e/ERR-CUDA-INIT-FAIL) "mock cuInit failed: 35")
+                (e/rt-ok 0)))
+      ((driver-version) (e/rt-ok 12090))
+      ((device-count) (cond ((eq mode 'no-devices) (e/rt-ok 0))
+                            ((eq mode 'small-count) (e/rt-ok 2))
+                            ((eq mode 'count-fail) (e/rt-err (e/ERR-CUDA-INIT-FAIL) "mock cuDeviceGetCount failed"))
+                            (t (e/rt-ok 4))))
+      ((device-get) (e/rt-ok a))
+      ((device-name) (e/rt-ok "MockX9"))
+      ((device-attr) (e/rt-ok (cond ((fx= a 75) 9) ((fx= a 76) 0) (t 0))))
+      ((device-total-mem) (e/rt-ok 17179869184))
+      ((ctx-retain) (e/rt-ok 4096))
+      ((ctx-release) (e/rt-ok 0))
+      ((ctx-set-current) (e/rt-ok 0))
+      ((ctx-get-current) (e/rt-ok 4096))
+      (else (e/rt-err (e/ERR-INVALID-ARG) (cat "unknown mock op: " (str op)))))))
+
+;; The whole-suite selection checks: names, ids, requests.
+(def- test-selection () -> i64
+  (+ (same "auto id" (gb/gpu-backend-id "auto") 0)
+     (same "cpu id" (gb/gpu-backend-id "cpu") 1)
+     (same "cuda id" (gb/gpu-backend-id "cuda") 2)
+     (same "metal id" (gb/gpu-backend-id "metal") 3)
+     (same "vulkan id" (gb/gpu-backend-id "vulkan") 4)
+     (same "junk id" (gb/gpu-backend-id "tpu") -1)
+     (same "junk backend" (gb/gpu-backend "tpu") nil)
+     (same "from-id 4" (gb/gpu-backend-from-id 4) 'vulkan)
+     (same "from-id 9" (gb/gpu-backend-from-id 9) nil)
+     (check "explicit cuda" (gb/gpu-explicit? 'cuda))
+     (check "not explicit auto" (not (gb/gpu-explicit? 'auto)))
+     (same "request ok" (gb/gpu-start-request "cuda" 2 t) (e/rt-ok (gb/make-gpurequest 'cuda 2 t nil)))
+     (same "request junk code" (e/rt-err-code (gb/gpu-start-request "bogus" 0 nil)) (e/ERR-INVALID-ARG))
+     (same "request junk id code" (e/rt-err-code (gb/gpu-start-request-for-id 9 0 nil)) (e/ERR-INVALID-ARG))
+     (same "request id cpu" (gb/gpu-start-request-for-id 1 0 nil) (e/rt-ok (gb/make-gpurequest 'cpu 0 nil nil)))))
+
+;; The DaemonStart shorthand for every GPU failure kind.
+(def- failure-ok? ((kind sym) (want-code str) (want-out str) (want-exit i64)) -> bool
+  (let ((f (gb/gpu-failure kind "why")))
+    (and (equal (d/daemonstart-stdout-text f) want-out)
+         (fx= (d/daemonstart-exit-code f) want-exit)
+         (equal (d/daemonstart-stderr-text f) (cat "[alien-ml-rt] " want-code ": why\n")))))
+
+;; Five startup failures, with the stdout and exit codes the C daemon prints.
+(def- test-failures () -> i64
+  (+ (check "cuda unavailable" (failure-ok? 'cuda-unavailable "ERR_NO_CUDA UNAVAILABLE" "ERR_NO_CUDA UNAVAILABLE: why\n" 1))
+     (check "cuda init fail" (failure-ok? 'cuda-init-fail "ERR_CUDA_INIT_FAIL" "ERR_CUDA_INIT_FAIL: why\n" 1))
+     (check "metal exit 3" (failure-ok? 'metal "ERR_NO_METAL" "ERR_NO_METAL why\n" 3))
+     (check "vulkan unavailable exit 4" (failure-ok? 'vulkan-unavailable "ERR_NO_VULKAN UNAVAILABLE" "ERR_NO_VULKAN UNAVAILABLE: why\n" 4))
+     (check "vulkan exit 1" (failure-ok? 'vulkan "ERR_VULKAN" "ERR_VULKAN: why\n" 1))))
+
+;; The capability probe by itself, before any session exists.
+(def- test-cuda-probe () -> i64
+  (let ((r (gb/gpu-cuda-probe (make-cu-api 'ok) 1)))
+    (+ (check "probe ok" (e/rt-ok? r))
+       (same "probe device" (dv/DeviceInfo-device-id (cdr r)) 1)
+       (same "probe backend" (dv/DeviceInfo-backend (cdr r)) 'cuda)
+       (same "probe name" (dv/DeviceInfo-name (cdr r)) "MockX9")
+       (same "probe sm arch" (dv/device-sm-arch (cdr r)) "sm_90"))))
+
+;; A mock CUDA open: session identity, READY shape, close and double close.
+(def- test-cuda-open () -> i64 (!fs-ro)
+  (let* ((opened (gb/gpu-open-cuda (make-cu-api 'ok) 2 8 nil nil 0))
+         (g (cdr opened)))
+    (+ (check "open ok" (e/rt-ok? opened))
+       (same "backend" (gb/gpusession-backend g) 'cuda)
+       (same "device id" (gb/gpusession-device g) 2)
+       (same "device name" (gb/gpusession-name g) "MockX9")
+       (same "backend name" (gb/gpu-backend-name g) 'cuda)
+       (same "ready line" (gb/gpu-ready-line "/tmp/x/s" "/tmp/x" g) "READY /tmp/x/s /tmp/x cuda\n")
+       (check "session open" (gb/gpu-open? g))
+       (let ((closed (gb/gpu-close-cuda (make-cu-api 'ok) g)))
+         (+ (check "close ok" (cdr closed))
+            (check "closed now" (not (gb/gpu-open? (car closed))))
+            (check "close twice fails" (not (cdr (gb/gpu-close-cuda (make-cu-api 'ok) (car closed))))))))))
+
+;; The CUDA outage and fault matrix never falls back to the CPU.
+(def- test-cuda-failures () -> i64 (!fs-ro)
+  (+ (same "no devices code" (e/rt-err-code (gb/gpu-cuda-probe (make-cu-api 'no-devices) 0)) (e/ERR-NO-CUDA))
+     (same "init fail code" (e/rt-err-code (gb/gpu-cuda-probe (make-cu-api 'init-fail) 0)) (e/ERR-CUDA-INIT-FAIL))
+     (same "count fail code" (e/rt-err-code (gb/gpu-cuda-probe (make-cu-api 'count-fail) 0)) (e/ERR-CUDA-INIT-FAIL))
+     (same "range code" (e/rt-err-code (gb/gpu-cuda-probe (make-cu-api 'small-count) 5)) (e/ERR-CUDA-INIT-FAIL))
+     (same "range in open code"
+           (e/rt-err-code (gb/gpu-open-cuda (make-cu-api 'small-count) 5 8 nil nil 0)) (e/ERR-CUDA-INIT-FAIL))
+     (same "no device open code"
+           (e/rt-err-code (gb/gpu-open-cuda (make-cu-api 'no-devices) 0 8 nil nil 0)) (e/ERR-NO-CUDA))))
+
+;; Dispatch guards: wrong backend, missing family session.
+;; Allocates n buffers through the shared buffer manager.
+(def- (alloc-n d !e :where (c/GpuMemory d !e)) ((driver d) (s c/Session) (n i64) (acc (list int)))
+  -> (pair c/Session (list int)) !e
+  (if (= (len acc) n)
+    (cons s (reverse acc))
+    (let ((q (c/alloc-buffer driver s 64)))
+      (alloc-n driver (car q) n (cons (cdr q) acc)))))
+
+;; One Metal op through the tape driver: alloc, add, close, then refuse.
+(def- test-metal-open ((dir str)) -> i64 (!fs !fs-ro)
+  (let* ((tv (tape/make-tape (cat dir "/metal.tape") "x" 'ok ""))
+         (_rt (tape/reset-tape (cat dir "/metal.tape")))
+         (opened (gb/gpu-open-metal tv 7 "metal")))
+    (check "metal opened" (e/rt-ok? opened))
+    (let ((g (cdr opened)))
+      (if (null (gb/gpusession-core g))
+        (error "gpu_bootstrap: metal core is not a session")
+        (let* ((a (alloc-n (m/mtl-memory tv) (gb/gpusession-core g) 3 nil))
+               (r (gb/gpu-dispatch-metal tv (gb/gpusession-with-core g (car a)) 'add (cdr a) '(1))))
+          (+ (check "metal backend" (eq (gb/gpusession-backend g) 'metal))
+             (check "metal add ok" (fx= (cdr r) 0))
+             (let* ((closed (gb/gpu-close-metal tv (car r))))
+               (+ (check "metal close ok" (cdr closed))
+                  (same "dispatch after close is -6"
+                        (cdr (gb/gpu-dispatch-metal tv (car closed) 'add (cdr a) '(1))) -6)
+                  (check "metal double close fails"
+                         (not (cdr (gb/gpu-close-metal tv (car closed)))))))
+             (same "metal dispatch on cpu is -2"
+                   (cdr (gb/gpu-dispatch-metal tv (gb/gpu-open-cpu) 'add nil nil)) -2)))))))
+
+;; One Vulkan op through the tape driver.
+(def- test-vulkan-open ((dir str)) -> i64 (!fs !fs-ro)
+  (let* ((tv (tape/make-tape (cat dir "/vulkan.tape") "libMoltenVK.dylib" 'ok ""))
+         (_rt (tape/reset-tape (cat dir "/vulkan.tape")))
+         (opened (gb/gpu-open-vulkan tv 11 nil)))
+    (check "vulkan opened" (e/rt-ok? opened))
+    (let ((g (cdr opened)))
+      (if (null (gb/gpusession-core g))
+        (error "gpu_bootstrap: vulkan core is not a session")
+        (let* ((a (alloc-n (vk/vk-memory tv) (gb/gpusession-core g) 3 nil))
+               (r (gb/gpu-dispatch-vulkan tv (gb/gpusession-with-core g (car a)) 'add (cdr a) '(1))))
+          (+ (check "vulkan backend" (eq (gb/gpusession-backend g) 'vulkan))
+             (check "vulkan add ok" (fx= (cdr r) 0))
+             (let* ((closed (gb/gpu-close-vulkan tv (car r))))
+               (+ (check "vulkan close ok" (cdr closed))
+                  (same "dispatch after close is -6"
+                        (cdr (gb/gpu-dispatch-vulkan tv (car closed) 'add (cdr a) '(1))) -6)
+                  (check "vulkan double close fails"
+                         (not (cdr (gb/gpu-close-vulkan tv (car closed)))))))
+             (same "vulkan dispatch on cpu is -2"
+                   (cdr (gb/gpu-dispatch-vulkan tv (gb/gpu-open-cpu) 'add nil nil)) -2)))))))
+
+;; Both unavailable platform errors, formatted like the C daemon startup lines.
+(def- test-platform-unavailable ((dir str)) -> i64 (!fs !fs-ro)
+  (let ((_rm (tape/reset-tape (cat dir "/metal-bad.tape")))
+        (_rv (tape/reset-tape (cat dir "/vulkan-bad.tape")))
+        (metal (gb/gpu-open-metal (tape/make-tape (cat dir "/metal-bad.tape") "x" 'mtl-unavailable "") 7 "metal"))
+        (vulkan (gb/gpu-open-vulkan (tape/make-tape (cat dir "/vulkan-bad.tape") "no-such-loader.so" 'ok "") 7 nil)))
+    (+ (same "metal unavailable code" (e/rt-err-code metal) "ERR_NO_METAL")
+       (same "vulkan unavailable code" (e/rt-err-code vulkan) "ERR_NO_VULKAN")
+       (same "metal unavailable ordinal"
+             (e/rt-err-code (gb/gpu-open-metal (progn (tape/reset-tape (cat dir "/metal-ord.tape")) (tape/make-tape (cat dir "/metal-ord.tape") "x" 'ok "")) 7 "metal:1"))
+             "ERR_NO_METAL")
+       (same "metal bogus name"
+             (e/rt-err-code (gb/gpu-open-metal (progn (tape/reset-tape (cat dir "/metal-bogus.tape")) (tape/make-tape (cat dir "/metal-bogus.tape") "x" 'ok "")) 7 "bogus"))
+             (e/ERR-INVALID-ARG)))))
+
+;; Auto selection: CUDA first when present, a required --device fails closed,
+;; failure with no --device lands on the CPU (even a driver fault), and the
+;; Vulkan helper is attached once.
+(def- test-auto ((dir str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((calls (memo-new))
+         (_rt (tape/reset-tape (cat dir "/auto.tape")))
+         (tv (tape/make-tape (cat dir "/auto.tape") "libMoltenVK.dylib" 'ok ""))
+         (cuda (gb/gpu-open-auto (make-cu-api 'ok) 0 nil t (lambda () -> (pair sym any) (progn (memo-bump calls) (gb/gpu-open-vulkan tv 13 nil))) 8 nil nil 0))
+         (cpu (gb/gpu-open-auto (make-cu-api 'no-devices) 0 nil t (lambda () -> (pair sym any) (progn (memo-bump calls) (gb/gpu-open-vulkan tv 13 nil))) 8 nil nil 0)))
+    (+ (check "cuda wins auto" (and (e/rt-ok? cuda) (eq (gb/gpusession-backend (cdr cuda)) 'cuda)))
+       (check "auto cuda has no attach" (null (gb/gpusession-attach (cdr cuda))))
+       (check "single vulkan attempt for cpu" (fx= (memo-get calls) 1))
+       (check "cpu fallback with attach" (not (null (gb/gpusession-attach (cdr cpu)))))
+       (same "ready names vulkan for attached cpu"
+             (gb/gpu-ready-line "/tmp/x/s" "/tmp/x" (cdr cpu)) "READY /tmp/x/s /tmp/x vulkan\n")
+       (check "driver fault swallowed into cpu"
+              (eq (gb/gpusession-backend
+                    (cdr (gb/gpu-open-auto (make-cu-api 'init-fail) 0 nil t (lambda () -> (pair sym any) (progn (memo-bump calls) (gb/gpu-open-vulkan tv 13 nil))) 8 nil nil 0))) 'cpu))
+       (same "required device failure fails closed"
+             (e/rt-err-code (gb/gpu-open-auto (make-cu-api 'no-devices) 0 t nil (lambda () -> (pair sym any) (progn (memo-bump calls) (gb/gpu-open-vulkan tv 13 nil))) 8 nil nil 0)) (e/ERR-NO-CUDA))
+       (same "required device fault fails closed"
+             (e/rt-err-code (gb/gpu-open-auto (make-cu-api 'init-fail) 0 t nil (lambda () -> (pair sym any) (progn (memo-bump calls) (gb/gpu-open-vulkan tv 13 nil))) 8 nil nil 0)) (e/ERR-CUDA-INIT-FAIL)))))
+
+;; Auto without a Vulkan helper attempt: no attach, READY names cpu.
+(def- test-auto-no-helper () -> i64 (!ffi !fs-ro)
+  (let* ((calls (memo-new))
+         (r (gb/gpu-open-auto (make-cu-api 'no-devices) 0 nil nil (lambda () -> (pair sym any) (progn (memo-bump calls) (e/rt-err "ERR_NO_VULKAN" "never"))) 8 nil nil 0)))
+    (+ (same "plain cpu" (gb/gpu-backend-name (cdr r)) 'cpu)
+       (same "helper never called" (memo-get calls) 0)
+       (same "no attach" (gb/gpusession-attach (cdr r)) nil))))
+
+(def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "gpu-bootstrap"
+    (lambda ((dir str)) -> i64
+      (let ((total (+ (test-selection) (test-failures)
+                      (test-cuda-probe) (test-cuda-open) (test-cuda-failures)
+                      (test-metal-open dir) (test-vulkan-open dir)
+                      (test-platform-unavailable dir) (test-auto dir)
+                      (test-auto-no-helper)
+                      (let ((c (gb/gpu-close-cpu (gb/gpu-open-cpu))))
+                        (if (fx= (gb/gpusession-opened (car c)) 0) 1 (error "gpu_bootstrap: cpu close count"))))))
+        (progn (print (cat "[PASS] p3_gpu_bootstrap: " (str total) " checks 0 failed")) 0)))))

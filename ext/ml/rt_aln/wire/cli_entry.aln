@@ -38,22 +38,28 @@
 ;;; Implemented CPU/IO verbs are dispatched first, so shadowed verbs like TBE_FWD
 ;;; still succeed via the CPU path; only genuine misses fall through to
 ;;; ERR_UNSUPPORTED via cpu-miss? plus unported-verb?.
-;;; CLI parsing and READY formatting reuse submods_daemon_cli. GPU backends
-;;; are refused loudly and never fall back to CPU. --backend cpu --device 1
+;;; CLI parsing and READY formatting reuse submods_daemon_cli, and
+;;; gpu_bootstrap owns backend selection before any session exists. Explicit
+;;; CUDA probes the real driver, explicit Metal and Vulkan fail closed until
+;;; native drivers exist, and auto falls back to CPU only when no device was
+;;; named. --backend cpu --device 1
 ;;; and ALIEN_ML_TF32=1 are accepted on CPU. The session base is an absolute
 ;;; ALIEN_ML_TMPDIR, else /dev/shm with at least 64 MiB available, else an
 ;;; absolute TMPDIR, else /tmp; only the chosen base is checked for whitespace
 ;;; and existence, so an unused bad TMPDIR never stops the daemon.
 
+(import core.error :as e)
 (import cpu.rt_iface :as rt)
 (import cpu.static_dispatch :as cpud)
 (import cpu.compat_tensor_quant :as tq)
+(import gpu_bootstrap :as gb)
 (import io.bulk_io :as bio)
 (import io.checkpoint :as ckpt)
 (import io.gguf :as gg)
 (import io.safetensors :as st)
 (import io.safetensors_w4 :as w4)
 (import io.wire_reply_v1 :as v1)
+(import wire.dist_cpu_hook :as dst)
 (import submods_daemon_cli :as d)
 (import io.compat_arrow_ckpt_bulk :as compat)
 (import wire.daemon_plan_kernel_shm :as pks)
@@ -63,6 +69,9 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (sym c-str)) -> c-ptr)
 
 (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
 (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
@@ -108,9 +117,9 @@
 
 ;; Daemon help text. Kept in sync with the parser below.
 (def help-text () -> str
-  (cat "Usage: alien-ml-rt [--backend auto|cpu] [--device DEVICE] [--serve]\n"
+  (cat "Usage: alien-ml-rt [--backend auto|cpu|cuda|metal|vulkan] [--device DEVICE] [--serve]\n"
     " --version | --help\n"
-    "Pure Alien UDS READY daemon, CPU backend only.\n"
+    "Pure Alien UDS READY daemon, CPU backend by default.\n"
     "Supported: PING, VERSION, INFO, QUIT, SHUTDOWN, SYNC,\n"
     " cpu.static_dispatch verbs (incl. RESHAPE), safetensors and W4 verbs,\n"
     " GGUF_* (8), CKPT_* (4), ALLOC, FREE, GET, MATMUL,\n"
@@ -119,8 +128,10 @@
     " KV_POOL_ALLOC, KV_POOL_APPLY, SLOT_INFO, EXT_MULTI. SHM_* stays unsupported.\n"
     "Known C daemon verbs not handled on CPU return ERR_UNSUPPORTED.\n"
     "Accepted on CPU: --device 1 and ALIEN_ML_TF32=1.\n"
-    "Refused with exit 1: --backend cuda|vulkan|metal,\n"
-    " --device cuda:*|vulkan:*|metal:*|invalid.\n"))
+    "Backends: --backend cuda needs libcuda on the host (else ERR_NO_CUDA),\n"
+    " --backend metal and --backend vulkan fail closed until native drivers\n"
+    " exist in Pure Alien (ERR_NO_METAL / ERR_NO_VULKAN), --backend auto picks\n"
+    " CUDA when a device probes, else CPU; an explicit --device forces it.\n"))
 
 ;; CLI version text. This is the CPU daemon contract version.
 (def version-text () -> str "alien-ml-rt 1.0.0\n")
@@ -560,6 +571,7 @@
     ((or (s/starts-with verb "ST_") (s/starts-with verb "SAFETENSORS_")) (st-dispatch ctx st verb args))
     ((s/starts-with verb "GGUF_") (gg-dispatch st verb args))
     ((s/starts-with verb "CKPT_") (ck-dispatch st verb args))
+    ((s/starts-with verb "DIST_") (dst/dist-cpu-dispatch! st verb args))
     (t
       (let ((owned (attn/daemon-attn-emb-optim-dispatch st verb args)))
         (if (not (null owned))
@@ -1126,25 +1138,163 @@
       (get m "ALIEN_ML_TMPDIR") (get m "ALIEN_ML_RT_TRANSPORT")
       (get m "ALIEN_ML_RT_PATH"))))
 
-;; Print a backend failure on stdout and stderr, then return its exit code.
+;; NOTE: emit-backend-fail keeps the exact stdout token, stderr prefix and exit
+;; code C prints. ERR_INVALID_ARG for an unknown backend already comes from
+;; podmods_daemon_cli's own parser, which owns that text.
 (def- emit-backend-fail ((kind sym) (why str)) -> i64 !io
-  (let ((f (d/daemon-backend-failure kind why)))
+  (let ((f (gb/gpu-failure kind why)))
     (progn (write-stdout (d/daemonstart-stdout-text f)) (print-err (d/daemonstart-stderr-text f)) (d/daemonstart-exit-code f))))
 
-;; Refuse a GPU backend loudly before any CPU state exists.
-;; --backend cpu --device 1 is accepted on the CPU daemon, like C.
-(def- refuse-backend ((cfg d/DaemonCfg)) -> (? i64) !io
-  (let ((bid (d/daemoncfg-backend-id cfg)) (be (d/daemoncfg-backend cfg)))
-    (cond
-      ((fx= bid 2) (emit-backend-fail 'cuda-unavailable "CUDA not available in CPU daemon"))
-      ((fx= bid 3) (emit-backend-fail 'metal "Metal unavailable"))
-      ((fx= bid 4) (emit-backend-fail 'vulkan-unavailable "Vulkan unavailable"))
-      ((and (fx= bid 0) (d/daemoncfg-device-set cfg))
-        (emit-backend-fail 'cuda-unavailable "CUDA not available in CPU daemon"))
-      (t nil))))
+;; One out parameter cell for the API calls below; every out is below 8 bytes.
+(def- cu-out-int () -> c-ptr !ffi (c-malloc 8))
+
+;; One 4 byte int out value, or 0 when the allocation failed.
+(def- cu-out-read ((b c-ptr)) -> int !ffi (ffi-read-i32 b 0))
+
+;; One 8 byte out value (a context handle), or 0 when the allocation failed.
+(def- cu-out-u64 ((b c-ptr)) -> int !ffi (ffi-read-u64 b 0))
+
+;; A device name buffer of 256 bytes, or "" when allocation failed.
+(def- cu-name-buf () -> c-ptr !ffi (c-malloc 256))
+
+;; The name the device probe prints, from a 256 byte buffer or "".
+(def- cu-name-read ((b c-ptr)) -> str !ffi (if (= b 0) "" (or (ffi-read-cstr b 256) "")))
+
+;; A real CUDA driver function, over dlopened libcuda, or nil when the library
+;; can't be opened. Each lookup is one dlsym. The -ldl link keeps dlopen in
+;; this binary, so libcuda.so.1 resolves when TensorRT or a CUDA toolkit is
+;; installed and otherwise NULL. 4098 is the RTLD_NOW|RTLD_NODELETE word. Handles
+;; are deliberately never released: the daemon keeps the handle for life.
+(def- cuda-lib () -> int !ffi
+  (let ((h (c-dlopen "libcuda.so.1" 4098)))
+    (if (not (= h 0)) h
+        (c-dlopen "libcuda.so" 4098))))
+
+;; One driver entry point resolved from a handle, or 0 when absent.
+(def- cuda-fn ((h int) (name str)) -> int !ffi (c-dlsym h name))
+
+;; A CUresult failure of one entry point. Only an absent device stays
+;; ERR_NO_CUDA (see core.device/cuda-start-err); every other driver fault is
+;; a broken driver and rides to ERR_CUDA_INIT_FAIL there.
+(def- cu-err ((op str) (rc i64)) -> (pair sym any)
+  (e/rt-err (if (fx= rc 100) "ERR_NO_CUDA" "ERR_CUDA_INIT_FAIL") (cat op " failed: r=" (str rc))))
+
+;; One driver call whose result is an out int. The entry point is resolved
+;; each call, so no state crosses startup: this is cheap and rarely called.
+(def- cu-call-i ((h int) (name str) (a i64) (b i64)) -> (pair sym any) !ffi
+  (let ((fn (cuda-fn h name)))
+    (if (= fn 0)
+      (e/rt-err "ERR_NO_CUDA" (cat name " not found in libcuda"))
+      (let ((out (cu-out-int)))
+        (if (= out 0)
+          (e/rt-err "ERR_CUDA_INIT_FAIL" (cat name ": out of memory"))
+          (let ((rc (call-c-fn (c-fn (c-ptr i32 i32) -> i32) fn out a b)))
+            (if (fx= rc 0)
+              (progn (let ((v (cu-out-read out))) (c-free out) (e/rt-ok v)))
+              (progn (c-free out) (cu-err name rc)))))))))
+
+;; One driver call whose result is an out u64 beside one i32 argument, which
+;; cuCtxGetCurrent ignores. The device matters to the other two callers:
+;; cuDevicePrimaryCtxRetain retains that device, and cuDeviceTotalMem_v2
+;; reports its bytes, so dropping it would retain or measure garbage.
+(def- cu-call-u64 ((h int) (name str) (a i64)) -> (pair sym any) !ffi
+  (let ((fn (cuda-fn h name)))
+    (if (= fn 0)
+      (e/rt-err "ERR_NO_CUDA" (cat name " not found in libcuda"))
+      (let ((out (cu-out-int)))
+        (if (= out 0)
+          (e/rt-err "ERR_CUDA_INIT_FAIL" (cat name ": out of memory"))
+          (let ((rc (call-c-fn (c-fn (c-ptr i32) -> i32) fn out a)))
+            (if (fx= rc 0)
+              (progn (let ((v (cu-out-u64 out))) (c-free out) (e/rt-ok v)))
+              (progn (c-free out) (cu-err name rc)))))))))
+
+;; One one-int driver call (device ordinal argument), returning ok 0.
+(def- cu-call-onei ((h int) (name str) (a i64)) -> (pair sym any) !ffi
+  (let ((fn (cuda-fn h name)))
+    (cond ((= fn 0) (e/rt-err "ERR_NO_CUDA" (cat name " not found in libcuda")))
+      (t (let ((rc (call-c-fn (c-fn (i32) -> i32) fn a)))
+           (if (fx= rc 0) (e/rt-ok 0) (cu-err name rc)))))))
+
+;; One one-u64 driver call (a context argument), returning ok 0.
+(def- cu-call-oneu ((h int) (name str) (a i64)) -> (pair sym any) !ffi
+  (let ((fn (cuda-fn h name)))
+    (cond ((= fn 0) (e/rt-err "ERR_NO_CUDA" (cat name " not found in libcuda")))
+      (t (let ((rc (call-c-fn (c-fn (u64) -> i32) fn a)))
+           (if (fx= rc 0) (e/rt-ok 0) (cu-err name rc)))))))
+
+;; A real CUDA driver function for gpu_bootstrap, over one libcuda handle.
+;; When the library is absent, every answer is ERR_NO_CUDA: the host has no
+;; GPU, which is the single truth this bootstrap reports.
+(def- make-cuda-api-handle ((h int)) -> (fn (sym i64 i64) (pair sym any) !ffi) (!ffi !dyn)
+  (lambda ((op sym) (a i64) (b i64))
+    (case op
+      ((init)
+        (cond ((= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable"))
+          (t (let ((fn (cuda-fn h "cuInit")))
+               (cond ((= fn 0) (rt/err-val "ERR_NO_CUDA" "cuInit not found in libcuda"))
+                 (t (let ((rc (call-c-fn (c-fn (u32) -> i32) fn 0)))
+                      (if (fx= rc 0) (e/rt-ok 0) (cu-err "cuInit" rc)))))))))
+      ((device-count) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-i h "cuDeviceGetCount" 0 0)))
+      ((device-get) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-i h "cuDeviceGet" a 0)))
+      ((device-name)
+        (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable")
+            (let ((fn (cuda-fn h "cuDeviceGetName")))
+              (if (= fn 0)
+                (rt/err-val "ERR_NO_CUDA" "cuDeviceGetName not found in libcuda")
+                (let ((buf (cu-name-buf)))
+                  (if (= buf 0)
+                    (e/rt-err "ERR_CUDA_INIT_FAIL" "cuDeviceGetName: out of memory")
+                    (let ((rc (call-c-fn (c-fn (c-ptr i32 i32) -> i32) fn buf 256 a)))
+                      (if (fx= rc 0)
+                        (progn (let ((s (cu-name-read buf))) (c-free buf) (e/rt-ok s)))
+                        (progn (c-free buf) (cu-err "cuDeviceGetName" rc))))))))))
+      ((device-attr) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-i h "cuDeviceGetAttribute" a b)))
+      ((device-total-mem) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-u64 h "cuDeviceTotalMem_v2" a)))
+      ((driver-version) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-i h "cuDriverGetVersion" 0 0)))
+      ((ctx-retain) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-u64 h "cuDevicePrimaryCtxRetain" a)))
+      ((ctx-release)
+        (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-onei h "cuDevicePrimaryCtxRelease_v2" a)))
+      ((ctx-set-current)
+        (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-oneu h "cuCtxSetCurrent" a)))
+      ((ctx-get-current) (if (= h 0) (e/rt-err "ERR_NO_CUDA" "libcuda.so unavailable") (cu-call-u64 h "cuCtxGetCurrent" 0)))
+      (else (e/rt-err "ERR_INVALID_ARG" (cat "gpu_bootstrap: unknown cu-api op " (str op)))))))
+
+;; The device bootstrap for the daemon. CUDA opens for real; --backend auto
+;; follows the C order (probe, else CPU, else Vulkan attach); explicit
+;; metal/vulkan fail closed with the C codes because no native MetalDriver
+;; or VulkanDriver implementation exists in pure code yet, so one loud error
+;; is the honest answer on every host. A CUDA session on a GPU host is opened
+;; and kept current for the process; verb dispatch still runs the CPU wire..
+;; caller close is wired in G1c: the session is released in teardown when
+;; dispatch grows per-backend dispatch.
+(def- int->i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+(def- boot-gpu ((cfg d/DaemonCfg)) -> (? i64) (!fs-ro !ffi !dyn !io)
+  (cond
+    ((fx= (d/daemoncfg-backend-id cfg) 2)
+     (let ((r (gb/gpu-open-cuda (make-cuda-api-handle (cuda-lib)) (int->i64 (d/daemoncfg-device-id cfg)) 8 (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg) (int->i64 (d/daemoncfg-pool-cap-bytes cfg)))))
+       (if (eq (car r) 'ok) nil (emit-boot-fail r))))
+    ((fx= (d/daemoncfg-backend-id cfg) 3) (emit-backend-fail 'metal "Metal unavailable"))
+    ((fx= (d/daemoncfg-backend-id cfg) 4) (emit-backend-fail 'vulkan-unavailable "Vulkan unavailable"))
+    ((fx= (d/daemoncfg-backend-id cfg) 0)
+     (let ((r (gb/gpu-open-auto (make-cuda-api-handle (cuda-lib)) (int->i64 (d/daemoncfg-device-id cfg)) (d/daemoncfg-device-set cfg)
+                 (not (d/daemoncfg-deterministic cfg))
+                 (lambda () -> (pair sym any) (e/rt-err "ERR_NO_VULKAN" "Vulkan unavailable"))
+                 8 (d/daemoncfg-deterministic cfg) (d/daemoncfg-tf32 cfg) (int->i64 (d/daemoncfg-pool-cap-bytes cfg)))))
+       (if (eq (car r) 'ok) nil (emit-boot-fail r))))
+    (t nil)))
+
+;; Print one boot error in the C shape by its code.
+(def- emit-boot-fail ((r (pair sym any))) -> i64 !io
+  (let ((code (e/rt-err-code r)))
+    (cond ((equal code "ERR_NO_CUDA") (emit-backend-fail 'cuda-unavailable (e/rt-err-msg r)))
+      ((equal code "ERR_NO_METAL") (emit-backend-fail 'metal "Metal unavailable"))
+      ((equal code "ERR_NO_VULKAN") (emit-backend-fail 'vulkan-unavailable "Vulkan unavailable"))
+      (t (emit-backend-fail 'cuda-init-fail (e/rt-err-msg r))))))
 
 ;; Daemon entrypoint. Ignores SIGPIPE; TERM/INT are blocked + signalfd in serve-cpu.
-(def main () -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
+(def main () -> i64 (!actors !ffi !dyn !try !fs !fs-ro !exec !io)
   (c-daemon-signal 13 1)
   (let ((args (cdr (sys-argv))))
     (cond
@@ -1153,12 +1303,12 @@
       (t (main-serve args)))))
 
 ;; Parse with submods and hand a CPU config to the server.
-(def main-serve ((args (list str))) -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
+(def main-serve ((args (list str))) -> i64 (!actors !ffi !dyn !try !fs !fs-ro !exec !io)
   (let ((parsed (d/daemon-parse-cli args (daemon-env))))
     (match parsed
       ((res/Err e) (progn (print-err (d/daemonclierr-message e)) (d/daemonclierr-exit-code e)))
       ((res/Ok cfg)
-        (let ((refused (refuse-backend cfg)))
+        (let ((refused (boot-gpu cfg)))
           (if (null refused)
             (serve-cpu cfg)
             refused))))))

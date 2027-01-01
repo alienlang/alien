@@ -1442,6 +1442,106 @@
               "BAD_ARGS bad KV_POOL_APPLY args")
   t))
 
+;; A KV pool lives in the root epoch in C, so EPOCH_POP leaves it alone whenever it was made.
+;; One pair comes before the push and one inside the epoch, beside an ordinary tensor that the
+;; pop does free. Both pairs then serve a real token write, which is the part a handle that
+;; merely still resolves couldn't prove.
+(def- kv-epoch-checks ((fd i64) (cell i64)) -> bool (!ffi !net !try)
+  (let* ((kb (ok-at "pool before push" fd cell "KV_POOL_ALLOC f32 1 1 2 2" 2))
+         (vb (ok-at "v pool before push" fd cell "KV_POOL_ALLOC f32 1 1 2 2" 2)))
+    (expect-ok "epoch push over pools" fd cell "EPOCH_PUSH" "1")
+    (let* ((plain (ok-at "ordinary epoch tensor" fd cell "ALLOC f32 4" 2))
+           (ki (ok-at "pool inside epoch" fd cell "KV_POOL_ALLOC f32 1 1 2 2" 2))
+           (vi (ok-at "v pool inside epoch" fd cell "KV_POOL_ALLOC f32 1 1 2 2" 2)))
+      (expect-ok "pop frees only the ordinary tensor" fd cell "EPOCH_POP 0" "1")
+      (expect-err "ordinary epoch tensor stale" fd cell (cat "DOWNLOAD_INLINE " plain)
+                  "ERR_STALE_HANDLE stale handle")
+      (expect-ok "earlier pool still live" fd cell (cat "SLOT_INFO " kb) "f32:4")
+      (expect-ok "inside pool still live" fd cell (cat "SLOT_INFO " ki) "f32:4")
+      (let* ((kn (upload-words "epoch k new" fd cell "f32" (f32-hex (list 5 6) nil) 2))
+             (vn (upload-words "epoch v new" fd cell "f32" (f32-hex (list 7 8) nil) 2))
+             (sm (upload-words "epoch slot map" fd cell "i32" (words-hex (list 0 1) nil) 2)))
+        (expect-ok "earlier pool still applies" fd cell
+                   (cat "KV_POOL_APPLY " kb " " vb " 0 0 " kn " " vn " " sm " 1") "")
+        (expect-ok "inside pool still applies" fd cell
+                   (cat "KV_POOL_APPLY " ki " " vi " 0 0 " kn " " vn " " sm " 1") "")
+        (expect-ok "earlier pool values" fd cell (cat "DOWNLOAD_INLINE " kb)
+                   (cat "INLINE 16 " (f32-hex (list 0 0 5 6) nil)))
+        (expect-ok "inside pool values" fd cell (cat "DOWNLOAD_INLINE " ki)
+                   (cat "INLINE 16 " (f32-hex (list 0 0 5 6) nil)))
+        (expect-ok "inside v pool values" fd cell (cat "DOWNLOAD_INLINE " vi)
+                   (cat "INLINE 16 " (f32-hex (list 0 0 7 8) nil))))))
+  t)
+
+;; Signed 64-bit boundaries for the KV pair. C carries these counts in int64_t, so a count past
+;; the fixnum range that still fits there earns the shape or slot-limit refusal, and only a
+;; product that leaves signed 64 bits earns an overflow. The rows sit on both sides of each
+;; product, because saturating first gets exactly those answers backwards.
+(def- kv-boundary-checks ((fd i64) (cell i64) (k str) (v str) (kn str) (vn str) (sm str))
+    -> bool (!ffi !net !try)
+  (let ((ops (upload-words "boundary copy ops" fd cell "i32" (words-hex (list 0 1 1) nil) 3)))
+  ;; Allocation: fixnum max, one past it, a total of 2^61, and the signed 64-bit ends.
+  (expect-err "kv alloc fixnum max" fd cell "KV_POOL_ALLOC f32 1152921504606846975 1 1 1"
+              "OVERFLOW KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+  (expect-err "kv alloc past fixnum" fd cell "KV_POOL_ALLOC f32 1152921504606846976 1 1 1"
+              "OVERFLOW KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+  (expect-err "kv alloc total past fixnum" fd cell "KV_POOL_ALLOC f32 576460752303423488 4 1 1"
+              "OVERFLOW KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+  (expect-err "kv alloc i64 max" fd cell "KV_POOL_ALLOC f32 9223372036854775807 1 1 1"
+              "OVERFLOW KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+  (expect-err "kv alloc product at 2^63" fd cell "KV_POOL_ALLOC f32 4611686018427387904 2 1 1"
+              "OVERFLOW KV_POOL_ALLOC size overflow")
+  (expect-err "kv alloc block product overflow" fd cell "KV_POOL_ALLOC f32 2305843009213693952 1 64 1"
+              "OVERFLOW KV_POOL_ALLOC size overflow")
+  (expect-err "kv alloc i64 min" fd cell "KV_POOL_ALLOC f32 -9223372036854775808 1 1 1"
+              "BAD_ARGS KV_POOL_ALLOC dims must be >= 1")
+  (expect-err "kv alloc past i64" fd cell "KV_POOL_ALLOC f32 9223372036854775808 1 1 1"
+              "BAD_ARGS bad KV_POOL_ALLOC args")
+  (expect-err "kv alloc below i64" fd cell "KV_POOL_ALLOC f32 -9223372036854775809 1 1 1"
+              "BAD_ARGS bad KV_POOL_ALLOC args")
+  (expect-err "kv alloc huge block size" fd cell "KV_POOL_ALLOC f32 1 1 9223372036854775807 1"
+              "BAD_ARGS block_size must be power of 2 in {1..64}")
+  ;; Copies: num_copies*3 fits signed 64 bits up to 3074457345618258602 and leaves it after.
+  (expect-err "kv copies past fixnum" fd cell
+              (cat "KV_POOL_APPLY " k " " v " " ops " 576460752303423488 0 0 0 0")
+              "BAD_SHAPE copy_ops numel != num_copies*3")
+  (expect-err "kv copies last fitting" fd cell
+              (cat "KV_POOL_APPLY " k " " v " " ops " 3074457345618258602 0 0 0 0")
+              "BAD_SHAPE copy_ops numel != num_copies*3")
+  (expect-err "kv copies first overflow" fd cell
+              (cat "KV_POOL_APPLY " k " " v " " ops " 3074457345618258603 0 0 0 0")
+              "OVERFLOW num_copies*3 overflow")
+  (expect-err "kv copies i64 max" fd cell
+              (cat "KV_POOL_APPLY " k " " v " " ops " 9223372036854775807 0 0 0 0")
+              "OVERFLOW num_copies*3 overflow")
+  (expect-err "kv copies i64 min" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 -9223372036854775808 0 0 0 0")
+              "BAD_ARGS num_copies and num_tokens must be >= 0")
+  (expect-err "kv copies past i64" fd cell
+              (cat "KV_POOL_APPLY " k " " v " " ops " 9223372036854775808 0 0 0 0")
+              "BAD_ARGS bad KV_POOL_APPLY args")
+  ;; Tokens: this pool holds 2 heads of width 2, so num_tokens*4 decides, at the same kind of edge.
+  (expect-err "kv tokens past fixnum" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " " sm " 576460752303423488")
+              "BAD_SHAPE k_new/v_new/slot_map shape mismatch")
+  (expect-err "kv tokens last fitting" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " " sm " 2305843009213693951")
+              "BAD_SHAPE k_new/v_new/slot_map shape mismatch")
+  (expect-err "kv tokens first overflow" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " " sm " 2305843009213693952")
+              "OVERFLOW KV_POOL_APPLY token shape overflow")
+  (expect-err "kv tokens i64 max" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " " sm " 9223372036854775807")
+              "OVERFLOW KV_POOL_APPLY token shape overflow")
+  (expect-err "kv tokens i64 min" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 0 0 0 -9223372036854775808")
+              "BAD_ARGS num_copies and num_tokens must be >= 0")
+  (expect-err "kv tokens past i64" fd cell
+              (cat "KV_POOL_APPLY " k " " v " 0 0 " kn " " vn " " sm " 9223372036854775808")
+              "BAD_ARGS bad KV_POOL_APPLY args")
+  t))
+
+
 ;; One daemon for the transfer and KV socket checks. Shutdown leaves a download blob and both pools
 ;; behind on purpose, since cleanup has to remove the folder anyway.
 (def- transfer-kv-checks ((exe str) (tmp str)) -> bool (!actors !ffi !io !fs !fs-ro !exec !net !try)

@@ -432,6 +432,7 @@
                        ((eq kind 'vulkan-unavailable) "ERR_NO_VULKAN UNAVAILABLE")
                        ((eq kind 'vulkan) "ERR_VULKAN")
                        ((eq kind 'cuda-unavailable) "ERR_NO_CUDA UNAVAILABLE")
+                       ((eq kind 'cuda-init-fail) "ERR_CUDA_INIT_FAIL")
                        (t "ERR_CUDA_INIT_FAIL")))
            (exit-code (cond ((eq kind 'metal) 3) ((eq kind 'vulkan-unavailable) 4) (t 1)))
            (out (if (eq kind 'metal) (cat code " " metal-why "\n") (cat code ": " why "\n")))

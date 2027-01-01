@@ -1,0 +1,428 @@
+;;; ext/ml/rt_aln/wire/dist_cpu_hook.aln -- DIST_* verbs for the Pure Alien CPU daemon.
+;;;
+;;; The CPU daemon is a pure alien host process: no GPU, no NCCL, one rank per
+;;; process group. This module implements the local/single-rank host behavior of
+;;; the 13 DIST verbs, mirroring the argument shapes and error text of ext/ml/alien_ml_rt.c
+;;; and ext/ml/rt_dist.h. Behavior is honest, never silent: where a verb needs a
+;;; multi-node NCCL process group it returns ERR_NO_CUDA or ERR_UNSUPPORTED;
+;;; zero fake success.
+;;;
+;;; - DIST_INIT with world_size == 1 creates a real local group (C activates a
+;;;   group with no socket when world_size == 1 for the TCP backend). world_size > 1
+;;;   or backend "nccl" returns ERR_NO_CUDA, matching the C nccl guard.
+;;; - Collectives (ALLREDUCE, ALLREDUCE_SLICE, ALLGATHER, REDUCESCATTER,
+;;;   BROADCAST) on a single-rank group are genuine host byte copies after the
+;;;   same validation the C does (active group, live slots, supported dtype,
+;;;   equal counts, in-range slice). With one rank every collective is the
+;;;   identity reduction, so the copy is the correct result.
+;;; - P2P/A2A verbs (SEND, SENDRECV, ALL_TO_ALL_V, ALLTOALLV_QUANT) on host (tcp)
+;;;   groups mirror the vendor refusal: they return ERR_UNSUPPORTED with the
+;;;   vendor text "P2P/all-to-all/split require a nccl process group
+;;;   (pg %d is tcp)" after group/slot validation. Peer checks before that mirror
+;;;   the C P2P-peer error text exactly.
+;;; - DIST_P2P_AR_FREE frees the p2p auto-init cache; a local group has none,
+;;;   so it succeeds as a genuine no-op on an active group.
+;;;
+;;; Argument shapes (C token forms):
+;;;   DIST_INIT <pg> <rank> <world> <backend> <master_host> <master_port> <auth> <timeout>
+;;;   DIST_DESTROY <pg>
+;;;   DIST_BARRIER <pg> <seq>
+;;;   DIST_ALLREDUCE <pg> <seq> <op> <in> [out]
+;;;   DIST_ALLREDUCE_SLICE <pg> <seq> <op> <in> <out> <off> <numel>
+;;;   DIST_ALLGATHER <pg> <seq> <in> [out]
+;;;   DIST_REDUCESCATTER <pg> <seq> <op> <in> [out]
+;;;   DIST_BROADCAST <pg> <seq> <root> <in> [out]
+;;;   DIST_SEND <pg> <seq> <peer> <in>
+;;;   DIST_SENDRECV <pg> <seq> <peer> <in> <out> <dtype> <numel>
+;;;   DIST_P2P_AR_FREE <pg>
+;;;   DIST_ALL_TO_ALL_V <pg> <seq> <in> <W> sends... recvs...
+;;;   DIST_ALLTOALLV_QUANT <pg> <seq> <in> <mode> <row> <W> sends... recvs...
+(module wire.dist_cpu_hook
+  (import cpu.rt_iface :as rt)
+  (import str :as s)
+  (export dist-cpu-dispatch!)
+
+  ;; Header word the hook owns. Following the io.ledger/io.parallel family pattern
+  ;; the claim is free in the rt_iface header map: +136..+175, +176, +184, +192..+200,
+  ;; +216..+279, +288, +336..+376, +456/+464, +504 are taken, so +480 is free.
+  (def- DIST-ROOT-OFF () -> i64 480)
+
+  ;; One process group. Single-rank only: world 1, rank 0.
+  (struct DistGroup (world i64) (rank i64))
+
+  ;; ---- session group registry ----
+
+  ;; The groups map of this session, empty until a DIST_INIT makes one.
+  ;; Rooted in an FFI handle whose id sits in the +480 word.
+  (def- groups-get ((st rt/RtState)) -> any !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (DIST-ROOT-OFF))))
+      (if (= h 0) (map) (ffi-handle-get h))))
+
+  (def- groups-put! ((st rt/RtState) (m (map int any))) -> any !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (DIST-ROOT-OFF))))
+      (if (= h 0)
+        (ffi-write-i64 (rt/rtstate-raw st) (DIST-ROOT-OFF) (ffi-handle-new m))
+        (ffi-handle-set h m))
+      m))
+
+  (def- groups-new! ((st rt/RtState) (pg i64)) -> bool !ffi
+    (let ((m (groups-get st)))
+      (if (get m pg)
+        nil
+        (progn (groups-put! st (put m pg (make-distgroup 1 0))) t))))
+
+  (def- groups-del! ((st rt/RtState) (pg i64)) -> bool !ffi
+    (let ((m (groups-get st)))
+      (if (get m pg)
+        (progn (groups-put! st (del m pg)) t)
+        nil)))
+
+  (def- group-active? ((st rt/RtState) (pg i64)) -> bool !ffi
+    (not (null (get (groups-get st) pg))))
+
+  ;; ---- argument parsing (C-shaped strict integer grammar) ----
+
+  (def- parse-digits-loop ((x str) (i i64) (n i64) (v i64) (cap i64)) -> any
+    (if (fx>= i n)
+      v
+      (let ((b (byte x i)))
+        (cond
+          ((or (fx< b 48) (fx> b 57)) nil)
+          ((fx> v (fx/ (fx- cap 9) 10)) nil)
+          (t
+           (parse-digits-loop x (fx+ i 1) n (fx+ (fx* v 10) (fx- b 48)) cap))))))
+
+  (def- parse-digits ((x str) (cap i64)) -> any
+    (let ((n (len x)))
+      (if (or (fx= n 0) (fx> n 19))
+        nil
+        (parse-digits-loop x 0 n 0 cap))))
+
+  ;; i32-capped (pg, rank, world, port, peer, root, splits), i64-capped (seq),
+  ;; u64 handles. Matches the C parser's refusal of signs and of i32-overflow
+  ;; pg ids (e.g. "DIST_DESTROY 9999999999" is a parse error in the C).
+  (def- parse-i32 ((x str)) -> any (parse-digits x 2147483647))
+  (def- parse-i64 ((x str)) -> any (parse-digits x 1152921504606846975))
+  (def- parse-u64 ((x str)) -> any (parse-digits x 1152921504606846975))
+
+  ;; ---- error helpers ----
+
+  (def- err-parse () -> (pair sym any)
+    (rt/err-val "ERR_PARSE" "bad DIST_* args"))
+
+  (def- err-inactive ((pg i64)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg))))
+
+  (def- err-stale-in () -> (pair sym any)
+    (rt/err-val "ERR_STALE_HANDLE" "stale input handle"))
+
+  (def- err-stale-into () -> (pair sym any)
+    (rt/err-val "ERR_STALE_HANDLE" "stale into handle"))
+
+  (def- err-mmap ((h int)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+
+  ;; Vendor refusal shape for P2P/A2A verbs on host (tcp) groups.
+  (def- err-nccl-required ((pg i64)) -> (pair sym any)
+    (rt/err-val "ERR_UNSUPPORTED"
+      (cat "P2P/all-to-all/split require a nccl process group (pg " (str pg) " is tcp)")))
+
+  ;; ---- span helper ----
+
+  ;; True when [ap, ap+an) and [bp, bp+bn) overlap.
+  (def- spans-overlap? ((ap i64) (an i64) (bp i64) (bn i64)) -> bool
+    (if (or (fx<= an 0) (fx<= bn 0))
+      nil
+      (and (fx< ap (fx+ bp bn)) (fx< bp (fx+ ap an)))))
+
+  ;; ---- DIST_INIT ----
+
+  (def- backend-err ((backend str)) -> any
+    (cond
+      ((equal backend "nccl") (rt/err-val "ERR_NO_CUDA" "nccl transport requires --backend cuda"))
+      ((equal backend "tcp") nil)
+      (t (rt/err-val "ERR_INVALID_ARG" (cat "unknown dist backend: " backend)))))
+
+  (def- dist-init-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 8))
+      (err-parse)
+      (let* ((pg (parse-i32 (nth 0 args)))
+             (rank (parse-i32 (nth 1 args)))
+             (world (parse-i32 (nth 2 args)))
+             (port (parse-i32 (nth 5 args)))
+             (backend (nth 3 args))
+             (auth (nth 6 args))
+             (bkerr (backend-err backend)))
+        (cond
+          ((or (null pg) (null rank) (null world) (null port)) (err-parse))
+          ((not (null bkerr)) bkerr)
+          ((or (fx< pg 0) (fx>= pg 16)) (rt/err-val "ERR_INVALID_ARG" "pg_id out of range"))
+          ((group-active? st pg) (rt/err-val "ERR_INVALID_ARG" "pg_id already active"))
+          ((or (fx< rank 0) (fx>= rank world) (fx= world 0)) (rt/err-val "ERR_INVALID_ARG" "invalid rank/world_size"))
+          ((or (fx<= (len auth) 0) (fx> (len auth) 127)) (rt/err-val "ERR_INVALID_ARG" "auth_token must be 1..127 bytes"))
+          ((or (fx< port 1) (fx> port 65535)) (rt/err-val "ERR_INVALID_ARG" "invalid master_port (must be 1..65535)"))
+          ;; D6: CPU sessions cannot hold multi-node process groups.
+          ((fx> world 1) (rt/err-val "ERR_NO_CUDA" "multi-node NCCL process groups require a CUDA session"))
+          (t (progn (groups-new! st pg)
+                    (rt/ok-val pg)))))))
+
+  ;; ---- DIST_DESTROY / DIST_BARRIER / DIST_P2P_AR_FREE ----
+
+  (def- dist-destroy-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1))
+      (err-parse)
+      (let ((pg (parse-i32 (car args))))
+        (cond
+          ((null pg) (err-parse))
+          ((groups-del! st pg) (rt/ok-val nil))
+          (t (err-inactive pg))))))
+
+  (def- dist-barrier-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 2))
+      (err-parse)
+      (let ((pg (parse-i32 (car args)))
+            (seq (parse-i64 (cadr args))))
+        (cond
+          ((or (null pg) (null seq)) (err-parse))
+          ((group-active? st pg) (rt/ok-val nil))
+          (t (err-inactive pg))))))
+
+  (def- dist-p2p-ar-free-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1))
+      (err-parse)
+      (let ((pg (parse-i32 (car args))))
+        (cond
+          ((null pg) (err-parse))
+          ((group-active? st pg) (rt/ok-val nil))
+          (t (err-inactive pg))))))
+
+  ;; ---- collectives ----
+
+  ;; Reduce ops the C dist core accepts: sum / mean|avg / max.
+  (def- op-ok? ((op str)) -> bool
+    (or (equal op "sum") (equal op "avg") (equal op "mean") (equal op "max")))
+
+  ;; Full validation of one collective's in/out slots: group active, in live,
+  ;; not borrowed, supported dtype (bool and u8 are not NCCL collective
+  ;; dtypes), out live, same dtype, same numel (world == 1 semantics).
+  ;; verb names the vendor operation for op/dtype texts ("DIST_ALLREDUCE"...).
+  (def- pair-check ((st rt/RtState) (verb str) (h0 i64) (h1 i64)) -> any !ffi
+    (let ((r (rt/rt-tensor-get st h0)))
+      (cond
+        ((eq (car r) 'err) (err-stale-in))
+        ((rt/tensorslot-borrowed (cdr r)) (err-mmap h0))
+        (t
+         (let* ((s0 (cdr r)) (dt (rt/tensorslot-dtype s0)) (n (rt/tensorslot-numel s0)))
+           (cond
+             ((or (fx= dt 6) (fx= dt 9))
+              (rt/err-val "ERR_INVALID_ARG" (cat verb ": unsupported dtype")))
+             (t
+              (let ((r1 (rt/rt-tensor-get st h1)))
+                (cond
+                  ((eq (car r1) 'err) (err-stale-into))
+                  ((rt/tensorslot-borrowed (cdr r1)) (err-mmap h1))
+                  ((not (fx= (rt/tensorslot-dtype (cdr r1)) dt))
+                   (rt/err-val "ERR_INVALID_ARG" (cat verb ": bad into handle")))
+                  ((not (fx= (rt/tensorslot-numel (cdr r1)) n))
+                   (rt/err-val "ERR_INVALID_ARG" (cat verb ": into requires equal counts")))
+                  (t nil))))))))))
+
+  ;; Copy check bundle: range (off/count semantics in elements), overlap, size cap.
+  (def- copy-plan ((s0 rt/TensorSlot) (s1 rt/TensorSlot) (off i64) (cnt i64)) -> any
+    (let* ((es (rt/dtype-size (rt/tensorslot-dtype s0)))
+           (n (rt/tensorslot-numel s0))
+           (whole (fx< cnt 0))
+           (count (if whole n cnt))
+           (iat (if whole (rt/tensorslot-host-ptr s0) (fx+ (rt/tensorslot-host-ptr s0) (fx* off es))))
+           (oat (if whole (rt/tensorslot-host-ptr s1) (fx+ (rt/tensorslot-host-ptr s1) (fx* off es))))
+           (len (fx* count es))
+           (in-range (if whole t (and (fx>= off 0) (fx<= (fx+ off count) n))))
+           (overlap (spans-overlap? iat len oat len))
+           (same (fx= iat oat)))
+      (cond
+        ((not in-range) nil)
+        ((or (fx> len (rt/tensorslot-nbytes s0)) (and overlap (not same))) nil)
+        (t (list iat oat len)))))
+
+  ;; Copies the byte range [off*es, off*es+c*es) of slot in into slot out at the
+  ;; same byte offsets. cnt < 0 copies the whole input (non-slice verbs). The
+  ;; copy runs only after every check passes. Returns OK out.
+  (def- collective-copy ((st rt/RtState) (pg i64) (verb str) (op str) (in-h i64) (out-h i64) (off i64) (cnt i64)) -> (pair sym any) !ffi
+    (cond
+      ((not (group-active? st pg)) (err-inactive pg))
+      ((not (op-ok? op)) (rt/err-val "ERR_INVALID_ARG" (cat verb ": invalid op or src_rank")))
+      (t
+       (let ((bad (pair-check st verb in-h out-h)))
+         (if (not (null bad))
+           bad
+           (let ((plan (copy-plan (cdr (rt/rt-tensor-get st in-h)) (cdr (rt/rt-tensor-get st out-h)) off cnt)))
+             (if (null plan)
+               (rt/err-val "ERR_INVALID_ARG" (cat verb ": invalid slots or range"))
+               (progn (rt/rt-memcpy (cadr plan) (car plan) (nth 2 plan))
+                      (rt/ok-val out-h)))))))))
+
+  (def- dist-allreduce-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (length args) 4) (fx> (length args) 5)) (err-parse))
+      (t (let ((pg (parse-i32 (nth 0 args))) (seq (parse-i64 (nth 1 args))) (op (nth 2 args))
+               (in-h (parse-u64 (nth 3 args)))
+               (out-h (if (fx= (length args) 5) (parse-u64 (nth 4 args)) (parse-u64 (nth 3 args)))))
+           (if (or (null pg) (null seq) (null in-h) (null out-h))
+             (err-parse)
+             (collective-copy st pg "DIST_ALLREDUCE" op in-h out-h -1 -1))))))
+
+  (def- dist-allreduce-slice-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7))
+      (err-parse)
+      (let ((pg (parse-i32 (nth 0 args))) (seq (parse-i64 (nth 1 args))) (op (nth 2 args))
+            (in-h (parse-u64 (nth 3 args))) (out-h (parse-u64 (nth 4 args)))
+            (off (parse-i64 (nth 5 args))) (cnt (parse-i64 (nth 6 args))))
+        (if (or (null pg) (null seq) (null in-h) (null out-h) (null off) (null cnt))
+          (err-parse)
+          (collective-copy st pg "DIST_ALLREDUCE_SLICE" op in-h out-h off cnt)))))
+
+  (def- dist-allgather-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (length args) 3) (fx> (length args) 4)) (err-parse))
+      (t (let ((pg (parse-i32 (nth 0 args))) (seq (parse-i64 (nth 1 args)))
+               (in-h (parse-u64 (nth 2 args)))
+               (out-h (if (fx= (length args) 4) (parse-u64 (nth 3 args)) (parse-u64 (nth 2 args)))))
+           (if (or (null pg) (null seq) (null in-h) (null out-h))
+             (err-parse)
+             (collective-copy st pg "DIST_ALLGATHER" "sum" in-h out-h -1 -1))))))
+
+  (def- dist-reducescatter-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (length args) 4) (fx> (length args) 5)) (err-parse))
+      (t (let ((pg (parse-i32 (nth 0 args))) (seq (parse-i64 (nth 1 args))) (op (nth 2 args))
+               (in-h (parse-u64 (nth 3 args)))
+               (out-h (if (fx= (length args) 5) (parse-u64 (nth 4 args)) (parse-u64 (nth 3 args)))))
+           (if (or (null pg) (null seq) (null in-h) (null out-h))
+             (err-parse)
+             (collective-copy st pg "DIST_REDUCESCATTER" op in-h out-h -1 -1))))))
+
+  (def- dist-broadcast-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (length args) 4) (fx> (length args) 5)) (err-parse))
+      (t
+       (let ((pg (parse-i32 (nth 0 args)))
+             (seq (parse-i64 (nth 1 args)))
+             (root (parse-i32 (nth 2 args)))
+             (in-h (parse-u64 (nth 3 args)))
+             (out-h (if (fx= (length args) 5) (parse-u64 (nth 4 args)) (parse-u64 (nth 3 args)))))
+         (cond
+           ((or (null pg) (null seq) (null root) (null in-h) (null out-h))
+            (err-parse))
+           ((fx= root 0)
+            (collective-copy st pg "DIST_BROADCAST" "sum" in-h out-h -1 -1))
+           (t
+            (rt/err-val "ERR_INVALID_ARG" (cat "invalid src_rank " (str root)))))))))
+
+  ;; ---- send / sendrecv / a2a (vendor NCCL refusal on host tcp groups) ----
+
+  (def- dist-send-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 4))
+      (err-parse)
+      (let ((pg (parse-i32 (nth 0 args)))
+            (seq (parse-i64 (nth 1 args)))
+            (peer (parse-i32 (nth 2 args)))
+            (in-h (parse-u64 (nth 3 args))))
+        (cond
+          ((or (null pg) (null seq) (null peer) (null in-h)) (err-parse))
+          ((not (group-active? st pg)) (err-inactive pg))
+          (t (let ((r (rt/rt-tensor-get st in-h)))
+               (cond
+                 ((eq (car r) 'err) (err-stale-in))
+                 ((rt/tensorslot-borrowed (cdr r)) (err-mmap in-h))
+                 ;; C checks group first (rt_p2p_group), so peer shape never
+                 ;; matters on host groups: the vendor refusal dominates.
+                 (t (err-nccl-required pg)))))))))
+
+  (def- dist-sendrecv-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7))
+      (err-parse)
+      (let ((pg (parse-i32 (nth 0 args)))
+            (seq (parse-i64 (nth 1 args)))
+            (peer (parse-i32 (nth 2 args)))
+            (in-h (parse-u64 (nth 3 args)))
+            (out-h (parse-u64 (nth 4 args)))
+            (dtype-s (nth 5 args))
+            (numel (parse-i64 (nth 6 args))))
+        (cond
+          ((or (null pg) (null seq) (null peer) (null in-h) (null out-h) (null numel))
+           (err-parse))
+          ((not (group-active? st pg)) (err-inactive pg))
+          (t (let ((r0 (rt/rt-tensor-get st in-h)) (r1 (rt/rt-tensor-get st out-h)))
+               (cond
+                 ((eq (car r0) 'err) (err-stale-in))
+                 ((eq (car r1) 'err) (err-stale-into))
+                 ((rt/tensorslot-borrowed (cdr r0)) (err-mmap in-h))
+                 ((rt/tensorslot-borrowed (cdr r1)) (err-mmap out-h))
+                 ;; C checks group first (rt_p2p_group), so peer shape never
+                 ;; matters on host groups: the vendor refusal dominates.
+                 (t (err-nccl-required pg)))))))))
+
+  ;; DIST_ALL_TO_ALL_V pg seq in W sends... recvs...  (4 + 2*W args)
+  (def- dist-all-to-all-v-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 4)
+      (err-parse)
+      (let ((pg (parse-i32 (nth 0 args)))
+            (seq (parse-i64 (nth 1 args)))
+            (in-h (parse-u64 (nth 2 args)))
+            (w (parse-i32 (nth 3 args))))
+        (cond
+          ((or (null pg) (null seq) (null in-h) (null w)) (err-parse))
+          ((not (fx= (length args) (fx+ 4 (fx* 2 (if (fx< w 0) 0 w)))))
+           (err-parse))
+          ((not (group-active? st pg)) (err-inactive pg))
+          (t (let ((r (rt/rt-tensor-get st in-h)))
+               (cond
+                 ((eq (car r) 'err) (err-stale-in))
+                 ((rt/tensorslot-borrowed (cdr r)) (err-mmap in-h))
+                 (t (err-nccl-required pg)))))))))
+
+  ;; DIST_ALLTOALLV_QUANT pg seq in mode row W sends... recvs...  (6 + 2*W args)
+  (def- dist-alltoallv-quant-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 6)
+      (err-parse)
+      (let ((pg (parse-i32 (nth 0 args)))
+            (seq (parse-i64 (nth 1 args)))
+            (in-h (parse-u64 (nth 2 args)))
+            (mode (nth 3 args))
+            (row (parse-i64 (nth 4 args)))
+            (w (parse-i32 (nth 5 args))))
+        (cond
+          ((or (null pg)
+             (null seq)
+             (null in-h)
+             (null row)
+             (null w)
+             (not (or (equal mode "f32") (equal mode "bf16") (equal mode "f16") (equal mode "int8"))))
+           (err-parse))
+          ((not (fx= (length args) (fx+ 6 (fx* 2 (if (fx< w 0) 0 w)))))
+           (err-parse))
+          ((not (group-active? st pg)) (err-inactive pg))
+          (t (let ((r (rt/rt-tensor-get st in-h)))
+               (cond
+                 ((eq (car r) 'err) (err-stale-in))
+                 ((rt/tensorslot-borrowed (cdr r)) (err-mmap in-h))
+                 (t (err-nccl-required pg)))))))))
+
+  ;; ---- top-level dispatch ----
+
+  (def dist-cpu-dispatch! ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((equal verb "DIST_INIT") (dist-init-verb st args))
+      ((equal verb "DIST_DESTROY") (dist-destroy-verb st args))
+      ((equal verb "DIST_BARRIER") (dist-barrier-verb st args))
+      ((equal verb "DIST_ALLREDUCE") (dist-allreduce-verb st args))
+      ((equal verb "DIST_ALLREDUCE_SLICE") (dist-allreduce-slice-verb st args))
+      ((equal verb "DIST_ALLGATHER") (dist-allgather-verb st args))
+      ((equal verb "DIST_REDUCESCATTER") (dist-reducescatter-verb st args))
+      ((equal verb "DIST_BROADCAST") (dist-broadcast-verb st args))
+      ((equal verb "DIST_SEND") (dist-send-verb st args))
+      ((equal verb "DIST_SENDRECV") (dist-sendrecv-verb st args))
+      ((equal verb "DIST_P2P_AR_FREE") (dist-p2p-ar-free-verb st args))
+      ((equal verb "DIST_ALL_TO_ALL_V") (dist-all-to-all-v-verb st args))
+      ((equal verb "DIST_ALLTOALLV_QUANT") (dist-alltoallv-quant-verb st args))
+      (t (rt/err-val "ERR_UNSUPPORTED" (cat verb " not supported on CPU"))))))

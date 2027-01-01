@@ -1,0 +1,346 @@
+;;; ext/ml/rt_aln/submods_gpu_dispatch/gpu_bootstrap.aln -- Pure Alien GPU backend bootstrap and dispatch.
+;;;
+;;; The C daemon bootstrapped each GPU backend in alien_ml_rt.c main and in the
+;;; in-process library entry: --backend/--device parsing, a capability probe
+;;; per backend, one open call per backend, and distinct fail-closed startup
+;;; lines with distinct exit codes. The pure layers already own every piece
+;;; except the selection layer, and this module is that layer.
+;;;
+;;; What the C runtime does, mapped to the pure layers.
+;;;
+;;;   --backend cuda (or cuda:N, or a bare ordinal): rt_cuda_init_ex loads
+;;;   libcuda.so.1, requires the core driver symbols, calls cuInit, checks the
+;;;   device count and the ordinal, retains and binds the primary context,
+;;;   creates one blocking stream and warm-loads CAST kernels. Confirmed
+;;;   absence or an empty device list is RT_CUDA_INIT_UNAVAILABLE, which main
+;;;   reports as ERR_NO_CUDA UNAVAILABLE and exits 1; every other failure is
+;;;   ERR_CUDA_INIT_FAIL, also exit 1, and a requested CUDA backend never runs
+;;;   on the CPU. The pure path is ffi.cuda_driver (dlopen, no C shim) feeding
+;;;   core.device.probe-cuda-device (the capability probe: init, count,
+;;;   ordinal, device facts) and core.context.ctx-create-cuda (retain and
+;;;   bind). Session teardown is core.context.ctx-destroy!.
+;;;
+;;;   --backend metal (or metal:N): rt_mtl_init opens the system default
+;;;   device; only ordinal 0 exists. failure prints ERR_NO_METAL on stdout and
+;;;   stderr and exits 3 (RT_MTL_EXIT_NO_METAL) before any socket is created.
+;;;   The pure path is gpu_dispatch_metal.mtl-open over a MetalDriver value,
+;;;   or submods_vk_drv.mtl-open for live ObjC hosts.
+;;;
+;;;   --backend vulkan (or vulkan:0): rt_open_vulkan inits the in-process
+;;;   loader, accepts any device for explicit selection, and only allows
+;;;   integrated/discrete devices when automatic. failure prints
+;;;   ERR_NO_VULKAN UNAVAILABLE and exits 4, or ERR_VULKAN and exits 1. The
+;;;   pure path is gpu_dispatch_vk.vk-open over a VulkanDriver value, with
+;;;   submods_vk_metal.vk-session-open for live loader hosts.
+;;;
+;;;   --backend auto: CUDA is tried first without being required (absence and
+;;;   faults both leave the CPU session, an explicit --device makes it
+;;;   required), then, when CUDA did not open and determinism is off, Vulkan
+;;;   is tried once more and auto-attached for generic GEMM, with every
+;;;   failure ignored. The READY line then names vulkan even though the
+;;;   session is the CPU one.
+;;;
+;;;   --backend cpu and unknown names: cpu starts; junk is rejected by the CLI
+;;;   parser before any state exists. This module reports it as ERR_INVALID_ARG
+;;;   and never invents a backend.
+;;;
+;;; This module stores nothing between calls and starts no host resources.
+;;; CUDA state keeps its RtContext; its family session (wire.cli_cuda_session_
+;;; dispatch) is opened by the daemon against the retained context and the
+;;; default stream, per that module's own wiring notes, because that layer is
+;;; a separate generic call chain of its own. Metal and Vulkan sessions are the shared
+;;; gpu_dispatch_core.Session values their open calls return. Dispatches
+;;; delegate to mtl-run, vk-run and cli-cuda-dispatch respectively, with the
+;;; injected driver passed on each call. Live Metal/Vulkan trait drivers are
+;;; a future wiring step (the tape drivers in tests stand in); FAIL-CLOSED is
+;;; the contract that never waits for them: a backend the probe says absent
+;;; never produces a session, dispatch on a closed or foreign session is a
+;;; refusal (-2 invalid, -6 closed at the Metal/Vulkan layer, ERR_CLOSED /
+;;; ERR_NO_CUDA at the CUDA layer), and nothing ever falls back to the CPU.
+;;;
+;;; Wiring: callers select with gpu-backend/gpu-start-request, attempt the
+;;; capability probe (gpu-cuda-probe), open with the gpu-open-* entry, and map
+;;; startup errors onto DaemonStart with gpu-failure. Close order matches C
+;;; (CUDA context, then Metal, then Vulkan) through gpu-close-cuda, the cli
+;;; close, gpu-close-metal and gpu-close-vulkan.
+(module gpu_bootstrap
+  (export GpuSession make-gpusession gpusession-p gpusession-backend gpusession-device gpusession-name
+          gpusession-auto gpusession-opened gpusession-core gpusession-cu-ctx gpusession-attach
+          gpusession-with-core gpusession-with-cu-ctx gpusession-with-attach
+          gpusession-with-opened
+          gpu-backend gpu-backend-id gpu-backend-from-id gpu-explicit? gpu-backend-name gpu-ready-line
+          GpuRequest make-gpurequest gpu-start-request gpu-start-request-for-id gpu-failure gpu-open?
+          gpu-open-cpu gpu-close-cpu gpu-cuda-probe gpu-open-cuda gpu-close-cuda
+          gpu-open-metal gpu-dispatch-metal gpu-close-metal
+          gpu-open-vulkan gpu-dispatch-vulkan gpu-close-vulkan gpu-detach-vulkan
+          gpu-open-auto)
+
+  (import core.device :as dv)
+  (import core.context :as cx)
+  (import core.error :as e)
+  (import gpu_dispatch_core :as c)
+  (import gpu_dispatch_metal :as m)
+  (import gpu_dispatch_vk :as vk)
+  (import submods_daemon_cli :as d)
+
+  ;; One opened GPU session, ready for the READY line and for dispatch.
+  ;; backend names the backend that owns the session, or cpu for the plain
+  ;; host and for the host-before-any-GPU session. device is the CUDA
+  ;; ordinal (-1 only for a session without CUDA), and opened counts session
+  ;; starts, staying 1 after open so a restart is visible. core holds the
+  ;; gpu_dispatch_core.Session for metal and vulkan, cu-ctx the retained
+  ;; RtContext for cuda, and attach the c/Session of the auto-attached
+  ;; Vulkan GEMM helper when --backend auto attached one. Explicit vulkan and
+  ;; cuda sessions never attach; cpu sessions may.
+  (struct GpuSession (backend sym) (device i64) (name str) (auto bool) (opened i64)
+    (core any) (cu-ctx any) (attach any))
+
+  ;; ---- Backend selection ---------------------------------------------------
+
+  ;; Backend named by the --backend text, or nil when the text is junk.
+  (def gpu-backend ((name str)) -> (? sym)
+    (cond ((equal name "auto") 'auto) ((equal name "cpu") 'cpu) ((equal name "cuda") 'cuda)
+          ((equal name "metal") 'metal) ((equal name "vulkan") 'vulkan) (t nil)))
+
+  ;; Backend id in the C daemon's order (auto 0, cpu 1, cuda 2, metal 3,
+  ;; vulkan 4), or -1 for junk, matching the DaemonCfg ids.
+  (def gpu-backend-id ((name str)) -> i64
+    (cond ((equal name "auto") 0) ((equal name "cpu") 1) ((equal name "cuda") 2)
+          ((equal name "metal") 3) ((equal name "vulkan") 4) (t -1)))
+
+  ;; Backend for a DaemonCfg id, or nil for an id the daemon never produces.
+  (def gpu-backend-from-id ((id i64)) -> (? sym)
+    (cond ((fx= id 0) 'auto) ((fx= id 1) 'cpu) ((fx= id 2) 'cuda)
+          ((fx= id 3) 'metal) ((fx= id 4) 'vulkan) (t nil)))
+
+  ;; True when b names a backend the user explicitly asked for (not auto).
+  (def gpu-explicit? ((b (? sym))) -> bool (member b '(cpu cuda metal vulkan)))
+
+  ;; Backend printed for the READY line and INFO: an auto-attached Vulkan
+  ;; helper makes the C daemon print vulkan for the CPU session it rides on,
+  ;; and a CUDA session without a device is the CPU session in disguise.
+  (def gpu-backend-name ((s GpuSession)) -> sym
+    (cond ((gpusession-attach s) 'vulkan)
+          ((and (eq (gpusession-backend s) 'cuda) (fx< (gpusession-device s) 0)) 'cpu)
+          (t (gpusession-backend s))))
+
+  ;; One READY "<sock> <dir> <backend>" line for a started session.
+  (def gpu-ready-line ((sock str) (dir str) (s GpuSession)) -> str
+    (cat "READY " sock " " dir " " (str (gpu-backend-name s)) "\n"))
+
+  ;; Normalized view of one startup request. device is the ordinal the user
+  ;; asked for, device-set? whether they asked with --device, and auto true
+  ;; only for --backend auto. The integrator calls the matching gpu-open-*
+  ;; entry; nothing here starts a backend.
+  (struct GpuRequest (backend sym) (device i64) (device-set? bool) (auto bool))
+
+  ;; A startup request from a --backend text, or ERR_INVALID_ARG, which
+  ;; gpu-failure with kind invalid-backend does not print because the CLI
+  ;; parser owns that text. gpu-failure below handles only GPU failures.
+  (def gpu-start-request ((name str) (device i64) (device-set? bool)) -> (pair sym any)
+    (let ((b (gpu-backend name)))
+      (if b
+        (e/rt-ok (make-gpurequest b device device-set? (eq b 'auto)))
+        (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid --backend value: " name)))))
+
+  ;; The same request from a DaemonCfg backend id.
+  (def gpu-start-request-for-id ((id i64) (device i64) (device-set? bool)) -> (pair sym any)
+    (let ((b (gpu-backend-from-id id)))
+      (if b
+        (e/rt-ok (make-gpurequest b device device-set? (eq b 'auto)))
+        (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid backend id: " (str id))))))
+
+  ;; Startup failure in the C daemon's shape. kind is one of cuda-unavailable
+  ;; (ERR_NO_CUDA UNAVAILABLE, exit 1), cuda-init-fail (ERR_CUDA_INIT_FAIL,
+  ;; exit 1), metal (ERR_NO_METAL, exit 3), vulkan-unavailable
+  ;; (ERR_NO_VULKAN UNAVAILABLE, exit 4) or vulkan (ERR_VULKAN, exit 1).
+  (def gpu-failure ((kind sym) (why str)) -> d/DaemonStart (d/daemon-backend-failure kind why))
+
+  ;; True while s is a live session of its backend: its dispatch layer is
+  ;; ready. A closed, released or foreign value is false, never "open".
+  (def gpu-open? ((s GpuSession)) -> bool
+    (cond ((not (gpusession-p s)) nil)
+      ((eq (gpusession-backend s) 'cpu) (fx= (gpusession-opened s) 1))
+      ((eq (gpusession-backend s) 'cuda) (cx/RtContext-p (gpusession-cu-ctx s)))
+      (t (let ((core (gpusession-core s)))
+           (and (not (null core)) (fx= (c/session-state core) 0))))))
+
+  ;; ---- CPU ---------------------------------------------------------------
+
+  ;; The CPU session. It owns no host resources; the RtState with its seeded
+  ;; handles stays with the daemon layer.
+  (def gpu-open-cpu () -> GpuSession (make-gpusession 'cpu 0 "cpu" nil 1 nil nil nil))
+
+  ;; Closes a CPU session. A CUDA, Metal or Vulkan session is never closed
+  ;; by this entry.
+  (def gpu-close-cpu ((s GpuSession)) -> (pair GpuSession bool)
+    (if (and (gpusession-p s) (eq (gpusession-backend s) 'cpu))
+      (cons (gpusession-with-opened s 0) t)
+      (cons s nil)))
+
+  ;; ---- CUDA ----------------------------------------------------------------
+
+  ;; The capability probe of a CUDA device: (ok . DeviceInfo) or the error
+  ;; the daemon would report. Only ERR_NO_CUDA means no GPU on this host;
+  ;; every other error is a broken driver, reported as such. It retains no
+  ;; context and creates no stream.
+  (def (gpu-cuda-probe !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64))
+    -> (pair sym any) !e
+    (dv/probe-cuda-device cu-api device-id))
+
+  ;; Opens a CUDA session: probes the device, retains and binds the primary
+  ;; context, and keeps the RtContext whose device name INFO reports. Any
+  ;; failure is the error to report; there is no CPU session fallback.
+  ;; Threads sizes the host pool, deterministic and tf32 are the daemon
+  ;; switches, and pool-cap-bytes bounds the device pool (0 for no bound).
+  (def (gpu-open-cuda !e)
+    ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64) (threads i64)
+     (deterministic bool) (tf32 bool) (pool-cap-bytes i64))
+    -> (pair sym any) (!fs-ro !e)
+    (let ((r (cx/ctx-create-cuda cu-api device-id threads deterministic tf32 pool-cap-bytes)))
+      (if (e/rt-ok? r)
+        (e/rt-ok (make-gpusession 'cuda device-id
+                   (dv/DeviceInfo-name (cx/RtContext-dev (cdr r))) nil 1 nil (cdr r) nil))
+        r)))
+
+  ;; Releases the retained CUDA context of s. On success the session holds no
+  ;; context anymore; on failure it keeps the returned context, so a retry
+  ;; can finish. A non-CUDA session is never closed by this entry.
+  (def (gpu-close-cuda !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (s GpuSession))
+    -> (pair GpuSession bool) !e
+    (if (and (gpusession-p s) (eq (gpusession-backend s) 'cuda) (cx/RtContext-p (gpusession-cu-ctx s)))
+      (let ((step (cx/ctx-destroy! cu-api (gpusession-cu-ctx s))))
+        (cons (gpusession-with-cu-ctx s (if (e/rt-ok? (cx/ctxstep-res step)) nil (cx/ctxstep-ctx step)))
+              (e/rt-ok? (cx/ctxstep-res step))))
+      (cons s nil)))
+
+  ;; ---- Metal ---------------------------------------------------------------
+
+  ;; Opens a Metal session through mtl-open, which only opens the system
+  ;; default device. Any failure is ERR_NO_METAL: the C daemon reports the
+  ;; failure and exits 3 before any socket exists, and Metal never runs on
+  ;; the CPU. A name that is not a metal ordinal, such as bogus, is
+  ;; ERR_INVALID_ARG instead. The device name in s is "metal"; the host
+  ;; device name stays with the driver's INFO verb.
+  (def (gpu-open-metal d !e :where (m/MetalDriver d !e)) ((driver d) (sid int) (name str))
+    -> (pair sym any) !e
+    (if (not (c/valid-session-id? sid))
+      (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid session id: " (str sid)))
+      (let ((r (m/mtl-open driver sid name)))
+        (cond ((fx= (car r) 0)
+               (e/rt-ok (make-gpusession 'metal 0 "metal" nil 1 (cdr r) nil nil)))
+              ((fx= (car r) -2)
+               (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid metal device name: " name)))
+              (t (e/rt-err "ERR_NO_METAL" (cat "Metal unavailable: status " (str (fx+ (car r) 0)))))))))
+
+  ;; Runs one GPU op (add, gemm, ...) on a Metal session and returns the
+  ;; session's next state with the dispatch status (0 on success, -6 closed).
+  ;; A non-Metal session is refused with -2, as mtl-run refuses it.
+  (def (gpu-dispatch-metal d !e :where (m/MetalDriver d !e))
+    ((driver d) (s GpuSession) (op sym) (hs (list int)) (ps (list int))) -> (pair GpuSession i64) !e
+    (if (not (and (gpusession-p s) (eq (gpusession-backend s) 'metal) (not (null (gpusession-core s)))))
+      (cons s -2)
+      (let ((r (m/mtl-run driver (gpusession-core s) op hs ps)))
+        (cons (gpusession-with-core s (car r)) (cdr r)))))
+
+  ;; Closes a Metal session, releasing its buffers, pipelines and device.
+  ;; Closing an already closed session reports false, so teardown runs once.
+  (def (gpu-close-metal d !e :where (m/MetalDriver d !e)) ((driver d) (s GpuSession))
+    -> (pair GpuSession bool) !e
+    (if (not (and (gpusession-p s) (eq (gpusession-backend s) 'metal) (not (null (gpusession-core s)))))
+      (cons s nil)
+      (let ((r (m/mtl-close driver (gpusession-core s))))
+        (cons (gpusession-with-core s (car r)) (cdr r)))))
+
+  ;; ---- Vulkan --------------------------------------------------------------
+
+  ;; Opens a Vulkan session through vk-open, which picks the highest-ranked
+  ;; compute device. A loader or device miss (-1) is ERR_NO_VULKAN, which
+  ;; the daemon reports with exit 4; any other failure is ERR_VULKAN, exit
+  ;; 1. An explicit Vulkan request never runs on the CPU either. custom is
+  ;; the loader path or nil for the platform defaults.
+  (def (gpu-open-vulkan d !e :where (vk/VulkanDriver d !e)) ((driver d) (sid int) (custom (? str)))
+    -> (pair sym any) !e
+    (if (not (c/valid-session-id? sid))
+      (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid session id: " (str sid)))
+      (let ((r (vk/vk-open driver sid custom)))
+        (cond ((fx= (car r) 0)
+               (e/rt-ok (make-gpusession 'vulkan 0 "vulkan" nil 1 (cdr r) nil nil)))
+              ((fx= (car r) -1)
+               (e/rt-err "ERR_NO_VULKAN" "Vulkan loader or device unavailable"))
+              (t (e/rt-err "ERR_VULKAN" (cat "Vulkan open failed: status " (str (fx+ (car r) 0)))))))))
+
+  ;; Runs one GPU op on a Vulkan session, or on the auto-attached Vulkan
+  ;; helper of a CPU session. Returns the session's next state with the
+  ;; dispatch status (0 on success, -6 closed). A session with no Vulkan
+  ;; session at all is refused with -2.
+  (def (gpu-dispatch-vulkan d !e :where (vk/VulkanDriver d !e))
+    ((driver d) (s GpuSession) (op sym) (hs (list int)) (ps (list int))) -> (pair GpuSession i64) !e
+    (let ((core (cond ((eq (gpusession-backend s) 'vulkan) (gpusession-core s))
+                       ((gpusession-attach s) (gpusession-attach s))
+                       (t nil))))
+      (if (not (and (gpusession-p s) (not (null core))))
+        (cons s -2)
+        (let ((r (vk/vk-run driver core op hs ps)))
+          (cons (if (eq (gpusession-backend s) 'vulkan)
+                  (gpusession-with-core s (car r)) (gpusession-with-attach s (car r)))
+                (cdr r))))))
+
+  ;; Closes a Vulkan session, quiescing the device and destroying pipelines
+  ;; and buffers. Closing an already closed session reports false.
+  (def (gpu-close-vulkan d !e :where (vk/VulkanDriver d !e)) ((driver d) (s GpuSession))
+    -> (pair GpuSession bool) !e
+    (let ((core (cond ((eq (gpusession-backend s) 'vulkan) (gpusession-core s))
+                       ((gpusession-attach s) (gpusession-attach s))
+                       (t nil))))
+      (if (not (and (gpusession-p s) (not (null core))))
+        (cons s nil)
+        (let ((r (vk/vk-close driver core)))
+          (cons (if (eq (gpusession-backend s) 'vulkan)
+                  (gpusession-with-core s (car r)) (gpusession-with-attach s (car r)))
+                (cdr r))))))
+
+  ;; Drops the auto-attached Vulkan helper of a CPU session and keeps the
+  ;; CPU session itself. With no attachment this is a no-op success.
+  (def (gpu-detach-vulkan d !e :where (vk/VulkanDriver d !e)) ((driver d) (s GpuSession))
+    -> (pair GpuSession bool) !e
+    (let ((core (gpusession-attach s)))
+      (if (not (and (gpusession-p s) (not (null core))))
+        (cons s (null (gpusession-attach s)))
+        (let ((r (vk/vk-close driver core)))
+          (if (cdr r)
+            (cons (gpusession-with-attach s nil) t)
+            (cons (gpusession-with-attach s (car r)) nil))))))
+
+  ;; ---- Automatic selection ---------------------------------------------------
+
+  ;; --backend auto selection, in the C daemon's order. CUDA is tried first
+  ;; without being required: when the probe finds no device, or one was
+  ;; found but the open fails, the CPU session wins, except with an explicit
+  ;; --device, where any failure fails closed with the probe's error. Then,
+  ;; when can-vulkan-auto? is true (no --device, Vulkan built in, not
+  ;; Darwin, deterministic off), Vulkan is attempted once through
+  ;; vulkan-auto-open (which returns the (ok . GpuSession) or (err ...), and
+  ;; attached on success; every failure is ignored and the CPU session
+  ;; stands. Metal is never attempted: it is explicit only in C.
+  (def (gpu-open-auto !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64) (device-set? bool)
+                           (can-vulkan-auto? bool) (vulkan-auto-open (fn () (pair sym any) !e))
+                           (threads i64) (deterministic bool) (tf32 bool) (pool-cap-bytes i64)) -> (pair sym any) (!fs-ro !e)
+    (let ((probe (dv/probe-cuda-device cu-api device-id)))
+      (cond
+        ((e/rt-ok? probe)
+         (let ((opened (gpu-open-cuda cu-api device-id threads deterministic tf32 pool-cap-bytes)))
+           (if (or (e/rt-ok? opened) device-set?) opened (gpu-auto-cpu vulkan-auto-open can-vulkan-auto?))))
+        (device-set? probe)
+        (t (gpu-auto-cpu vulkan-auto-open can-vulkan-auto?)))))
+
+  ;; The CPU session of auto selection, with the optional Vulkan attach.
+  (def (gpu-auto-cpu !e) ((vulkan-auto-open (fn () (pair sym any) !e)) (can-vulkan-auto? bool))
+    -> (pair sym any) !e
+    (let ((cpu (make-gpusession 'cpu 0 "cpu" t 1 nil nil nil)))
+      (if (not can-vulkan-auto?)
+        (e/rt-ok cpu)
+        (let ((vk (vulkan-auto-open)))
+          (if (e/rt-ok? vk)
+            (e/rt-ok (gpusession-with-attach cpu (gpusession-core (cdr vk))))
+            (e/rt-ok cpu)))))))

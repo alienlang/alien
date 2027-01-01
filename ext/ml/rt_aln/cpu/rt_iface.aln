@@ -192,6 +192,7 @@
   ;;     +368 cpu.compat_hybrid_optim accumulator root, +376 io.parquet ledger,
   ;;     +456 live_bytes (shared live tensor byte counter),
   ;;     +464 peak_bytes (shared peak tensor byte counter),
+  ;;     +480 wire.dist_cpu_hook process-group root (FFI handle or 0),
   ;;     +504 cpu.compat_plan_ops ledger; this table is the canonical word map,
   ;;     claim a free word here before any module uses it with raw offsets
   ;; Each slot at slots_ptr + idx*144:
