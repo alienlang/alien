@@ -11,7 +11,8 @@
 ;;; real dlopen. Nothing here compiles C or compares against a C oracle: the symbol lists
 ;;; below are the surface the legacy mocks exported, and the expected values come from the
 ;;; contracts those mocks documented. It also builds the variant with the four optional CUDA
-;;; exports commented out, because callers depend on being able to drop them.
+;;; exports commented out, because callers depend on being able to drop them, and it checks
+;;; the shared CUDA builder's default, host-allocation and test-seam surfaces exactly.
 ;;;
 ;;; Four cuBLAS entry points take more arguments than an Alien callback or call-c-fn can
 ;;; express, so the test calls them through libffi against the true cuBLAS signatures. That's
@@ -256,6 +257,80 @@
         (+ resolved
            (check! (cat file " missing symbols") nil (without core got nil))
            (check! (cat file " unexpected symbols") nil (without extra (ext-bytes prefix) nil)))))))
+
+;; Runs the shared CUDA builder with args, answering its whole result for checks that
+;; expect a refusal as well as checks that expect a library.
+(def- cuda-builder ((args (list str))) -> any !exec
+  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
+                             "ext/ml/kernels/build_mock_libcuda.aln") args) ""))
+;; Builds one builder variant and refuses to continue when the builder didn't.
+(def- cuda-builder! ((what str) (args (list str))) -> bool !exec
+  (let ((r (cuda-builder args)))
+    (if (fx= (at r 0) 0) t
+      (error (cat "mock DSO ABI: " what " failed:\n" (at r 2) (at r 1))))))
+;; The mbx_* export names the DSO source carries, live or commented, in source order.
+(def- mbx-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((at (string-find (car lines) "(export-c \"mbx_" 0)))
+      (if (fx< at 0)
+        (mbx-names (cdr lines) acc)
+        (let* ((start (fx+ at 11)) (end (string-find (car lines) "\"" start)))
+          (mbx-names (cdr lines) (cons (sub (car lines) start end) acc)))))))
+;; The shared builder's surfaces. The default has to drop the host-allocation pair even
+;; though the source exports it, because a runtime that finds the pair picks pinned staging;
+;; --with-host-alloc keeps all four optional symbols. The mbx_* seam is exactly twelve exports
+;; when the source carries it, and a source without the seam gets a loud refusal instead of a
+;; library that's quietly missing symbols. Direct objects get the same surface treatment
+;; through nm when it's around, since interposing shims link that form.
+(def- builder-surfaces! ((tmp str)) -> i64 (!ffi !exec !fs-ro !io)
+  (cuda-builder! "builder default" (list "--out" (sh/path-join tmp "mock_libcuda_default.so")))
+  (cuda-builder! "builder host allocation"
+    (list "--with-host-alloc" "--out" (sh/path-join tmp "mock_libcuda_host.so")))
+  (cuda-builder! "builder object"
+    (list "--omit-dtod" "--omit-dtod-async" "--rename" "cuLaunchKernel=mock_base_cuLaunchKernel"
+          "--out-obj" (sh/path-join tmp "mock_libcuda_builder.o")))
+  (let* ((names (mbx-names (s/split-lines (read-file "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")) nil))
+         (default-lib (open! tmp "mock_libcuda_default.so"))
+         (host-lib (open! tmp "mock_libcuda_host.so"))
+         (a (surface! tmp "mock_libcuda_default.so" default-lib
+              (without (cuda-symbols) '("cuMemHostAlloc" "cuMemFreeHost") nil) "mock_libcuda_"))
+         (b (surface! tmp "mock_libcuda_host.so" host-lib (cuda-symbols) "mock_libcuda_"))
+         (c (check! "builder default drops host allocation through dlsym" '(0 0)
+              (list (dl/dl-sym default-lib "cuMemHostAlloc")
+                    (dl/dl-sym default-lib "cuMemFreeHost"))))
+         (nm (sh/which "nm"))
+         (d (if (not (stringp nm))
+              (progn (print "[SKIP] mock DSO ABI builder object: nm not found") 0)
+              (let ((got (nm-names (s/split-lines
+                                     (run-cmd! "nm object"
+                                       (list nm "-P" "--defined-only"
+                                             (sh/path-join tmp "mock_libcuda_builder.o")))) nil)))
+                (check! "builder object omit and rename" '(t nil nil nil nil)
+                  (list (not (null (member "mock_base_cuLaunchKernel" got)))
+                        (member "cuLaunchKernel" got) (member "cuMemcpyDtoD_v2" got)
+                        (member "cuMemcpyDtoDAsync_v2" got) (member "cuMemHostAlloc" got))))))
+         (e
+           (if (null names)
+             (let ((r (cuda-builder (list "--with-mbx" "--out"
+                                          (sh/path-join tmp "mock_libcuda_mbx.so")))))
+               (check! "builder refuses a missing mbx seam" '(t t)
+                 (list (not (fx= (at r 0) 0))
+                       (s/contains (cat (at r 1) (at r 2)) "exactly 12 mbx_* exports"))))
+             (progn
+               (cuda-builder! "builder mbx seam"
+                 (list "--with-mbx" "--out" (sh/path-join tmp "mock_libcuda_mbx.so")))
+               (let* ((lib (open! tmp "mock_libcuda_mbx.so"))
+                      (n (+ (check! "mbx seam export count" 12 (len names))
+                            (surface! tmp "mock_libcuda_mbx.so" lib
+                              (append (without (cuda-symbols)
+                                        '("cuMemHostAlloc" "cuMemFreeHost") nil) names)
+                              "mock_libcuda_"))))
+                 (dl/dl-close lib)
+                 n)))))
+    (dl/dl-close host-lib)
+    (dl/dl-close default-lib)
+    (+ a b c d e)))
 
 ;; ---- Calling the wide cuBLAS entry points through libffi ----
 
@@ -1234,6 +1309,7 @@
          (b (surface! tmp "libmock_cublas.so" cb (cublas-symbols) "mock_libcublas_"))
          (c (surface! tmp "mock_libcuda_variant.so" variant
               (without (cuda-symbols) (optional-exports) nil) "mock_variant_"))
+         (bb (builder-surfaces! tmp))
          (s (stream! cu p 1))
          (d (+ (device! cu p) (alloc-faults! cu p) (memory! cu p s) (deferred! cu p s)
                (module! cu p s) (events! cu p s tmp) (tmap! cu p) (capture-rules! cu p s)
@@ -1252,7 +1328,7 @@
     (dl/dl-close cb)
     (dl/dl-close cu)
     (clear-envs! (mock-envs))
-    (print (cat "[PASS] mock DSO ABI: " (str (+ a b c d e f g)) " checks, "
+    (print (cat "[PASS] mock DSO ABI: " (str (+ a b c bb d e f g)) " checks, "
                 (str (len (cuda-symbols))) " CUDA and " (str (len (cublas-symbols)))
                 " cuBLAS symbols"))
       0)))

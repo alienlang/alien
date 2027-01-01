@@ -1,4 +1,7 @@
-;;; ext/ml/rt_aln/ffi/mock_libcuda_dso.aln -- Pure Alien C-ABI mock libcuda for Linux LP64.
+;;; ext/ml/rt_aln/ffi/mock_libcuda_dso.aln -- Pure Alien C-ABI mock libcuda for LP64 Linux and Darwin.
+;;;
+;;; The platform constants below select Linux or Darwin spellings at runtime. Darwin hasn't been
+;;; linked or run from this Linux work, so that path is a source-level port, not runtime evidence.
 ;;;
 ;;; This is the DSO replacement for ext/ml/mock_libcuda.c. It owns only the POSIX, allocation,
 ;;; atomic and bulk-copy boundary that the C shim owned: PTX scanning, the built-in kernel
@@ -6,8 +9,9 @@
 ;;; still live in the hidden freestanding mock_libcuda_fs leaf, so no kernel logic is copied
 ;;; here and the two implementations cannot drift apart on it.
 ;;;
-;;; Build it in three steps, none of which compiles any C. The host driver only links objects
-;;; that Alien emitted, exactly as it does for libalien_ml_rt.so:
+;;; ext/ml/kernels/build_mock_libcuda.aln is the shared builder callers should use. Underneath, it
+;;; takes three steps, none of which compiles any C. The host driver only links objects that Alien
+;;; emitted, exactly as it does for libalien_ml_rt.so:
 ;;;   build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --repo . \
 ;;;     --alien build/alien --out-dir <dir> --leaf mock_libcuda_fs
 ;;;   build/alien -Os --alien-s --allow-static-mut --hidden \
@@ -26,8 +30,9 @@
 ;;; symbol, which is the same trick tests/ml/fuzz/build_mock_cuda.aln already uses for Alien
 ;;; drivers: cuMemcpyDtoD_v2 and cuMemcpyDtoDAsync_v2 stand in for ALIEN_ML_MOCK_OMIT_DTOD and
 ;;; ALIEN_ML_MOCK_OMIT_DTOD_ASYNC, while cuMemHostAlloc and cuMemFreeHost are the pair that
-;;; ALIEN_ML_MOCK_WITH_HOST_ALLOC used to add. This file exports all four, so a cutover that
-;;; wants the old default surface has to comment out the host-allocation pair. That isn't a
+;;; ALIEN_ML_MOCK_WITH_HOST_ALLOC used to add. This file exports all four, so the shared builder
+;;; comments out the host-allocation pair by default and keeps it only under --with-host-alloc.
+;;; That isn't a
 ;;; detail a caller can paper over, since the runtime picks a pinned staging path when it
 ;;; finds those two symbols.
 ;;;
@@ -81,9 +86,9 @@
 (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
 (extern-c c-uname "uname" ((ub c-ptr)) -> i32)
 (extern-c c-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
-(extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
-(extern-c c-getspecific "pthread_getspecific" ((key u32)) -> c-ptr)
-(extern-c c-setspecific "pthread_setspecific" ((key u32) (v c-ptr)) -> i32)
+(extern-c c-key-delete "pthread_key_delete" ((key u64)) -> i32)
+(extern-c c-getspecific "pthread_getspecific" ((key u64)) -> c-ptr)
+(extern-c c-setspecific "pthread_setspecific" ((key u64) (v c-ptr)) -> i32)
 
 ;; The hidden freestanding leaf. Signatures repeat its own export-c forms.
 (extern-c fs-ptx-has-entry "mock_cu_fs_ptx_has_entry" ((image c-ptr) (name c-ptr)) -> i32)
@@ -127,15 +132,16 @@
 (extern-c fs-plan "mock_cu_fs_kernel_dispatch_plan" ((name c-ptr) (params c-ptr) (gx u32) (gz u32)) -> i64)
 (extern-c fs-dispatch "mock_cu_fs_dispatch_kernel" ((name c-ptr) (params c-ptr) (gx i64) (gz i64) (scratch c-ptr)) -> void)
 
-;; State block, 144 bytes. Words: 0 primary context (device, refcount), 8 first stream,
+;; State block, 152 bytes. Words: 0 primary context (device, refcount), 8 first stream,
 ;; 16 capturing stream, 24 capture graph, 32 capture mode and invalid flag, 40 thread
 ;; capture mode and sticky context fault, 48 deferred copies with length and capacity,
 ;; then the counters the C shim kept inside functions: 72 allocations, 80 graph launches,
 ;; 88 synchronizations, 96 event creations, 104 next event id, 112 event destructions.
 ;; Capture modes start at CU_STREAM_CAPTURE_MODE_GLOBAL, which is zero, and so does every
 ;; other field. The last fields aren't zero, though: 120 is the pthread key for each
-;; thread's scratch block, and 128 and 136 cache AddressSanitizer's poison check and store
-;; report, resolved once when the state is made.
+;; thread's scratch block, kept in a full word because pthread_key_t has four bytes on Linux
+;; and eight on Darwin, while 128 and 136 cache AddressSanitizer's poison check and store
+;; report. Offset 144 caches the platform code, so logs and events don't call uname again.
 
 ;; Reads a pointer-sized field.
 (def- rd ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))
@@ -145,6 +151,40 @@
 (def- r32 ((p int) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
 ;; Writes a 32-bit field.
 (def- w32 ((p int) (off i64) (v i64)) -> nil !ffi (ffi-write-i32 p off v))
+
+;; Platform codes cached at state +144.
+(def- platform-linux-x64 () -> i64 0)
+(def- platform-linux-a64 () -> i64 1)
+(def- platform-darwin () -> i64 2)
+
+;; The host platform from uname: Darwin, Linux AArch64, or Linux x86-64 when uname doesn't
+;; name another supported host. Darwin utsname fields hold 256 bytes and the buffer needs
+;; 2048 bytes, while Linux fields hold 65 and machine starts at 260.
+(def- host-platform () -> i64 !ffi
+  (let ((ub (c-calloc 1 2048)))
+    (if (= ub 0)
+      (platform-linux-x64)
+      (let* ((rc (c-uname ub))
+             (sys (if (fx= rc 0) (ffi-read-cstr ub 256) ""))
+             (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) ""))
+             (code (cond
+                     ((equal sys "Darwin") (platform-darwin))
+                     ((or (equal machine "aarch64") (equal machine "armv8l")) (platform-linux-a64))
+                     (t (platform-linux-x64)))))
+        (c-free ub)
+        code))))
+;; The platform code a state block cached when a first caller made it.
+(def- state-platform ((st int)) -> i64 !ffi (r32 st 144))
+;; RTLD_DEFAULT for dlsym: -2 on Darwin and 0 on Linux, as an unsigned pointer word.
+(def- rtld-default ((platform i64)) -> int
+  (if (fx= platform (platform-darwin)) 18446744073709551614 0))
+;; dlopen flags that pin an already loaded library. Linux spells
+;; RTLD_LAZY|RTLD_NOLOAD|RTLD_NODELETE 1|4|4096, and Darwin spells it 1|16|128.
+(def- pin-flags ((platform i64)) -> i64
+  (if (fx= platform (platform-darwin)) 145 4101))
+;; CLOCK_MONOTONIC: 6 on Darwin and 1 on Linux.
+(def- clock-monotonic ((platform i64)) -> i64
+  (if (fx= platform (platform-darwin)) 6 1))
 
 ;; Flushes deferred copies at exit and then releases the state block and any capture still
 ;; open. The C statics stayed reachable for the life of the process, and a heap block left
@@ -160,8 +200,8 @@
       (progn
         (defer-flush st 0)
         (if (= (rd st 24) 0) nil (progn (c-free (rd (rd st 24) 0)) (c-free (rd st 24))))
-        (let ((tls (c-getspecific (ffi-read-u32 st 120))))
-          (if (= tls 0) nil (progn (c-setspecific (ffi-read-u32 st 120) 0) (c-free tls))))
+        (let ((tls (c-getspecific (rd st 120))))
+          (if (= tls 0) nil (progn (c-setspecific (rd st 120) 0) (c-free tls))))
         (root-cas st 0)
         (c-free st)
         nil))))
@@ -171,13 +211,13 @@
 ;; otherwise jump into unmapped code, and every fresh dlopen would spend another pthread key
 ;; until the process ran out. RTLD_NODELETE on our own path, found through dladdr, prevents
 ;; both without depending on how the host linked or opened us.
-(def- pin-library () -> nil !ffi
+(def- pin-library ((platform i64)) -> nil !ffi
   (let ((info (c-calloc 1 32)))
     (if (= info 0)
       nil
       (progn
         (if (and (not (fx= (c-dladdr (ffi-callback cleanup () -> void) info) 0)) (not (= (rd info 0) 0)))
-          (c-dlopen (rd info 0) 4101)
+          (c-dlopen (rd info 0) (pin-flags platform))
           nil)
         (c-dlerror)
         (c-free info)
@@ -192,18 +232,20 @@
     (cond
       ((not (= old 0)) old)
       (t
-       (let ((p (c-calloc 1 144)))
+       (let ((p (c-calloc 1 152)))
          (cond
            ((= p 0) (error "mock libcuda: out of memory"))
            (t
-            (c-key-create (+ p 120) (c-dlsym 0 "free"))
-            (wr p 128 (c-dlsym 0 "__asan_region_is_poisoned"))
-            (wr p 136 (c-dlsym 0 "__asan_report_store_n"))
+            (w32 p 144 (host-platform))
+            (let ((dflt (rtld-default (state-platform p))))
+              (c-key-create (+ p 120) (c-dlsym dflt "free"))
+              (wr p 128 (c-dlsym dflt "__asan_region_is_poisoned"))
+              (wr p 136 (c-dlsym dflt "__asan_report_store_n")))
             (c-dlerror)
-            (pin-library)
+            (pin-library (state-platform p))
             (cond
               ((= (root-cas 0 p) 0) (c-atexit (ffi-callback cleanup () -> void)) p)
-              (t (c-key-delete (ffi-read-u32 p 120)) (c-free p) (state))))))))))
+              (t (c-key-delete (rd p 120)) (c-free p) (state))))))))))
 
 ;; One reusable scratch block for the calling thread: a graph node at 0, the first 64 bytes
 ;; of kernel scratch at 576, a graph launch's end word at 640, a log line at 648 and three
@@ -213,11 +255,11 @@
 ;; once with calloc, the key's destructor frees it when the thread exits, and concurrent
 ;; launches don't share a node the way one static slot would have made them.
 (def- thread-scratch ((st int)) -> int !ffi
-  (let ((tls (c-getspecific (ffi-read-u32 st 120))))
+  (let ((tls (c-getspecific (rd st 120))))
     (if (not (= tls 0))
       tls
       (let ((p (c-calloc 1 800)))
-        (if (= p 0) (error "mock libcuda: out of memory") (progn (c-setspecific (ffi-read-u32 st 120) p) p))))))
+        (if (= p 0) (error "mock libcuda: out of memory") (progn (c-setspecific (rd st 120) p) p))))))
 
 ;; True when an opt-in fault or trace variable is exactly "1".
 (def- fault? ((name str)) -> bool !ffi
@@ -248,22 +290,22 @@
 (def- sync-flags ((st int) (fail bool)) -> i64 !ffi
   (+ (if (legacy-conflict? st) 1 0) (+ (if fail 2 0) (if (= (rd st 24) 0) 0 4))))
 
-;; O_NOFOLLOW|O_CLOEXEC for this host. The two architectures agree on O_CLOEXEC and part
-;; ways on O_NOFOLLOW, which is 131072 on x86-64 and 32768 on AArch64, so the machine field
-;; of uname picks the value the way ext/ml/rt_aln/wire/transport.aln does.
-(def- nofollow-flags () -> i64 !ffi
-  (let* ((ub (c-calloc 1 1024))
-         (rc (if (= ub 0) -1 (c-uname ub)))
-         (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) "")))
-    (c-free ub)
-    (if (equal machine "aarch64") 557056 655360)))
-;; Opens a log file the environment names, or answers -1. Flags are Linux
-;; O_WRONLY|O_CREAT|O_APPEND, plus the nofollow flags when the caller wants them. The
-;; architecture check waits until a log is actually named, since most calls log nothing.
+;; Open flags for an append-only log. Linux x86-64 and AArch64 agree on
+;; O_WRONLY|O_CREAT|O_APPEND (1089) and O_CLOEXEC (524288), then part ways on O_NOFOLLOW
+;; (131072 against 32768). Darwin uses 1|512|8 for the base, 256 for O_NOFOLLOW, and
+;; 16777216 for O_CLOEXEC. The event log deliberately omits nofollow, because tests read it
+;; back through links they made themselves.
+(def- log-flags ((platform i64) (nofollow bool)) -> i64
+  (cond
+    ((fx= platform (platform-darwin)) (if nofollow 16777993 521))
+    ((fx= platform (platform-linux-a64)) (if nofollow 558145 1089))
+    (t (if nofollow 656449 1089))))
+;; Opens a log file the environment names, or answers -1. The state, and with it the cached
+;; platform, waits until a log is actually named, since most calls log nothing.
 (def- log-fd ((name str) (nofollow bool)) -> i64 !ffi
   (let ((p (c-getenv name)))
     (if (or (= p 0) (fx= (ffi-read-u8 p 0) 0)) -1
-      (c-open p (fx+ 1089 (if nofollow (nofollow-flags) 0)) 384))))
+      (c-open p (log-flags (state-platform (state)) nofollow) 384))))
 ;; Writes one formatted line and closes the log. The buffer is the thread's scratch, so
 ;; nothing here allocates. Logging never fails a mock call.
 (def- log-line ((fd i64) (buf int) (n i64)) -> nil !ffi
@@ -918,7 +960,7 @@
   (log-call "cuEventRecord")
   (if (not (fx= (fs-event-stream e s) 0))
     1
-    (progn (c-clock 1 (+ e 16)) (w32 e 8 1) 0)))
+    (progn (c-clock (clock-monotonic (state-platform (state))) (+ e 16)) (w32 e 8 1) 0)))
 ;; cuEventSynchronize.
 (def cu-event-sync ((e int)) -> i64 !ffi
   (log-call "cuEventSynchronize")
