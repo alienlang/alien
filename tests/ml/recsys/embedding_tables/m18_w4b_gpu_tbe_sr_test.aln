@@ -924,9 +924,8 @@
                                 "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
          (_c1 (chk! (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= (at rf 0) 0)))
          (so (sh/path-join dir "mock_libcuda.so"))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
-                               "-Iext/ml" "-o" so "ext/ml/mock_libcuda.c"
-                               (sh/path-join dir "mock_libcuda_fs.o") "-ldl" "-lm") "")))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                               "--out" so "--cc" cc) "")))
     (chk! (cat "build mock_libcuda.so: " (at r 2)) (fx= (at r 0) 0))
     so))
 

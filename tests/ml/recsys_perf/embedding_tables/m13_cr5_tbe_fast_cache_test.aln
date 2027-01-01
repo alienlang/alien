@@ -6,7 +6,7 @@
 ;;;   C1 every session still selects the fast kernels with more live sessions than slots (evicted entries rebind),
 ;;;   C2 an entry is keyed on the CUcontext as well as the session and module (a changed context rebinds),
 ;;;   C3 rt_cuda_shutdown drops the session's entries and a re-initialized session binds again.
-;;; Runs on the mock CUDA driver (ext/ml/mock_libcuda.c) always, and on the real driver with ALIEN_ML_TBE_WARP_GPU=1
+;;; Runs on the Pure Alien mock CUDA driver always, and on the real driver with ALIEN_ML_TBE_WARP_GPU=1
 ;;; inside an exclusive GPU allocation. A native build and, when a compiler supports it, an ASan+UBSan build run both. A build
 ;;; without AVX-512 runs under Memcheck on the mock.
 ;;;
@@ -133,14 +133,14 @@
                   (build! g "memcheck" cc (keep-static-flags cc "-O1"))))))
     t))
 
-;; Builds the mock driver, the PTX and the driver, then runs the native, the ASan+UBSan and the Memcheck variant.
+;; Builds the uninstrumented Pure Alien mock driver, the PTX and the driver, then runs the native, the ASan+UBSan and the Memcheck variant. ASan/UBSan and Memcheck instrument the driver and runtime only: the mock DSO is uninstrumented, so -fsanitize=function signature checking inside the mock is dropped (its poison checks and libc interceptors stay). Memcheck still sees the mock through library calls.
 (def- gate! ((raw-dir str) (cc (list str))) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((dir (sh/realpath raw-dir)) (mock (sh/path-join dir "mock_libcuda.so"))
          (_mf (run! "build mock_libcuda_fs.o" (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                                     "--out-dir" dir "--leaf" "mock_libcuda_fs")))
          (_m (run! "build mock libcuda"
-                   (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" mock
-                                    "ext/ml/mock_libcuda.c" (sh/path-join dir "mock_libcuda_fs.o")))))
+                   (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                         "--out" mock "--cc" (car cc))))
          (ov (rb/emit-ptx-overlays-into "." dir "ptx"))
          (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
          (g (make-gate dir mock (equal (sh/getenv-or "ALIEN_ML_TBE_WARP_GPU" "0") "1") (rb/overlay-compile-flags (cdr ov))

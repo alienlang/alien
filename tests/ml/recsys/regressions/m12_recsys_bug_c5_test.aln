@@ -469,12 +469,12 @@
 (def- cc-bin () -> str (!fs-ro !exec)
   (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
 
-;; Builds a mock shared object from ext/ml with extra -D flags.
+;; Builds a mock shared object. CUDA and cuBLAS go through their shared Pure Alien builders, which reuse the leaf built beside the output; defs name the builder variants: "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" for the CUDA omit flag, and any other source is still compiled as C with its -D flags.
 (def- build-mock! ((dir str) (src str) (name str) (defs (list str))) -> str (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir name))
          (leaf (cond
                  ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                 ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "mock_libcuda_fs")
                  (t "")))
          (extra (if (fx> (len leaf) 0)
                   (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
@@ -482,8 +482,15 @@
                     (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
                     (list (sh/path-join dir (cat leaf ".o"))))
                   nil))
-         (r (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
-                                 (append defs (append (list "-o" so src) (append extra (list "-lm"))))) ""))))
+         (builder (cond
+                    ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "ext/ml/kernels/build_mock_libcublas.aln")
+                    ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "ext/ml/kernels/build_mock_libcuda.aln")
+                    (t "")))
+         (r (if (fx> (len builder) 0)
+              (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" builder "--out" so)
+                                   (if (member "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" defs) (list "--omit-dtod-async") nil)) "")
+              (sh/exec-cmd (append (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
+                                   (append defs (append (list "-o" so src) (append extra (list "-lm"))))) ""))))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
 
@@ -527,7 +534,7 @@
 
 ;; Mock CUDA gates (always run when cc exists).
 (def- mock-gates! ((rt-bin str) (dir str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so" nil))
+  (let* ((mc (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" "mock_libcuda.so" nil))
          (mb (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas.so" nil))
          (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb))
          (_m (with-dev! 'mock (launcher! dir "mock.sh" rt-bin env) cpu))
@@ -536,7 +543,7 @@
                                                   (cat "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=1 ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))
          (_a2 (with-dev! 'mock-abort2 (launcher! dir "mock_ab2.sh" rt-bin
                                                   (cat "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=2 ALIEN_ML_PLAN_CGRAPH=1 " env)) cpu))
-         (mn (build-mock! dir "ext/ml/mock_libcuda.c" "mock_no_dtod_async.so" (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC"))))
+         (mn (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" "mock_no_dtod_async.so" (list "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC"))))
     (with-dev! 'mock-nodtod (launcher! dir "mock_nodtod.sh" rt-bin (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mn)) cpu)))
 
 ;; Physical GPU gate ([SKIP] without a CUDA device / driver).

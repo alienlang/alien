@@ -114,18 +114,21 @@
     (check-lines! (at r 1) ran t)
     (check-lines! (at r 1) not-skipped nil)))
 
-;; Builds one mock driver library: cuBLAS from its Pure Alien DSO, reusing the leaf built just above, and the rest from ext/ml C.
+;; Builds one mock driver library through its shared Pure Alien builder (CUDA or cuBLAS), reusing the leaf built just above; any other source is still compiled as C.
 (def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
   (let ((so (sh/path-join tmp (cat name ".so"))))
     (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                 "--out-dir" tmp "--leaf" (cat name "_fs")))
-    (run! (if (equal name "mock_libcublas") (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--alien-run" (alien-run-path) "--out" so) (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
-                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm")))
+    (run! (cond
+            ((equal name "mock_libcublas") (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--alien-run" (alien-run-path) "--out" so))
+            ((equal name "mock_libcuda") (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln" "--alien-run" (alien-run-path) "--out" so "--cc" (cc-bin)))
+            (t (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                     "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))))
     so))
 
 ;; Environment pairs that hand the retained suite both mock driver libraries.
 (def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
-  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" "mock_libcuda"))
         (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas"))))
 
 ;; The lifecycle harness, and the program that links it with the C runtime. ext/ml/alien_ml_rt.c is compiled as it is.
@@ -190,11 +193,11 @@
 (def- asked-p ((flag str) (env str)) -> bool (!io !exec)
   (or (if (member flag (user-args)) t nil) (equal (sh/getenv-or env "0") "1")))
 
-;; Environment for the retained suite: the mock driver and both harness variants, plus the
-;; sanitized daemon when a live run asked for one and this host can build it. A daemon the
-;; caller already named stays theirs.
+;; Environment for the retained suite: the uninstrumented Pure Alien mock driver and both harness
+;; variants, plus the sanitized daemon when a live run asked for one and this host can build it.
+;; A daemon the caller already named stays theirs.
 (def- legacy-env ((tmp str)) -> (list any) (!io !fs !fs-ro !exec !try)
-  (let* ((mock (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+  (let* ((mock (build-mock! tmp "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" "mock_libcuda"))
          (native (build-variant! "native" (cc-bin) (list "-O2" "-march=native") tmp))
          (asan (sp/probe-sanitizer-cc 'asan-ubsan nil))
          (harness (if (eq (car asan) 'ok)

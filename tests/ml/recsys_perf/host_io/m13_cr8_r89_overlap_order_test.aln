@@ -210,7 +210,7 @@
     (check (and (fx= 0 (at r 0)) (equal (at r 1) "DEFER_MOCK_OK\n") (equal (at r 2) (planted-violations)))
            (cat "mock driver check (rc " (str (at r 0)) "): " (at r 1) (at r 2)))))
 
-;; Check that the mock driver still loads when mock_libcuda.c is built without optional entry point name, and lacks it. Runs the
+;; Check that the deferred mock CUDA driver still loads when it is built without optional entry point name, and lacks it. Runs the
 ;; program that check-defer-mock built.
 (def- check-omitted ((dir str) (flag str) (name str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((r (sh/exec-timeout 60 nil (list (sh/path-join dir "defer_check") (build-defer-so! dir (cat "defer_no_" name ".so") (list flag)) name) "")))

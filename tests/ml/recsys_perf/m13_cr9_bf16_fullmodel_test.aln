@@ -7,7 +7,7 @@
 ;;;   d cast(x) = cast(dy) hold on pure graphs.
 ;;; Gate 2 (CPU daemon): CAST known answers (ties to even, overflow, subnormals, NaN quieting) on the CPU runtime,
 ;;;   and the BF16 DLRM / MTML / Session Ranker graphs (infer and train) against their FP32 graphs.
-;;; Gate 2b (mock CUDA, cc only): on a fresh daemon over ext/ml/mock_libcuda.c (which rejects a module load inside a
+;;; Gate 2b (mock CUDA, cc only): on a fresh daemon over the Pure Alien mock libcuda (which rejects a module load inside a
 ;;;   stream capture), the very first CAST of every pair runs inside CGRAPH_BEGIN ... CGRAPH_END, with the CAST
 ;;;   kernels on and with ALIEN_ML_CUDA_CAST=0 (the legacy half module is preloaded at CGRAPH_BEGIN).
 ;;; Gate 3 (live CUDA, opt-in with ALIEN_ML_CR9_GPU=1 inside an exclusive GPU allocation):
@@ -300,7 +300,7 @@
 (def- fresh-pairs! ((sess rt/RtSession) (ps (list (pair sym sym))) (n i64)) -> (list str) (!io !fs !fs-ro !net !try)
   (if (null ps) nil (cons (capture-cast! sess (car (car ps)) (cdr (car ps)) n) (fresh-pairs! sess (cdr ps) n))))
 
-;; Builds ext/ml/mock_libcuda.so in dir ("" when cc is missing).
+;; Builds the Pure Alien mock_libcuda.so in dir ("" when cc is missing).
 (def- build-mock! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc")))
     (if (null cc)
@@ -309,9 +309,8 @@
              (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
              (_rf (check (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= 0 (at rf 0))))
-             (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                                   "ext/ml/mock_libcuda.c" (sh/path-join dir "mock_libcuda_fs.o"))
-                             "")))
+             (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                   "--out" so "--cc" cc) "")))
         (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
         so))))
 

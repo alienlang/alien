@@ -127,13 +127,13 @@
       (compare! label c d)
       (seq-steps! tag c d captured (cdr pers) (cdr seeds) (fx+ k 1)))))
 
-;; Builds a mock shared object from ext/ml.
+;; Builds a mock shared object. CUDA and cuBLAS go through their shared Pure Alien builders, which reuse the leaf built beside the output; any other source is still compiled as C.
 (def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
          (so (sh/path-join dir name))
          (leaf (cond
                  ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                 ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "mock_libcuda_fs")
                  (t "")))
          (extra (if (fx> (len leaf) 0)
                   (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
@@ -141,8 +141,15 @@
                     (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
                     (list (sh/path-join dir (cat leaf ".o"))))
                   nil))
-         (r (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so src)
-                                 (append extra (list "-lm"))) ""))))
+         (builder (cond
+                    ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "ext/ml/kernels/build_mock_libcublas.aln")
+                    ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "ext/ml/kernels/build_mock_libcuda.aln")
+                    (t "")))
+         (r (if (fx> (len builder) 0)
+              (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" builder "--out" so)
+                                   (if (equal builder "ext/ml/kernels/build_mock_libcuda.aln") (list "--cc" cc) nil)) "")
+              (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so src)
+                                   (append extra (list "-lm"))) ""))))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
 
@@ -155,7 +162,7 @@
 
 ;; Starts both daemons and runs the eager and the auto-captured sequences.
 (def- suite! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so"))
+  (let* ((mc (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" "mock_libcuda.so"))
          (mb (build-mock! dir "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "mock_libcublas.so"))
          (ln (launcher! dir rt-bin (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb
                                         " ALIEN_ML_PLAN_CGRAPH=1")))
