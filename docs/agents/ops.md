@@ -55,9 +55,10 @@ Each recurring job below lists its target cadence, reproducible repository comma
      on the PR or merge commit (preserving git authorship / `Co-authored-by:` and `docs/CHANGELOG.md`
      credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and
      merge (requesting author changes for major redesigns, oversized PRs that need splitting, or author
-     design intent). Resolve small bugs and doc issues autonomously, and escalate potentially bloating
-     feature proposals to the maintainer. Internal agent-authored changes merge directly to `main`, without
-     opening GitHub PRs, after passing required adversarial review and verification gates.
+     design intent). Resolve small bugs and doc issues autonomously. Offer new features that can live as
+     a package an author-owned home in `alien-deps` first, as `AGENTS.md` requires, and escalate one that
+     can't live there, or whose author still wants core, to the maintainer. Internal agent-authored
+     changes merge directly to `main`, without opening GitHub PRs, after passing required adversarial review and verification gates.
    - **Verification Gates:** Full checklist in [`docs/agents/review.md`](review.md#7-github-pull-requests--issues-triage-policy), `make check-pre-push` (`--require-3-llm` on PR merges), and clear attribution on public comments. Posting as `alienlang-bot[bot]` discloses automation without an extra disclaimer.
 
 7. **Runner & Fleet Operations Supervisor**

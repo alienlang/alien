@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 - **Timing tests get a census and a conversion design:** the new [design](designs/compiler/timing-test-conversion-design.md) explains why single-sample timing can't gate a release, and it sequences work counts, deadline polling and variance-derived bounds. A Pure-Alien census script recomputes every count from the reviewed sites and requires each exact bound inside its anchored lines, so no threshold changes on trust.
+- **New features get offered an author-owned home first:** triage now reads the policy in `AGENTS.md`, which is
+  where both the operations catalog and the review playbook already sent it, rather than in `CONTRIBUTING.md`.
+  A feature that can live as a package starts in `alien-deps` with its author setting the scope and pace, while
+  compiler features, runtime primitives and correctness fixes stay in core because nothing downstream can supply
+  them. The policy also tells triage to say plainly that `alien-deps` is young; its hosted CI is green on
+  `8152d7888705`, but that isn't a mature ecosystem yet.
 - **A replication frame can no longer wipe an `ALNR` follower:** a follower takes from a frame only a write. A frame with the
   local wipe of a snapshot install removed every row, was answered as a success, and left the follower's `HEALTH` counts as
   they were.
