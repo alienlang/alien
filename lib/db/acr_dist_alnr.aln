@@ -227,19 +227,30 @@ mk \"$2\" 1")
       (let* ((_r (xa-try (lambda () -> bool (read-to-end h)))) (_g (wait-group g))) (proc-wait h))))
   (def- read-to-end ((h i64)) -> bool !exec (if (null (proc-read-line h)) t (read-to-end h)))
 
-  ;; Wait until no process of group g is still running, in the shell that prep-dir already needs, so the callers of a
-  ;; kill gain no capability. A zombie has had every file closed by the kernel and every lock it held released, so
-  ;; this is the point at which a data directory can be opened again. Where /proc doesn't show the leader there is
-  ;; nothing sound to look at, and the caller keeps the end of stdout and the wrapper's status alone.
+  ;; Wait until no thread of any process of group g is still running, in the shell that prep-dir already needs, so the
+  ;; callers of a kill gain no capability. A zombie has had every file closed by the kernel and every lock it held
+  ;; released, so this is the point at which a data directory can be opened again. Where /proc doesn't show the leader
+  ;; there is nothing sound to look at, and the caller keeps the end of stdout and the wrapper's status alone: a
+  ;; sys-exec failure (no /bin/sh or no /proc at all) looks the same from here, so wait-group still answers t and the
+  ;; caller then relies on the end of stdout and the wrapper's status alone, which is all that can be waited for in
+  ;; that case. The wait script sleeps 10 ms between scans, so a group whose processes never finish (for example a
+  ;; thread stuck in D state) is polled at that rate and never burns the CPU; the sleep only delays the return by
+  ;; that much, so however slow the machine is the wait can't return early.
   (def- wait-group ((g i64)) -> bool (!exec !try)
     (if (fx<= g 0) t
       (let ((_ (xa-try (lambda () (sys-exec (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" (wait-group-script) "sh" (str g)) ""))))) t)))
 
-  ;; The group of $1 is finished once every process that /proc still shows in it is a zombie or dead. The leader is
-  ;; $1 itself and hasn't been reaped yet, so the number can't be another group's; a scan that doesn't see it means
-  ;; /proc doesn't show this group at all. Stat fields after the last ") " are the state, the parent and the group,
-  ;; however many lines or parentheses the process name between the first pair carries. A process that ends between
-  ;; the listing and the read leaves no text and is skipped, and the next scan judges the group without it.
+  ;; The group of $1 is finished once every thread that /proc still shows in it (the process in /proc/<pid>/stat and
+  ;; each task in /proc/<pid>/task/<tid>/stat) is a zombie or dead. Only the leaders appear in /proc/<pid>/stat, but
+  ;; a multi-threaded node (ALIEN_ACR_WORKERS=2 plus the dirty I/O pool) can show its leader as a zombie while a
+  ;; sibling thread is still in exit_mm()/exit_files() holding the data-directory lock and the listening socket, so
+  ;; /proc/<pid>/stat alone can't be trusted. The leader is $1 itself and hasn't been reaped yet, so the number can't
+  ;; be another group's; a scan that doesn't see it means /proc doesn't show this group at all. Stat fields after the
+  ;; last ") " are the state, the parent and the group, however many lines or parentheses the process name between the
+  ;; first pair carries. A process or thread that ends between the listing and the read leaves no text and is skipped,
+  ;; and the next scan judges the group without it. The stat splits run under set -f (noglob) so a stat field can
+  ;; never be globbed, with globbing restored for the directory loops. 10 ms of sleep between scans keeps the poll
+  ;; from burning the CPU on a process that never finishes.
   (def- wait-group-script () -> str
     "IFS=' \t\n'
 g=$1
@@ -251,13 +262,27 @@ while :; do
     while IFS= read -r l || [ -n \"$l\" ]; do s=$s$l; done 2>/dev/null < \"$d/stat\" || continue
     [ -n \"$s\" ] || continue
     r=${s##*) }
+    set -f
     set -- $r
+    set +f
     [ \"$3\" = \"$g\" ] || continue
-    [ \"${d#/proc/}\" = \"$g\" ] && leader=1
+    pid=${d#/proc/}
+    [ \"$pid\" = \"$g\" ] && leader=1
     case $1 in Z|X|x) ;; *) alive=1 ;; esac
+    for t in \"$d/task/\"[0-9]*; do
+      [ -e \"$t\" ] || continue
+      u=
+      while IFS= read -r l || [ -n \"$l\" ]; do u=$u$l; done 2>/dev/null < \"$t/stat\" || continue
+      [ -n \"$u\" ] || continue
+      set -f
+      set -- ${u##*) }
+      set +f
+      case $1 in Z|X|x) ;; *) alive=1 ;; esac
+    done
   done
   [ \"$leader\" = 0 ] && exit 0
   [ \"$alive\" = 0 ] && exit 0
+  sleep 0.01 2>/dev/null
 done")
 
   ;; Kill every group in ps, keeping which handles were still live for wait-all-handles.
@@ -450,7 +475,7 @@ done")
 
   ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
   ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No cluster is
-  ;; launched while SIGCHLD is ignored.) It returns once stdout is closed and no process of that group is still running, so the caller can
+  ;; launched while SIGCHLD is ignored.) It returns once stdout is closed and no thread of any process of that group is still running, so the caller can
   ;; open the data directory or bind the port again at once, with no retry: a zombie has already had every file closed by the kernel. The
   ;; pid in the node's own banner plays no part in that, because a node can report another process's pid. A process that left the group
   ;; isn't killed; one that still holds stdout delays the return until it lets go of it, while one that closed stdout and kept a lock is

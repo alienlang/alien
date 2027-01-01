@@ -1530,18 +1530,30 @@
           ((fx<= tries 0) nil)
           (t (let ((_ (nap 5))) (wait-stopped pid (fx- tries 1)))))))
 
+;; Try a non-blocking exclusive lock on path: -11 when another process holds it, 0 when it is free, else an error.
+;; It never holds the lock for real: a success is closed at once by this same call.
+(def- probe-held ((path str)) -> i64 !fs
+  (let ((fd (fd-open path 2 420)))
+    (if (fx< fd 0)
+      fd
+      (let* ((lk (fd-flock fd 6))
+             (_ (fd-close fd)))
+        lk))))
+
 ;; One node that holds a lock the way a database does, closes stdout, and stops itself, so nothing about its exit can
 ;; be learned from stdout or from the wrapper: both are finished while the node may not have been run again since the
-;; kill. Returns the lock result right after the kill, with no retry between them.
+;; kill. Returns the lock result right after the kill, with no retry between them. Before the kill the lock must
+;; actually be held (not just promised by the node), so a node that never locked can never pass this.
 (def- locked-once ((exe str) (base str) (i i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/lk" (str i)) 1 0 1 1 nil 1024)))
          (pid (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 0))))
          (stopped (wait-stopped pid 400))
+         (held (fx= (probe-held (cat exe ".lock")) -11))
          (k (da/dist-alnr-kill9 cl 0 0))
          (fd (fd-open (cat exe ".lock") 2 420))
          (lk (if (fx< fd 0) fd (fd-flock fd 6)))
          (_c (if (fx< fd 0) 0 (fd-close fd))))
-    (if (and stopped (fx= (cdr k) 137)) lk -999)))
+    (if (and stopped held (fx= (cdr k) 137)) lk -999)))
 
 ;; How many of n such nodes still held their lock when the kill returned.
 (def- locked-many ((exe str) (base str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
@@ -1555,17 +1567,84 @@
   (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0))
     (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lock after kill -9: flock not found") (cons t t))
     (let* ((exe (cat base "/locked-node"))
-           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9\necho READY $$ 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
+           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\necho READY $$ 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
            (_c (sh-run (list "chmod" "700" exe)))
            (bad (locked-many exe base 0 40 0)))
       (cons (check (cat "kill -9 returns when the node's lock is free: " (str bad) " of 40 still held it") (fx= bad 0)) nil))))
+
+;; Fault every page of the 512 MiB mapping h, so the kernel has resident pages to tear down when the process exits.
+(def- touch-pages ((h i64) (off i64) (end i64)) -> bool !fs-ro
+  (if (fx>= off end) t
+    (let ((_ (fd-mmap-read-i64 h off))) (touch-pages h (fx+ off 4096) end))))
+
+;; The multi-threaded node for the task-thread wait: the test binary itself, run with ALIEN_ACR_WORKERS=2 by the
+;; launcher, so it has one OS thread per scheduler worker plus main and the dirty I/O pool threads. It holds an
+;; exclusive lock on <dir>/LOCK the way the storage layer does, maps a 512 MiB file and faults every page in, prints
+;; READY, closes stdout and waits for stdin. Invoked as a node (see mt-phase) by a relay script that hands the shard
+;; arguments here after dropping --call main -- --dan-node.
+(def mt-node-main () -> i64 (!fs !fs-ro !io)
+  (let* ((args (cli-args))
+         (dir (nth 2 args))
+         (lk-fd (fd-open (cat dir "/LOCK") 6 420))
+         (_lk (if (and (fx>= lk-fd 0) (fx= (fd-flock lk-fd 6) 0)) 0 (error "mt node: cannot take the lock")))
+         (mfd (fd-open (cat dir "/mtmap") 6 420))
+         (_fa (if (and (fx>= mfd 0) (fx= (fd-fallocate mfd 0 536870912) 0)) 0 (error "mt node: cannot allocate the mapping file")))
+         (mm (fd-mmap-ro mfd 536870912 0))
+         (_mm (if (fx> mm 0) 0 (error "mt node: cannot map")))
+         (_ul (sys-unlink (cat dir "/mtmap")))
+         (_mc (fd-close mfd))
+         (_t (touch-pages mm 0 536870912))
+         (pid (sys-readlink "/proc/self"))
+         (_r (print (cat "READY " (if (null pid) "0" pid) " 40001")))
+         (_c (fd-close 1))
+         (_w (read-line)))
+    0))
+
+;; True when process pid has at least n OS threads: the multi-threaded node must not silently turn single-threaded,
+;; or it would pass this check without ever exercising the sibling-thread wait.
+(def- threads-ge ((pid str) (n i64)) -> bool (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64 (len (sys-readdir (cat "/proc/" pid "/task"))))))
+    ((res/Ok v) (fx>= v n))
+    ((res/Err _) nil)))
+
+;; One multi-threaded node (mt-node-main) launched and killed; returns the lock result right after the kill, with no
+;; retry between them. Before the kill the node must actually be holding the lock with at least four threads, so a
+;; fixture that never locked (or never got its threads) can never pass this. -997 when either is missing.
+(def- mt-locked-once ((exe str) (base str) (i i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((b (cat base "/mt" (str i)))
+         (cl (must (da/dist-alnr-launch exe b 1 0 1 1 nil 1024)))
+         (pid (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 0))))
+         (mt-ok (and (threads-ge pid 4) (fx= (probe-held (cat b "/g0r0/LOCK")) -11)))
+         (k (da/dist-alnr-kill9 cl 0 0))
+         (fd (fd-open (cat b "/g0r0/LOCK") 2 420))
+         (lk (if (fx< fd 0) fd (fd-flock fd 6)))
+         (_c (if (fx< fd 0) 0 (fd-close fd))))
+    (if (and mt-ok (fx= (cdr k) 137)) lk -997)))
+
+;; How many of n such multi-threaded nodes still held their lock when the kill returned.
+(def- mt-locked-many ((exe str) (base str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (if (fx>= i n) bad (mt-locked-many exe base (fx+ i 1) n (if (fx= (mt-locked-once exe base i) 0) bad (fx+ bad 1)))))
+
+;; The kill waits for every thread of the node, not just its leader: a node is a multi-threaded process, and its
+;; leader can be a zombie while a sibling thread is still tearing down a 512 MiB mapping with the lock on its files.
+;; Ten such nodes still show the lock taken when the wait only reads /proc/<pid>/stat, and none of them after it also
+;; reads /proc/<pid>/task/[0-9]*/stat. Returns (ok . skipped).
+(def- mt-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0))
+    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lock after kill -9 (multi-threaded): flock not found") (cons t t))
+    (let* ((relay (cat base "/mt-node"))
+           (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec \"" exe "\" --call mt-node-main -- \"$@\"\n")))
+           (_c (sh-run (list "chmod" "700" relay)))
+           (bad (mt-locked-many relay base 0 10 0)))
+      (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str bad) " of 10 still held it") (fx= bad 0)) nil))))
 
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
          (np (no-proc-phase exe))
          (ig (sigchld-phase exe base))
          (lk (locked-phase base))
-         (lp (and (car np) (car ig) (car lk) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
+         (mt (mt-phase exe base))
+         (lp (and (car np) (car ig) (car lk) (car mt) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1580,7 +1659,7 @@
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
     (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw wp fr (car fp) (car fd))
-          (or (cdr np) (cdr ig) (cdr lk) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
+          (or (cdr np) (cdr ig) (cdr lk) (cdr mt) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 ;; The final pkill sweep matches by command line on the unique mktemp path (regex-escaped via re-esc-from).
