@@ -491,21 +491,40 @@
     acc
     (count-timeouts (cdr xs) (+ acc (if (eq (car xs) 'TIMEOUT) 1 0)))))
 
+;; Drain any already-queued peer reports with no wait, so a reply that arrived just past a peer's
+;; timeout window is still counted instead of consuming a reply slot as missing.
+(def- drain-stoppers (acc) (!io !actors)
+  (let ((got (recv-match
+               ((list 'peer-report pid t0 t1 tag err ret stale serr) (list pid t0 t1 tag err ret stale serr))
+               ((:after 0) 'EMPTY))))
+    (if (eq got 'EMPTY) acc (drain-stoppers (cons got acc)))))
+
 ;; Count reports that actually arrived (never a TIMEOUT placeholder). Tail-recursive, effect-free.
 (def- count-replies (xs acc)
   (if (null xs)
     acc
     (count-replies (cdr xs) (+ acc (if (eq (car xs) 'TIMEOUT) 0 1)))))
 
+;; Short actor id for compact timing segments: the digits after "#<pid:0." in (str pid).
+(def- pid-short (p)
+  (let ((s (str p)))
+    (if (fx> (len s) 9) (sub s 8 (fx- (len s) 1)) s)))
+
 ;; Single peer failure text, or nil when this peer is clean. Report layout:
-;; (pid t0 t1 stop-tag stop-err stop-ret stale-tag stale-err). Timeouts yield nil here; the caller
-;; counts them separately so they can never hide a captured raise or stale error.
+;; (pid t0 t1 stop-tag stop-err stop-ret stale-tag stale-err). Collects BOTH the stop failure
+;; (raise or nil/false return) and the stale-check failure when one peer has both. Timeouts yield
+;; nil here; the caller counts them separately so they can never hide a captured failure.
 (def- peer-one-failure (x)
-  (cond ((eq x 'TIMEOUT) nil)
-        ((not (eq (nth 3 x) 'ok)) (cat "peer stop raised: " (nth 4 x)))
-        ((null (nth 5 x)) (cat "peer stop returned nil/false (pid " (str (nth 0 x)) ")"))
-        ((not (eq (nth 6 x) 'ok)) (cat "peer stale check raised: " (nth 7 x)))
-        (t nil)))
+  (if (eq x 'TIMEOUT)
+    nil
+    (let ((sp (cond ((not (eq (nth 3 x) 'ok)) (cat "raise:" (nth 4 x)))
+                    ((null (nth 5 x)) "nil-ret")
+                    (t nil)))
+          (stp (if (not (eq (nth 6 x) 'ok)) (cat "stale:" (nth 7 x)) nil)))
+      (cond ((and (not (null sp)) (not (null stp))) (cat sp "+" stp))
+            ((not (null sp)) sp)
+            ((not (null stp)) stp)
+            (t nil)))))
 
 ;; Collect every peer failure string (timeouts excluded; counted by the caller). Tail-recursive, effect-free.
 (def- peer-failures (xs acc)
@@ -514,30 +533,49 @@
     (let ((f (peer-one-failure (car xs))))
       (peer-failures (cdr xs) (if (null f) acc (cons f acc))))))
 
-;; Join strings with sep (nil accumulator means nothing joined yet). Tail-recursive, effect-free.
-(def- join-strings (xs sep acc)
+;; Count occurrences of f in xs. Tail-recursive, effect-free.
+(def- count-str (f xs acc)
   (if (null xs)
-    (if (null acc) "" acc)
-    (join-strings (cdr xs) sep (if (null acc) (car xs) (cat acc sep (car xs))))))
+    acc
+    (count-str f (cdr xs) (+ acc (if (equal (car xs) f) 1 0)))))
+
+;; Distinct failure strings in first-seen order. Tail-recursive, effect-free.
+(def- distinct-failures (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (distinct-failures (cdr xs) (if (member (car xs) acc) acc (cons (car xs) acc)))))
+
+;; One distinct failure with a repeat count (" xN" when repeated). Effect-free.
+(def- fail-note (f fails)
+  (let ((c (count-str f fails 0)))
+    (if (fx> c 1) (cat f " x" (str c)) f)))
+
+;; Distinct failure notes in first-seen order. Tail-recursive, effect-free.
+(def- distinct-notes (dfs fails acc)
+  (if (null dfs)
+    (reverse acc)
+    (distinct-notes (cdr dfs) fails (cons (fail-note (car dfs) fails) acc))))
 
 ;; All peer failures plus timeouts, in one diagnostic. nil when every peer is clean. Every captured
-;; failure is listed and timeouts are counted separately, so neither can mask the other.
+;; failure is listed (identical repeats counted) and timeouts are counted separately, so neither can
+;; mask the other. Kept short (the runner truncates failure stderr to 240 bytes) yet always carrying
+;; replies=, missing= and failures= when anything went wrong.
 (def- peer-evidence (reps)
   (let* ((missing (count-timeouts reps 0))
          (fails (peer-failures reps nil)))
     (if (and (fx= missing 0) (null fails))
       nil
       (let ((replies (count-replies reps 0))
-            (fstr (join-strings fails "; " nil)))
+            (fstr (if (null fails) "" (string-join (distinct-notes (distinct-failures fails nil) fails nil) "; "))))
         (cat "replies=" (str replies) " missing=" (str missing)
              (if (null fails) "" (cat " failures=[" fstr "]")))))))
 
-;; One peer's (pid, start, end) stamp segment ('missing' for a timeout). Effect-free.
+;; One peer's compact timing segment (p=<id>:<dur>ms, 'missing' for a timeout). Compact by design
+;; so the full peer list survives the runner's 240-byte stderr truncation. Effect-free.
 (def- peer-timing-one (x)
   (if (eq x 'TIMEOUT)
     "missing"
-    (cat "(pid " (str (nth 0 x)) " start " (str (nth 1 x)) " end " (str (nth 2 x))
-         " dur_ms " (str (/ (- (nth 2 x) (nth 1 x)) 1000000)) ")")))
+    (cat "p=" (pid-short (nth 0 x)) ":" (str (/ (- (nth 2 x) (nth 1 x)) 1000000)) "ms")))
 
 ;; Segments for every report, in arrival order. Tail-recursive, effect-free.
 (def- peer-timing-segs (xs acc)
@@ -545,9 +583,9 @@
     (reverse acc)
     (peer-timing-segs (cdr xs) (cons (peer-timing-one (car xs)) acc))))
 
-;; Format every collected peer (pid, start, end) stamp for failure or slow-latency diagnostics.
+;; Format every collected peer timing (compact p=<id>:<dur>ms list) for failure or slow diagnostics.
 (def- fmt-peer-timings (reps)
-  (join-strings (peer-timing-segs reps nil) "; " nil))
+  (string-join (peer-timing-segs reps nil) "; "))
 
 ;; Stop srv twice in a row: both succeed, the second within 250 ms, with no stale notices and no descriptor leak.
 (def- seq-double-stop (label srv fds0) (!io !actors !dyn !fs-ro)
@@ -574,13 +612,15 @@
                         (st (xa-try (lambda () (assert-no-stale-stop-msgs "peer stop")))))
                    (send me (list 'peer-report (self) pt0 pt1 (at r 0) (str (at r 1)) ret (at st 0) (str (at st 1)))))))
     (assert-ok self-label (http/acr-http-stop srv))
-    (let* ((reps (await-stoppers n 2000 nil))
+    ;; One reverse at the boundary puts reps in arrival order; elapsed is taken before any
+    ;; diagnostic formatting so formatting time never inflates the measured stop latency.
+    (let* ((reps (reverse (drain-stoppers (await-stoppers n 2000 nil))))
+           (ms (/ (- (sys-time-ns) t0) 1000000))
            (bad (peer-evidence reps))
            (timings (fmt-peer-timings reps)))
       (assert-ok (cat self-label ": " (if (null bad) "clean" bad) " peers=[" timings "]")
         (null bad))
-      (let ((ms (/ (- (sys-time-ns) t0) 1000000)))
-        (assert-ok (cat fast-label " fast (" (str ms) " ms) peers=[" timings "]") (< ms 1000)))))
+      (assert-ok (cat fast-label " fast (" (str ms) " ms) peers=[" timings "]") (< ms 1000))))
   (assert-no-stale-stop-msgs self-label))
 
 ;; Concurrent and sequential double acr-http-stop (HTTP and HTTPS) must complete promptly (no 10s-15s hang),
