@@ -132,6 +132,7 @@
     (check "absent unlink and rename" (and (null (sys-unlink gone)) (null (sys-rename gone (cat dir "/other")))))
     (check "absent open" (fx< (fd-open gone 0 0) 0))
     (check "device open" (fx< (fd-open "NUL" 0 0) 0))
+    (check "device pin open" (and (fx< (fd-open "NUL" 448 0) 0) (fx< (fd-open "NUL" 576 0) 0)))
     (check "closed descriptor" (fx< (fd-close 1000000) 0))))
 
 ;; The same calls through function values, which use a different dispatch path from direct calls.
@@ -194,6 +195,8 @@
     (check "mkdir by dots" (and (null (sys-mkdir (cat none "/."))) (null (sys-mkdir (cat none "/../new"))) (null (sys-stat none)) (null (sys-stat (cat dir "/new")))))
     (let ((dfd (fd-open dir 576 0)) (rfd (fd-open f 448 0)))
       (check "pin directory and regular file" (and (fx>= dfd 0) (fx>= rfd 0)))
+      (let ((rd (xa-try (lambda () (sys-fd-read-bytes dfd 16)))))
+        (check "reading a pinned directory is refused" (or (eq (at rd 0) 'err) (and (numberp (at rd 1)) (fx< (at rd 1) 0)))))
       (check "close both pins" (and (fx= (fd-close dfd) 0) (fx= (fd-close rfd) 0))))
     (check "reject wrong pin kinds" (and (fx= (fd-open f 576 0) -20) (fx< (fd-open dir 448 0) 0)))
     (check "open by dots" (equal (list (fd-open (cat none "/.") 5 420) (fd-open (cat f "/.") 0 0) (fd-open (cat none "/../dot-file") 0 0) (fd-open (cat f "/") 0 0) (fd-open (cat f "/a") 5 420)) (list -2 -20 -2 -20 -20)))
@@ -217,6 +220,8 @@
     (check "rename above a link" (equal (list (sys-rename-noreplace (cat up "/new") (cat up "/keep")) (sys-rename-noreplace (cat up "/new") (cat up "/new2"))) (list -17 0)))
     (check "unlink above a link" (and (sys-unlink (cat up "/new2")) (null (sys-unlink (cat dir "/dang/../keep")))))
     (check "reject final directory link" (fx= (fd-open (cat dir "/dlink") 576 0) -40))
+    (check "reject final file link" (fx= (fd-open (cat dir "/flink") 448 0) -40))
+    (check "reject dangling link" (fx= (fd-open (cat dir "/dang") 448 0) -40))
     (check "metadata above a link" (nth 3 (sys-lstat (cat dir "/dlink/in/.."))))
     (check "separator after a link" (and (fx< (fd-open (cat dir "/dang/") 5 420) 0) (null (sys-stat (cat dir "/nowhere"))) (nth 3 (sys-lstat (cat dir "/dlink/")))))
     (check "nothing else changed" (and (equal (read-file (cat dir "/keep")) "wrong") (sys-unlink (cat dir "/keep")) (equal (read-file (cat dir "/real/keep")) "keep")))))
@@ -709,6 +714,7 @@
                                            (null (sys-readlink (cat wdir "\\rl_absent")))))
     (let ((rj (sys-exec (list "cmd.exe" "/c" "mklink" "/J" sj td) "")))
       (check (cat "mklink /J: " (format-sexp rj)) (fx= (nth 0 rj) 0)))
+    (check "reject junction pins" (fx= (fd-open sj 576 0) -40))
     (let ((got-j (sys-readlink sj)))
       (check (cat "readlink junction: " (format-sexp got-j))
         (and (stringp got-j) (not (s/starts-with got-j "\\??\\")) (s/ends-with got-j "rl_tdir")))

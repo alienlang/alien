@@ -1290,6 +1290,7 @@ wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tail
                 (progn (call-ext-raw-void "SetLastError" 0 e) (set! rc (call "rt_win_path_errno" path))))))
           (if (== disp 1) (set! created 1)))
         ;; Inspect the handle before publication. Reject reparse points and mismatched kinds.
+        ;; NONBLOCK is ignored for these pins and only the final component is checked.
         (if (and (== rc 0) (or (== flags 448) (== flags 576)))
           (let ((ib ptr (alloca 64)))
             (if (== (trunc i32 (call-ext-raw "GetFileInformationByHandle" 0 h (ptr->i64 ib))) 0)
