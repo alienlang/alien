@@ -279,7 +279,12 @@
       (and (s/starts-with (build self cwd env "0" "--build-asan" root) "no-sanitizer: ")
            (s/starts-with (build self cwd env "auto" "--build-asan" root) "no-sanitizer: ")))
     (check "mode 1 refuses ASan without falling back"
-      (s/contains (build self cwd env "1" "--build-asan" root) "refusing the legacy C build"))))
+      (s/contains (build self cwd env "1" "--build-asan" root) "refusing the legacy C build"))
+    (check "canonical mode refuses a missing entry point and ASan on its own name"
+      (and (s/contains (build self cwd env "canonical" "--build" root)
+             "ALIEN_ML_PURE_RT=canonical: missing Pure-Alien entry point")
+           (s/contains (build self cwd env "canonical" "--build-asan" root)
+             "ALIEN_ML_PURE_RT=canonical selects the C-sanitizer-free")))))
 
 ;; Build another checkout through a symlink-before-dotdot path; the checkout has no toolchain of its own.
 (def- foreign-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (out str)) -> nil (!io !fs !fs-ro !exec)
@@ -715,6 +720,30 @@
     (check-fatal-case "an internal daemon failure fails the caller the same way"
       pure "INNARDS" " 0 ERR_INTERNAL daemon blew up"
       (requiring-exit-case self cwd root bin "UPLOAD,INNARDS,SYNC" fields))))
+
+;; Canonical mode publishes the default daemon through the builder, and only for a checkout.
+;; A builder failure publishes nothing, an explicit output never becomes a default by accident,
+;; and a second call is the builder's stamp hit rather than a fresh link.
+(def- canonical-tests ((self str) (cwd str) (root str) (tmp str) (bin str)) -> nil (!io !fs-ro !exec)
+  (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
+         (broken (cons (cons "ALIEN_BIN" "/nonexistent/alien") (cdr (cdr env))))
+         (out (sh/path-join root "ext/ml/build/alien-ml-rt"))
+         (explicit (sh/path-join tmp "canonical-output")))
+    (check "a canonical builder failure is an error, not a C fallback or a default"
+      (and (s/starts-with (build self cwd broken "canonical" "--build" root)
+             "err: rt-build-daemon: ALIEN_ML_PURE_RT=canonical: Pure-Alien builder failed")
+           (not (sh/file-p out))))
+    (check "canonical mode refuses an explicit output before it builds anything"
+      (and (s/contains (build self cwd env "canonical" "--build" explicit)
+             "ALIEN_ML_PURE_RT=canonical needs a checkout directory")
+           (not (sh/file-p explicit)) (not (sh/file-p (cat explicit "-pure"))) (not (sh/file-p out))))
+    (check "canonical mode publishes and launches the default Pure-Alien daemon"
+      (and (equal (build self cwd env "canonical" "--build" root) (ok-line out))
+           (pure-stamp-ok? out) (equal (run! (list out)) "Pure Alien fixture\n")))
+    (let ((before (ino out)) (stamp (read-file (cat out ".pure.sha256"))))
+      (check "a canonical rerun keeps the inode and stamp"
+        (and (equal (build self cwd env "canonical" "--build" root) (ok-line out))
+             (equal before (ino out)) (equal stamp (read-file (cat out ".pure.sha256"))))))))
 
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)

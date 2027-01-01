@@ -2854,6 +2854,10 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 		$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_VK_DISP_FLAGS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o "$$so_tmp" $(ML_RT_LIBS); \
 	fi; \
 	mv -f -- "$$so_tmp" "$@"; rm -rf -- "$$tmp_dir"; trap - EXIT
+else
+$(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so: ml-rt-cutover-force
+	@echo "ERROR: ML_RT_CUTOVER must be 0 or 1" >&2; exit 1
+endif
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path

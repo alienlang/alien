@@ -598,6 +598,26 @@
              (let ((r (sh/exec-cmd (builder-cli (list "--repo" root "--out" so "--kind" "shared")) "")))
                (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "aliases a legacy artifact")))
              (equal di (ino daemon)) (equal si (ino so)))))
+    ;; The canonical command is the only spelling that may publish the defaults, and it names
+    ;; no path of its own. Starting from no artifacts means the execution, ELF and bridge checks
+    ;; below all judge files this command built, rather than a cache hit on earlier work.
+    (sys-unlink daemon) (sys-unlink (cat daemon ".pure.sha256"))
+    (sys-unlink so) (sys-unlink (cat so ".pure.sha256"))
+    (check "the canonical CLI builds both defaults, which --out has just refused"
+      (and (equal (run! (builder-cli (list "--canonical" root "daemon")))
+                  (cat "[PASS] runtime build: " daemon "\n"))
+           (equal (run! (builder-cli (list "--canonical" root "shared")))
+                  (cat "[PASS] runtime build: " so "\n"))
+           (sh/file-p daemon) (sh/file-p so)))
+    (let ((di (ino daemon)) (si (ino so)))
+      (check "a canonical rerun is a stamp hit, and a bad kind or root never builds"
+        (and (equal (run! (builder-cli (list "--canonical" root "daemon")))
+                    (cat "[PASS] runtime build: " daemon "\n"))
+             (fx= (at (sh/exec-cmd (builder-cli (list "--canonical" root "bogus")) "") 0) 2)
+             (fx= (at (sh/exec-cmd (builder-cli (list "--canonical" (sh/path-join root "missing") "daemon")) "") 0) 2)
+             (fx= (at (sh/exec-cmd (builder-cli (list "--canonical" daemon "daemon")) "") 0) 2)
+             (not (sh/file-p (sh/path-join root "missing")))
+             (equal di (ino daemon)) (equal si (ino so)))))
     (check "daemon executes production PagedAttention PTX emission with topic-folder imports"
       (equal (run! (list daemon)) "A!\n"))
     (check "daemon and shared outputs are canonical"
@@ -1062,12 +1082,26 @@
 (def- guard-stub-source () -> str
   (cat "#!/bin/sh\n"
        "printf '%s\n' \"$@\" > builder-ran\n"
-       "out=\nprev=\nkind=\n"
+       "out=\nprev=\nkind=\ncanon=\nckind=\n"
        "for a in \"$@\"; do\n"
        "  if [ \"$prev\" = --out ]; then out=$a; fi\n"
        "  if [ \"$prev\" = --kind ]; then kind=$a; fi\n"
+       "  if [ -n \"$canon\" ] && [ -z \"$ckind\" ] && [ \"$a\" != \"$canon\" ]; then ckind=$a; fi\n"
+       "  if [ \"$prev\" = --canonical ]; then canon=$a; fi\n"
        "  prev=$a\n"
        "done\n"
+       ;; The canonical stand-in copies the one builder behavior the cutover rules lean on: the
+       ;; stamp decides. A matching stamp rewrites nothing, and a moved bridge source, which
+       ;; no Makefile prerequisite names, publishes a fresh inode beside a fresh stamp.
+       "if [ -n \"$canon\" ]; then\n"
+       "  if [ \"$ckind\" = shared ]; then out=\"$canon/ext/ml/build/libalien_ml_rt.so\";"
+       " else out=\"$canon/ext/ml/build/alien-ml-rt\"; fi\n"
+       "  src=$(cat bridge-src)\n"
+       "  if [ -f \"$out\" ] && [ -f \"$out.pure.sha256\" ] && [ \"$(cat \"$out.pure.sha256\")\" = \"$src\" ]; then exit 0; fi\n"
+       "  mkdir -p \"$(dirname -- \"$out\")\"\n"
+       "  printf 'pure %s\\n' \"$src\" > \"$out.tmp\"; mv -f -- \"$out.tmp\" \"$out\"\n"
+       "  printf '%s' \"$src\" > \"$out.pure.sha256.tmp\"; mv -f -- \"$out.pure.sha256.tmp\" \"$out.pure.sha256\"; exit 0\n"
+       "fi\n"
        "if [ \"$kind\" = shared ]; then echo 'stub builder: undefined symbol alien_ml_dw_dense_ref' >&2; exit 7; fi\n"
        "if [ -n \"$out\" ]; then mkdir -p \"$(dirname -- \"$out\")\"; printf 'OVERWRITTEN\n' > \"$out\";"
        " else mkdir -p \"$prev/current\"; printf 'OVERWRITTEN\n' > \"$prev/current/alien-ml-rt\"; fi\n"))
@@ -1087,7 +1121,7 @@
   (sh/exec-in-dir root
     (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "MAKELEVEL" nil)
           (cons "MAKEOVERRIDES" nil) (cons "BUILD_CACHE_DIR" nil) (cons "ML_RT_BUILD" nil) (cons "ML_PURE_RT_DAEMON" nil)
-          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil))
+          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil) (cons "ML_RT_CUTOVER" nil))
     (list make "-o" "build/alien-compiler" "-o" "build/alien" "-o" "build/alien-run" target assign) ""))
 
 ;; Two command-line assigns, for a relocated build directory beside a default output.
@@ -1095,7 +1129,7 @@
   (sh/exec-in-dir root
     (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "MAKELEVEL" nil)
           (cons "MAKEOVERRIDES" nil) (cons "BUILD_CACHE_DIR" nil) (cons "ML_RT_BUILD" nil) (cons "ML_PURE_RT_DAEMON" nil)
-          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil))
+          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil) (cons "ML_RT_CUTOVER" nil))
     (list make "-o" "build/alien-compiler" "-o" "build/alien" "-o" "build/alien-run" target first second) ""))
 
 ;; True when make refused for the stated reason and the stub builder never ran.
@@ -1341,6 +1375,56 @@
              (equal (read-file lib) "legacy library\n") (equal li (ino lib))
              (not (sh/file-p (sh/path-join current "alien-ml-rt"))))))))
 
+;; The opt-in cutover, against the real rules and the stamp stand-in above. The default and an
+;; explicit 0 still ask for the legacy C source in a fixture that hasn't got one, which is the
+;; cheapest honest proof that opting out changed no rule, while 1 asks the builder every time
+;; and lets its stamp say what's current.
+(def- make-cutover-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "make-cutover"))
+         (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
+         (lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
+    (guard-fixture root)
+    (put-file root "bridge-src" "A\n")
+    (check "the default and ML_RT_CUTOVER=0 keep the legacy rules and run no pure builder"
+      (and (guard-refused? (guard-make make root "ml-runtime" "HOST_OS=Linux") root "alien_ml_rt.c")
+           (guard-refused? (guard-make make root "ml-runtime" "ML_RT_CUTOVER=0") root "alien_ml_rt.c")
+           (not (sh/file-p daemon))))
+    (put-file root "ext/ml/build/alien-ml-rt" "old daemon\n")
+    (put-file root "ext/ml/build/libalien_ml_rt.so" "old library\n")
+    (check "a cutover value that isn't exactly 0 or 1 refuses, even with artifacts in place"
+      (and (guard-refused? (guard-make make root "ml-runtime" "ML_RT_CUTOVER=2") root
+             "ML_RT_CUTOVER must be 0 or 1")
+           (guard-refused? (guard-make make root "ml-runtime" "ML_RT_CUTOVER=") root
+             "ML_RT_CUTOVER must be 0 or 1")
+           (guard-refused? (guard-make make root "ml-runtime" "ML_RT_CUTOVER=0 1") root
+             "ML_RT_CUTOVER must be 0 or 1")))
+    (check "the cutover refuses a non-Linux host and a relocated build directory"
+      (and (guard-refused? (guard-make2 make root "ml-runtime" "ML_RT_CUTOVER=1" "HOST_OS=Darwin") root
+             "needs a Linux host")
+           (guard-refused? (guard-make2 make root "ml-runtime" "ML_RT_CUTOVER=1" "ML_RT_BUILD=out/custom") root
+             "publishes the fixed ext/ml/build defaults")))
+    (let ((r (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1")))
+      (check "ML_RT_CUTOVER=1 publishes both defaults through the canonical builder"
+        (and (fx= (at r 0) 0) (s/contains (read-file (sh/path-join root "builder-ran")) "--canonical\n")
+             (equal (read-file daemon) "pure A\n") (equal (read-file lib) "pure A\n")
+             (equal (read-file (cat daemon ".pure.sha256")) "A")
+             (equal (read-file (cat lib ".pure.sha256")) "A"))))
+    (let ((di (ino daemon)) (li (ino lib)))
+      (check "a second cutover run keeps both inodes, because the stamp hits"
+        (and (fx= (at (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1") 0) 0)
+             (equal di (ino daemon)) (equal li (ino lib))))
+      (put-file root "bridge-src" "B\n")
+      (check "a bridge edit no prerequisite names rebuilds both, through the phony stamp check"
+        (and (fx= (at (guard-make make root "ml-runtime" "ML_RT_CUTOVER=1") 0) 0)
+             (equal (read-file daemon) "pure B\n") (equal (read-file lib) "pure B\n")
+             (not (equal di (ino daemon))) (not (equal li (ino lib))))))
+    (check "the side targets still can't clobber a default while the cutover is on"
+      (let ((r (guard-make2 make root "ml-rt-pure" "ML_RT_CUTOVER=1"
+                 "ML_PURE_RT_DAEMON=ext/ml/build/alien-ml-rt")))
+        (and (not (fx= (at r 0) 0))
+             (s/contains (at r 2) "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file daemon) "pure B\n"))))))
+
 ;; Start with ALIEN_CC unset so the integration tests exercise the default, real C driver.
 (def- run-integration ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !exec)
   (let* ((gc (linker-arg (cdr (sys-argv)) "--gc-size"))
@@ -1375,7 +1459,7 @@
         ((null (sh/which "strip")) (progn (print "[SKIP] build integration: strip not found") (print "[SKIP-NATIVE] build integration: strip not found") 'skipped))
         ((not (stringp readelf)) (progn (print "[SKIP] build integration: readelf not found") (print "[SKIP-NATIVE] build integration: readelf not found") 'skipped))
         ((not (stringp ld)) (progn (print "[SKIP] build integration: ld not found") (print "[SKIP-NATIVE] build integration: ld not found") 'skipped))
-        (t (if (stringp make) (progn (make-guard-tests tmp make) (make-guard-relocated-tests tmp make) (make-guard-parent-tests tmp make) (make-guard-literal-tests tmp make) (make-guard-side-tests tmp make)) (print "[SKIP] Makefile output guard: make not found"))
+        (t (if (stringp make) (progn (make-guard-tests tmp make) (make-guard-relocated-tests tmp make) (make-guard-parent-tests tmp make) (make-guard-literal-tests tmp make) (make-guard-side-tests tmp make) (make-cutover-tests tmp make)) (print "[SKIP] Makefile output guard: make not found"))
            (run-integration self tmp readelf ld)
            (large-abi-test)
            (print "[PASS] P3_RUNTIME_BUILD_HOOK")

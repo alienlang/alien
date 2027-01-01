@@ -866,9 +866,10 @@
   ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
   ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.
   (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str)) -> (pair sym any) (!fs-ro !exec)
-    (let* ((r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib")
-                                "--lib-dir" (sh/path-join root "ext/ml/rt_aln")
-                                cli "--repo" root "--out" out "--kind" "daemon") ""))
+    (let* ((r (sh/exec-cmd (append (list ar "--lib-dir" (sh/path-join root "lib")
+                                "--lib-dir" (sh/path-join root "ext/ml/rt_aln") cli)
+                                (if (equal mode "canonical") (list "--canonical" root "daemon")
+                                  (list "--repo" root "--out" out "--kind" "daemon"))) ""))
            (prefix (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": Pure-Alien builder ")))
       (cond
         ((not (fx= (at r 0) 0))
@@ -894,13 +895,16 @@
                            (sh/file-p (sh/path-join root "ext/ml/rt_aln/builder/runtime_build_pure.aln"))))
            (ar (if available (rbc/find-alien-run root) nil)))
       (cond
+        ((and (equal mode "canonical") (not checkout))
+         (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=canonical needs a checkout directory: " arg)))
         ((and (equal mode "auto") (null ar)) (legacy-build-daemon arg nil))
-        ((not available) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=1: missing Pure-Alien entry point or builder: " entry "; refusing silent C fallback")))
-        ((null ar) (cons 'err "rt-build-daemon: ALIEN_ML_PURE_RT=1: alien-run not found; refusing silent C fallback"))
+        ((not available) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": missing Pure-Alien entry point or builder: " entry "; refusing silent C fallback")))
+        ((null ar) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": alien-run not found; refusing silent C fallback")))
         ((and (not checkout) (or (equal arg "") (s/ends-with arg "/") (sh/dir-p arg)))
          (cons 'err (cat "rt-build-daemon: invalid Pure-Alien daemon output path: " arg)))
-        (t (let ((out (if checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure")
-                         (sh/path-join root (cat arg "-pure")))))
+        (t (let ((out (cond ((equal mode "canonical") (sh/path-join root "ext/ml/build/alien-ml-rt"))
+                            (checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
+                            (t (sh/path-join root (cat arg "-pure"))))))
              (run-pure-builder root cli out ar mode))))))
 
   ;; POSIX single-quoted form of text for embedding in an sh script. Single quotes stop every
@@ -929,7 +933,9 @@
 
   ;; Unset, empty and "0" keep the C daemon. "auto" uses Pure-Alien only when available,
   ;; and a started Pure-Alien build never falls back to C, even on failure. The C build refuses an explicit
-  ;; "-pure" output so it can never overwrite a Pure-Alien binary.
+  ;; "-pure" output so it can never overwrite a Pure-Alien binary. "canonical" asks the builder for
+  ;; the default path it owns, for a checkout only, which is how the opted-in cutover reaches library
+  ;; callers; nothing selects it by default.
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (build-daemon-in-mode out-or-repo asan-p (pure-rt-mode)))
 

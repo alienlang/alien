@@ -563,6 +563,7 @@
     (cat "usage: runtime_build.aln --verify --daemon PATH --lib PATH\n"
          "       runtime_build.aln --build REPO_ROOT OUT_DIR\n"
          "       runtime_build.aln --repo ROOT --out PATH --kind daemon|shared\n"
+         "       runtime_build.aln --canonical ROOT daemon|shared\n"
          "--build publishes the verified pair in OUT_DIR/current."))
 
   ;; Use the same result and process exit convention for read-only verification and atomic publication.
@@ -574,7 +575,9 @@
   (def- cli-path-p ((path str)) -> bool
     (and (not (equal path "")) (not (s/starts-with path "--"))))
 
-  ;; Dispatch the standalone command using the same build and verify functions.
+  ;; Dispatch the standalone command using the same build and verify functions. The canonical
+  ;; command names only a checkout directory and a kind, because the builder owns both default
+  ;; paths and their stamps; an explicit --out at either default still refuses.
   (def run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((mode (car args)))
       (cond ((equal args '("--help")) (print (usage)) 0)
@@ -584,4 +587,7 @@
             ((and (equal mode "--repo") (fx= (len args) 6) (equal (nth 2 args) "--out") (equal (nth 4 args) "--kind")
                   (cli-path-p (nth 1 args)) (cli-path-p (nth 3 args)) (member (nth 5 args) '("daemon" "shared")))
              (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared") nil)))
+            ((and (equal mode "--canonical") (fx= (len args) 3) (cli-path-p (nth 1 args)) (sh/dir-p (nth 1 args))
+                  (member (nth 2 args) '("daemon" "shared")))
+             (show-result (if (equal (nth 2 args) "shared") (build-shared (nth 1 args)) (build-daemon (nth 1 args) nil))))
             (t (print-err (usage)) 2)))))
