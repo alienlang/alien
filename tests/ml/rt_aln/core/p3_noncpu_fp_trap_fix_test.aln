@@ -16,8 +16,8 @@
 ;;; cuda_recsys_ext_ctx and dist_io_wire_fmt. Importing the cpu vision module together with
 ;;; cuda_core_vision_plan fails the capability check on escaping closures, so those 12 sites
 ;;; run in probe B (p3_noncpu_fp_trap_fix_probe_b.aln) in the same process group but a
-;;; separate binary. Probe B also covers the Hopper emitters, the RecSys math leaves
-;;; and the vision fin? test. This main suite compiles probe B at -O2, -O1 and
+;;; separate binary. Probe B also covers the Hopper emitters, the pure RecSys
+;;; math and the vision fin? test. This main suite compiles probe B at -O2, -O1 and
 ;;; -O1 --gc-size 65536 and runs each binary, asserting exit 0. Probe B also covers
 ;;; armed traps directly via dlsym lookup, and the source scan below covers all nine
 ;;; fixed files statically, including when no C linker is present.
@@ -422,7 +422,7 @@
       (t 0))))
 
 ;; Source scan over all nine fixed files (the six non-cpu sites, the two Hopper emitters
-;; and the RecSys math leaves).
+;; and the pure math behind the RecSys engine).
 (def- sources-clean! () -> i64 (!io !exec !fs-ro !try)
   (fx+ (source-clean! "ext/ml/rt_aln/cpu/vision_audio.aln")
        (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_core_vision_plan.aln")
@@ -432,7 +432,7 @@
                            (fx+ (source-clean! "ext/ml/rt_aln/submods/submods_vk_metal.aln")
                                 (fx+ (source-clean! "ext/ml/hopper/h100_b2_embed.aln")
                                      (fx+ (source-clean! "ext/ml/hopper/h100_b2_embed_fa_f64.aln")
-                                          (source-clean! "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"))))))))))
+                                          (source-clean! "lib/ml/math_pure.aln"))))))))))
 
 ;; Runs build steps of a child in dir and checks the child exit and pass marker.
 (def- child-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
@@ -460,14 +460,12 @@
              (fx+ (chk (cat label " child printed its pass marker") (s/contains (at run 1) "[PASS]"))
                   (chk (cat label " child printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
 
-;; Runs build steps of probe B in dir and checks its exit and pass marker. The
-;; RecSys math leaves are freestanding (no (module ...) header to import), so they
-;; are built to an object at the same level and linked in with the probe object
-;; via the host C linker; the probe calls them through extern-c.
+;; Runs build steps of probe B in dir and checks its exit and pass marker. Probe B
+;; imports the pure modules directly, so it is built to an object at the same level
+;; and linked through the host C linker, with no dead leaf object beside it.
 (def- probe-in! ((ap str) (cc (list str)) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
   (let* ((bin (cat dir "/probe_b_child"))
          (probe-o (cat dir "/probe_b.o"))
-         (math-o (cat dir "/math_leaves.o"))
          (repo (repo-path))
          (lib (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
          (kern (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels") "ext/ml/kernels"))
@@ -480,25 +478,19 @@
          (hop (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/hopper") "ext/ml/hopper"))
          (mods (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/rt_cuda_mods") "ext/ml/kernels/rt_cuda_mods"))
          (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln") "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln"))
-         (math-src (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln") "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"))
          (libdir-list (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--lib-dir" hop "--lib-dir" mods))
-         (math-build (sh/exec-cmd (append (list ap) (append opts (append libdir-list (list "--lib" "--out-obj" math-o "--file" math-src)))) "")))
-    (cond
-      ((not (fx= (at math-build 0) 0))
-       (progn (print (cat "FAIL " label " math-leaves build: " (at math-build 1) (at math-build 2))) 1))
-      (t
-       (let ((build (sh/exec-cmd (append (list ap) (append opts (append libdir-list (list "--file" src "--out-obj" probe-o)))) "")))
-         (if (not (fx= (at build 0) 0))
-           (progn (print (cat "FAIL " label " probe build: " (at build 1) (at build 2))) 1)
-           (let ((link (sh/exec-cmd (append cc (list probe-o math-o "-o" bin "-ldl" "-lpthread" "-lm")) "")))
-             (if (not (fx= (at link 0) 0))
-               (progn (print (cat "FAIL " label " probe link: " (at link 1) (at link 2))) 1)
-               (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
-                 (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
-                 (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
-                 (fx+ (chk (cat label " probe exited 0") (fx= (at run 0) 0))
-                      (fx+ (chk (cat label " probe printed its pass marker") (s/contains (at run 1) "[PASS]"))
-                           (chk (cat label " probe printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL"))))))))))))))
+         (build (sh/exec-cmd (append (list ap) (append opts (append libdir-list (list "--file" src "--out-obj" probe-o)))) "")))
+    (if (not (fx= (at build 0) 0))
+      (progn (print (cat "FAIL " label " probe build: " (at build 1) (at build 2))) 1)
+      (let ((link (sh/exec-cmd (append cc (list probe-o "-o" bin "-ldl" "-lpthread" "-lm")) "")))
+        (if (not (fx= (at link 0) 0))
+          (progn (print (cat "FAIL " label " probe link: " (at link 1) (at link 2))) 1)
+          (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
+            (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+            (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+            (fx+ (chk (cat label " probe exited 0") (fx= (at run 0) 0))
+                 (fx+ (chk (cat label " probe printed its pass marker") (s/contains (at run 1) "[PASS]"))
+                      (chk (cat label " probe printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))))
 
 ;; Compiles this file at -O1 and at -O1 --gc-size 65536, plus probe B at -O2, -O1 and
 ;; -O1 --gc-size 65536, into temp binaries and runs each once, unless already in a child.

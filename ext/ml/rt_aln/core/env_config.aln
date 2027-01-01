@@ -33,6 +33,12 @@
 ;;; malformed-value exception, because being set at all suppresses that sweep in C, so a set value outside 1..5000,
 ;;; "abc" included, lands on the legacy 200 instead of failing the parse or looking unset.
 ;;;
+;;; The two CUDA pool limits keep their raw value here for a similar reason. core.mem_pool owns their
+;;; grammar and their defaults, because a negative limit is how a caller turns auto-trimming off and the
+;;; legacy policy reads a malformed one as the default, so refusing either one here would make that policy
+;;; unreachable. This module is still the only place that spells the two names, and a caller reads them with
+;;; env-text rather than env-int. An empty value counts as unset, which the policy treats the same way.
+;;;
 ;;; The allowlist mirrors rt_path_guard.h: relative paths resolve under the session directory, and absolute paths
 ;;; must stay inside the session directory, /tmp, a usable TMPDIR, or an ALIEN_ML_PATH_ROOTS entry. Exactly one
 ;;; root governs each checked path, though. A relative path answers to the session directory alone, while an
@@ -51,7 +57,8 @@
           RtEnvConfig-nccl-timeout-ms RtEnvConfig-nccl-launch-wait-ms RtEnvConfig-allow-mock
           RtEnvConfig-allow-unsafe-paths RtEnvConfig-allowed-dirs RtEnvConfig-session-dir RtEnvConfig-tmpdir
           RtEnvConfig-ints RtEnvConfig-texts RtEnvConfig-with-allowed-dirs
-          ERR-ACCESS env-var-names env-config-parse env-int env-text env-set?
+          ERR-ACCESS CUDA-POOL-MAX-MIB-NAME CUDA-POOL-MIN-FREE-MIB-NAME
+          env-var-names env-config-parse env-int env-text env-set?
           env-config-with-session-dir env-check-allowed-path-lexical env-check-allowed-path)
   (import core.error :as e)
   (import fs_safe :as fs)
@@ -71,6 +78,12 @@
 
   ;; A path isn't inside an allowed root, or it couldn't be shown to be. The wire layer maps this for parity.
   (def ERR-ACCESS () -> str "ERR_ACCESS")
+
+  ;; The CUDA pool soft cap in MiB, kept raw below because core.mem_pool owns its grammar.
+  (def CUDA-POOL-MAX-MIB-NAME () -> str "ALIEN_ML_CUDA_POOL_MAX_MB")
+
+  ;; The free VRAM floor in MiB that triggers a trim, kept raw for the same reason.
+  (def CUDA-POOL-MIN-FREE-MIB-NAME () -> str "ALIEN_ML_CUDA_POOL_MIN_FREE_MB")
 
   ;; Registry
 
@@ -123,6 +136,10 @@
   (def- text-name ((n str) (kind sym)) -> EnvSpec
     (make-EnvSpec n kind 0 0 -1 nil ""))
 
+  ;; A CUDA pool limit under its full name, stored exactly as set for the pool policy to interpret.
+  (def- pool-limit ((n str)) -> EnvSpec
+    (make-EnvSpec n 'pool-limit 0 0 -1 nil ""))
+
   ;; Every variable the legacy runtime reads, in name order. Bounds and defaults come from the call sites, so a
   ;; ceiling like the 2 GiB cuBLASLt tuning scratch or the 16 TiB pool cap is the legacy one.
   (def- specs () -> (list EnvSpec)
@@ -131,7 +148,7 @@
     (flag-name "ALIEN_METAL_NO_SIMDGROUP" 0) (flag "ALLOW_MOCK" 0) (flag "ALLOW_UNSAFE_PATHS" 0) (flag "BULK_DIRECT_CG" 1)
     (choice "BULK_PIN_ARENA" '("0" "1" "pageable") "1") (flag "BULK_PREALLOC" 1) (flag "COLRED" 1)
     (flag "CP_AC" -1) (text "CUBLAS_LIB" 'lib) (text "CUBLASLT_LIB" 'lib) (flag "CUDA_CAST" 1)
-    (text "CUDA_LIB" 'lib) (num "CUDA_POOL_MAX_MB" 0 16777216 -1) (num "CUDA_POOL_MIN_FREE_MB" 0 16777216 -1)
+    (text "CUDA_LIB" 'lib) (pool-limit (CUDA-POOL-MAX-MIB-NAME)) (pool-limit (CUDA-POOL-MIN-FREE-MIB-NAME))
     (num "CU_POOL_MAX_MB" 0 16777216 0) (flag "DETERMINISTIC" 0) (num "DEVICE_ID" 0 2147483647 -1)
     (flag "DISABLE_HSOC_FA3" 0) (flag "DISABLE_HSOC_GG" 0) (flag "DISABLE_HSOC_RMSNORM" 0)
     (flag "DISABLE_SM90A_F16_ACC" 0) (cap "DIST_ASYNC_AUDIT" 0 1048576 16) (flag "DIST_FAST_EXCHANGE" 1)
@@ -288,7 +305,7 @@
     (not (null (member kind '(flag mode num cap clamp between window)))))
 
   ;; Reads each registered name through lookup and validates what comes back, stopping at the first bad value.
-  ;; The result holds the explicit settings only, so an unset knob stays distinguishable from a set one.
+  ;; Platform values and the CUDA pool limits stay raw, and the result holds the explicit settings only.
   (def- (parse-specs !e)
        ((lookup (fn (str) (? str) !e)) (xs (list EnvSpec)) (ints (map str i64)) (texts (map str str)))
        -> (pair sym any) !e
@@ -300,7 +317,8 @@
         (cond
           ((null raw) (parse-specs lookup (cdr xs) ints texts))
           ((and (equal raw "") (not (eq (EnvSpec-kind spec) 'present))) (parse-specs lookup (cdr xs) ints texts))
-          ((eq (EnvSpec-kind spec) 'external) (parse-specs lookup (cdr xs) ints (put texts name raw)))
+          ((or (eq (EnvSpec-kind spec) 'external) (eq (EnvSpec-kind spec) 'pool-limit))
+           (parse-specs lookup (cdr xs) ints (put texts name raw)))
           ((fx> (len raw) 4095) (bad spec "value is longer than 4095 bytes"))
           ((control? raw 0) (bad spec "value holds a control byte"))
           ((numeric? (EnvSpec-kind spec))

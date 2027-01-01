@@ -2,9 +2,11 @@
 ;;; tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln
 ;;; Comprehensive certification gate for Wave C7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_core_mods/rt_c7b_interact_leaves.aln (2 live GLOBAL HIDDEN c7b_interact_* -> alien-ml-rt/.so only)
-;;;   - RecSys: 5 checked CUDA/ABI leaves and 3 regular Alien control exports -> alien-recsys-e2e only
+;;;   - RecSys: 5 checked CUDA/ABI leaves of rt_c7b_recsys_e2e_leaves.aln (target-scoped by the
+;;;     c7b-recsys selector, live nowhere else). The math leaves are deleted; their policies live in
+;;;     ext/ml/rt_aln/engines/engine_recsys_e2e*.aln, pinned by engine_recsys_e2e_test.aln.
 ;;;   - Target C/H file: ext/ml/rt_interact_ops.h. alien-recsys-e2e is Pure Alien now and links
-;;;     none of these leaves, so the RecSys leaves stay under their oracle until they go with it.
+;;;     none of these leaves.
 ;;; Gates:
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7B_LEAVES -> #error on rt_interact_ops.h + alien_ml_rt.c.
 ;;;   Gate 2: Clean-checkout bootstrap (make ml-runtime ML_RT_PACK_PTX=1 + make ext/ml/build/alien-recsys-e2e),
@@ -969,23 +971,6 @@
       (chk! (cat "SHA-256 mismatch for " obj-path ": want=" want " got=" got) (equal want got))
       t)))
 
-;; Audit the regular object independently of the host linker, including Apple private externs.
-(def- audit-math! ((tmp str) (target str) (machine i64)) -> bool (!fs-ro !exec)
-  (let* ((obj (sh/path-join tmp (cat target ".o")))
-         (cmd (list (find-tool "alien") "--target" target "--file" "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"
-                    "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir" "--out-obj" obj))
-         (first (sh/exec-cmd cmd ""))
-         (_a (chk! (cat target " compile: " (at first 2)) (fx= (at first 0) 0)))
-         (b (read-file obj))
-         (got (if (fx= machine 16777228) (macho-object b machine t) (elf-object b machine t)))
-         (again (sh/exec-cmd cmd "")))
-    (chk! (cat target " math object determinism") (and (fx= (at again 0) 0) (equal b (read-file obj))))
-    (chk! (cat target " math exports: " (str got))
-          (equal got (s/sort-strings (list "rs_as_f64_exp_nonpos" "rs_as_f64_log" "rs_as_f64_log1p_unit"
-                 "rs_as_softplus" "rs_as_sigmoid" "rs_as_metrics" "rs_as_metric_values" "rs_as_report_stats"
-                 "rs_option" "rs_valid_steps" "c7b_rs_run_validate" "rs_preflight" "c7b_rs_same_path"
-                 "c7b_rs_report_format_json" "rs_as_synthetic" "rs_as_tensors" "rs_as_init")))) t))
-
 ;; Builds one leaf .aln for (target, fmt) passing --compiler, and audits it purely in Alien.
 (def- build-and-audit-leaf! ((tmp str) (src str) (out-name str) (target str) (fmt str)
                              (want-id i64) (want-syms (list str))) -> str (!io !fs !fs-ro !exec)
@@ -1054,8 +1039,7 @@
          (_m1 (chk! (cat "bootstrap make ml-runtime failed: " (at mk1 2)) (fx= (at mk1 0) 0)))
          (rs-tgt (sh/path-join ml-build "alien-recsys-e2e"))
          (mk2 (sh/exec-cmd (list "make" mk-b rs-tgt (sh/path-join ml-build "rt_c7b_recsys_e2e_leaves.o")
-                                               (sh/path-join ml-build "rt_recsys_e2e_leaves.o")
-                                               (sh/path-join ml-build "rt_recsys_math_leaves.o")) ""))
+                                               (sh/path-join ml-build "rt_recsys_e2e_leaves.o")) ""))
          (_m2 (chk! (cat "bootstrap make alien-recsys-e2e failed: " (at mk2 2)) (fx= (at mk2 0) 0)))
          (i-src "ext/ml/kernels/rt_core_mods/rt_c7b_interact_leaves.aln")
          (r-src "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln")
@@ -1071,9 +1055,6 @@
          (ra1 (build-and-audit-leaf! tmp r-src "c7b_r_a64e_1.o" "aarch64-none" "elf64" 183 r-syms))
          (rm1 (build-and-audit-leaf! tmp r-src "c7b_r_a64m_1.o" "aarch64-none" "macho64" 16777228 r-syms))
          (rm2 (build-and-audit-leaf! tmp r-src "c7b_r_a64m_2.o" "aarch64-none" "macho64" 16777228 r-syms)))
-    (audit-math! tmp "x86-64-linux" 62)
-    (audit-math! tmp "aarch64-linux" 183)
-    (audit-math! tmp "aarch64-apple-darwin" 16777228)
     (chk! "deterministic interact x86-64 ELF64 .o" (equal (read-file ix1) (read-file ix2)))
     (chk! "deterministic interact AArch64 Mach-O 64 .o" (equal (read-file im1) (read-file im2)))
     (chk! "deterministic recsys x86-64 ELF64 .o" (equal (read-file rx1) (read-file rx2)))
@@ -1220,7 +1201,7 @@
          (r-o (at host-objs 1))
          (exe (sh/path-join tmp "c7b_parity"))
          (rc (sh/exec-cmd (append (cons cc (parity-inputs! tmp))
-                                  (list i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                  (list i-o r-o
                                         (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm")) ""))
          (_c (chk! (cat "Gate 3 link failed: " (at rc 2)) (fx= (at rc 0) 0)))
          (rr (sh/exec-cmd (list exe) ""))
@@ -1461,8 +1442,7 @@
                (t 62))))
          (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln") host
                            (append (parity-inputs! tmp)
-                                   (list i-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
-                                         (sh/path-join ml-build "rt_w7_interact_leaves.o"))))))
+                                   (list i-o (sh/path-join ml-build "rt_w7_interact_leaves.o"))))))
     (print (cat "[OK] Gate 5: " (str n) "/" (str (len (report-mutants))) " planted report-packing faults killed"))
     t))
 

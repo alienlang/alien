@@ -1,0 +1,167 @@
+;;; tests/ml/rt_aln/core/p3_cuda_pool_trim_policy_test.aln -- Compiled native test for the
+;;; Pure CUDA pool auto-trim policy of core.mem_pool.
+;;;
+;;; The policy mirrors ext/ml/alien_ml_dlpack.c dlp_should_trim_pool and the
+;;; ext/ml/kernels/rt_core_mods/rt_dlpack_leaves.aln dlp_as_pool_trim_decision leaf, so each
+;;; case below is one of the leaf's: an unset or malformed limit falls back to 2,048 MiB
+;;; (or 4,096 for the minimum), a negative limit disables trimming, an explicit zero trims
+;;; at once, and the hard ceiling is six times the soft cap (at most max-bytes, with a floor
+;;; of 16 GiB on the default path). The ceiling rows sit on both sides of each edge, including
+;;; the split where six times the soft cap stops binding and max-bytes takes over, so changing
+;;; the multiplier, the split or the floor can't slip through. The environment group parses whole
+;;; environments through core.env_config first, since that module owns the two names and keeps
+;;; their values raw, and a policy nobody can reach with a negative limit wouldn't be a policy.
+;;;
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/core/p3_cuda_pool_trim_policy_test.aln --link-exe /tmp/p3_cuda_pool_trim_policy_test \
+;;;     --link-lib m
+;;;   /tmp/p3_cuda_pool_trim_policy_test
+
+(import core.env_config :as ec)
+(import core.error :as e)
+(import core.mem_pool :as mp)
+
+;; Count one passing check, or abort naming the check that failed.
+(def- chk ((n i64) (label str) (ok bool)) -> i64
+  (if ok (fx+ n 1) (error (cat "p3_cuda_pool_trim_policy_test FAIL: " label))))
+
+;; Runs one parse case against the named default and cap.
+(def- parse-case ((n i64) (label str) (raw (? str)) (default-mib i64) (max-mb i64)
+                 (we bool) (wm i64) (wx bool)) -> i64
+  (let ((d (mp/cuda-pool-limit-mb raw default-mib max-mb)))
+    (chk n label (and (eq (mp/poollimit-enabled d) we) (= (mp/poollimit-mib d) wm)
+                      (eq (mp/poollimit-explicit d) wx)))))
+
+;; Runs one decision case against its want of code, soft cap and minimum free bytes.
+(def- decision-case ((n i64) (label str) (pool i64) (mx (? str)) (mn (? str)) (maxb i64)
+                    (wc i64) (ws i64) (wm i64)) -> i64
+  (let ((d (mp/pool-trim-decision pool mx mn maxb)))
+    (chk n label (and (= (mp/pooltrimdecision-code d) wc)
+                      (= (mp/pooltrimdecision-soft-bytes d) ws)
+                      (= (mp/pooltrimdecision-min-free-bytes d) wm)))))
+
+;; The two names are the registered ones, and the defaults are the leaf's.
+(def- test-names ((n i64)) -> i64
+  (let* ((n (chk n "max name" (equal (ec/CUDA-POOL-MAX-MIB-NAME) "ALIEN_ML_CUDA_POOL_MAX_MB")))
+         (n (chk n "min-free name" (equal (ec/CUDA-POOL-MIN-FREE-MIB-NAME) "ALIEN_ML_CUDA_POOL_MIN_FREE_MB")))
+         (n (chk n "max name registered" (not (null (member (ec/CUDA-POOL-MAX-MIB-NAME) (ec/env-var-names))))))
+         (n (chk n "min-free name registered" (not (null (member (ec/CUDA-POOL-MIN-FREE-MIB-NAME) (ec/env-var-names))))))
+         (n (chk n "default max" (= (mp/CUDA-POOL-DEFAULT-MAX-MIB) 2048)))
+         (n (chk n "default min-free" (= (mp/CUDA-POOL-DEFAULT-MIN-FREE-MIB) 4096))))
+    n))
+
+;; One reader case per row: raw value, default and cap, then enabled, MiB and explicit.
+(def- parse-rows () -> (list any)
+  (list
+       (list "unset" nil 2 3 t 2 nil)
+       (list "empty" "" 2 3 t 2 nil)
+       (list "blank" "   " 2 3 t 2 nil)
+       (list "one" "1" 2 3 t 1 t)
+       (list "leading blanks" "  1" 2 3 t 1 t)
+       (list "plus" "+1" 2 3 t 1 t)
+       (list "zeros" "0001" 2 3 t 1 t)
+       (list "at cap" "3" 2 3 t 3 t)
+       (list "over cap" "4" 2 3 nil 0 nil)
+       (list "huge over cap" "99999999999999999999" 2 3 nil 0 nil)
+       (list "negative" "-1" 2 3 nil 0 nil)
+       (list "negative zero" "-0" 2 3 t 0 t)
+       (list "zero" "0" 2 3 t 0 t)
+       (list "trailing junk" "1x" 2 3 t 2 nil)
+       (list "junk first" "x1" 2 3 t 2 nil)
+       (list "sign only" "+" 2 3 t 2 nil)
+       (list "minus only" "-" 2 3 t 2 nil)
+       (list "embedded space" "1 2" 2 3 t 2 nil)
+       (list "space after sign" "  - 1" 2 3 t 2 nil)
+       (list "blanks then negative" "  -1" 2 3 nil 0 nil)
+       (list "trailing space" "1 " 2 3 t 2 nil)
+       ))
+
+;; One decision per row: pool bytes, both raw limits and max-bytes, then code, soft cap and
+;; minimum free bytes. The hard-ceiling edges come in pairs, at the edge and one byte past it.
+(def- decision-rows () -> (list any)
+  (list
+       (list "at soft" 2147483648 nil nil 1099511627776 0 2147483648 0)
+       (list "under soft" 1073741824 nil nil 1099511627776 0 2147483648 0)
+       (list "mid checks free" 2147483649 nil nil 1099511627776 2 2147483648 4294967296)
+       (list "12GiB+1 under the default floor" 12884901889 nil nil 1099511627776 2 2147483648 4294967296)
+       (list "explicit 6x over" 12884901889 "2048" nil 1099511627776 1 2147483648 4294967296)
+       (list "explicit zero" 1 "0" nil 1099511627776 1 0 0)
+       (list "explicit zero empty pool" 0 "0" nil 1099511627776 0 0 0)
+       (list "1024 mid" 1074790401 "1024" nil 1099511627776 2 1073741824 4294967296)
+       (list "min 100" 1074790401 "1024" "100" 1099511627776 2 1073741824 104857600)
+       (list "min zero" 2147483649 "1024" "0" 1099511627776 1 1073741824 0)
+       (list "negative min" 2147483649 "1024" "-5" 1099511627776 1 1073741824 0)
+       (list "negative max" 17592186044416 "-1" nil 1099511627776 0 0 0)
+       (list "malformed max" 2147483649 "abc" nil 1099511627776 2 2147483648 4294967296)
+       (list "trailing junk max" 12884901889 "12x" nil 1099511627776 2 2147483648 4294967296)
+       (list "sign and zeros max" 1074790401 "  +0001024" nil 1099511627776 2 1073741824 4294967296)
+       (list "blank min" 2147483649 "1024" "  " 1099511627776 2 1073741824 4294967296)
+       (list "over max-bytes cap" 25769803777 "6144" nil 25769803776 1 6442450944 4294967296)
+       (list "at max-bytes cap" 25769803776 "6144" nil 25769803776 2 6442450944 4294967296)
+       (list "overflow max" 2147483649 "100000" nil 25769803776 0 0 0)
+       (list "floor over" 2147483649 nil nil 3 2 2147483648 4294967296)
+       (list "floor at" 4 nil nil 3 0 2147483648 0)
+       (list "floor under soft" 3 nil nil 3 0 2147483648 0)
+       (list "explicit at 6x" 12884901888 "2048" nil 1099511627776 2 2147483648 4294967296)
+       (list "default at the 16GiB floor" 17179869184 nil nil 1099511627776 2 2147483648 4294967296)
+       (list "default over the 16GiB floor" 17179869185 nil nil 1099511627776 1 2147483648 4294967296)
+       (list "default floor beats a tiny ceiling" 17179869184 nil nil 3 2 2147483648 4294967296)
+       (list "split exact at 6x" 38654705664 "6144" nil 38654705669 2 6442450944 4294967296)
+       (list "split exact over 6x, under the ceiling" 38654705665 "6144" nil 38654705669 1 6442450944 4294967296)
+       (list "clamp at the byte ceiling" 38654705669 "6145" nil 38654705669 2 6443499520 4294967296)
+       (list "clamp over the byte ceiling" 38654705670 "6145" nil 38654705669 1 6443499520 4294967296)
+       ))
+
+;; Runs every parse row against the decision-free reader.
+(def- test-parse-rows ((n i64) (rows (list any))) -> i64
+  (if (null rows)
+    n
+    (let ((r (car rows)))
+      (test-parse-rows (parse-case n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r)) (cdr rows)))))
+
+;; 2^40, so the default 2,048 MiB and the 4,096 MiB minimum both fit under its cap.
+(def- BIG () -> i64 1099511627776)
+
+;; Runs every decision row against the policy.
+(def- test-decision-rows ((n i64) (rows (list any))) -> i64
+  (if (null rows)
+    n
+    (let ((r (car rows)))
+      (test-decision-rows (decision-case n (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r)) (cdr rows)))))
+
+;; A leading tab reads the same as a leading blank.
+(def- test-tab ((n i64)) -> i64
+  (parse-case n "leading tab" (cat (bytes-byte 9) "1") 2 3 t 1 t))
+
+;; One whole-environment case: the registry parses m, and the policy reads back the raw
+;; env-text of the two names it owns, which is the path a real caller will take.
+(def- env-case ((n i64) (label str) (pool i64) (maxb i64) (m (map str str))
+                (wc i64) (ws i64) (wm i64)) -> i64
+  (let* ((cfg (e/rt-val (ec/env-config-parse (lambda ((name str)) (get-or m name nil)))))
+         (d (mp/pool-trim-decision pool (ec/env-text cfg (ec/CUDA-POOL-MAX-MIB-NAME))
+                                   (ec/env-text cfg (ec/CUDA-POOL-MIN-FREE-MIB-NAME)) maxb)))
+    (chk n label (and (= (mp/pooltrimdecision-code d) wc)
+                      (= (mp/pooltrimdecision-soft-bytes d) ws)
+                      (= (mp/pooltrimdecision-min-free-bytes d) wm)))))
+
+;; Environments the registry used to refuse outright. A negative limit still turns trimming
+;; off, a malformed one still takes the default path with its 16 GiB floor, and a leading tab
+;; or a value past the old registry ceiling reaches the policy instead of failing the parse.
+(def- test-env ((n0 i64)) -> i64
+  (let* ((mx (ec/CUDA-POOL-MAX-MIB-NAME))
+         (mn (ec/CUDA-POOL-MIN-FREE-MIB-NAME))
+         (n (env-case n0 "env two knobs" 1074790401 (BIG) (map mx "1024" mn "100") 2 1073741824 104857600))
+         (n (env-case n "env unset" 2147483649 (BIG) (map) 2 2147483648 4294967296))
+         (n (env-case n "env negative max disables" 2147483649 (BIG) (map mx "-1") 0 0 0))
+         (n (env-case n "env negative min" 2147483649 (BIG) (map mx "1024" mn "-5") 1 1073741824 0))
+         (n (env-case n "env malformed keeps the floor" 12884901889 (BIG) (map mx "abc") 2 2147483648 4294967296))
+         (n (env-case n "env leading tab is explicit" 6442450945 (BIG) (map mx (cat (bytes-byte 9) "1024")) 1 1073741824 4294967296))
+         (n (env-case n "env past the old ceiling disables" 2147483649 (BIG) (map mx "16777217") 0 0 0)))
+    n))
+
+;; Runs every group and prints the count, so a dropped group can't pass quietly.
+(def main () -> i64 (!io)
+  (let ((n (test-names (test-tab (test-parse-rows (test-decision-rows (test-env 0) (decision-rows)) (parse-rows))))))
+    (print (cat "p3_cuda_pool_trim_policy_test: " (str n) " checks passed\n"))
+    (print "P3_CUDA_POOL_TRIM_POLICY_TEST_OK\n")
+    0))

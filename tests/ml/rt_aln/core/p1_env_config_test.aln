@@ -177,12 +177,12 @@
          (n (chk-eq n (c/RtEnvConfig-allowed-dirs cfg) '("/tmp" "/var/tmp/scratch" "/data/a" "/data/b")
                     "TMPDIR and both colon-separated roots join /tmp"))
          (n (chk-ints n cfg
-                      '(("ALIEN_ML_CUDA_POOL_MAX_MB" 512) ("ALIEN_ML_CUDA_POOL_MIN_FREE_MB" 64)
-                        ("ALIEN_ML_CP_AC" 0) ("ALIEN_ML_HSTU_FAST" 2) ("ALIEN_ML_TBE_FAST" 0)
+                      '(("ALIEN_ML_CP_AC" 0) ("ALIEN_ML_HSTU_FAST" 2) ("ALIEN_ML_TBE_FAST" 0)
                         ("ALIEN_ML_PLAN_CGRAPH" 1) ("ALIEN_ML_DIST_ONESHOT_BYTES" 1048576)
                         ("ALIEN_ML_SHM_DMA_CHUNK_KB" 512) ("ALIEN_ML_TBE_PREFETCH" 16))))
          (n (chk-texts n cfg
-                       '(("ALIEN_ML_CUDA_LIB" "/opt/mocks/libcuda.so") ("ALIEN_ML_QGEMM_IMPL" "avx512")
+                       '(("ALIEN_ML_CUDA_LIB" "/opt/mocks/libcuda.so") ("ALIEN_ML_CUDA_POOL_MAX_MB" "512")
+                         ("ALIEN_ML_CUDA_POOL_MIN_FREE_MB" "64") ("ALIEN_ML_QGEMM_IMPL" "avx512")
                          ("ALIEN_ML_BULK_PIN_ARENA" "pageable") ("ALIEN_ML_DIST_FAULT" "graph_skip:7")
                          ("ALIEN_ML_LLAMA3_L3_SPLITS" "-1,0,8,64"))))
          (n (chk n (and (c/env-set? cfg "ALIEN_ML_CP_AC") (c/env-set? cfg "ALIEN_ML_CUDA_LIB")
@@ -354,7 +354,7 @@
         ("ALIEN_ML_DEVICE_ID" "2147483648") ("ALIEN_ML_DEVICE_ID" "99999999999999999999999999")
         ("ALIEN_ML_DEVICE_ID" "-1") ("ALIEN_ML_DEVICE_ID" "cuda:1") ("ALIEN_ML_DEVICE_ID" "1 ")
         ("ALIEN_ML_CU_POOL_MAX_MB" "16777217") ("ALIEN_ML_CU_POOL_MAX_MB" "0000000001")
-        ("ALIEN_ML_CU_POOL_MAX_MB" "64MB") ("ALIEN_ML_CUDA_POOL_MAX_MB" "16777217")
+        ("ALIEN_ML_CU_POOL_MAX_MB" "64MB")
         ("ALIEN_ML_THREADS" "-1") ("ALIEN_ML_THREADS" "+4") ("ALIEN_ML_THREADS" " 4")
         ("ALIEN_ML_THREADS" "4x") ("ALIEN_ML_THREADS" "4.0") ("ALIEN_ML_THREADS" "0x10")
         ("ALIEN_ML_POOL_SPIN_US" "-1") ("ALIEN_ML_NCCL_TIMEOUT_MS" "-1")
@@ -628,9 +628,7 @@
 (def- test-spec-boundaries ((n0 Tally)) -> Tally !io
   (let* ((n (chk-specs
               n0
-              '(("ALIEN_ML_CUDA_POOL_MAX_MB" num 0 16777216 0)
-                ("ALIEN_ML_CUDA_POOL_MIN_FREE_MB" num 0 16777216 0)
-                ("ALIEN_ML_CU_POOL_MAX_MB" num 0 16777216 0)
+              '(("ALIEN_ML_CU_POOL_MAX_MB" num 0 16777216 0)
                 ("ALIEN_ML_DEVICE_ID" num 0 2147483647 0)
                 ("ALIEN_ML_DIST_ASYNC_AUDIT" cap 0 1048576 0)
                 ("ALIEN_ML_DIST_HOSTRED_BYTES" num 0 2147483648 0)
@@ -681,10 +679,26 @@
             "ERR_INVALID_ARG: invalid ALIEN_ML_DEVICE_ID: expected at most 2147483647"
             "one bad knob fails the whole parse, however good its neighbours are")))
 
+;; The two CUDA pool limits stay raw, because core.mem_pool owns their grammar: a negative limit turns
+;; auto-trimming off and a malformed one takes the default, so neither may fail the parse here.
+(def- test-pool-limits ((n0 Tally)) -> Tally !io
+  (let* ((mx (c/CUDA-POOL-MAX-MIB-NAME))
+         (mn (c/CUDA-POOL-MIN-FREE-MIB-NAME))
+         (cfg (cfg-of (map mx "-1" mn "-5")))
+         (n (chk-eq n0 (list (c/env-text cfg mx) (c/env-text cfg mn) (c/env-set? cfg mx) (c/env-set? cfg mn))
+                    '("-1" "-5" t t) "negative pool limits come back exactly as set"))
+         (n (chk-eq n (list (c/env-text (one mx "abc") mx) (c/env-text (one mx "16777217") mx)
+                            (c/env-text (one mx (cat (bytes-byte 9) "1024")) mx)
+                            (c/env-text (one mn "12x") mn))
+                    (list "abc" "16777217" (cat (bytes-byte 9) "1024") "12x")
+                    "a malformed, tabbed or huge pool limit isn't this module's to refuse")))
+    (chk-eq n (list (c/env-text (cfg-of (map)) mx) (c/env-set? (one mx "") mx) (c/env-text (one mn "") mn))
+            '("" nil "") "an unset or empty pool limit reads back empty, which the policy defaults")))
+
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((n (test-hostile (test-limits-and-faults (test-empty-and-clamps (test-closure (test-overrides (test-defaults (cons 0 0))))))))
-         (n (test-spec-boundaries (test-edges (test-lexical (test-roots n)))))
+         (n (test-pool-limits (test-spec-boundaries (test-edges (test-lexical (test-roots n))))))
          (n (sh/with-temp-dir-in "/tmp" "p1_env_config" (lambda (dir) (test-filesystem n dir)))))
     (print (if (fx= (cdr n) 0)
              (cat "P1_ENV_CONFIG_TEST_PASSED " (str (car n)) " checks, "

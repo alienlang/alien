@@ -1477,6 +1477,7 @@
       "tests/ml/rt_aln/core/p1_ptx_disk_cache_stress_test.aln"
       "tests/ml/rt_aln/core/p1_vulkan_as_helpers_test.aln"
       "tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln"
+      "tests/ml/rt_aln/core/p3_cuda_pool_trim_policy_test.aln"
       "tests/ml/rt_aln/core/p3_cutover_gate_build_test.aln"
       "tests/ml/rt_aln/core/p3_cutover_gate_inventory_test.aln"
       "tests/ml/rt_aln/core/p3_cutover_gate_test.aln"

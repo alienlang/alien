@@ -1,5 +1,6 @@
 ;;; Checked byte-slice leaves for ALNCKPT v1, ALDW, model state and CUDA layout.
-;;; Configuration, synthetic generation and telemetry use regular Alien in rt_recsys_math_leaves.aln.
+;;; Configuration, synthetic generation and telemetry are regular Alien in
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e*.aln.
 
 ;; Checkpoint hash state and round constants.
 (def xa-rs-sha-state ()

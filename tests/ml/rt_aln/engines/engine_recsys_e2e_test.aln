@@ -765,6 +765,12 @@
         (chk "preflight big endian beats paths and plan" (fx= (preflight 1 nil nil) 1))
         (chk "wide same path" (same-path? "a" "b" (list 9223372041148744192 9223372041148744193) (list 9223372041148744192 9223372041148744193)))
         (chk "wide different path" (not (same-path? "a" "b" (list 9223372041148744192 1) (list 9223372041148744192 9223372041148744193))))
+        ;; The legacy C7B oracle's step-count and run-policy edges, now on the engine verbs.
+        (chk "valid steps u32 top" (and (valid-steps? 1 4294967294) (not (valid-steps? 1 1152921504606846975))))
+        (chk "run counters before graph" (fx= (run-validation (cfg-with-graph (cfg-with-steps (cfg-with-gpus d (list 0 1)) 0) t) t) 3))
+        (chk "run negative warmup" (fx= (run-validation (cfg-with-warmup d -1) t) 3))
+        (chk "same path without stat" (same-path? "x" "x" nil nil))
+        (chk "preflight huge validation" (fx= (preflight 1152921504606846975 t t) 4))
         (chk "paths safe ok" (paths-safe? (cfg-with-out-json d "o") (map) nil))
         (chk "paths safe save clash" (not (paths-safe? (cfg-with-out-json (cfg-with-ckpt-save d "o") "o") (map) nil)))
         (chk "paths safe present" (not (paths-safe? (cfg-with-out-json d "o") (map) (list "o"))))

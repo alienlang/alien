@@ -25,7 +25,12 @@
           host-mem-alloc host-mem-free host-mem-zero! host-mem-copy!
           host-pool-new host-pool-new-via! host-pool-alloc! host-pool-free!
           dev-pool-new dev-pool-new-via! pool-alloc! pool-free! scratch-acquire! scratch-release!
-          pool-cap-bytes pool-set-cap! pool-trim! pool-drop-stream! pool-stats pool-destroy!)
+          pool-cap-bytes pool-set-cap! pool-trim! pool-drop-stream! pool-stats pool-destroy!
+          PoolLimit make-poollimit poollimit-p poollimit-enabled poollimit-mib poollimit-explicit
+          PoolTrimDecision make-pooltrimdecision pooltrimdecision-p pooltrimdecision-code
+          pooltrimdecision-soft-bytes pooltrimdecision-min-free-bytes
+          CUDA-POOL-DEFAULT-MAX-MIB CUDA-POOL-DEFAULT-MIN-FREE-MIB cuda-pool-limit-mb
+          pool-trim-decision)
   (import core.error :only (rt-ok rt-err rt-ok? rt-err-code ERR-INVALID-ARG ERR-OOM ERR-NOT-FOUND ERR-INTERNAL))
 
   (extern-c libc-aligned-alloc "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
@@ -487,6 +492,102 @@
         ((fx> wait 0) (hset! p (H-BACKOFF) (fx- wait 1)))
         ((rt-ok? (trim-loop! p (fx- cap (fx/ cap 4)) free-fn 0)) nil)
         (t (hset! p (H-BACKOFF) 64)))))
+
+  ;; CUDA pool auto-trim policy, mirroring ext/ml/alien_ml_dlpack.c dlp_should_trim_pool
+  ;; and ext/ml/kernels/rt_core_mods/rt_dlpack_leaves.aln dlp_as_pool_trim_decision.
+  ;;
+  ;; Nothing calls this yet, so it's a cutover building block rather than live behavior. The
+  ;; legacy daemon still asks the leaf, and the Pure-Alien runtime doesn't have a CUDA pool
+  ;; or a free-VRAM probe to feed a decision to. When that caller lands, it should parse the
+  ;; environment once through core.env_config, hand this code the raw env-text of the two
+  ;; names that module owns, and check free VRAM itself before acting on code 2. pool-trim!
+  ;; above isn't that caller, because its cap is a generic per-pool byte target that knows
+  ;; nothing about VRAM, and wiring CUDA knobs into host pools would change their behavior.
+
+  ;; One CUDA pool limit read back from the environment. A nil enabled means the value
+  ;; disables the limit, and a nil explicit means the value came from the default.
+  (struct PoolLimit (enabled bool) (mib i64) (explicit bool))
+
+  ;; The auto-trim decision: code is 0 for no trim, 1 to trim to the soft cap now, and 2
+  ;; to trim to the soft cap when free VRAM falls below min-free-bytes.
+  (struct PoolTrimDecision (code i64) (soft-bytes i64) (min-free-bytes i64))
+
+  ;; The soft cap in MiB when the environment doesn't name a usable one, as in the leaf.
+  (def CUDA-POOL-DEFAULT-MAX-MIB () -> i64 2048)
+
+  ;; The free VRAM floor in MiB when the environment doesn't name a usable one.
+  (def CUDA-POOL-DEFAULT-MIN-FREE-MIB () -> i64 4096)
+
+  ;; Index of the first NUL byte in s from i, or its length. C strings stop at a NUL, so
+  ;; the policy stops there too instead of reading past it as a counted string would.
+  (def- pool-mb-nul ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) (len s))
+          ((fx= (byte s i) 0) i)
+          (t (pool-mb-nul s (fx+ i 1)))))
+
+  ;; True iff byte c is C ASCII whitespace.
+  (def- pool-mb-ws? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+  ;; Index of the first non-blank byte of s from i, below the limit.
+  (def- pool-mb-skip-ws ((s str) (i i64) (limit i64)) -> i64
+    (if (and (fx< i limit) (pool-mb-ws? (byte s i)))
+      (pool-mb-skip-ws s (fx+ i 1) limit)
+      i))
+
+  ;; Scans digits of s from i, accumulating acc with saturation once it passes max-mb.
+  ;; Returns (acc . ndigits); the value is exact while it stays at or below max-mb.
+  (def- pool-mb-digits ((s str) (i i64) (acc i64) (ndig i64) (max-mb i64) (limit i64)) -> (pair i64 i64)
+    (if (or (fx>= i limit) (let ((d (fx- (byte s i) 48))) (or (fx< d 0) (fx> d 9))))
+      (cons acc ndig)
+      (let* ((d (fx- (byte s i) 48))
+             (n (if (fx> acc max-mb) acc (fx+ (fx* acc 10) d))))
+        (pool-mb-digits s (fx+ i 1) n (fx+ ndig 1) max-mb limit))))
+
+  ;; Reads one CUDA pool limit in MiB the way the leaf does: leading blanks, an optional
+  ;; sign and then digits. Unset or malformed gives the default without the explicit
+  ;; mark, and a negative or overflowing value disables the limit.
+  (def cuda-pool-limit-mb ((raw (? str)) (default-mib i64) (max-mb i64)) -> PoolLimit
+    (let ((limit (if (null raw) 0 (pool-mb-nul raw 0))))
+      (if (or (null raw) (fx= limit 0))
+        (make-poollimit t default-mib nil)
+        (let* ((i0 (pool-mb-skip-ws raw 0 limit))
+               (c0 (if (fx< i0 limit) (byte raw i0) 0))
+               (neg (fx= c0 45))  ; '-'
+               (ds (if (or neg (fx= c0 43)) (fx+ i0 1) i0))  ; '+' = 43
+               (r (pool-mb-digits raw ds 0 0 max-mb limit))
+               (acc (car r))
+               (ndig (cdr r))
+               (end (fx+ ds ndig)))
+          (cond
+            ((or (fx= ndig 0) (fx< end limit)) (make-poollimit t default-mib nil))
+            ((fx> acc max-mb) (make-poollimit nil 0 nil))
+            ((and neg (not (fx= acc 0))) (make-poollimit nil 0 nil))
+            (t (make-poollimit t acc t)))))))
+
+  ;; The CUDA pool auto-trim decision of dlp_as_pool_trim_decision, in fixnums, from the two
+  ;; raw limits core.env_config stores (nil or "" when unset). Both byte counts must be
+  ;; non-negative fixnums below 2^60, and an explicit zero max trims at once. The hard ceiling
+  ;; is six times the soft cap capped by max-bytes, floored at 16 GiB on the default path,
+  ;; which is what the leaf's (4, 0) floor in 32-bit limbs states.
+  (def pool-trim-decision ((pool-bytes i64) (max-raw (? str)) (min-raw (? str)) (max-bytes i64))
+    -> PoolTrimDecision
+    (let* ((max-mb (fx/ max-bytes 1048576))
+           (m (cuda-pool-limit-mb max-raw (CUDA-POOL-DEFAULT-MAX-MIB) max-mb))
+           (soft (fx* (poollimit-mib m) 1048576)))
+      (cond
+        ((null (poollimit-enabled m)) (make-pooltrimdecision 0 0 0))
+        ((fx<= pool-bytes soft) (make-pooltrimdecision 0 soft 0))
+        ((and (poollimit-explicit m) (fx= soft 0)) (make-pooltrimdecision 1 0 0))
+        (t (let* ((mn (cuda-pool-limit-mb min-raw (CUDA-POOL-DEFAULT-MIN-FREE-MIB) max-mb))
+                  (min-free (if (poollimit-enabled mn) (fx* (poollimit-mib mn) 1048576) 0))
+                  (split (fx/ max-bytes 6))
+                  (hard0 (if (fx<= soft split) (fx* soft 6) max-bytes))
+                  (hard (if (and (null (poollimit-explicit m)) (fx< hard0 17179869184)) 17179869184 hard0)))
+             (cond
+               ((fx> pool-bytes hard) (make-pooltrimdecision 1 soft min-free))
+               ((fx= min-free 0) (make-pooltrimdecision 1 soft min-free))
+               (t (make-pooltrimdecision 2 soft min-free))))))))
 
   ;; Allocation
 

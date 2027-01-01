@@ -2652,7 +2652,8 @@ $(ML_OPS_PLAN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_ops_plan_leaves.aln build/alien
 
 # Freestanding Typed Alien-S Wave C7B target-scoped leaves:
 #   - rt_c7b_interact_leaves.o (2 hidden c7b_interact_* globals -> alien-ml-rt / libalien_ml_rt.so only)
-#   - rt_c7b_recsys_e2e_leaves.o (5 CUDA/ABI exports; the other 3 are in rt_recsys_math_leaves.o)
+#   - rt_c7b_recsys_e2e_leaves.o (5 CUDA/ABI exports; the control exports that used to sit beside
+#     them in rt_recsys_math_leaves.o now live in ext/ml/rt_aln/engines/engine_recsys_e2e*.aln)
 $(ML_C7B_INTERACT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_c7b_interact_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_C7B_RECSYS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -5866,17 +5867,6 @@ $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(ML_RT_DIR)/rt_recsys_e2e_leaves.aln $(M
 	  --src "$<" --quoted-def xa-rs-e2e-leaves-src --visibility hidden $(ML_W4_LEAF_MINOS_ARGS) --out "$@" \
 	  --alien "$(ML_LEAF_ALIEN_DEP)" --verifier "$(ML_LEAF_VERIFIER_DEP)"; \
 	touch -c -- "$@"
-
-$(ML_RT_BUILD)/rt_recsys_math_leaves.o: $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln $(ML_LEAF_ALIEN_DEP) $(ML_RECSYS_LEAF_TOOL_STAMP) Makefile
-	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
-	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$(<D)" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
-	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
-	mkdir -p $(ML_RT_BUILD); \
-	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_recsys_math_leaves.XXXXXX"); trap 'rm -f -- "$$tmp"' EXIT; \
-	"$(ML_LEAF_ALIEN_DEP)" --target "$(ML_LEAF_TARGET)" --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
-		--out-obj "$$tmp" --file "$<"; \
-	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
-	mv -f -- "$$tmp" "$@"; trap - EXIT
 
 # Pure Alien at -Os: dispatch does not need the larger -O2 binary, and the static runtime already dominates the
 # footprint. --link-exe uses the host compiler driver only as a linker, while CUDA, cuBLASLt and NCCL stay dlopen dependencies.
