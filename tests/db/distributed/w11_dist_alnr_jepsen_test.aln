@@ -1555,15 +1555,18 @@
          (_c (if (fx< fd 0) 0 (fd-close fd))))
     (if (and stopped held (fx= (cdr k) 137)) lk -999)))
 
-;; How many of n such nodes still held their lock ((held . setup)) when the kill returned: first, runs where it was
-;; still held; second, runs where the setup or preconditions (node started and stopped, lock really held) didn't hold.
-(def- locked-many ((exe str) (base str) (i i64) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!fs !fs-ro !io !actors !try !exec)
+;; How many of n such nodes still held their lock ((held setup ioerr) as a vec) when the kill returned: first, runs
+;; where it was still held; second, runs where the setup or preconditions (node started and stopped, lock really
+;; held) didn't hold; third, runs where probing the lock after the kill failed with I/O (an open that failed, or a
+;; flock that answered a failure other than held).
+(def- locked-many ((exe str) (base str) (i i64) (n i64) (acc (vec i64))) -> (vec i64) (!fs !fs-ro !io !actors !try !exec)
   (if (fx>= i n) acc
     (let ((r (locked-once exe base i)))
       (locked-many exe base (fx+ i 1) n
         (cond ((fx= r 0) acc)
-              ((fx= r -11) (cons (fx+ (car acc) 1) (cdr acc)))
-              (t (cons (car acc) (fx+ (cdr acc) 1))))))))
+              ((fx= r -11) (vec (fx+ (at acc 0) 1) (at acc 1) (at acc 2)))
+              ((fx= r -999) (vec (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
+              (t (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))))))
 
 ;; dist-alnr-kill9 returns only when the node's files are closed, which is what opening its data directory needs. The
 ;; end of stdout and the wrapper's status don't say that: without the group wait this found the lock still taken in
@@ -1573,10 +1576,11 @@
   (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0))
     (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lock after kill -9: flock not found") (cons t t))
     (let* ((exe (cat base "/locked-node"))
-           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
+           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat 2>/dev/null || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
            (_c (sh-run (list "chmod" "700" exe)))
-           (bad (locked-many exe base 0 40 (cons 0 0))))
-      (cons (check (cat "kill -9 returns when the node's lock is free: " (str (car bad)) " of 40 still held it, " (str (cdr bad)) " setup failures") (and (fx= (car bad) 0) (fx= (cdr bad) 0))) nil))))
+           (bad (locked-many exe base 0 40 (vec 0 0 0))))
+      (cons (check (cat "kill -9 returns when the node's lock is free: " (str (at bad 0)) " of 40 still held it, " (str (at bad 1)) " setup failures, " (str (at bad 2)) " post-kill I/O errors")
+            (and (fx= (at bad 0) 0) (fx= (at bad 1) 0) (fx= (at bad 2) 0))) nil))))
 
 ;; Fault every page of the 512 MiB mapping h, so the kernel has resident pages to tear down when the process exits.
 (def- touch-pages ((h i64) (off i64) (end i64)) -> bool !fs-ro
@@ -1626,16 +1630,24 @@
          (_c (if (fx< fd 0) 0 (fd-close fd))))
     (if (and mt-ok (fx= (cdr k) 137)) lk -997)))
 
-;; How many of n such multi-threaded nodes still held their lock ((held . setup)) when the kill returned: first, runs
-;; where it was still held; second, runs where the setup or preconditions (node started, at least four threads, lock
-;; really held) didn't hold.
-(def- mt-locked-many ((exe str) (base str) (i i64) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!fs !fs-ro !io !actors !try !exec)
+;; How many of n such multi-threaded nodes still held their lock ((held setup ioerr) as a vec) when the kill
+;; returned: first, runs where it was still held; second, runs where the setup or preconditions (node started, at
+;; least four threads, lock really held) didn't hold; third, runs where probing the lock after the kill failed with
+;; I/O (an open that failed, or a flock that answered a failure other than held).
+(def- mt-locked-many ((exe str) (base str) (i i64) (n i64) (acc (vec i64))) -> (vec i64) (!fs !fs-ro !io !actors !try !exec)
   (if (fx>= i n) acc
     (let ((r (mt-locked-once exe base i)))
       (mt-locked-many exe base (fx+ i 1) n
         (cond ((fx= r 0) acc)
-              ((fx= r -11) (cons (fx+ (car acc) 1) (cdr acc)))
-              (t (cons (car acc) (fx+ (cdr acc) 1))))))))
+              ((fx= r -11) (vec (fx+ (at acc 0) 1) (at acc 1) (at acc 2)))
+              ((fx= r -997) (vec (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
+              (t (vec (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))))))
+
+;; /bin/sh single-quoted form of s: every byte is literal except ' itself, which becomes '\''.
+(def- sh-quote ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc
+    (let ((c (byte s i)))
+      (sh-quote s (fx+ i 1) (if (fx= c 39) (cat acc "'\\''") (cat acc (sub s i (fx+ i 1))))))))
 
 ;; The kill waits for every thread of the node, not just its leader: a node is a multi-threaded process, and its
 ;; leader can be a zombie while a sibling thread is still tearing down a 512 MiB mapping with the lock on its files.
@@ -1643,10 +1655,57 @@
 ;; reads /proc/<pid>/task/[0-9]*/stat. Only built-in locks: no flock binary is needed. Returns (ok . skipped).
 (def- mt-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((relay (cat base "/mt-node"))
-         (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec \"" exe "\" --call main -- --mt-node \"$@\"\n")))
+         (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec " (sh-quote exe 0 "") " --call main -- --mt-node \"$@\"\n")))
          (_c (sh-run (list "chmod" "700" relay)))
-         (bad (mt-locked-many relay base 0 10 (cons 0 0))))
-    (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str (car bad)) " of 10 still held it, " (str (cdr bad)) " setup failures") (and (fx= (car bad) 0) (fx= (cdr bad) 0))) nil)))
+         (bad (mt-locked-many relay base 0 10 (vec 0 0 0))))
+    (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str (at bad 0)) " of 10 still held it, " (str (at bad 1)) " setup failures, " (str (at bad 2)) " post-kill I/O errors")
+          (and (fx= (at bad 0) 0) (fx= (at bad 1) 0) (fx= (at bad 2) 0))) nil)))
+
+;; Close every descriptor in fds; used after a fill test that must hand the slots back.
+(def- fd-close-many ((fds (list i64))) -> bool !fs
+  (if (null fds) t (let ((_ (fd-close (car fds)))) (fd-close-many (cdr fds)))))
+
+;; Open /dev/null until it fails (out of file slots), then close back down to keep slots, which aims for the
+;; smallest number of slots left free that can starve a spawn. Returns the fds still open.
+(def- emfile-trim ((fds (list i64)) (keep i64)) -> (list i64) !fs
+  (if (fx<= (len fds) keep) fds
+    (let ((_ (fd-close (car fds)))) (emfile-trim (cdr fds) keep))))
+
+;; Open /dev/null until it fails, then close back down so only 3 slots stay free: a spawn needing two pipes (or
+;; more) now fails with EMFILE, while a syscall on already-open descriptors still works. Returns the kept fds.
+(def- emfile-fill ((fds (list i64))) -> (list i64) !fs
+  (let ((fd (fd-open "/dev/null" 0 0)))
+    (if (fx< fd 0) (emfile-trim fds (fx- (len fds) 3)) (emfile-fill (cons fd fds)))))
+
+;; Child for the EMFILE check: launches a stopped node that holds a lock the way a database does, fills its file
+;; table until a spawn cannot fit, and kills. Expects -1 (the teardown check could not run) and no zombie child;
+;; prints one EMFILE-CHECK line and exits 0 only when that happened.
+(def- emfile-kill-child ((scr str) (dir str)) -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch scr dir 1 0 1 1 nil 1024)))
+         (pid (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 0))))
+         (stopped (wait-stopped pid 400))
+         (held (fx= (probe-held (cat scr ".lock")) -11))
+         (fds (emfile-fill nil))
+         (k (da/dist-alnr-kill9 cl 0 0))
+         (_z (fd-close-many fds))
+         (zombies (zombie-children-count))
+         (ok (and stopped held (fx= (cdr k) -1) (fx= zombies 0))))
+    (progn (print (cat "EMFILE-CHECK " (if ok "ok" "bad") " stopped=" (if stopped "t" "nil") " held=" (if held "t" "nil") " rc=" (str (cdr k)) " zombies=" (str zombies)))
+           (if ok 0 1))))
+
+;; dist-alnr-kill9 must not answer 137 when its group scan cannot start at all: with only a few file slots free the
+;; scanner's spawn fails (EMFILE), so the kill answers -1 even though the wrapper's status is known, and the wrapper
+;; is still reaped. Runs the kill inside this same binary under prlimit (a tight descriptor limit), because the
+;; running suite's own process has hundreds of thousands of slots to fill.
+(def- emfile-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v prlimit") "") 0) 0))
+    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 under EMFILE: prlimit not found") (cons t t))
+    (let* ((scr (cat base "/emfile-node"))
+           (_w (write-file scr "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat 2>/dev/null || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
+           (_c (sh-run (list "chmod" "700" scr)))
+           (r (sh-run (list "prlimit" "--nofile=64" exe "--call" "main" "--" "--emfile-kill" scr (cat base "/ek")))))
+      (cons (check (cat "kill -9 with no free slots answers -1 and still reaps the wrapper: " (cdr r))
+        (and (fx= (car r) 0) (fx>= (string-find (cdr r) "EMFILE-CHECK ok" 0) 0))) nil))))
 
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
@@ -1654,7 +1713,8 @@
          (ig (sigchld-phase exe base))
          (lk (locked-phase base))
          (mt (mt-phase exe base))
-         (lp (and (car np) (car ig) (car lk) (car mt) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
+         (em (emfile-phase exe base))
+         (lp (and (car np) (car ig) (car lk) (car mt) (car em) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base) (full-phase exe base)))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1669,7 +1729,7 @@
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
     (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw wp fr (car fp) (car fd))
-          (or (cdr np) (cdr ig) (cdr lk) (cdr mt) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
+          (or (cdr np) (cdr ig) (cdr lk) (cdr mt) (cdr em) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 ;; The final pkill sweep matches by command line on the unique mktemp path (regex-escaped via re-esc-from).
@@ -1717,6 +1777,8 @@
   (let ((args (cli-args)))
     (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
           ((and (not (null args)) (equal (car args) "--mt-node")) (mt-node-main (cdr args)))
+          ((and (fx= (len args) 3) (equal (car args) "--emfile-kill"))
+           (emfile-kill-child (nth 1 args) (nth 2 args)))
           ((and (fx= (len args) 2) (equal (car args) "--dir-fresh"))
            (dir-fresh-child (sys-readlink "/proc/self/exe") (nth 1 args)))
           ((and (fx= (len args) 1) (equal (car args) "--chattr-dash"))

@@ -221,24 +221,33 @@ mk \"$2\" 1")
   ;; The node can also have closed stdout itself and not have been run again since the kill. So stdout is read to its
   ;; end and then the group itself is waited for, both before proc-wait, because the unreaped leader is what keeps
   ;; the group number ours. The group wait and the proc-wait come even when reading raises, as after a line past
-  ;; 16 MiB: without the latter the wrapper stays a zombie and its handle is never freed.
+  ;; 16 MiB: without the latter the wrapper stays a zombie and its handle is never freed. When the group wait could
+  ;; not run at all (wait-group nil, e.g. a spawn that ran out of file slots), proc-wait still reaps, and the error
+  ;; tells the caller not to read the status as a verified teardown.
   (def- wait-killed ((h i64) (g i64) (killed bool)) -> i64 (!exec !try)
     (if (not killed) (proc-wait h)
-      (let* ((_r (xa-try (lambda () -> bool (read-to-end h)))) (_g (wait-group g))) (proc-wait h))))
+      (let* ((_r (xa-try (lambda () -> bool (read-to-end h))))
+             (w (wait-group g))
+             (rc (proc-wait h)))
+        (if w rc (error "group teardown check could not run")))))
   (def- read-to-end ((h i64)) -> bool !exec (if (null (proc-read-line h)) t (read-to-end h)))
 
   ;; Wait until no thread of any process of group g is still running, in the shell that prep-dir already needs, so the
   ;; callers of a kill gain no capability. A zombie has had every file closed by the kernel and every lock it held
   ;; released, so this is the point at which a data directory can be opened again. Where /proc doesn't show the leader
   ;; there is nothing sound to look at, and the caller keeps the end of stdout and the wrapper's status alone: a
-  ;; sys-exec failure (no /bin/sh or no /proc at all) looks the same from here, so wait-group still answers t and the
-  ;; caller then relies on the end of stdout and the wrapper's status alone, which is all that can be waited for in
-  ;; that case. The wait script sleeps 10 ms between scans, so a group whose processes never finish (for example a
-  ;; thread stuck in D state) is polled at that rate and never burns the CPU; the sleep only delays the return by
-  ;; that much, so however slow the machine is the wait can't return early.
+  ;; sys-exec failure (no /bin/sh or no /proc at all, or a spawn that can't fit its pipes) makes wait-group answer
+  ;; nil, and the caller then treats the teardown as failed, never as verified; answering t regardless would let a kill
+  ;; report the wrapper's 137 even though the group may still be tearing down. The wait script sleeps 10 ms between
+  ;; scans, so a group whose processes never finish (for example a thread stuck in D state) is polled at that rate and
+  ;; never burns the CPU; the sleep only delays the return by that much, so however slow the machine is the wait can't
+  ;; return early.
   (def- wait-group ((g i64)) -> bool (!exec !try)
-    (if (fx<= g 0) t
-      (let ((_ (xa-try (lambda () (sys-exec (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" (wait-group-script) "sh" (str g)) ""))))) t)))
+    (if (fx<= g 0) nil
+      (match (res/from-try (xa-try (lambda () -> bool
+              (fx= (at (sys-exec (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" (wait-group-script) "sh" (str g)) "") 0) 0))))
+        ((res/Ok b) b)
+        ((res/Err _) nil))))
 
   ;; The group of $1 is finished once every thread that /proc still shows in it (the process in /proc/<pid>/stat and
   ;; each task in /proc/<pid>/task/<tid>/stat) is a zombie or dead. Only the leaders appear in /proc/<pid>/stat, but
@@ -279,6 +288,7 @@ while :; do
       set +f
       case $1 in Z|X|x) ;; *) alive=1 ;; esac
     done
+    [ \"$leader\" = 1 ] && [ \"$alive\" = 1 ] && break
   done
   [ \"$leader\" = 0 ] && exit 0
   [ \"$alive\" = 0 ] && exit 0
@@ -475,8 +485,10 @@ done")
           ((and (fx= (danproc-gid (car ps)) gid) (fx= (danproc-rep (car ps)) rep)) (drop-proc (cdr ps) gid rep acc))
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
-  ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
-  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No cluster is
+  ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected when the kill and
+  ;; the whole group wait were verified, -1 when either failed, e.g. no such replica, a stale handle, or a group
+  ;; teardown check that could not run). The kill goes to the process group of the timeout wrapper, our own child:
+  ;; until the wait here nobody else can get its number, so nobody else can be hit. (No cluster is
   ;; launched while SIGCHLD is ignored.) It returns once stdout is closed and no thread of any process of that group is still running, so the caller can
   ;; open the data directory or bind the port again at once, with no retry: a zombie has already had every file closed by the kernel. The
   ;; pid in the node's own banner plays no part in that, because a node can report another process's pid. A process that left the group
