@@ -62,15 +62,12 @@
                           (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                 "--alien" alien-bin "--out-dir" (sh/dirname mock-cu) "--leaf" "mock_libcuda_fs")
                           nil nil))
+         ;; The mock is the uninstrumented Pure Alien DSO, so cc-base (and any sanitizer flags in it) no
+         ;; longer reaches it; the runtime beside it keeps them.
          (ok2 (and ok2a
                    (run-step! "build libmock_cuda.so"
-                              (append cc-base
-                                      (append (list "-fPIC" "-shared" "-Iext/ml")
-                                              (append ldf
-                                                      (append (list "ext/ml/mock_libcuda.c"
-                                                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o")
-                                                                    "-o" mock-cu "-ldl" "-lm")
-                                                              ldlibs))))
+                              (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                    "--out" mock-cu "--alien" alien-bin "--alien-run" ar "--cc" (car cc-cmd))
                               nil nil)))
          (target (pb/host-target))
          (ok3a (run-step! "build mock_libnccl_fs.o"

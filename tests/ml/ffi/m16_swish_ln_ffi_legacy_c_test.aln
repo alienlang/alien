@@ -88,11 +88,10 @@
                           (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)))
        nil nil nil))
 
-;; Argv for linking mock_libcuda.so from mock-dir/mock_libcuda_fs.o.
+;; Argv for building the Pure Alien mock_libcuda.so, reusing mock-dir/mock_libcuda_fs.o beside it.
 (def- mock-cu-link-argv ((cc str) (mock-dir str) (mock-cu str)) -> (list str)
-  (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-        "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-        (sh/path-join mock-dir "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm"))
+  (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+        "--out" mock-cu "--cc" cc))
 
 ;; Spec for linking mock_libcuda.so from mock-dir/mock_libcuda_fs.o.
 (def- mock-cu-link-spec ((cc str) (mock-dir str) (mock-cu str)) -> any

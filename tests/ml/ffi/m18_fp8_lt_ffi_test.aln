@@ -267,9 +267,8 @@
                           nil nil))
          (ok2 (and ok2a
                    (run-step! "build mock_libcuda.so"
-                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm")
+                              (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                    "--out" mock-cu "--cc" cc)
                               nil nil)))
          (mlt-o (sh/path-join mock-dir "mock_cublaslt.o"))
          ;; Without --verify-ir, because the verifier lets no read-only or stack address reach getenv.

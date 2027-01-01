@@ -144,10 +144,8 @@
                           nil nil))
          (ok2 (and ok2a
                    (run-step! "build mock_libcuda.so"
-                              (append cc-cmd
-                                      (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                            "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-                                            (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm"))
+                              (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                    "--out" mock-cu "--cc" (car cc-cmd))
                               nil nil)))
          (ok3a (run-step! "compile Pure-Alien m17_sm90a_wgmma_cabi_test.aln"
                           (list alien-bin "-O2" "--lib-dir" "lib"

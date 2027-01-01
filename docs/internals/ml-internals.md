@@ -521,7 +521,7 @@ Notice `active_handles=0`: no handles existed before the example entered the epo
   - `PLAN_RUN` captures a static plan into its own graph on first use and replays it afterwards; inside a `cg-begin!` capture it runs eagerly and records into the caller's graph.
   - A failed capture reruns eagerly and keeps the plan eager; a failure after capture succeeds (launch or output copy) is reported directly so the plan never runs twice.
 
-The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/gpu/m9_cgraph_ptx_audit_test.aln` exercises them.
+The Pure Alien mock driver in `ext/ml/rt_aln/ffi/mock_libcuda_dso.aln` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/gpu/m9_cgraph_ptx_audit_test.aln` exercises them.
 
 ### Compiled sparse updates (`ml-compile-fast-tbe!`)
 

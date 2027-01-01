@@ -19,7 +19,7 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import valgrind_support :as vgs)
-(import ml_ffi_test_helpers :only (check! find-tool signal-crash-rc?))
+(import ml_ffi_test_helpers :only (check! find-tool))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien exact little-endian binary readers & ULEB128 decoder
@@ -1097,7 +1097,7 @@
       "    (c-free modp) (c-free fnp) (c-free stp) (c-free gp) (c-free gep) (c-free e1p) (c-free e2p)"
       "    (c-free h) (c-free uid) (c-free buf) (c-free buf2) (c-free tmap) (c-free gd) (c-free bd) (c-free es) (c-free A) (c-free B) (c-free C)"
       "    (c-free al) (c-free be) (c-free ptx) (c-free knm))"
-      "  (print \"[PASS] m18_c7e_mock_cuda_fs: sanitized E2E + pure DSO mock driver suite verified\") 0)")
+      "  (print \"[PASS] m18_c7e_mock_cuda_fs: Pure-Alien E2E mock driver suite verified\") 0)")
     "\n"))
 
 ;; Compiles pure_drivers/mock_nccl_driver.aln, whose calls the UBSan probe and the ncclSend check share, and returns the object.
@@ -1109,11 +1109,10 @@
     (check! (cat "compile mock_nccl_driver: " (at r 2)) (fx= (at r 0) 0))
     obj))
 
-;; Driver for the trapping-UBSan probe. It asks cuCtxGetDevice for the device of a fresh
-;; process (0, because nothing has retained another one) into a cell on, or one byte off, a
-;; multiple of 4. The C shim stores through an int pointer itself, so the second call is
-;; where trapping UBSan has to end the process.
-(def- ubsan-probe-src () -> str
+;; Driver for the CUDA cell probe. It asks cuCtxGetDevice for the device of a fresh process
+;; (0, because nothing has retained another one) into a cell on, or one byte off, a multiple
+;; of 4, and checks the bytes around the cell either way.
+(def- cuda-cell-probe-src () -> str
   (string-join
     (list
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
@@ -1131,36 +1130,38 @@
       "    (print (cat \"MOCK_CUDA_\" mode)) 0))")
     "\n"))
 
-;; Compiles the trapping-UBSan probe driver once, since every compiler the probe tries links
-;; the same object against its own build of the CUDA mock. Returns the object.
-(def- ubsan-probe-driver-obj! ((alien str) (tmp str)) -> str (!io !fs !exec)
-  (let* ((src (sh/path-join tmp "c7e_ubsan_probe.aln"))
-         (obj (sh/path-join tmp "c7e_ubsan_probe.o"))
-         (_w (write-file src (ubsan-probe-src)))
+;; Compiles the CUDA cell probe driver. Returns the object.
+(def- cuda-cell-driver-obj! ((alien str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((src (sh/path-join tmp "c7e_cuda_cell_probe.aln"))
+         (obj (sh/path-join tmp "c7e_cuda_cell_probe.o"))
+         (_w (write-file src (cuda-cell-probe-src)))
          (r (sh/exec-cmd (list alien "--target" (ch/host-target) "-O2" "--verify-ir"
                                "--lib-dir" "lib" "--file" src "--out-obj" obj) "")))
-    (check! (cat "compile trapping-UBSan probe driver: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat "compile CUDA cell probe driver: " (at r 2)) (fx= (at r 0) 0))
     obj))
 
 ;; Links a driver object with the mock library so to the program so.driver. Returns the result of the command.
 (def- link-mock-driver! ((tmp str) (cc-cmd (list str)) (drv-o str) (so str)) -> any !exec
   (sh/exec-cmd (append cc-cmd (list drv-o so (cat "-Wl,-rpath," tmp) "-lm" "-o" (cat so ".driver"))) ""))
 
-;; True when cc-cmd really builds with trapping UBSan. ext/ml/mock_libcuda.c is the one mock
-;; the E2E still compiles as C under those flags, so it's the one worth probing: in a build
-;; made with flags, cuCtxGetDevice storing through a pointer that is no multiple of 4 must
-;; end the process with a signal, and the same store through an aligned one must not. A
-;; wrapper that drops -fsanitize flags lets both through, which is what this catches. Flags
-;; that do not build at all are no error, because there are others to try.
-(def- probe-ubsan-flags! ((tmp str) (cc-cmd (list str)) (flags (list str)) (cu-o str) (drv-o str)) -> bool (!io !exec)
-  (let ((so (sh/path-join tmp "mock_libcuda_probe.so")))
-    (if (not (and (fx= (at (sh/exec-cmd (mock-so-argv cc-cmd flags "ext/ml/mock_libcuda.c" cu-o so) "") 0) 0)
-                  (fx= (at (link-mock-driver! tmp cc-cmd drv-o so) 0) 0)))
+;; True when the Pure-Alien CUDA DSO answers both the aligned and the misaligned device cell
+;; with success and the driver prints both markers. The deleted C shim stored through an int
+;; pointer, so trapping UBSan killed the second call; the DSO writes with unaligned-safe stores
+;; and accepts it. That alignment check is dropped rather than replaced, exactly as it is for
+;; the cuBLAS handle slot and the NCCL cells, and no compiler probe can restore it here.
+(def- probe-cuda-dso! ((tmp str) (cc-cmd (list str)) (drv-o str)) -> bool (!io !fs-ro !exec)
+  (let* ((so (sh/path-join tmp "mock_libcuda_probe.so"))
+         (r (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib"
+                               "ext/ml/kernels/build_mock_libcuda.aln" "--out" so
+                               "--alien" (find-tool "alien") "--alien-run" (find-tool "alien-run")
+                               "--cc" (car cc-cmd))
+                         "")))
+    (if (not (and (fx= (at r 0) 0) (fx= (at (link-mock-driver! tmp cc-cmd drv-o so) 0) 0)))
       nil
       (let* ((bin (cat so ".driver"))
              (ok (sh/exec-cmd (list bin "aligned") "")) (bad (sh/exec-cmd (list bin "misaligned") "")))
         (and (fx= (at ok 0) 0) (s/contains (at ok 1) "MOCK_CUDA_aligned")
-             (signal-crash-rc? (at bad 0)) (not (s/contains (at bad 1) "MOCK_CUDA_misaligned")))))))
+             (fx= (at bad 0) 0) (s/contains (at bad 1) "MOCK_CUDA_misaligned"))))))
 
 ;; Builds the Pure-Alien mock NCCL DSO: alien emits the DSO object and cc-cmd links it with
 ;; the hidden freestanding leaf. The object takes its name from out-so, so the probe, the
@@ -1216,12 +1217,8 @@
 ;; src and the hidden leaf. A C source gets the C compile flags; an object alien already
 ;; emitted doesn't, because clang -Werror refuses compile-only flags on a link.
 (def- mock-so-argv ((cc-cmd (list str)) (xflags (list str)) (src str) (leaf-o str) (out-so str)) -> (list str) !exec
-  (let ((shflag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
-        (cflags (if (s/ends-with src ".o") nil (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))))
-    (append cc-cmd
-            (append cflags
-                    (append (list "-fPIC" shflag)
-                            (append xflags (list src leaf-o "-o" out-so "-ldl" "-lm")))))))
+  (let ((shflag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared")))
+    (append cc-cmd (append (list "-fPIC" shflag) (append xflags (list src leaf-o "-o" out-so "-ldl" "-lm"))))))
 
 ;; Compiles one mock shared library and audits its dynamic exports. cuBLAS is the Pure Alien DSO, whose
 ;; exports declare :on-error sentinels and whose leaf must not leak; the trapping-UBSan flags cover the C mocks.
@@ -1263,8 +1260,8 @@
     (check! (cat "ncclSend does not log first=00 under " tag) (not (s/contains log-txt "first=00")))
     (check! (cat "calls logged under " tag " (got: " log-txt ")") (equal log-txt (want-send-log)))))
 
-;; Runs all Wave C7E cross-target audits, direct C-ABI differential checks, pure DSO behavior, sanitized E2E, and NCCL first=ab.
-(def- run-all! ((cc-cmd (list str)) (strict-cc bool) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Runs all Wave C7E cross-target audits, direct C-ABI differential checks, pure DSO behavior, Pure-Alien E2E, and NCCL first=ab.
+(def- run-all! ((cc-cmd (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (selftest-binary-parsers!)
   (let* ((target (ch/host-target))
          (cu-o (audit-leaf-xtargets! alien tmp "mock_libcuda_fs"))
@@ -1307,15 +1304,15 @@
          (e2e-bin (sh/path-join tmp "c7e_ubsan_e2e"))
          (_w2 (write-file e2e-aln (ubsan-e2e-src cublas nccl)))
          (c2 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" e2e-aln "--out-obj" e2e-o) ""))
-         (_k4 (check! (cat "compile ubsan e2e: " (at c2 2)) (fx= (at c2 0) 0)))
-         (l2 (sh/exec-cmd (append ub-cc (append (list "-O2" e2e-o cu-so)
+         (_k4 (check! (cat "compile e2e: " (at c2 2)) (fx= (at c2 0) 0)))
+         (l2 (sh/exec-cmd (append cc-cmd (append (list "-O2" e2e-o cu-so)
                                                 (append (append (if cublas (list cb-so) nil) (if nccl (list nc-so) nil))
                                                         (list (cat "-Wl,-rpath," tmp)
                                                               "-lpthread" "-ldl" "-lm" "-o" e2e-bin)))) ""))
-         (_k5 (check! (cat "link ubsan e2e: " (at l2 2)) (fx= (at l2 0) 0)))
+         (_k5 (check! (cat "link e2e: " (at l2 2)) (fx= (at l2 0) 0)))
          (x2 (sh/exec-env (list (cons "LD_LIBRARY_PATH" tmp) (cons "DYLD_LIBRARY_PATH" tmp)) (list e2e-bin) ""))
          (_p2 (if (fx> (len (at x2 1)) 0) (print (s/trim-right (at x2 1))) nil)))
-    (check! (cat "run ubsan e2e: " (at x2 2)) (fx= (at x2 0) 0))
+    (check! (cat "run e2e: " (at x2 2)) (fx= (at x2 0) 0))
     (print "M18_C7E_MOCK_CUDA_FS_OK")
     t))
 
@@ -1334,5 +1331,5 @@
        (if (not (sh/exec-p alien))
          (progn (print "[SKIP] m18_c7e_mock_cuda_fs_test: build/alien not found") 0)
          (progn
-           (sh/with-temp-dir "alien_m18_c7e_mock_" (lambda (tmp) (run-all! cc-cmd explicit-cc alien tmp)))
+           (sh/with-temp-dir "alien_m18_c7e_mock_" (lambda (tmp) (run-all! cc-cmd alien tmp)))
            0))))))

@@ -50,9 +50,8 @@
                           nil nil))
          (ok2 (and ok2a
                    (run-step! "build mock_libcuda.so"
-                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-                                    (sh/path-join (sh/dirname mock-so) "mock_libcuda_fs.o") "-o" mock-so "-lm")
+                              (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                    "--out" mock-so "--cc" cc)
                               nil nil))))
     (cons (and ok1 ok2) (list lib-dir mock-so))))
 

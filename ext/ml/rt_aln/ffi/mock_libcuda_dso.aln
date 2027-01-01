@@ -3,7 +3,7 @@
 ;;; The platform constants below select Linux or Darwin spellings at runtime. Darwin hasn't been
 ;;; linked or run from this Linux work, so that path is a source-level port, not runtime evidence.
 ;;;
-;;; This is the DSO replacement for ext/ml/mock_libcuda.c. It owns only the POSIX, allocation,
+;;; This DSO is the mock CUDA driver. It owns only the POSIX, allocation,
 ;;; atomic and bulk-copy boundary that the C shim owned: PTX scanning, the built-in kernel
 ;;; emulators, environment parsing, fault counters and the capture and graph state machines
 ;;; still live in the hidden freestanding mock_libcuda_fs leaf, so no kernel logic is copied

@@ -73,7 +73,7 @@ Single startup probe using strictly lexicographic `(cc_major, cc_minor)` compari
 ### 4.2 Lean 4 Formal Proof & Wave-Split Executable C + Alien Proof-to-Code Bridge (`bench/verify/ml/FastGpuInferProofs.lean`)
 
 Init-only Lean 4.36.0 module (`>= 42` public theorems, `0 sorry`, wired into `Makefile` `verify-ml` and `make verify`) paired with fail-closed executable differential bridge `bench/verify/ml/run_fast_infer_bridge.aln`.
-The bridge compares Lean `#eval` tables directly against compiled C (`rt_arch_may_load`, `rt_plan_resolve_view`) and compiled `.aln` (`cuda_mem_slots`, `fast_infer_fuse`), plus a deliberate mismatch negative control and generation-keyed `mock_libcuda.c` runtime automaton conformance families A-F.
+The bridge compares Lean `#eval` tables directly against compiled C (`rt_arch_may_load`, `rt_plan_resolve_view`) and compiled `.aln` (`cuda_mem_slots`, `fast_infer_fuse`), plus a deliberate mismatch negative control and generation-keyed mock CUDA runtime automaton conformance families A-F.
 
 ### 4.3 Numerical Parity, Non-Vacuous 10-Profile Mock-CUDA, & Dedicated ML Sanitizer Gates
 
