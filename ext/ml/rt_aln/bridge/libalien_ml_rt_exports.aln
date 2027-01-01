@@ -1,6 +1,13 @@
 ;;; Linux Phase 1 CPU bridge for the core ABI in rt_ffi_api.h and rt_dlpack.h.
 ;;; The native storage leaf is linked into this DSO, not loaded as a separate dependency.
 ;;; No legacy runtime is linked. CUDA/Vulkan creation and unported V1 verbs fail closed.
+;;; Creation makes the real cache and session directories the C library makes, in that
+;;; order, and fails with the init status when either one refuses. The line dispatcher
+;;; here owns framing, the control verbs and the session commands, INFO included. It
+;;; can't import the tensor RPC adapter, because that adapter imports this registry and
+;;; circular imports don't exist, so the shipped entry point passes the adapter in as
+;;; the one extended handler. Disposal and destroy live at the entry point for the same
+;;; visibility reason, and exec_cmd now joins them there.
 ;;; Quiesce hosted library calls before fork. A child starts with no live sessions.
 ;;; For unload, quiesce all callers, destroy sessions, then call alien_ml_bridge_dispose,
 ;;; alien_lib_thread_detach, and alien_lib_shutdown before dlclose. Once a DLPack deleter has
@@ -18,6 +25,9 @@
 ;;; key for the life of the process, so reload loops must stay below PTHREAD_KEYS_MAX (1024 in glibc).
 (module bridge.libalien_ml_rt_exports
   (import str :as s)
+  (import bridge.libalien_ml_rt_session_cmd :as cmd)
+  (import wire.session_dir :as sdir)
+  (import wire.cache_dir :as cdir)
 
   (extern-c root-load "ml_bridge_root_load" () -> u64)
   (extern-c root-cas "ml_bridge_root_cas" ((old u64) (new u64)) -> u64)
@@ -43,6 +53,12 @@
   (extern-c dl-live-add "ml_bridge_dl_live_add" () -> i64)
   (extern-c dl-detached-add "ml_bridge_dl_detached_add" ((bytes i64)) -> i64)
   (extern-c dl-pin-claim "ml_bridge_dl_pin_claim" () -> i64)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+  ;; The tensor verbs the shipped entry point supplies: registry, validated session,
+  ;; request id, verb and arguments, answering a whole reply line or nil when another
+  ;; layer owns the name. The lock is held, so no foreign code may run inside it.
+  (type LineHandler (fn (int int int str (list str)) (? str) !ffi))
 
   ;; Registry: lock, index key, pid, buffer key, session id, tensor generation, singleton pointer,
   ;; token salt, 64 session pointers, at 560 a flag that is 1 once the buffer key exists, at
@@ -200,11 +216,71 @@
         ((equal name "cuda") 14)
         (t 15))))
 
+  ;; One environment value, or "" when it isn't set or won't fit a generous bound.
+  ;; A value past the bound can't name a usable directory, so ignoring it matches
+  ;; what the directory walks would decide about it anyway.
+  (def- env-text ((name str)) -> str !ffi
+    (let ((value (c-getenv name)))
+      (if (= value 0) "" (or (ffi-read-cstr value 65536) ""))))
+
+  ;; A path in foreign memory, because any thread may read INFO or destroy the
+  ;; session and a hosted string belongs to the thread that made it.
+  (def- copy-path ((path str)) -> int !ffi
+    (let ((buf (c-calloc 1 (fx+ (len path) 1))))
+      (if (= buf 0) 0 (progn (ffi-write-bytes buf (len path) path) buf))))
+
+  ;; Frees a block when there is one.
+  (def- free-if ((ptr int)) -> nil !ffi (if (= ptr 0) nil (progn (c-free ptr) nil)))
+
+  ;; The session block at slot zero +104, the one word no sibling claims: pinned
+  ;; and shape blocks head at +64, Shampoo at +72 with its count at +80, the data
+  ;; stream at +88 with its poison flag at +96, and the line buffer at +112. The
+  ;; block holds the session and cache paths, the session directory and lock
+  ;; descriptors with their creator, device and inode, the peak live bytes, the
+  ;; deterministic and TF32 switches, and the tensor adapter's shape block count.
+  ;; Keeping all of it here is why that count can't collide with the data stream.
+  (def- session-block ((st int)) -> int !ffi (ffi-read-ptr st 104))
+
+  ;; Raises the peak to the bytes live right now. Every installation calls this,
+  ;; so tensors uploaded and freed between two INFO lines still count.
+  (def- observe-peak ((st int)) -> nil !ffi
+    (let ((block (session-block st)) (live (ffi-read-i64 st 32)))
+      (if (or (= block 0) (fx<= live (ffi-read-i64 block 56))) nil
+        (progn (ffi-write-i64 block 56 live) nil))))
+
+  ;; The real cache and session directories for a fresh session, in the C order,
+  ;; returning 0 or the status creation should report. The in-process C library
+  ;; doesn't read a session base from the environment, so the base stays empty
+  ;; and TMPDIR travels as the hint it is there. A failure leaves no block and
+  ;; no session folder behind, and it doesn't consume a session id.
+  (def- make-session-dirs ((st int)) -> i64 (!fs !fs-ro !ffi)
+    (let ((cache (cdir/cache-dir-from-env)))
+      (if (not (equal (at cache 1) "")) -12
+        (let ((made (sdir/session-dir "" (env-text "TMPDIR") 0)))
+          (if (eq (car made) 'err) -12
+            (let* ((h (cdr made)) (block (c-calloc 1 88))
+                   (spath (copy-path (sdir/sessionhandle-path h)))
+                   (cpath (copy-path (at cache 0))))
+              (if (or (= block 0) (= spath 0) (= cpath 0))
+                (progn (sdir/remove-dir h) (free-if block) (free-if spath) (free-if cpath) -6)
+                (progn
+                  (ffi-write-ptr block 0 spath)
+                  (ffi-write-ptr block 8 cpath)
+                  (ffi-write-i64 block 16 (sdir/sessionhandle-dir-fd h))
+                  (ffi-write-i64 block 24 (sdir/sessionhandle-lock-fd h))
+                  (ffi-write-i64 block 32 (sdir/sessionhandle-creator-pid h))
+                  (ffi-write-u64 block 40 (sdir/sessionhandle-dev h))
+                  (ffi-write-u64 block 48 (sdir/sessionhandle-ino h))
+                  (ffi-write-i64 block 64 (if (equal (env-text "ALIEN_ML_DETERMINISTIC") "1") 1 0))
+                  (ffi-write-i64 block 72 (if (equal (env-text "ALIEN_ML_TF32") "1") 1 0))
+                  (ffi-write-ptr st 104 block)
+                  0))))))))
+
   ;; Session header: token, closed flag, pool cap, tensor count/bytes, next slot, free slot, session id.
   ;; Tensor records are 64 bytes: full generation-tagged handle, data pointer, element count,
   ;; dtype, DLPack pin, owned DLManagedTensor, and an external flag at 48. Slot zero never holds a
   ;; tensor, so its first word heads the session's extension blocks (see free-extension-blocks).
-  (def- create-session ((r int) (singleton bool)) -> int !ffi
+  (def- create-session ((r int) (singleton bool)) -> int (!fs !fs-ro !ffi)
     (let ((off (find-entry r 0 48))
           (sid (ffi-read-i64 r 16)))
       (cond
@@ -214,32 +290,34 @@
          (let ((st (c-calloc 1 (fx+ 64 (fx* 32768 64))))
                (id (fx+ sid 1)))
            (if (= st 0) (progn (status r -6) 0)
-             ;; The odd 60-bit token has a PID field and a salted 37-bit serial. A child cannot
-             ;; issue any token in its live parent's PID field, even if their salts match.
-             (let* ((salt (ffi-read-i64-fx r 40))
-                    (serial (fxand (fx+ id salt) 137438953471))
-                    (pid (ffi-read-i32 r 8))
-                    (token (fx+ (fx* pid 274877906944) (fx+ (fx* serial 2) 1))))
-               (ffi-write-i64 st 0 token)
-               (ffi-write-i64 st 40 1)
-               (ffi-write-i64 st 56 id)
-               (ffi-write-i64 r 16 id)
-               (ffi-write-ptr r off st)
-               (if singleton (ffi-write-ptr r 32 st) nil)
-               token)))))))
+             (let ((dirs (make-session-dirs st)))
+               (if (not (fx= dirs 0)) (progn (c-free st) (status r dirs) 0)
+                 ;; The odd 60-bit token has a PID field and a salted 37-bit serial. A child cannot
+                 ;; issue any token in its live parent's PID field, even if their salts match.
+                 (let* ((salt (ffi-read-i64-fx r 40))
+                        (serial (fxand (fx+ id salt) 137438953471))
+                        (pid (ffi-read-i32 r 8))
+                        (token (fx+ (fx* pid 274877906944) (fx+ (fx* serial 2) 1))))
+                   (ffi-write-i64 st 0 token)
+                   (ffi-write-i64 st 40 1)
+                   (ffi-write-i64 st 56 id)
+                   (ffi-write-i64 r 16 id)
+                   (ffi-write-ptr r off st)
+                   (if singleton (ffi-write-ptr r 32 st) nil)
+                   token)))))))))
 
   ;; Shares create rules between the singleton API and the per-context entry point.
-  (def- create ((backend int) (device i64) (singleton bool)) -> int !ffi
+  (def- create ((backend int) (device i64) (singleton bool)) -> int (!fs !fs-ro !ffi)
     (with-registry r 0
       (let ((idx (backend-message backend device)))
         (note r (if (fx= idx 15) (compose-backend r backend) idx))
         (if (fx= idx 0) (create-session r singleton) 0))))
 
   ;; Creates the singleton CPU session; this port does not start a CPU worker pool.
-  (def- ffi-create ((backend int) (_threads i64)) -> int !ffi (create backend -1 t))
+  (def- ffi-create ((backend int) (_threads i64)) -> int (!fs !fs-ro !ffi) (create backend -1 t))
 
   ;; Creates an independent CPU context or reports an unavailable accelerator.
-  (def- ffi-gpu-create ((backend int) (device i64) (_threads i64)) -> int !ffi (create backend device nil))
+  (def- ffi-gpu-create ((backend int) (device i64) (_threads i64)) -> int (!fs !fs-ro !ffi) (create backend device nil))
 
   ;; Returns the opaque singleton backing state for bridge white-box callers only.
   (def- ffi-live-state () -> int !ffi
@@ -318,10 +396,29 @@
       (if (= deleter 0) nil (call-c-fn (c-fn (c-ptr) -> void) deleter mt))
       nil))
 
+  ;; Removes the session folder and frees its block, once the deleters are done.
+  ;; The cache folder stays, since it's shared. A removal refusal doesn't change
+  ;; the destroy status, which is how the C library treats its rmdir, and the
+  ;; descriptors it kept open go with the process rather than risking a number
+  ;; the kernel may have reused. An inherited session never reaches here, so a
+  ;; forked child can't delete its parent's folder.
+  (def- remove-session-block ((st int)) -> nil (!fs !fs-ro !ffi)
+    (let ((block (session-block st)))
+      (if (= block 0) nil
+        (let ((path (ffi-read-cstr (ffi-read-ptr block 0) 65536)))
+          (if (null path) nil
+            (sdir/remove-dir-fields path (ffi-read-i64 block 16) (ffi-read-i64 block 24)
+                                    (ffi-read-i64 block 32) (ffi-read-u64 block 40)
+                                    (ffi-read-u64 block 48)))
+          (c-free (ffi-read-ptr block 0))
+          (c-free (ffi-read-ptr block 8))
+          (c-free block)
+          nil))))
+
   ;; Runs a destroyed session's imported deleters in slot order, then frees the session itself.
   ;; Its token is already revoked, so the memory is private however a deleter calls back.
-  (def- finish-destroy ((st int) (i i64) (end i64)) -> nil !ffi
-    (if (fx>= i end) (progn (c-free st) nil)
+  (def- finish-destroy ((st int) (i i64) (end i64)) -> nil (!fs !fs-ro !ffi)
+    (if (fx>= i end) (progn (remove-session-block st) (c-free st) nil)
       (let* ((off (tensor-offset i)) (mt (ffi-read-ptr st (fx+ off 40))))
         (if (or (= mt 0) (fx= (ffi-read-i64 st (fx+ off 48)) 0)) nil (run-managed-deleter mt))
         (finish-destroy st (fx+ i 1) end))))
@@ -353,7 +450,7 @@
 
   ;; Destroys a session, then hands its imported tensors back outside the lock. A deleter that
   ;; the caller has since cleared never runs, which matches the C trampoline.
-  (def- ffi-destroy ((token int)) -> i64 !ffi
+  (def- ffi-destroy ((token int)) -> i64 (!fs !fs-ro !ffi)
     (let ((done (destroy-locked token)))
       (if (and (fixnump done) (fx< done 0)) done
         (progn (finish-destroy done 1 (ffi-read-i64 done 40)) 0))))
@@ -408,6 +505,7 @@
       (ffi-write-i64 st (fx+ off 48) external)
       (ffi-write-i64 st 24 (fx+ (ffi-read-i64 st 24) 1))
       (ffi-write-i64 st 32 (fx+ (ffi-read-i64 st 32) bytes))
+      (observe-peak st)
       (if (= out 0) nil (ffi-write-u64 out 0 h))
       h))
 
@@ -807,14 +905,96 @@
       (let* ((c (byte line i)) (ws (or (fx= c 9) (fx= c 32))))
         (if (eq ws space) (word-boundary line (fx+ i 1) space) i))))
 
-  ;; Parses only the V1 id and verb; ignored arguments never allocate token lists.
+
+  ;; The bridge's own refusal for a name no layer here runs.
+  (def- unsupported-line ((req int)) -> str
+    (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))
+
+  ;; One session command against the session block, or nil when the verb isn't
+  ;; one. The pool cap travels in both directions, because the direct ABI owns
+  ;; the header word and CU_POOL_CAP has to move that same word. Thread counts
+  ;; are zero: this bridge starts no worker pool, and tensor kernels run on the
+  ;; calling thread under the registry lock.
+  (def- session-line ((st int) (req int) (verb str) (args (list str))) -> (? str) !ffi
+    (let ((block (session-block st)))
+      (if (= block 0) nil
+        (let* ((facts (cmd/make-bridgesessionfacts
+                        (ffi-read-i64 st 24) (ffi-read-i64 st 32) 0 0
+                        (or (ffi-read-cstr (ffi-read-ptr block 0) 65536) "")
+                        (or (ffi-read-cstr (ffi-read-ptr block 8) 65536) "")))
+               (state (cmd/make-bridgecmdstate
+                        (ffi-read-i64 block 56) (fx= (ffi-read-i64 block 64) 1)
+                        (fx= (ffi-read-i64 block 72) 1) (ffi-read-u64 st 16)))
+               (got (cmd/bridge-session-line state facts req verb args)))
+          (if (null got) nil
+            (let ((next (cdr got)))
+              (ffi-write-i64 block 56 (cmd/bridge-cmd-peak next))
+              (ffi-write-i64 block 64 (if (cmd/bridge-cmd-deterministic? next) 1 0))
+              (ffi-write-i64 block 72 (if (cmd/bridge-cmd-tf32? next) 1 0))
+              (ffi-write-u64 st 16 (cmd/bridge-cmd-pool-cap next))
+              (car got)))))))
+
+  ;; True when a layer here runs the verb. SLOT_INFO belongs to the tensor
+  ;; adapter, which already reads the bridge table for FREE, SHAPE and GET.
+  (def- line-owned? ((owned (fn (str) bool !pure)) (verb str)) -> bool
+    (or (and (cmd/bridge-session-verb? verb) (not (equal verb "SLOT_INFO")))
+        (owned verb)))
+
+  ;; How many argument tokens a verb may collect, and whether one more is an
+  ;; error. SLOT_INFO and FREE keep the small tables their C handlers split
+  ;; into, so a long handle list still gets the arity error rather than the
+  ;; general token cap. Everything else gets the daemon's 256 tokens with its
+  ;; three-token header.
+  (def- arg-cap ((verb str)) -> (pair i64 bool)
+    (cond ((equal verb "SLOT_INFO") (cons 17 nil))
+          ((equal verb "FREE") (cons 2 nil))
+          (t (cons 253 t))))
+
+  ;; One owned verb: the session commands first, then the tensor adapter the
+  ;; entry point supplied. The two sets don't overlap, so the order only saves
+  ;; the adapter a lookup for INFO.
+  (def- dispatch-verb ((handler LineHandler) (r int) (st int) (req int) (verb str)
+                       (args (list str))) -> str !ffi
+    (let ((sess (if (equal verb "SLOT_INFO") nil (session-line st req verb args))))
+      (if (null sess) (or (handler r st req verb args) (unsupported-line req)) sess)))
+
+  ;; Argument spans from i, collecting at most left of them, with a flag for a
+  ;; token still waiting. Spans come first so a line past the cap never copies
+  ;; the tokens it is about to refuse.
+  (def- arg-spans ((line str) (i i64) (left i64) (acc (list (pair i64 i64))))
+    -> (pair bool (list (pair i64 i64)))
+    (let ((start (word-boundary line i t)))
+      (cond ((fx>= start (len line)) (cons nil (reverse acc)))
+            ((fx<= left 0) (cons t (reverse acc)))
+            (t (let ((end (word-boundary line start nil)))
+                 (arg-spans line end (fx- left 1) (cons (cons start end) acc)))))))
+
+  ;; The tokens a span list names, in order.
+  (def- span-texts ((line str) (spans (list (pair i64 i64))) (acc (list str))) -> (list str)
+    (if (null spans) (reverse acc)
+      (span-texts line (cdr spans) (cons (sub line (caar spans) (cdar spans)) acc))))
+
+  ;; An owned verb on a hosted line, or the refusal its name or token count
+  ;; earns. A verb past 64 bytes names nothing here, so it isn't copied either.
+  (def- dispatch-extended ((owned (fn (str) bool !pure)) (handler LineHandler) (r int) (st int)
+                           (req int) (line str) (start i64) (end i64)) -> str !ffi
+    (if (fx> (fx- end start) 64) (unsupported-line req)
+      (let ((verb (sub line start end)))
+        (if (not (line-owned? owned verb)) (unsupported-line req)
+          (let* ((cap (arg-cap verb)) (spans (arg-spans line end (car cap) nil)))
+            (if (and (cdr cap) (car spans))
+              (cat "ERR " (str req) " 0 ERR_PARSE too many command tokens\n")
+              (dispatch-verb handler r st req verb (span-texts line (cdr spans) nil))))))))
+
+  ;; Parses the V1 id and verb, and arguments only for a verb a layer here runs.
+  ;; Control verbs keep ignoring their tails, however long those tails are.
   ;; Every reply here runs after capture begins, so overflow always emits the fallback.
   ;; [A] Bridge policy: unsupported and unknown verb text is the bridge's own 56B reply
   ;; for single-digit ids (SHM_INIT fits at cap 58 here while C overflows its 73B text,
   ;; FROBNICATE overflows at cap 33 here while C fits its 31B text; id 12 is 57B and
   ;; a 20-digit id is 75B). Thresholds follow the bridge's own length.
   ;; Not a C parity claim.
-  (def- dispatch ((r int) (st int) (line str) (v1 bool) (dst int) (cap int)) -> i64 !ffi
+  (def- dispatch ((owned (fn (str) bool !pure)) (handler LineHandler) (r int) (st int) (line str) (v1 bool) (dst int) (cap int)) -> i64 !ffi
     (let* ((id-start (if v1 (word-boundary line 2 t) 0))
            (id-end (if v1 (word-boundary line id-start nil) 0))
            (start (word-boundary line id-end t))
@@ -833,7 +1013,7 @@
          ;; A successful SHUTDOWN carries this mark, because rpc reports it apart from OK.
          (let ((n (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n"))))
            (if (fx>= n 0) (fx+ 1000000 n) n)))
-        (t (emit-dispatched r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
+        (t (emit-dispatched r dst cap (dispatch-extended owned handler r st req line start end))))))
 
   ;; Matches exec_cmd's exact recognition of an already-framed request.
   (def- explicit-v1? ((raw str)) -> bool
@@ -886,7 +1066,38 @@
       (if (fx> (fx- e s) 32) nil
         (s/parse-uint (ffi-read-str (ffi-ptr-add base s) (fx- e s))))))
 
-  (def- dispatch-b ((r int) (st int) (base int) (len i64) (v1 bool) (dst int) (cap int)) -> i64 !ffi
+
+  ;; Argument spans on raw bytes, under the same caps as the hosted form. A
+  ;; padded control or unknown line never reaches here, and a line past its
+  ;; cap refuses before any token becomes a hosted string.
+  (def- arg-spans-b ((base int) (len i64) (i i64) (left i64) (acc (list (pair i64 i64))))
+    -> (pair bool (list (pair i64 i64))) !ffi
+    (let ((start (wb-b base len i t)))
+      (cond ((fx>= start len) (cons nil (reverse acc)))
+            ((fx<= left 0) (cons t (reverse acc)))
+            (t (let ((end (wb-b base len start nil)))
+                 (arg-spans-b base len end (fx- left 1) (cons (cons start end) acc)))))))
+
+  ;; The tokens a raw span list names, copied one at a time. A split list of
+  ;; thousands of pieces is a real argument, so its token is as long as it is.
+  (def- span-texts-b ((base int) (spans (list (pair i64 i64))) (acc (list str)))
+    -> (list str) !ffi
+    (if (null spans) (reverse acc)
+      (span-texts-b base (cdr spans)
+        (cons (ffi-read-str (ffi-ptr-add base (caar spans)) (fx- (cdar spans) (caar spans))) acc))))
+
+  ;; An owned verb on a raw line, mirroring the hosted form byte for byte.
+  (def- dispatch-extended-b ((owned (fn (str) bool !pure)) (handler LineHandler) (r int) (st int)
+                             (req int) (base int) (len i64) (start i64) (end i64)) -> str !ffi
+    (if (fx> (fx- end start) 64) (unsupported-line req)
+      (let ((verb (ffi-read-str (ffi-ptr-add base start) (fx- end start))))
+        (if (not (line-owned? owned verb)) (unsupported-line req)
+          (let* ((cap (arg-cap verb)) (spans (arg-spans-b base len end (car cap) nil)))
+            (if (and (cdr cap) (car spans))
+              (cat "ERR " (str req) " 0 ERR_PARSE too many command tokens\n")
+              (dispatch-verb handler r st req verb (span-texts-b base (cdr spans) nil))))))))
+
+  (def- dispatch-b ((owned (fn (str) bool !pure)) (handler LineHandler) (r int) (st int) (base int) (len i64) (v1 bool) (dst int) (cap int)) -> i64 !ffi
     (let* ((id-start (if v1 (wb-b base len 2 t) 0))
            (id-end (if v1 (wb-b base len id-start nil) 0))
            (start (wb-b base len id-end t))
@@ -904,11 +1115,11 @@
          (ffi-write-i64 st 8 1)
          (let ((n (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n"))))
            (if (fx>= n 0) (fx+ 1000000 n) n)))
-        (t (emit-dispatched r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
+        (t (emit-dispatched r dst cap (dispatch-extended-b owned handler r st req base len start end))))))
 
   ;; Raw framing path for lines past the hosted threshold. Mirrors the hosted
   ;; path byte for byte but never copies the line into a hosted string.
-  (def- exec-large ((r int) (st int) (copy int) (n i64) (dst int) (cap int) (auto bool)) -> i64 !ffi
+  (def- exec-large ((owned (fn (str) bool !pure)) (handler LineHandler) (r int) (st int) (copy int) (n i64) (dst int) (cap int) (auto bool)) -> i64 !ffi
     (let* ((whole (if (and (> n 0) (fx= (ffi-read-u8 copy (fx- n 1)) 10)) (fx- n 1) n))
            (off (if auto 0 (wb-b copy whole 0 t)))
            (len (fx- whole off))
@@ -921,7 +1132,7 @@
         ((has-bad-kind-b base 0 len 10 0) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
         ((and (not auto) (not v1))
          (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
-        (t (dispatch-b r st base len v1 dst cap)))))
+        (t (dispatch-b owned handler r st base len v1 dst cap)))))
 
   ;; C's ffi_ensure_line keeps one grow-only buffer per session, doubling from
   ;; 4096, so a 16 MiB line needs 32 MiB once and later calls reuse it without
@@ -947,7 +1158,7 @@
   ;; Like C's ffi_rpc_locked, the implicit V1 prefix length bound runs before growing the
   ;; session's grow-only line buffer so oversized bare lines always report ERR_PARSE instead
   ;; of ERR_OOM. Lines past 8192 bytes parse on the raw bytes without building a hosted string.
-  (def- ffi-exec-mode ((token int) (cmd int) (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
+  (def- ffi-exec-mode ((owned (fn (str) bool !pure)) (handler LineHandler) (token int) (cmd int) (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
     (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0))
       (fail-outside -1)
       (with-session (r st token nil)
@@ -959,7 +1170,7 @@
               (if (= copy 0) (emit-truncated r dst cap "ERR 0 0 ERR_OOM failed to allocate line buffer\n")
                 (progn
                   (if (fx> n 0) (c-move copy cmd n) 0)
-                  (if (fx> n 8192) (exec-large r st copy n dst cap auto)
+                  (if (fx> n 8192) (exec-large owned handler r st copy n dst cap auto)
                     (let* ((raw (if (= n 0) "" (ffi-read-str copy n)))
                            (whole (if (s/ends-with raw "\n") (sub raw 0 (fx- n 1)) raw))
                            ;; C's header parser skips spaces and tabs, so raw RPC accepts them before
@@ -974,12 +1185,12 @@
                         ((s/contains line "\n") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
                         ((and (not auto) (not v1))
                          (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
-                        (t (dispatch r st line v1 dst cap)))))))))))))
+                        (t (dispatch owned handler r st line v1 dst cap)))))))))))))
 
   ;; exec_cmd auto-frames a bare command and reports a plain length or status. It's also
   ;; the only spelling that terminates the reply, and only after a success that left room.
-  (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
-    (let ((rc (ffi-exec-mode token cmd n dst cap t)))
+  (def- ffi-exec ((owned (fn (str) bool !pure)) (handler LineHandler) (token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
+    (let ((rc (ffi-exec-mode owned handler token cmd n dst cap t)))
       (cond ((fx< rc -999) -4)
             ((fx< rc 0) rc)
             (t (let ((n (if (fx>= rc 1000000) (fx- rc 1000000) rc)))
@@ -1057,8 +1268,28 @@
       gen))
 
   ;; The line dispatcher with its length, SHUTDOWN and overflow encoding, for rpc.
-  (def bridge-exec-mode ((token int) (cmd int) (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
-    (ffi-exec-mode token cmd n dst cap auto))
+  ;; The entry point supplies the tensor verbs it can see and this module can't.
+  (def bridge-exec-mode ((owned (fn (str) bool !pure)) (handler LineHandler) (token int) (cmd int)
+                         (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
+    (ffi-exec-mode owned handler token cmd n dst cap auto))
+
+  ;; The same dispatcher in exec_cmd's spelling, for the entry point that exports it.
+  (def bridge-exec-cmd ((owned (fn (str) bool !pure)) (handler LineHandler) (token int) (cmd int)
+                        (n int) (dst int) (cap int)) -> i64 !ffi
+    (ffi-exec owned handler token cmd n dst cap))
+
+  ;; How many shape blocks the tensor adapter has hung on this session, and its
+  ;; replacement after a sweep. The count lives in the session block because
+  ;; slot zero itself is full: +88 is the data stream, not a free word.
+  (def bridge-shape-count ((st int)) -> i64 !ffi
+    (let ((block (session-block st))) (if (= block 0) 0 (ffi-read-i64 block 80))))
+  (def bridge-set-shape-count ((st int) (n i64)) -> nil !ffi
+    (let ((block (session-block st)))
+      (if (= block 0) nil (progn (ffi-write-i64 block 80 n) nil))))
+
+  ;; Raises the peak after a sibling grows the live bytes itself, as the tensor
+  ;; adapter does when it adopts a result into an empty record.
+  (def bridge-observe-peak ((st int)) -> nil !ffi (observe-peak st))
 
   ;; Grows and returns the session's shared libc line buffer, matching C's ffi_ensure_line.
   (def bridge-ensure-line ((st int) (need i64)) -> int !ffi
@@ -1084,15 +1315,16 @@
   (def bridge-destroy-entered ((r int) (st int) (token int)) -> int !ffi (destroy-entered r st token))
 
   ;; Runs a destroyed session's imported deleters, then frees the session itself.
-  (def bridge-finish-destroy ((st int)) -> nil !ffi (finish-destroy st 1 (ffi-read-i64 st 40)))
+  (def bridge-finish-destroy ((st int)) -> nil (!fs !fs-ro !ffi) (finish-destroy st 1 (ffi-read-i64 st 40)))
 
   ;; The whole core destroy, for a library with no data streams beside it.
-  (def bridge-destroy ((token int)) -> i64 !ffi (ffi-destroy token))
+  (def bridge-destroy ((token int)) -> i64 (!fs !fs-ro !ffi) (ffi-destroy token))
 
   (export bridge-registry bridge-lock bridge-unlock bridge-lookup-session bridge-usable?
           bridge-session-at bridge-status bridge-fail-outside bridge-lookup-tensor bridge-dtype-size
           bridge-upload-checked bridge-download bridge-new-tensor bridge-drop-owned
-          bridge-next-generation bridge-exec-mode bridge-ensure-line
+          bridge-next-generation bridge-exec-mode bridge-exec-cmd bridge-ensure-line
+          bridge-shape-count bridge-set-shape-count bridge-observe-peak LineHandler
           bridge-dispose-blocked? bridge-dispose bridge-dw-last-id bridge-dw-set-last-id
           bridge-destroy-entered bridge-finish-destroy bridge-destroy)
 
@@ -1111,7 +1343,6 @@
   (export-c "alien_ml_ctx_pool_stats" ctx-pool-stats ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ctx_set_pool_cap_mb" ctx-set-pool-cap ((st c-ptr) (mb u64)) -> i32 :on-error -12)
   (export-c "alien_ml_ctx_trim_pool" ctx-trim-pool ((st c-ptr) (target u64) (out c-ptr)) -> i32 :on-error -12)
-  (export-c "alien_ml_ffi_exec_cmd" ffi-exec ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64)) -> i64 :on-error -12)
   (export-c "alien_ml_ffi_cuda_sync" ffi-cuda-sync ((st c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_dlpack_abi_version" abi-version () -> u32)
   (export-c "alien_ml_dlpack_get_stream" dlpack-get-stream ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)

@@ -1,55 +1,39 @@
 ;;; Session line commands for the pure CPU bridge, beyond PING, SYNC and SHUTDOWN.
 ;;;
-;;; The bridge dispatcher answers three control verbs today, which is why
-;;; ml.runtime_ffi can't open a session at all: rtf-start calls INFO right after
-;;; creating the runtime and treats a refusal as a failed start. This module
-;;; owns the session-state surface that doesn't need a verb session behind it,
-;;; and nothing else. It formats INFO through wire.daemon_info_telemetry, so
-;;; the 123 fields, their order, their ranges and their derived counters can't
-;;; drift from the daemon's, and it takes its counters from the caller rather
-;;; than reading session offsets, because the registry's layout belongs to the
-;;; exports module.
+;;; rtf-start calls INFO right after creating the runtime and treats a refusal
+;;; as a failed start, which is why these commands had to land in the shipped
+;;; dispatcher rather than beside it. This module owns the session-state surface
+;;; that doesn't need a verb session behind it, and nothing else. It formats
+;;; INFO through wire.daemon_info_telemetry, so the 123 fields, their order,
+;;; their ranges and their derived counters can't drift from the daemon's, and
+;;; it takes its counters from the caller rather than reading session offsets,
+;;; because the registry's layout belongs to the exports module.
 ;;;
 ;;; Served here: INFO, VERSION, SET_DETERMINISTIC, SET_TF32, RESET_PEAK,
-;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and SLOT_INFO. There are no CAPS or
-;;; LIST verbs on this wire, so none are invented here. EPOCH_PUSH, EPOCH_KEEP
-;;; and EPOCH_POP aren't here either: a pop frees tensors and detaches live
-;;; DLPack exports, which makes it session work rather than a query, and
-;;; wire.core_admin_verbs already implements it against a real tensor table.
-;;; Blob, plan, batch and compute verbs stay where they are for the same reason.
+;;; CU_POOL_CAP, CU_POOL_TRIM and CU_POOL_STATS. bridge-slot-info also spells
+;;; SLOT_INFO for a caller with a lookup, although the shipped library routes
+;;; that name to the tensor adapter, which already reads the bridge table for
+;;; FREE, SHAPE and GET. There are no CAPS or LIST verbs on this wire, so none
+;;; are invented here. EPOCH_PUSH, EPOCH_KEEP and EPOCH_POP aren't here either:
+;;; a pop frees tensors and detaches live DLPack exports, which makes it
+;;; session work rather than a query, and wire.core_admin_verbs already
+;;; implements it against a real tensor table. Blob, plan, batch and compute
+;;; verbs stay where they are for the same reason.
 ;;;
-;;; Two things the caller has to supply honestly. The directories must be real,
-;;; since the C library creates a session directory and a cache directory at
-;;; create time and clients read session_dir back out of INFO; wire.session_dir
-;;; and wire.cache_dir already do that work. The thread counts must also be
-;;; real, and a bridge that starts no worker pool should pass zero rather than
-;;; a number it hopes is true. Peak bytes live in the command state and rise on
-;;; every command, so a caller that only dispatches lines still reports a peak
-;;; that covers the tensors it uploaded between them.
-;;;
-;;; Hooking this up in libalien_ml_rt_exports.aln, once the exports settle:
-;;;
-;;;   1. Import bridge.libalien_ml_rt_session_cmd, and keep one command state
-;;;      plus the two directory paths per session. The extension blocks on slot
-;;;      zero are the natural home, since destroy already frees them, but the
-;;;      session directory itself has to be removed there too.
-;;;   2. In dispatch and dispatch-b, before the unsupported fallthrough, split
-;;;      at most 18 argument tokens and call bridge-session-line with the facts
-;;;      read from the session header. A nil answer means the verb isn't ours,
-;;;      so the existing fallthrough still speaks for it.
-;;;   3. Store the returned state and hand the line to emit-dispatched, which
-;;;      already gives post-dispatch replies the right overflow text. SLOT_INFO
-;;;      needs the registry's tensor lookup, so it arrives as a callback.
-;;;
-;;; That isn't quite three lines, and step 1 is the reason: without directories
-;;; INFO would have to invent paths, which is worse than refusing it.
-
+;;; The core exports supply the facts honestly. Creation makes a real cache
+;;; directory and session directory through wire.cache_dir and
+;;; wire.session_dir, in the C order, and destroy removes the session folder
+;;; after its deleters run. Thread counts are zero, because the bridge starts
+;;; no worker pool. Peak bytes live in the session block and rise on every
+;;; tensor installation, so tensors uploaded and freed between two INFO lines
+;;; still count, while the pool cap travels through the header word the direct
+;;; ABI already owns.
 (module bridge.libalien_ml_rt_session_cmd
   (import wire.daemon_info_telemetry :as info)
   (import str :as s)
   (export BridgeSessionFacts BridgeCmdState make-bridgesessionfacts make-bridgecmdstate bridge-cmd-new bridge-session-verbs
           bridge-session-verb? bridge-session-info bridge-session-cmd bridge-session-line
-          bridge-slot-info bridge-cmd-peak bridge-cmd-deterministic? bridge-cmd-pool-cap)
+          bridge-slot-info bridge-cmd-peak bridge-cmd-deterministic? bridge-cmd-tf32? bridge-cmd-pool-cap)
 
   ;; What the caller knows about one live CPU session when a line arrives.
   ;; Handles and bytes count slot tensors only, since the bridge keeps no
@@ -78,6 +62,10 @@
 
   ;; Whether fixed-order reductions are on.
   (def bridge-cmd-deterministic? ((st BridgeCmdState)) -> bool (bridgecmdstate-deterministic st))
+
+  ;; Whether TF32 arithmetic is on. A CPU session records the switch even
+  ;; though no CPU kernel reads it, exactly as the C session does.
+  (def bridge-cmd-tf32? ((st BridgeCmdState)) -> bool (bridgecmdstate-tf32 st))
 
   ;; The configured pool cap in bytes, where zero means unbounded.
   (def bridge-cmd-pool-cap ((st BridgeCmdState)) -> int (bridgecmdstate-pool-cap st))

@@ -16,10 +16,15 @@
 ;;; for real and every named group reads as inactive, exactly as the adapter
 ;;; already decided. Disposal lives here for the same reason: only the entry
 ;;; point can see both registries before either one goes terminal.
-;;; [A] Bridge policy: work that only exists as a daemon verb stays unavailable, because the
-;;; dispatcher here has no verbs beyond the control ones. Paged attention and QGEMM steps,
-;;; compiled plans and extension batches therefore fail closed after their arguments and
-;;; session check out, exactly as the DLPack plan entries already do. CUDA graphs report
+;;; The entry point also supplies the tensor RPC adapter to the core dispatcher, which
+;;; can't import it back. That is what lets a client upload weights through the direct
+;;; ABI, run GEMM_EPI by RPC on those handles, and download the result, with INFO and
+;;; the other session commands answered by the core itself.
+;;; [A] Bridge policy: stateful daemon work stays unavailable, because a transient
+;;; tensor state can't carry plans, epochs, blobs or dynamic tables. Paged attention
+;;; and QGEMM steps, compiled plans and extension batches therefore fail closed after
+;;; their arguments and session check out, exactly as the DLPack plan entries already
+;;; do. CUDA graphs report
 ;;; what a CPU session reports in C, and preparing a CUDA engine is a validated no-op.
 ;;; Diagnostics keep the core bridge's rule of one static text per status.
 (module bridge.libalien_ml_rt_cpu_exports
@@ -27,6 +32,7 @@
   (import bridge.libalien_ml_rt_dw_exports :as dw)
   (import bridge.libalien_ml_rt_dw_ffi :as dwffi)
   (import bridge.libalien_ml_rt_ops_collectives :as col)
+  (import bridge.libalien_ml_rt_rpc_dispatch :as rpc)
   (import cuda_ffi_ops_bridge :as ops)
   (import dist_nccl_core :as dist)
   (import cuda_shampoo_core :as sc)
@@ -431,13 +437,18 @@
           (if (= (car found) 0) (b/bridge-status r -1)
             (progn (drop-block st found) 0))))))
 
-  ;; ---- The line protocol and the verbs that aren't here ----
+  ;; ---- The line protocol, with the tensor verbs supplied here ----
+
+  ;; exec_cmd in the shipped library. The core owns the framing and the session
+  ;; commands, while only this entry point can see the tensor adapter beside it.
+  (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
+    (b/bridge-exec-cmd rpc/bridge-rpc-owned? rpc/bridge-rpc-dispatch token cmd n dst cap))
 
   ;; One V1 request line, byte for byte as exec_cmd answers it, with its length published
   ;; only once the session was live and SHUTDOWN reported apart from OK.
   (def- ffi-rpc ((token int) (cmd int) (n int) (dst int) (cap int) (out-len int)) -> i64 !ffi
     (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0) (= out-len 0)) (b/bridge-fail-outside -1)
-      (let ((rc (b/bridge-exec-mode token cmd n dst cap nil)))
+      (let ((rc (b/bridge-exec-mode rpc/bridge-rpc-owned? rpc/bridge-rpc-dispatch token cmd n dst cap nil)))
         (cond
           ((fx>= rc 1000000) (ffi-write-u64 out-len 0 (fx- rc 1000000)) 1)
           ((fx>= rc 0) (ffi-write-u64 out-len 0 rc) 0)
@@ -2425,6 +2436,7 @@
   ;; status rather than crossing the boundary, and the registry lock comes off either way.
 
   (export-c "alien_ml_ffi_rpc" ffi-rpc ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_exec_cmd" ffi-exec ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64)) -> i64 :on-error -12)
   (export-c "alien_ml_ffi_upload_f32" ffi-upload-f32 ((st c-ptr) (src c-ptr) (n i64) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_upload_f32_from_f64" ffi-upload-f32-from-f64 ((st c-ptr) (src c-ptr) (n i64) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_write" ffi-write ((st c-ptr) (h u64) (src c-ptr) (n u64)) -> i32 :on-error -12)

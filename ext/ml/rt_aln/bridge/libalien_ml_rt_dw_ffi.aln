@@ -342,7 +342,7 @@
   ;; the core teardown, and imported deleters only after the lock comes off.
   ;; A successful destroy records status 0, like every other successful call,
   ;; so last_error no longer reports the failure that came before it.
-  (def bridge-dw-destroy ((token int)) -> i64 !ffi
+  (def bridge-dw-destroy ((token int)) -> i64 (!fs !fs-ro !ffi)
     (let ((done (with-registry r -12
                   (let ((st (b/bridge-lookup-session r token)))
                     (if (= st 0) (b/bridge-status r -3)

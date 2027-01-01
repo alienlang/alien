@@ -38,8 +38,10 @@
   (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536")) ((equal mode "os") '("-Os")) (t '("-O2"))))
 
 ;; Compile the hidden Typed Alien-S leaf and link the entry points as a single DSO. Disposal
-;; belongs to the shipped entry point, which also sees the stream registry, so this core-only
-;; library spells it through a tiny entry that calls the core half directly.
+;; belongs to the shipped entry point, which also sees the stream registry, and exec_cmd
+;; lives there too because only that entry can supply the tensor verbs. This core-only
+;; library therefore spells both through a tiny entry: disposal calls the core half
+;; directly, and exec_cmd runs the core dispatcher with no tensor adapter beside it.
 (def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str (!exec !fs)
   (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so"))
          (entry (sh/path-join wd "core_entry.aln")))
@@ -47,7 +49,12 @@
       (cat "(module core_bridge_entry\n"
            "  (import bridge.libalien_ml_rt_exports :as b)\n"
            "  (def- dispose () -> i64 !ffi (b/bridge-dispose))\n"
-           "  (def- destroy ((st int)) -> i64 !ffi (b/bridge-destroy st))\n"
+           "  (def- destroy ((st int)) -> i64 (!fs !fs-ro !ffi) (b/bridge-destroy st))\n"
+           "  (def- no-verbs ((verb str)) -> bool nil)\n"
+           "  (def- no-line ((r int) (st int) (req int) (verb str) (args (list str))) -> (? str) !ffi nil)\n"
+           "  (def- exec ((st int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi\n"
+           "    (b/bridge-exec-cmd no-verbs no-line st cmd n dst cap))\n"
+           "  (export-c \"alien_ml_ffi_exec_cmd\" exec ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64)) -> i64 :on-error -12)\n"
            "  (export-c \"alien_ml_ffi_destroy\" destroy ((st c-ptr)) -> i32 :on-error -12)\n"
            "  (export-c \"alien_ml_bridge_dispose\" dispose () -> i32 :on-error -12))\n"))
     (checked-output

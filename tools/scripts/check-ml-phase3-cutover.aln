@@ -115,7 +115,7 @@
     (cons "ext/ml/rt_aln/bridge"
       (cat "libalien_ml_rt_cpu_exports.aln libalien_ml_rt_cpu_storage.als libalien_ml_rt_dw_exports.aln "
            "libalien_ml_rt_dw_ffi.aln libalien_ml_rt_dw_sret.als libalien_ml_rt_exports.aln libalien_ml_rt_ops_collectives.aln "
-           "libalien_ml_rt_ops_exports.aln libalien_ml_rt_storage.aln"))
+           "libalien_ml_rt_ops_exports.aln libalien_ml_rt_rpc_dispatch.aln libalien_ml_rt_session_cmd.aln libalien_ml_rt_storage.aln"))
     (cons "ext/ml/rt_aln/builder"
       (cat "abba_stats.aln diff_oracle.aln runtime_build.aln runtime_build_elf.aln runtime_build_pure.aln "
            "so_contract_gate.aln valgrind_gate.aln"))

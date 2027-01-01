@@ -21,8 +21,11 @@
 ;;; in that same word belongs with the import itself. Blocks whose tensor the direct
 ;;; ABI freed are swept only once they could outnumber the live tensors, so a long-lived
 ;;; server that frees every intermediate doesn't accumulate them and the sweep stays
-;;; amortized O(1) per result. Slot zero at +88 holds the block count; +64, +72, +80, +112
-;;; and +120 already belong to pinned blocks, Shampoo states and the line buffer.
+;;; amortized O(1) per result. The count lives in the core's session block, because
+;;; slot zero itself is full: +64, +72, +80, +88, +96, +104, +112 and +120 already
+;;; belong to pinned blocks, Shampoo states, the data stream and its poison flag, that
+;;; session block, and the line buffer. An earlier draft of this adapter put the count
+;;; at +88, which would have overwritten a live stream on the first shaped result.
 ;;;
 ;;; What runs here is every stateless CPU tensor verb the daemon's cpu/ modules implement:
 ;;;   cpu.compat_tensor_quant   ALLOC, GEMM_EPI, BMM_EX, EW_CHAIN, LAYERNORM_*, the quant
@@ -50,13 +53,14 @@
 ;;; allows both, and "0" for a GEMM beta input. The compat family's "h:" prefix works only
 ;;; there, because cpu.ops never accepted it.
 ;;;
-;;; Wiring this in takes one call from a dispatcher that already holds the registry lock and
-;;; has validated the session:
-;;;   (rpc/bridge-rpc-dispatch r st req verb args)  ; a reply line, or nil when not owned
-;;; The caller keeps framing, so line caps, large raw lines and reply overflow keep the
-;;; contract libalien_ml_rt_exports.aln already implements and tests. bridge-rpc-call and
-;;; bridge-rpc-line are the standalone forms for tests: they take the lock, refuse a closed
-;;; session with -3, and parse one bounded V1 line, but they don't replace that framing.
+;;; The core dispatcher can't import this module, because this module imports the core
+;;; registry, so the shipped CPU entry point passes bridge-rpc-owned? and
+;;; bridge-rpc-dispatch into that dispatcher as its one extended handler. The core keeps
+;;; framing, so line caps, large raw lines and reply overflow keep the contract
+;;; libalien_ml_rt_exports.aln already implements and tests, and it only splits arguments
+;;; for a verb one of its layers runs. bridge-rpc-call and bridge-rpc-line stay as the
+;;; standalone forms for tests: they take the lock, refuse a closed session with -3, and
+;;; parse one bounded V1 line, but they don't replace that framing.
 ;;; Kernels run under the registry lock, exactly as the CPU bridge's typed kernels do, and
 ;;; no foreign code runs under it. That's also why FREE refuses an imported tensor: its
 ;;; deleter belongs outside the lock, where the direct ABI already runs it. Results are
@@ -194,9 +198,9 @@
   ;; sweep then retires at least as many blocks as it walks past live ones, which keeps the
   ;; cost amortized O(1) per result instead of O(live tensors) per request.
   (def- maybe-sweep ((st int)) -> nil !ffi
-    (let ((blocks (ffi-read-i64-fx st 88)) (live (ffi-read-i64-fx st 24)))
+    (let ((blocks (b/bridge-shape-count st)) (live (ffi-read-i64-fx st 24)))
       (if (fx<= blocks (fx+ (fx* live 2) 64)) nil
-        (progn (ffi-write-i64 st 88 (sweep-shapes st (ffi-read-ptr st 64) 0 0)) nil))))
+        (progn (b/bridge-set-shape-count st (sweep-shapes st (ffi-read-ptr st 64) 0 0)) nil))))
 
   ;; A shape block for a result, or zero when the shape is flat. The block isn't linked yet,
   ;; because the tensor it describes doesn't exist until the buffer is adopted.
@@ -217,7 +221,7 @@
       (progn (ffi-write-i64 node 24 h)
              (ffi-write-ptr node 0 (ffi-read-ptr st 64))
              (ffi-write-ptr st 64 node)
-             (ffi-write-i64 st 88 (fx+ (ffi-read-i64-fx st 88) 1))
+             (b/bridge-set-shape-count st (fx+ (b/bridge-shape-count st) 1))
              (ffi-write-ptr st (fx+ off 56) node)
              nil)))
 
@@ -381,6 +385,7 @@
               (ffi-write-ptr st (fx+ off 8) data)
               (ffi-write-i64 st (fx+ off 16) n)
               (ffi-write-i64 st 32 (fx+ (ffi-read-i64-fx st 32) bytes))
+              (b/bridge-observe-peak st)
               (link-shape st off h (cdr block))
               (rt/ok-val h)))))))
 

@@ -205,7 +205,7 @@
   (export SessionHandle sessionhandle-path sessionhandle-dir-fd sessionhandle-lock-fd
           sessionhandle-creator-pid sessionhandle-dev sessionhandle-ino
           plain-path-p traverse-flags host-traverse-flags dir-read-flags proc-dir-flags
-          lock-open-flags lock-create-flags link-pin-flags acl-scan link-bad entries-status open-dir session-dir remove-dir same-mount-p sweep-lock-flags list-entries abort-created pin-owned-dir finish-session host-aarch64 elf-aarch64-p mount-id-of-fd restore-lock created-dir-p)
+          lock-open-flags lock-create-flags link-pin-flags acl-scan link-bad entries-status open-dir session-dir remove-dir remove-dir-fields same-mount-p sweep-lock-flags list-entries abort-created pin-owned-dir finish-session host-aarch64 elf-aarch64-p mount-id-of-fd restore-lock created-dir-p)
   (import str :as s)
 
   ;; One live session, and the only record of it anywhere. dir-fd is the descriptor
@@ -1650,6 +1650,14 @@
                          (= (at info 3) (sessionhandle-ino h))))
              (cons 'err "session descriptor no longer names the session folder, so nothing was closed or removed")
              (remove-checked h a64))))))
+
+  ;; Removes a session whose handle fields a trusted caller kept in foreign
+  ;; memory, as a C ABI bridge must when any thread may destroy the session.
+  ;; The constructor stays private, and remove-dir proves the process and
+  ;; inode before it touches anything, so this is not a path-only removal.
+  (def remove-dir-fields ((path str) (dir-fd i64) (lock-fd i64) (pid i64) (dev int) (ino int))
+    -> (pair sym any) (!fs !fs-ro !ffi)
+    (remove-dir (make-sessionhandle path dir-fd lock-fd pid dev ino)))
 
   ;; A hidden replacement lock under dir-fd, as #(fd name), with fd -1 when no
   ;; name could be created. The name carries the process id, the attempt, and

@@ -39,23 +39,15 @@
   (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536"))
         ((equal mode "os") '("-Os")) (t '("-O2"))))
 
-;; The test entry point: the real CPU bridge plus the tensor RPC adapter, exposed under a
-;; test-only name so the exact ML symbol surface below still judges the production exports.
-;; Production wiring calls bridge-rpc-dispatch from inside the core framing instead.
+;; The test entry point: the real CPU bridge, plus one test-only verb count so a
+;; handler that lands without a signature shows up here. Every line below runs
+;; through the production alien_ml_ffi_rpc and alien_ml_ffi_exec_cmd exports.
 (def- rpc-entry () -> str
   (cat "(module bridge_rpc_test_entry\n"
     "  (import bridge.libalien_ml_rt_cpu_exports)\n"
     "  (import bridge.libalien_ml_rt_rpc_dispatch :as rpc)\n"
-    "  ;; One V1 line through the adapter, in the shape alien_ml_ffi_rpc already uses.\n"
-    "  (def- line ((token int) (cmd int) (n int) (dst int) (cap int) (out int)) -> i64 !ffi\n"
-    "    (let ((r (rpc/bridge-rpc-line token (ffi-read-str cmd n))))\n"
-    "      (if (fx< (car r) 0) (car r)\n"
-    "        (let ((m (len (cdr r))))\n"
-    "          (if (> m cap) -4\n"
-    "            (progn (ffi-write-bytes dst m (cdr r)) (ffi-write-u64 out 0 m) 0))))))\n"
     "  ;; How many verbs the adapter runs, so a handler without a signature shows up here.\n"
     "  (def- verb-count () -> i64 (length (rpc/bridge-rpc-verb-names)))\n"
-    "  (export-c \"bridge_rpc_test_line\" line ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)\n"
     "  (export-c \"bridge_rpc_test_verb_count\" verb-count () -> i32))\n"))
 
 ;; Compile the hidden storage leaf, then the CPU entry point that imports the core bridge.
@@ -2112,24 +2104,24 @@
 
 
 ;; ---- Tensor RPC over the bridge table ----
-;; The adapter isn't wired into alien_ml_ffi_rpc yet, so these calls enter through the
-;; test-only symbol beside the real exports. Everything else is production code: the direct
-;; ABI uploads and downloads, the cpu/ handlers compute, and the bridge owns every tensor.
+;; Everything here is production code in the shipped library: the core frames the
+;; line and answers the session commands, the direct ABI uploads and downloads,
+;; the cpu/ handlers compute, and the bridge owns every tensor.
 
-;; One adapter line, returning its status and reply.
+;; One RPC line through the real export, returning its status and reply.
 (def- rpc-line ((lib int) (st int) (buf int) (line str)) -> (pair i64 str) !ffi
   (let ((cmd (at-off buf 32768)) (dst (at-off buf 40960)) (cell (at-off buf 8192)))
     (ffi-write-bytes cmd (len line) line)
     (ffi-write-u64 cell 0 0)
     (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32)
-                (lookup lib "bridge_rpc_test_line") st cmd (len line) dst 4096 cell)))
+                (lookup lib "alien_ml_ffi_rpc") st cmd (len line) dst 8192 cell)))
       (cons rc (if (fx< rc 0) "" (ffi-read-str dst (ffi-read-u64 cell 0)))))))
 
 ;; The reply to one adapter line, failing the suite on a transport status.
 (def- rpc-reply ((lib int) (st int) (buf int) (line str)) -> str !ffi
   (let ((r (rpc-line lib st buf line)))
     (if (fx= (car r) 0) (cdr r)
-      (error (cat "rpc adapter status " (str (car r)) " for " line)))))
+      (error (cat "rpc status " (str (car r)) " for " line)))))
 
 ;; Tokens of an OK reply after its header.
 (def- ok-tokens ((reply str)) -> (list str)
@@ -2294,8 +2286,8 @@
                 (err-code? (rpc-reply lib st buf "V1 1 FROBNICATE 1") "ERR_UNSUPPORTED")
                 (err-code? (rpc-reply lib st buf "V1 1 MATMUL 1 2") "ERR_UNSUPPORTED")
                 (err-code? (rpc-reply lib st buf "V1 1 FILE_READ /tmp/x 0 f32 1") "ERR_UNSUPPORTED")
-                (err-code? (rpc-reply lib st buf "V1 1 PING") "ERR_UNSUPPORTED"))
-      "malformed lines and arity parse-fail, while unowned names stay unsupported")
+                (equal (rpc-reply lib st buf "V1 1 PING") "OK 1 PONG\n"))
+      "malformed lines and arity parse-fail, unowned names stay unsupported, and PING still answers")
     (check (and (err-code? (rpc-reply lib st buf "V1 1 CLONE 999999") "ERR_STALE_HANDLE")
                 (err-code? (rpc-reply lib st buf (cat "V1 1 CLONE " (str foreign)))
                            "ERR_STALE_HANDLE")
@@ -2330,13 +2322,134 @@
                   (fx= (destroy lib st) 0) (fx= (destroy lib other) 0))
         "a closed or unknown session answers -3, exactly as the core dispatcher does"))))
 
+
+;; One exec_cmd line through the real export, bare or framed.
+(def- exec-reply ((lib int) (st int) (buf int) (line str)) -> str !ffi
+  (let ((cmd (at-off buf 32768)) (dst (at-off buf 40960)))
+    (ffi-write-bytes cmd (len line) line)
+    (let ((n (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64)
+               (lookup lib "alien_ml_ffi_exec_cmd") st cmd (len line) dst 8192)))
+      (if (fx< n 0) (error (cat "exec_cmd status " (str n) " for " line))
+        (ffi-read-str dst n)))))
+
+;; The value of one INFO field, found by its exact key.
+(def- info-field ((toks (list str)) (key str)) -> str
+  (cond ((null toks) "")
+        ((s/starts-with (car toks) (cat key "=")) (sub (car toks) (fx+ (len key) 1) (len (car toks))))
+        (t (info-field (cdr toks) key))))
+
+;; One INFO reply as its tokens, header included.
+(def- info-tokens ((lib int) (st int) (buf int)) -> (list str) !ffi
+  (s/split-ws (rpc-reply lib st buf "V1 9 INFO")))
+
+;; A token repeated n times, for the token-cap rows.
+(def- repeated ((tok str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeated tok (fx- n 1) (cat acc " " tok))))
+
+;; One RPC line padded with spaces past the hosted threshold, so the raw
+;; dispatcher has to split its arguments without copying the whole line.
+(def- large-reply ((lib int) (st int) (buf int) (prefix str)) -> str !ffi
+  (let* ((line (c-calloc 1 16384)) (dst (at-off buf 40960)) (cell (at-off buf 8192)))
+    (ffi-memset line 32 16384)
+    (ffi-write-bytes line (len prefix) prefix)
+    (ffi-write-u64 cell 0 0)
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                (lookup lib "alien_ml_ffi_rpc") st line 16384 dst 8192 cell)))
+      (c-free line)
+      (if (fx= rc 0) (ffi-read-str dst (ffi-read-u64 cell 0))
+        (error (cat "large rpc status " (str rc)))))))
+
+;; INFO and the session commands on a real session: directories creation made,
+;; counters the direct ABI moved, a pool cap both surfaces share, and a folder
+;; destroy removes while the shared cache stays.
+(def- check-rpc-session ((lib int) (buf int)) -> nil (!ffi !io !fs-ro)
+  (let* ((st (open-cpu lib)) (toks (info-tokens lib st buf))
+         (dir (info-field toks "session_dir")) (cache (info-field toks "cache_dir")))
+    (check (and (fx= (length toks) 125) (equal (car toks) "OK") (equal (cadr toks) "9")
+                (equal (info-field toks "backend") "cpu")
+                (equal (info-field toks "cpu_fused") "1")
+                (equal (info-field toks "active_handles") "0")
+                (equal (info-field toks "peak_bytes") "0")
+                (equal (info-field toks "cpu_threads") "0")
+                (equal (info-field toks "pool_threads") "0")
+                (sh/dir-p dir) (sh/dir-p cache) (not (equal dir cache))
+                (sh/file-p (cat dir "/.lock")))
+      "INFO carries all 123 fields and the real directories creation made")
+    (let ((h (f32-tensor lib st buf '(1.0 2.0 3.0 4.0))))
+      (free-handle lib st h)
+      (let ((after (info-tokens lib st buf)))
+        (check (and (equal (info-field after "active_bytes") "0")
+                    (equal (info-field after "peak_bytes") "16"))
+          "the peak covers a tensor uploaded and freed between INFO lines")))
+    (check (and (equal (rpc-reply lib st buf "V1 2 VERSION") "OK 2 1.0.0\n")
+                (equal (exec-reply lib st buf "VERSION") "OK 1 1.0.0\n")
+                (equal (rpc-reply lib st buf "V1 2 SET_DETERMINISTIC 1") "OK 2\n")
+                (equal (rpc-reply lib st buf "V1 2 SET_TF32 1") "OK 2\n")
+                (err-code? (rpc-reply lib st buf "V1 2 SET_TF32 2") "ERR_PARSE")
+                (equal (info-field (info-tokens lib st buf) "deterministic") "1"))
+      "VERSION and the switches answer on both spellings")
+    (rpc-reply lib st buf "V1 3 CU_POOL_CAP 16")
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (lookup lib "alien_ml_ctx_pool_stats") st buf)
+    (check (and (= (ffi-read-u64 buf 8) 16777216)
+                (fx= (call-c-fn (c-fn (c-ptr u64) -> i32)
+                       (lookup lib "alien_ml_ctx_set_pool_cap_mb") st 2) 0)
+                (equal (info-field (info-tokens lib st buf) "cu_pool_cap_bytes") "2097152")
+                (s/contains (rpc-reply lib st buf "V1 3 CU_POOL_STATS") "cu_pool_cap_bytes=2097152")
+                (s/starts-with (rpc-reply lib st buf "V1 3 CU_POOL_TRIM") "OK 3 freed_bytes=0 "))
+      "the pool cap is one word, whichever surface sets it")
+    (check (and (equal (rpc-reply lib st buf "V1 4 RESET_PEAK") "OK 4\n")
+                (equal (info-field (info-tokens lib st buf) "peak_bytes") "0")
+                (fx= (length (s/split-ws (rpc-reply lib st buf (cat "V1 4 INFO" (repeated "x" 253 ""))))) 125)
+                (err-code? (rpc-reply lib st buf (cat "V1 4 INFO" (repeated "x" 254 ""))) "ERR_PARSE")
+                (err-code? (rpc-reply lib st buf (cat "V1 4 FROBNICATE" (repeated "x" 300 "")))
+                           "ERR_UNSUPPORTED")
+                (s/contains (rpc-reply lib st buf (cat "V1 4 SLOT_INFO" (repeated "1" 100 ""))) "1..16"))
+      "RESET_PEAK lowers to live, and token caps belong to owned verbs only")
+    (let* ((x (f32-tensor lib st buf '(1.0 2.0 3.0 4.0)))
+           (w (f32-tensor lib st buf '(1.0 0.0 0.0 1.0)))
+           (large (large-reply lib st buf
+                    (cat "V1 5 GEMM_EPI none " (str x) " " (str w) " none none 2 2 2 0 0")))
+           (y (ok-handle large)))
+      (check (and (f32s-exact? lib st y buf '(1.0 2.0 3.0 4.0))
+                  (fx= (length (s/split-ws (large-reply lib st buf "V1 5 INFO"))) 125)
+                  (f32s-exact? lib st (ok-handle (exec-reply lib st buf (cat "CLONE " (str y))))
+                               buf '(1.0 2.0 3.0 4.0)))
+        "raw lines past the hosted threshold run GEMM_EPI and INFO, and exec_cmd clones"))
+    (let ((other (open-cpu lib)))
+      (check (and (not (equal (info-field (info-tokens lib other buf) "session_dir") dir))
+                  (fx= (destroy lib other) 0))
+        "each session gets its own folder"))
+    (check (and (fx= (destroy lib st) 0) (not (sh/dir-p dir)) (sh/dir-p cache))
+      "destroy removes the session folder and leaves the shared cache")))
+
+;; A live data stream beside a shaped RPC result. Slot zero at +88 is the
+;; stream, so a shape count kept there would overwrite it on the first GEMM.
+(def- check-rpc-dw ((lib int) (buf int) (path str)) -> nil (!ffi !io)
+  (dw-config! buf)
+  (let* ((st (open-cpu lib)) (_opened (dw-open lib st buf path))
+         (id (ffi-read-u64 (at-off buf 2560) 0)))
+    (dw-targets! lib st buf)
+    (let* ((x (f32-tensor lib st buf '(1.0 2.0 3.0 4.0)))
+           (w (f32-tensor lib st buf '(1.0 0.0 0.0 1.0)))
+           (y (rpc-op lib st buf
+                (cat "GEMM_EPI none " (str x) " " (str w) " none none 2 2 2 0 0"))))
+      (check (and (> id 0) (f32s-exact? lib st y buf '(1.0 2.0 3.0 4.0))
+                  (equal (rpc-reply lib st buf (cat "V1 6 SHAPE " (str y))) "OK 6 2,2\n")
+                  (fx= (dw-next lib st id buf 20000) 0)
+                  (fx= (call-c-fn (c-fn (c-ptr u64) -> i32)
+                         (lookup lib "alien_ml_ffi_dw_close") st id) 0)
+                  (fx= (destroy lib st) 0))
+        "a shaped RPC result and a live data stream share one session"))))
+
 ;; Every family the adapter claims, counted from the handlers' own tables.
-(def- check-rpc-dispatch ((lib int) (buf int)) -> nil (!ffi !io)
+(def- check-rpc-dispatch ((lib int) (buf int) (path str)) -> nil (!ffi !io !fs-ro)
   (check (fx= (call-c-fn (c-fn () -> i32) (lookup lib "bridge_rpc_test_verb_count")) 113)
     "the adapter runs 113 tensor verbs and no session or stateful name")
+  (check-rpc-session lib buf)
   (check-rpc-serve lib buf)
   (check-rpc-tensors lib buf)
-  (check-rpc-refusals lib buf))
+  (check-rpc-refusals lib buf)
+  (check-rpc-dw lib buf path))
 
 
 ;; Open with RTLD_NOW so missing imports cannot pass silently.
@@ -2625,7 +2738,7 @@
     (check-collectives lib st buf)
     (check-dw lib buf path)
     (check-r2-perf lib buf)
-    (check-rpc-dispatch lib buf)
+    (check-rpc-dispatch lib buf path)
     (check-destroy-clears-error lib)
     (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose")) 0))

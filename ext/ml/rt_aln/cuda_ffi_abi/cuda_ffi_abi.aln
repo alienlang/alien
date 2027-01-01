@@ -322,7 +322,7 @@
   ;; Reads a struct of n bytes: load, decode, then check. Pass abi-any as the check when C looks up the tensor
   ;; handles before it validates the options, so that a stale handle still wins.
   (def (abi-read m a !e :where (AbiMemOps m !e))
-       ((mem m) (p int) (n i64) (null-text str) (dec (fn (str) a)) (chk (fn (a) (Result a AbiErr))))
+       ((mem m) (p int) (n i64) (null-text str) (dec (fn (str) a !pure)) (chk (fn (a) (Result a AbiErr) !pure)))
        -> (Result a AbiErr) !e
     (match (abi-load mem p n null-text)
       ((Err e) (Err e))
@@ -330,7 +330,7 @@
 
   ;; Writes struct value v: NULL check, range check, field check, then one store. A refusal leaves memory alone.
   (def (abi-write m a !e :where (AbiMemOps m !e))
-       ((mem m) (p int) (null-text str) (v a) (enc (fn (a) (Result str AbiErr))) (chk (fn (a) (Result a AbiErr))))
+       ((mem m) (p int) (null-text str) (v a) (enc (fn (a) (Result str AbiErr) !pure)) (chk (fn (a) (Result a AbiErr) !pure)))
        -> (Result m AbiErr) !e
     (if (= p 0)
       (abi-fail -1 null-text)
