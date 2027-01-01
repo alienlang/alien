@@ -556,6 +556,9 @@
           (eq "durable rejects drive path" (dw/write-atomic-durable "C:/x" "bad" 384) 0)
           (eq "durable rejects backslash" (dw/write-atomic-durable "a\\b" "bad" 384) 0)
           (eq "durable rejects symlink" (dw/write-atomic-durable lnk "bad" 384) 0)
+          (eq "durable rejects dangling symlink" (dw/write-atomic-durable dangling "bad" 384) 0)
+          (eq "durable rejects FIFO" (dw/write-atomic-durable fifo-p "bad" 384) 0)
+          (eq "durable leaves FIFO intact" (fxand (nth 2 (sys-lstat fifo-p)) 61440) 4096)
           (eq "durable rejects directory" (dw/write-atomic-durable td "bad" 384) 0)
           (do (sh/chmod "300" ro-dir))
           (eq-dac dac-read-ok "durable reports failed parent sync after rename"
@@ -955,6 +958,13 @@
 (def helper-write-atomic-big (dir) (!io !fs !exec !try)
   (sh/write-atomic (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
 
+;; Ask for 0666 in a subprocess with umask 0077 and report the installed permissions.
+(def helper-durable-mode (dir) (!fs !try)
+  (let ((path (sh/path-join dir "masked.txt")))
+    (if (fx= (dw/write-atomic-durable path "private" 438) 1)
+      (fxand (nth 2 (sys-stat path)) 511)
+      -1)))
+
 ;; Exercise short positional writes under the file-size limit.
 (def helper-durable-big (dir) (!io !fs !exec !try)
   (dw/write-atomic-durable (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
@@ -1132,6 +1142,7 @@
                      (list "b1") 5 nil (sh/path-join ab "w")
                      (list (sh/path-join ab "capw") (sh/path-join ab "cap.log"))))
              (ab-e (if (at r-ab 0) (car (at r-ab 1)) nil))
+             (mask-sh "umask 077; exec \"$0\" --call helper-durable-mode --args \"$1\"")
              (dur-sh "trap '' XFSZ; ulimit -f 8; exec \"$0\" --call helper-durable-big --args \"$1\"")
              (wa-sh "trap '' XFSZ; ulimit -f 8; exec \"$0\" --call helper-write-atomic-big --args \"$1\"")
              (wt-dir (sh/with-temp-dir "w1-lock"
@@ -1149,6 +1160,8 @@
               (len (s-lines (sh/read-file-or (sh/path-join ab "cap.log") ""))) 4)
           (eq "LOW29 oversized write-atomic fails"
               (at (sh/exec-cmd (list "/bin/sh" "-c" wa-sh self-bin (format-sexp (list wa))) "") 1) "nil\n")
+          (eq "durable creation respects umask"
+              (at (sh/exec-cmd (list "/bin/sh" "-c" mask-sh self-bin (format-sexp (list td))) "") 1) "384\n")
           (eq "durable fails on short write"
               (at (sh/exec-cmd (list "/bin/sh" "-c" dur-sh self-bin (format-sexp (list wa))) "") 1) "0\n")
           (eq "LOW29 no partial .tmp file left behind" (sys-readdir wa) (list "target.txt"))
