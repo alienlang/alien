@@ -656,15 +656,12 @@
                                        "--alien" al "--out-dir" cb-dir "--leaf" "mock_libcuda_fs") "")
                     bl))
              (cu-so (sh/path-join cb-dir "libmock_cuda.so"))
-             (cu-o (sh/path-join cb-dir "mock_libcuda_fs.o"))
              (cb-so (sh/path-join cb-dir "libmock_cublas.so"))
-             (cb-o (sh/path-join cb-dir "mock_libcublas_fs.o"))
              (drv-o (sh/path-join cb-dir "mock_cublas_driver.o"))
              (exe (sh/path-join cb-dir "mock_cublas_probe"))
              (rc1 (if (fx= (at blc 0) 0)
-                    (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
-                                       "ext/ml/mock_libcuda.c" cu-o "-o" cu-so "-ldl" "-lm") "")
+                    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                       "--out" cu-so "--alien" al "--alien-run" ar "--cc" cc) "")
                     blc))
              (rc2 (if (fx= (at rc1 0) 0)
                     (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" cb-so "--alien" al "--alien-run" ar) "")
@@ -698,12 +695,11 @@
                       (print-err (cat "[FAIL] mock_libcublas_fs Valgrind Memcheck (rc=" (str (at rv 0)) "): " (at rv 2)))
                       nil)))))))))))
 
-;; Builds ext/ml/mock_libcuda.c as a shared library. A failed step `prev` is passed on.
-(def- build-mock-cuda-so! ((prev (tuple i64 str str)) (cc str) (flags (list str)) (leaf-o str) (so str)) -> (tuple i64 str str) !exec
+;; Builds the Pure Alien mock libcuda through its shared builder, which reuses the leaf beside so. A failed step `prev` is passed on.
+(def- build-mock-cuda-so! ((prev (tuple i64 str str)) (ar str) (al str) (cc str) (so str)) -> (tuple i64 str str) !exec
   (if (not (fx= (at prev 0) 0)) prev
-    (sh/exec-cmd (append (cons cc flags)
-                         (list "-std=c11" "-g" "-ffp-contract=off" "-fstack-protector-all" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" leaf-o "-o" so "-ldl")) "")))
+    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                       "--out" so "--alien" al "--alien-run" ar "--cc" cc) "")))
 
 ;; Links the driver objects drv with the mock library so and its leaf object, and runs the result. A position-independent
 ;; executable has its heap above 4 GiB, so a kernel that reads a count from half of an address gets a large one and crashes.
@@ -713,9 +709,27 @@
     (let ((r (sh/exec-cmd (cons cc (append drv (list "-pie" leaf-o so "-o" exe "-ldl" "-lm" "-lpthread"))) "")))
       (if (fx= (at r 0) 0) (sh/exec-cmd (list exe) "") r))))
 
-;; Builds mock_libcuda.so + mock_libcuda_fs.o and runs w23_pure_drivers/mock_cuda.als against them natively, against a
-;; library whose C part has trapping UBSan (the driver and the leaves have none), and under Memcheck and Helgrind. The native
-;; run must see the library's allocations, or it wouldn't check the scratch sizes.
+;; Helgrind suppressions for the hosted Alien runtime inside the Pure Alien mock. Its library
+;; lock is an atomic spinlock Helgrind can't see, so the lock word itself and the thread-context
+;; count updated under it read as races when probe threads enter and leave the mock. Only those
+;; three runtime frames are named: a race in the mock's own state, the freestanding leaf or the
+;; driver still fails, which a run without this file confirmed by reporting nothing else.
+(def- helgrind-supp! ((dir str)) -> str !fs
+  (let ((path (sh/path-join dir "alien_rt_lib_lock.supp")))
+    (write-file path
+      (string-join
+        (list "{" "   alien_rt_lib_fork_lock" "   Helgrind:Race" "   fun:rt_lib_fork_lock" "}"
+              "{" "   alien_rt_lib_lock_release" "   Helgrind:Race" "   fun:rt_lib_lock_release" "}"
+              "{" "   alien_rt_lib_tc_count" "   Helgrind:Race" "   fun:rt_lib_tc_count_upd" "}" "")
+        "\n"))
+    path))
+
+;; Builds the Pure Alien mock libcuda + mock_libcuda_fs.o and runs w23_pure_drivers/mock_cuda.als against them natively
+;; and under Memcheck and Helgrind. The trapping-UBSan run of the C shim is dropped rather than replaced, since an
+;; uninstrumented Pure Alien library doesn't carry clang UBSan and a second native run wouldn't prove anything new;
+;; undefined behaviour inside the old shim's own C no longer gets trapped here. The native run must still see the
+;; library's allocations, or it wouldn't check the scratch sizes, and Valgrind still checks the probe's memory and races
+;; outside the hosted runtime lock that helgrind-supp! names.
 (def- run-mock-cuda-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((cu-dir (sh/path-join tmp "mock_cuda_probe"))
          (_m (sh/mkdir-p cu-dir))
@@ -725,15 +739,10 @@
          (cu-so (sh/path-join cu-dir "libmock_cuda.so"))
          (exe (sh/path-join cu-dir "mock_cuda_probe"))
          (drv (append (build-als! ar al cu-dir "mock_cuda" "mock_cuda_main") (build-als! ar al cu-dir "malloc_count" "-")))
-         (rc1 (build-mock-cuda-so! bl cc (list "-O2" "-fno-fast-math") cu-o cu-so))
-         (rn (run-mock-cuda-exe! rc1 cc drv cu-o cu-so exe))
-         (cl (sh/which "clang"))
-         (ub-so (sh/path-join cu-dir "libmock_cuda_ub.so"))
-         (rub (if (null cl) rn
-                (run-mock-cuda-exe! (build-mock-cuda-so! rn (str cl) (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") cu-o ub-so)
-                                    (str cl) drv cu-o ub-so (sh/path-join cu-dir "mock_cuda_probe_ub")))))
-    (if (not (and (fx= (at rub 0) 0) (s/contains (at rn 1) "MOCK_CUDA_OK scratch bytes checked") (s/contains (at rub 1) "MOCK_CUDA_OK")))
-      (progn (print-err (cat "[FAIL] mock_libcuda_fs native/UBSan probe (rc=" (str (at rub 0)) "): " (at rub 1) (at rub 2))) nil)
+         (rc1 (build-mock-cuda-so! bl ar al cc cu-so))
+         (rn (run-mock-cuda-exe! rc1 cc drv cu-o cu-so exe)))
+    (if (not (and (fx= (at rn 0) 0) (s/contains (at rn 1) "MOCK_CUDA_OK scratch bytes checked")))
+      (progn (print-err (cat "[FAIL] mock_libcuda_fs native probe (rc=" (str (at rn 0)) "): " (at rn 1) (at rn 2))) nil)
       (let ((vg (sh/which "valgrind")))
         (if (null vg)
           (progn
@@ -743,11 +752,11 @@
           (let* ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
                                      (list "--tool=memcheck" "--error-exitcode=99" "--leak-check=full" exe)) ""))
                  (rh (if (fx= (at rv 0) 0)
-                       (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp (list "--tool=helgrind" "--error-exitcode=98" exe)) "")
+                       (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp (list "--tool=helgrind" "--error-exitcode=98" (cat "--suppressions=" (helgrind-supp! cu-dir)) exe)) "")
                        rv)))
             (if (fx= (at rh 0) 0)
               (progn
-                (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe + Valgrind Memcheck & Helgrind (0 errors)")
+                (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe + Valgrind Memcheck & Helgrind (0 errors outside the hosted runtime lock)")
                 t)
               (progn
                 (print-err (cat "[FAIL] mock_libcuda_fs Valgrind Memcheck/Helgrind (rc=" (str (at rh 0)) "): " (at rh 2)))

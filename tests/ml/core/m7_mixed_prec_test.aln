@@ -357,7 +357,7 @@
     (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) (cat "ALIEN_ML_MOCK_CUDA_LOG=" cuda-log) "ALIEN_ML_NO_CUBLAS"
           (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so) (cat "ALIEN_ML_MOCK_CUBLAS_LOG=" cublas-log))))
 
-;; Resolves the C compiler and flags. In ABI-check mode the daemon and mocks use the same sanitizer runtime.
+;; Resolves the C compiler and flags. In ABI-check mode the daemon carries the sanitizers; the Pure Alien mocks stay uninstrumented, so that mode no longer puts both sides of the dynamically loaded ABI under clang UBSan.
 (def- mock-build-flags () -> (list str) !exec
   (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
     (if (and (stringp cc) (fx> (len cc) 0))
@@ -387,16 +387,26 @@
       (assert-true (cat "link mock NCCL DSO failed: " (at lr 2)) (fx= (at lr 0) 0)))
     out-so))
 
-;; Compiles one mock shared library from src (with optional extra object files) into out.
+;; The shared Pure Alien builder for a DSO source, or "" when src is still compiled as C.
+(def- mock-builder ((src str)) -> str
+  (cond
+    ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "ext/ml/kernels/build_mock_libcublas.aln")
+    ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "ext/ml/kernels/build_mock_libcuda.aln")
+    (t "")))
+
+;; Builds one mock shared library from src (with optional extra object files) into out. A Pure Alien builder reuses the leaf beside out and ignores extra, which names that same leaf.
 (def- build-mock-so-extra! ((out str) (src str) (extra (list str))) -> bool !exec
-  (let ((res (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out) "") (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) ""))))
+  (let* ((builder (mock-builder src))
+         (res (if (fx> (len builder) 0)
+                (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" builder "--out" out) "")
+                (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) ""))))
     (assert-true (cat "build " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
-;; Compiles freestanding leaf .o into (sh/dirname out) for the cuBLAS DSO or mock_libcuda.c; returns extra linker args.
+;; Compiles freestanding leaf .o into (sh/dirname out) for the cuBLAS or CUDA DSO; returns extra linker args.
 (def- cublas-extra-objs! ((src str) (out str)) -> (list str) (!fs-ro !exec)
   (let ((leaf (cond
                 ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
-                ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "mock_libcuda_fs")
                 (t ""))))
     (if (fx> (len leaf) 0)
       (let* ((dir (sh/dirname out))
@@ -415,7 +425,7 @@
   (print "[Gate M7-2] Mock CUDA + cublasGemmEx/cublasGemmStridedBatchedEx (bf16 & f16)...")
   (let* ((mock-cuda-so (sh/path-join tmpdir "mock_libcuda.so"))
          (mock-cublas-so (sh/path-join tmpdir "mock_libcublas.so"))
-         (_c1 (build-mock-so! mock-cuda-so "ext/ml/mock_libcuda.c"))
+         (_c1 (build-mock-so! mock-cuda-so "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
          (_c2 (build-mock-so! mock-cublas-so "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
          (cuda-log (sh/path-join tmpdir "m7_mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "m7_mock_cublas.log"))
@@ -495,7 +505,10 @@
          (argv (if shared-p
                  (append base (append (list "-fPIC" "-shared" "-o" out src) extra))
                  (append base (append (list src) (append extra w2f (list "-o" out "-pthread" "-ldl" "-lm"))))))
-         (res (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" out) "") (sh/exec-cmd argv ""))))
+         (builder (mock-builder src))
+         (res (if (fx> (len builder) 0)
+                (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" builder "--out" out) "")
+                (sh/exec-cmd argv ""))))
     (assert-true (cat "sanitizer build of " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
 ;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
@@ -561,7 +574,7 @@
              (nccl-so (sh/path-join tmpdir "mock_libnccl_pure.so"))
              (nccl-fs-o (build-mock-nccl-fs-obj! tmpdir))
              (_b0 (build-ubsan-artifact! clang "ext/ml/alien_ml_rt.c" rt-bin nil))
-             (_b1 (build-ubsan-artifact! clang "ext/ml/mock_libcuda.c" cuda-so t))
+             (_b1 (build-ubsan-artifact! clang "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln" cuda-so t))
              (_b2 (build-ubsan-artifact! clang "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" cublas-so t))
              (_b3 (build-ubsan-artifact-extra! clang "ext/ml/mock_libnccl.c" (list nccl-fs-o) nccl-so t))
              (launcher (build-ubsan-launcher! tmpdir rt-bin cuda-so cublas-so nccl-so))
@@ -1072,7 +1085,7 @@
       (assert-true "nccl log has f16 allreduce (datatype=6)" (strx/contains log-txt "ncclAllReduce count=4 datatype=6 op=0"))))
   ;; 5c. Post-preflight TCP ring fault must abort the process group on both ranks (zero stream corruption)
   (let ((cuda-so (sh/path-join tmpdir "mock_libcuda_m7_5c.so")))
-    (build-mock-so! cuda-so "ext/ml/mock_libcuda.c")
+    (build-mock-so! cuda-so "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")
     (check-tcp-post-preflight-abort! tmpdir rt-bin cuda-so "mock_tcp_dtoh_abort" "ALIEN_ML_MOCK_CUDA_FAIL_DTOH" 'allreduce)
     (check-tcp-post-preflight-abort! tmpdir rt-bin cuda-so "mock_tcp_oom_abort" "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" 'allgather))
   (print "  [OK] Gate M7-5 passed")
@@ -1082,7 +1095,7 @@
 ;; Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Builds both sides of the dynamically loaded ABI with sanitizers when ALIEN_ML_TEST_SAN_CC is set.
+;; Builds the daemon with sanitizers when ALIEN_ML_TEST_SAN_CC is set. The mocks it loads stay uninstrumented Pure Alien DSOs, as Gate M7-2b explains.
 (def- build-test-daemon! ((rt-bin str)) -> str (!fs !fs-ro !exec)
   (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
     (if (and (stringp cc) (fx> (len cc) 0))

@@ -337,7 +337,7 @@
 ;; Starts the mock-CUDA session, runs R1-R7 and R9, and checks the daemon exits cleanly with no reports.
 (def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((daemon (build-daemon! tmpdir))
-         (cuda-so (build-mock-so! (sh/path-join tmpdir "mock_libcuda.so") "ext/ml/mock_libcuda.c"))
+         (cuda-so (build-mock-so! (sh/path-join tmpdir "mock_libcuda.so") "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
          (cublas-so (build-mock-so! (sh/path-join tmpdir "mock_libcublas.so") "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
          (log-path (sh/path-join tmpdir "daemon_stderr.log"))
          (launcher (build-launcher! tmpdir (car daemon) cuda-so cublas-so log-path))

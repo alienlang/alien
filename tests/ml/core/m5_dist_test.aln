@@ -468,9 +468,8 @@
          (ccf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
          (_okf (assert-eq (cat "build mock_libcuda_fs for m5: " (at ccf 2)) 0 (at ccf 0)))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so "ext/ml/mock_libcuda.c"
-                                (sh/path-join tmpdir "mock_libcuda_fs.o")) ""))
+         (cc (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                "--out" cuda-so) ""))
          (_ok (assert-eq (cat "build mock_libcuda for m5: " (at cc 2)) 0 (at cc 0)))
          (l-ok (build-mock-cuda-dist-launcher! tmpdir "m5_cuda_ok" rt-bin cuda-so ""))
          (l-dtoh (build-mock-cuda-dist-launcher! tmpdir "m5_cuda_dtoh" rt-bin cuda-so "ALIEN_ML_MOCK_CUDA_FAIL_DTOH"))

@@ -6,12 +6,14 @@
   (import sh :as sh)
   (import ml_core_pure_helpers :only (check))
 
-  ;; Compiles one ext/ml mock driver library with -Wall -Wextra -Werror.
+  ;; Builds one ext/ml mock driver library. The CUDA and cuBLAS DSOs go through their shared
+  ;; Pure Alien builders, which reuse the leaf built beside the output; any other source is
+  ;; still compiled as C with -Wall -Wextra -Werror.
   (def build-mock-so! ((so str) (src str)) -> str (!fs-ro !exec)
     (let* ((dir (sh/dirname so))
            (leaf (cond
                    ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "mock_libcublas_fs")
-                   ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                   ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "mock_libcuda_fs")
                    (t "")))
            (extra (if (fx> (len leaf) 0)
                     (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
@@ -19,6 +21,12 @@
                       (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
                       (list (sh/path-join dir (cat leaf ".o"))))
                     nil))
-           (r (if (equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) "") (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src) extra) ""))))
+           (builder (cond
+                      ((equal src "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln") "ext/ml/kernels/build_mock_libcublas.aln")
+                      ((equal src "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln") "ext/ml/kernels/build_mock_libcuda.aln")
+                      (t "")))
+           (r (if (fx> (len builder) 0)
+                (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" builder "--out" so) "")
+                (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src) extra) ""))))
       (check (cat "build " so ": " (at r 2)) (fx= 0 (at r 0)))
       so)))

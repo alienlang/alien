@@ -487,17 +487,23 @@
          (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") "")))
     (assert-eq (cat "build mock_libcuda_fs.o: " (at rcu 2)) 0 (at rcu 0))
+    ;; The probe links the Pure Alien mock directly. CUDA_SUCCESS comes from the shared ABI
+    ;; header, while CUDA_ERROR_NOT_FOUND needs spelling out here because only the mock itself
+    ;; carried that driver-API constant, which also keeps the expected value independent of
+    ;; the implementation under test.
+    (let ((rm (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln" "--out-obj" (sh/path-join tmpdir "mock_libcuda.o")) "")))
+      (assert-eq (cat "build mock_libcuda.o: " (at rm 2)) 0 (at rm 0)))
     (run-probe! "mock cuModuleGetFunction checks .entry names" tmpdir "mock_entry_probe"
-                (list "-include" "ext/ml/mock_libcuda.c") (list cu-fs-o) nil))
+                (list "-include" "ext/ml/rt_device_abi.h" "-DCUDA_ERROR_NOT_FOUND=500")
+                (list (sh/path-join tmpdir "mock_libcuda.o") (sh/path-join tmpdir "mock_libcuda_storage.o") cu-fs-o) nil))
   (assert-eq "ptx_emit sanitizes cp" "k_cp" (pe/sanitize-kernel-name "cp"))
   (assert-eq "ptx_emit sanitizes mma" "k_mma" (pe/sanitize-kernel-name "mma"))
   (assert-eq "ptx_emit keeps ordinary names" "my_kernel" (pe/sanitize-kernel-name "my-kernel"))
   (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
          (abs-bin (let ((ap (sh/abs-path rt-bin))) (if (null ap) rt-bin ap)))
          (cuda-so (sh/path-join tmpdir "mock_libcuda_fixperf.so"))
-         (r-cu (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so "ext/ml/mock_libcuda.c"
-                                  (sh/path-join tmpdir "mock_libcuda_fs.o") "-lm") ""))
+         (r-cu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                  "--out" cuda-so) ""))
          (_c (assert-eq (cat "build mock libcuda: " (at r-cu 2)) 0 (at r-cu 0)))
          (launcher (build-env-launcher! tmpdir "rt_mock_cuda" abs-bin
                                         (list "ALIEN_ML_ALLOW_MOCK=1" "ALIEN_ML_NO_CUBLAS=1"

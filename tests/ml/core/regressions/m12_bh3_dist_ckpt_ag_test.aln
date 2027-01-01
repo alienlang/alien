@@ -471,14 +471,17 @@
     (if (fx= (at r 0) 0) t
       (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
 
-;; Builds the mock driver in dir with its Typed Alien-S leaf: cuBLAS from its Pure Alien DSO, the rest from ext/ml/NAME.c. Returns the path of the shared library.
+;; Builds the mock driver in dir with its Typed Alien-S leaf, through the Pure Alien builder for NAME. Returns the path of the shared library.
 (def- b12-mock! ((dir str) (name str)) -> str (!fs-ro !exec)
   (let ((so (sh/path-join dir (cat name "_b12.so"))) (leaf (cat name "_fs")))
     (b12-step! (cat "build of " leaf)
       (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir "--leaf" leaf))
     (b12-step! (cat "build of " name)
-      (if (equal name "mock_libcublas") (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so) (list (or (sh/which "cc") "cc") "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so (cat "ext/ml/" name ".c")
-            (sh/path-join dir (cat leaf ".o")))))
+      (list "./build/alien-run" "--lib-dir" "lib"
+            (cond ((equal name "mock_libcublas") "ext/ml/kernels/build_mock_libcublas.aln")
+                  ((equal name "mock_libcuda") "ext/ml/kernels/build_mock_libcuda.aln")
+                  (t (error (cat "no Pure Alien mock builder for " name))))
+            "--out" so))
     so))
 
 ;; B12: rt_dist_all_to_all and rt_dist_all_to_all_v must reject CUDA Graph capture without poisoning the session.

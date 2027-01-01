@@ -908,7 +908,7 @@
 (def- sh-squote ((p str)) -> str
   (cat "'" (strx/replace-all p "'" "'\\''") "'"))
 
-;; Builds a launcher that runs rt-bin against ext/ml/mock_libcuda.c; returns "" when cc is missing.
+;; Builds a launcher that runs rt-bin against the Pure Alien mock libcuda; returns "" when cc is missing, since the builder still needs it to link the Alien objects.
 ;; The launcher is a POSIX shell wrapper (ALIEN_ML_ALLOW_MOCK/ALIEN_ML_CUDA_LIB + exec), so no
 ;; embedded C driver is compiled for it.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!fs !fs-ro !exec !try)
@@ -919,8 +919,8 @@
              (r0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
              (_c0 (assert-true (cat "build mock_libcuda_fs.o: " (at r0 2)) (fx= (at r0 0) 0)))
-             (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
-                                    "-Iext/ml" "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) ""))
+             (r1 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                    "--out" so "--cc" cc) ""))
              (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
              (bin (sh/path-join tmpdir "mock_launch"))
              (src (cat "#!/bin/sh\nexec /usr/bin/env ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" (sh-squote so)

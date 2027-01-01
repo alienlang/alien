@@ -2,9 +2,10 @@
 ;;; argsort, top-k, FP8 matmul rounding, activations, embedding tables with concurrent insertion, signaling NaN copies, jagged
 ;;; and HSTU edge shapes, scratch sizes, and injected sync failures.
 ;;;
-;;; m15_wave3_fs_leaves_legacy_c_test.aln joins this file to prelude.als, links it with malloc_count.als, libmock_cuda.so and the
-;;; freestanding object of the mock, and runs it natively, against a UBSan build of the mock's C part, and under Memcheck and
-;;; Helgrind. Every buffer, scalar and parameter block has its own exact-size block. The exit status is the number of the step
+;;; m15_wave3_fs_leaves_legacy_c_test.aln joins this file to prelude.als, links it with malloc_count.als, the Pure Alien
+;;; libmock_cuda.so and the freestanding object of the mock, and runs it natively and under Memcheck and Helgrind. The old
+;;; trapping-UBSan run covered only the mock's C shim, so the cutover drops it instead of pretending a second native run
+;;; replaces it. Every buffer, scalar and parameter block has its own exact-size block. The exit status is the number of the step
 ;;; that failed, or 0.
 
 (extern-leaf cu_init "cuInit" ((flags i64)) -> i64)
