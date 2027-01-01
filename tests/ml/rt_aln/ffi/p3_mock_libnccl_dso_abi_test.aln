@@ -930,8 +930,9 @@
     (lines-with (cdr lines) needle
       (if (s/contains (car lines) needle) (cons (car lines) acc) acc))))
 ;; The log open and write as the kernel saw them. O_CLOEXEC and the single write
-;; can't be read back from the file afterward, so a tracer is what pins them: one
-;; open carrying every flag, and one write carrying the whole line.
+;; can't be read back from the file afterward, so a tracer is what pins them. A missing
+;; log takes two opens around one private mknod, because a fixed hosted signature can't
+;; pass open's variadic mode on Darwin arm64; both opens carry the no-follow flags.
 (def- traced! ((tmp str)) -> i64 (!io !exec !fs-ro)
   (let ((strace (sh/which "strace")))
     (if (or (not (stringp strace))
@@ -940,17 +941,21 @@
       (let* ((log (sh/path-join tmp "trace.log"))
              (trace (sh/path-join tmp "trace.txt"))
              (r (sh/exec-env (list (cons "ALIEN_ML_MOCK_NCCL_LOG" log))
-                  (list strace "-qq" "-s" "200" "-e" "trace=openat,write" "-o" trace
+                  (list strace "-qq" "-s" "200" "-e" "trace=openat,mknodat,write" "-o" trace
                         (car (sys-argv)) "child-log" (sh/path-join tmp "mock_libnccl.so")) ""))
              (lines (s/split-lines (read-file trace)))
-             (opens (lines-with lines "trace.log" nil))
+             (named (lines-with lines "trace.log" nil))
+             (opens (lines-with named "openat(" nil))
+             (made (lines-with named "mknodat(" nil))
              (writes (lines-with lines "ncclGroupStart" nil))
              (open (if (null opens) "" (car opens))))
         (+
-          (check! "traced log open carries every flag" '(0 1 t t t t t)
-            (list (at r 0) (len opens) (s/contains open "O_WRONLY") (s/contains open "O_CREAT")
+          (check! "traced log opens carry every flag" '(0 2 1 t nil t t t t)
+            (list (at r 0) (len opens) (len made) (s/contains open "O_WRONLY")
+                  (s/contains open "O_CREAT")
                   (s/contains open "O_APPEND") (s/contains open "O_NOFOLLOW")
-                  (s/contains open "O_CLOEXEC")))
+                  (s/contains open "O_CLOEXEC")
+                  (and (not (null made)) (s/contains (car made) "S_IFREG|0600"))))
           (check! "traced log is one whole write"
             '(1 t)
             (list (len writes)

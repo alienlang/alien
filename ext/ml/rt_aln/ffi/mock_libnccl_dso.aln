@@ -64,7 +64,8 @@
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
-(extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+(extern-c c-open "open" ((path c-ptr) (flags i32)) -> i32)
+(extern-c c-mknod "mknod" ((path c-ptr) (mode u32) (dev u64)) -> i32)
 (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
 (extern-c c-close "close" ((fd i32)) -> i32)
 (extern-c c-uname "uname" ((out c-ptr)) -> i32)
@@ -107,17 +108,38 @@
 ;; One byte the way %02x wrote it.
 (def- byte-hex ((b i64)) -> str (cat (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
 
-;; True on AArch64, from machine at offset 260 of struct utsname, as wire.transport reads it.
-(def- host-aarch64? () -> bool !ffi
-  (let* ((ub (ffi-alloc-buf 1024))
-         (rc (c-uname ub))
-         (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) "")))
-    (ffi-free-buf ub 1024)
-    (equal machine "aarch64")))
-;; O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode 0600 at the call site.
-;; O_NOFOLLOW is 0x20000 on x86-64 and 0x8000 on AArch64, so the flag word is chosen
-;; per machine. The x86-64 word means O_LARGEFILE on AArch64 and would follow a link.
-(def- log-flags () -> i64 !ffi (if (host-aarch64?) 558145 656449))
+;; The host platform from uname: 2 for Darwin, 1 for Linux AArch64, and 0 otherwise.
+;; Darwin's struct utsname holds five 256-byte fields, so the buffer needs 2048 bytes;
+;; the old 1024-byte one would have let uname write past its end on a Mac. Linux fields
+;; hold 65 bytes and machine starts at 260. The builders still link this DSO only on
+;; Linux, where -z nodelete exists, but the source itself doesn't overflow or hand
+;; Linux flags to a Mac if someone builds it there.
+(def- host-platform () -> i64 !ffi
+  (let ((ub (c-calloc 1 2048)))
+    (if (= ub 0)
+      0
+      (let* ((rc (c-uname ub))
+             (sys (if (fx= rc 0) (ffi-read-cstr ub 256) ""))
+             (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) ""))
+             (code (cond ((equal sys "Darwin") 2)
+                         ((equal machine "aarch64") 1)
+                         (t 0))))
+        (c-free ub)
+        code))))
+;; O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC for platform. Darwin spells the base
+;; 1|8 with 256 and 16777216. Linux x86-64 and AArch64 agree on 1025 and 524288, then
+;; part ways on O_NOFOLLOW, where the x86-64 word means O_LARGEFILE on AArch64 and
+;; would follow a link.
+(def- log-flags ((platform i64)) -> i64
+  (cond ((fx= platform 2) 16777481) ((fx= platform 1) 558081) (t 656385)))
+;; Opens path for appending, creating it at 0600 first when it's missing. Creation goes
+;; through mknod rather than O_CREAT, because open is variadic once a mode is present
+;; and Darwin arm64 puts that mode on the stack where a fixed hosted signature can't
+;; put it. mknod has a fixed signature, it refuses a name that's already there, and
+;; the reopen still carries O_NOFOLLOW, so a link planted in between gets refused too.
+(def- open-log ((path int)) -> i64 !ffi
+  (let* ((flags (log-flags (host-platform))) (fd (c-open path flags)))
+    (if (fx>= fd 0) fd (progn (c-mknod path 33152 0) (c-open path flags)))))
 
 ;; Appends one line to the log the environment names, in a single write. Several ranks
 ;; usually share one log, and O_APPEND only keeps lines whole if each one goes out at
@@ -127,7 +149,7 @@
   (let ((p (c-getenv "ALIEN_ML_MOCK_NCCL_LOG")))
     (if (or (= p 0) (fx= (ffi-read-u8 p 0) 0))
       nil
-      (let ((fd (c-open p (log-flags) 384)))
+      (let ((fd (open-log p)))
         (if (fx< fd 0)
           nil
           (let* ((text (if (fx< (len msg) 159) msg (sub msg 0 158)))
