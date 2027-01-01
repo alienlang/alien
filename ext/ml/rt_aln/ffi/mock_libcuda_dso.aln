@@ -39,13 +39,13 @@
 ;;; finds those two symbols.
 ;;;
 ;;; The deferred and extended drivers also reach into the C mock's internals: eight static
-;;; helpers and four data cells, which that builder renames to mbx_ names with -D. Their
-;;; definitions live in the test-only section at the bottom of this file, sharing the one state
-;;; block, and their export-c lines are commented at column zero, because the ABI test pins the
-;;; exact production surface. A test-variant builder drops the comment marker from those twelve
-;;; single lines, which is the inverse of without-optional in that test and needs no second
-;;; copy of the file. Once the twelve functions and cells resolve, those drivers link against
-;;; this DSO instead of compiling mock_libcuda.c.
+;;; helpers and four data cells. c_unit.aln gives those statics hidden mbx_ aliases, in LLVM IR
+;;; for Clang and through GCC .globl, .hidden and .set directives, rather than renaming them
+;;; with -D. Their definitions live in the test-only section at the bottom of this file, sharing
+;;; the one state block, and their export-c lines stay commented, because the ABI test pins
+;;; the exact production surface while also building the variant that drops those markers.
+;;; Once the twelve functions and cells resolve, those drivers link against this DSO instead
+;;; of compiling mock_libcuda.c.
 ;;;
 ;;; Two C behaviours don't carry over exactly. A process that calls a mock entry point now
 ;;; gets an Alien thread context on that thread, and an uncaught trap answers the :on-error
@@ -1080,20 +1080,20 @@
 ;; ---- Test-only mbx_ composability surface ----
 ;;
 ;; Deferred and extended drivers reach past the driver ABI into the C mock's internals: eight
-;; static helpers and four data cells, which tests/ml/fuzz/build_mock_cuda.aln renames to mbx_
-;; names at compile time (-D<name>=mbx_<name>). The production DSO must not export them: the
-;; ABI test pins the exact dynamic surface above. The twelve definitions below are the whole
-;; surface, kept in this file so every wrapper shares the one state block, and their export-c
-;; lines are commented at column zero. A builder that wants the test variant drops the comment
-;; marker, which is the inverse of that test's own without-optional replacement and therefore
-;; needs no second copy of the file. The commented lines stay single lines, and the defs stay
-;; referenced by them, so an edit can't quietly rename half of the surface.
+;; static helpers and four data cells. tests/ml/fuzz/build_mock_cuda.aln asks c_unit.aln to give
+;; each static a hidden mbx_ alias -- an LLVM IR alias for Clang, or GCC .globl, .hidden and
+;; .set directives -- so nothing renames them with -D. The production DSO must not export them,
+;; and the ABI test pins the exact dynamic surface above. The twelve definitions below are the
+;; whole surface, kept here so every wrapper shares the one state block, and their export-c
+;; lines stay commented. That test builds the variant by dropping each comment marker, which
+;; needs no second copy of the file and checks the cells against live state. The lines stay
+;; single lines, and the defs stay referenced, so an edit can't rename half of the surface.
 
 ;; mock_log_call: records a C string name with the same flags and format as every other log line.
 (def mbx-log-call ((name int)) -> nil !ffi (log-call-ptr name))
-;; mock_capturing: true when s is the one stream the open capture owns.
+;; mock_capturing: true when s is the capture's stream; a trap answers false, not a status.
 (def mbx-capturing ((s int)) -> i64 !ffi (if (capturing? (state) s) 1 0))
-;; mock_legacy_conflict: true when legacy-stream work would collide with the open capture.
+;; mock_legacy_conflict: true on a legacy-stream collision, with that same false sentinel.
 (def mbx-legacy-conflict () -> i64 !ffi (if (legacy-conflict? (state)) 1 0))
 ;; mock_capture_violation: fails the call with code and invalidates the open capture.
 (def mbx-capture-violation ((code i64)) -> i64 !ffi (violation (state) code))
@@ -1117,8 +1117,8 @@
 (def mbx-capture-invalid () -> int !ffi (+ (state) 36))
 
 ;; (export-c "mbx_mock_log_call" mbx-log-call ((name c-ptr)) -> void)
-;; (export-c "mbx_mock_capturing" mbx-capturing ((s c-ptr)) -> i32 :on-error 2)
-;; (export-c "mbx_mock_legacy_conflict" mbx-legacy-conflict () -> i32 :on-error 2)
+;; (export-c "mbx_mock_capturing" mbx-capturing ((s c-ptr)) -> i32 :on-error 0)
+;; (export-c "mbx_mock_legacy_conflict" mbx-legacy-conflict () -> i32 :on-error 0)
 ;; (export-c "mbx_mock_capture_violation" mbx-capture-violation ((code i32)) -> i32 :on-error 2)
 ;; (export-c "mbx_mock_enqueue_host" mbx-enqueue-host ((s c-ptr) (fn c-ptr) (ctx c-ptr) (n u64)) -> i32 :on-error 2)
 ;; (export-c "mbx_mock_memset_async" mbx-memset-async ((d u64) (v u32) (elem u32) (n u64) (s c-ptr)) -> i32 :on-error 2)

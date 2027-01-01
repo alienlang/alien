@@ -10,9 +10,12 @@
 ;;; mock_libcublas_dso.aln, plus the hidden freestanding leaves they link, and opens them with
 ;;; real dlopen. Nothing here compiles C or compares against a C oracle: the symbol lists
 ;;; below are the surface the legacy mocks exported, and the expected values come from the
-;;; contracts those mocks documented. It also builds the variant with the four optional CUDA
-;;; exports commented out, because callers depend on being able to drop them, and it checks
-;;; the shared CUDA builder's default, host-allocation and test-seam surfaces exactly.
+;;; contracts those mocks documented. It also builds two CUDA variants from scratch copies:
+;;; one drops the four optional exports callers may omit, and one activates the twelve test-only
+;;; mbx_ exports drivers use to reach the mock's helpers and state cells. On top of that it
+;;; checks the shared CUDA builder's default, host-allocation and test-seam surfaces exactly,
+;;; in files of their own, since the builder's mbx library drops host allocation where the
+;;; scratch variant keeps the whole CUDA surface.
 ;;;
 ;;; Four cuBLAS entry points take more arguments than an Alien callback or call-c-fn can
 ;;; express, so the test calls them through libffi against the true cuBLAS signatures. That's
@@ -20,8 +23,9 @@
 ;;; with itself, while libffi lays the arguments out the way a caller compiled against the
 ;;; real header would. Without libffi.so.8 that section reports a skip and the rest still runs.
 ;;;
-;;; Covered: the exact dynamic symbol surface of both DSOs and the variant, device and
-;;; context queries, allocation with its fault counters, copies and memsets at every width,
+;;; Covered: the exact dynamic symbol surface of both DSOs and both variants, the mbx_ helpers
+;;; and state cells checked against live state, device and context queries, allocation with its
+;;; fault counters, copies and memsets at every width,
 ;;; deferred DMA and orphaned copies, module loading and a real emulated kernel, the atomic
 ;;; table assignment and batched copy, capture rules and graph replay including a captured
 ;;; GEMM that crosses between the two DSOs, events, tensor maps, logs, sanitizer poison
@@ -128,6 +132,11 @@
   (if (null names) src
     (let ((form (cat "\n(export-c \"" (car names) "\"")))
       (without-optional (s/replace-all src form (cat "\n;; " (sub form 1 (len form)))) (cdr names)))))
+;; The CUDA source with every commented test-only mbx_ export activated. Matching the prefix,
+;; rather than a list of names, means a thirteenth commented export also reaches the variant
+;; and fails its exact-surface check.
+(def- with-mbx ((src str)) -> str
+  (s/replace-all src "\n;; (export-c \"mbx_" "\n(export-c \"mbx_"))
 ;; A stand-in AddressSanitizer, in Typed Alien-S. The host may not ship the real runtime,
 ;; and the mocks only need its three dynamic symbols: a poison check that answers the armed
 ;; redzone address when a range covers it, and reports that count instead of aborting.
@@ -168,7 +177,7 @@
                 (sh/path-join tmp "fakeasan.o")))
         (build-dso! tmp (list flag) (sh/path-join tmp "fakeasan.aln") "libfakeasan.so" "fake_asan_"
           '("fakeasan.o"))))))
-;; Builds both mocks and the reduced CUDA variant into tmp.
+;; Builds both mocks and both CUDA variants into tmp.
 (def- build-all! ((tmp str)) -> nil (!exec !fs !fs-ro)
   (let ((flags (mode-flags)) (cuda "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
     (build-leaf! tmp "mock_libcuda_fs")
@@ -191,6 +200,10 @@
       (write-file variant (without-optional (read-file cuda) (optional-exports)))
       (build-dso! tmp flags variant "mock_libcuda_variant.so" "mock_variant_"
         '("mock_libcuda_storage.o" "mock_libcuda_fs.o")))
+    (let ((mbx (sh/path-join tmp "mock_libcuda_mbx.aln")))
+      (write-file mbx (with-mbx (read-file cuda)))
+      (build-dso! tmp flags mbx "mock_libcuda_mbx.so" "mock_testonly_"
+        '("mock_libcuda_storage.o" "mock_libcuda_fs.o")))
     nil))
 ;; Opens one DSO the test built, keeping its symbols local to the handle.
 (def- open! ((tmp str) (name str)) -> int !ffi
@@ -209,6 +222,11 @@
     "cuStreamCreate" "cuStreamSynchronize" "cuStreamDestroy_v2" "cuEventCreate" "cuEventRecord"
     "cuEventSynchronize" "cuEventElapsedTime" "cuEventDestroy_v2" "cuStreamWaitEvent" "cuStreamQuery"
     "cuEventQuery" "cuTensorMapEncodeTiled" "cuMemGetInfo_v2" "cuMemHostAlloc" "cuMemFreeHost"))
+;; The twelve test-only CUDA exports: eight helpers, then the four state-cell accessors.
+(def- mbx-symbols () -> (list str)
+  '("mbx_mock_log_call" "mbx_mock_capturing" "mbx_mock_legacy_conflict" "mbx_mock_capture_violation"
+    "mbx_mock_enqueue_host" "mbx_mock_memset_async" "mbx_mock_memset_exec" "mbx_mock_dispatch_kernel"
+    "mbx_stream" "mbx_ctx_fault" "mbx_capture" "mbx_capture_invalid"))
 ;; The cuBLAS surface. There are no Lt symbols, because the legacy mock never had any.
 (def- cublas-symbols () -> (list str)
   '("cublasCreate_v2" "cublasDestroy_v2" "cublasSetStream_v2" "cublasSetMathMode" "cublasSgemm_v2"
@@ -243,6 +261,10 @@
 ;; Resolves every expected name through dlsym.
 (def- resolve! ((lib int) (names (list str)) (n i64)) -> i64 !ffi
   (if (null names) n (progn (sym lib (car names)) (resolve! lib (cdr names) (fx+ n 1)))))
+;; How many of names a DSO doesn't export, with the loader error those misses leave cleared.
+(def- absent ((lib int) (names (list str)) (n i64)) -> i64 !ffi
+  (if (null names) (progn (dl/dl-last-error) n)
+    (absent lib (cdr names) (if (= (dl/dl-sym lib (car names)) 0) (fx+ n 1) n))))
 ;; Checks one DSO's dynamic surface: the mock symbols exactly, the prefixed lifecycle, and
 ;; nothing else beyond the ext-bytes exports some modes keep. A hidden leaf symbol escaping,
 ;; or an unprefixed lifecycle export, fails here rather than in a process that loads two.
@@ -315,16 +337,16 @@
          (e
            (if (null names)
              (let ((r (cuda-builder (list "--with-mbx" "--out"
-                                          (sh/path-join tmp "mock_libcuda_mbx.so")))))
+                                          (sh/path-join tmp "mock_libcuda_builder_mbx.so")))))
                (check! "builder refuses a missing mbx seam" '(t t)
                  (list (not (fx= (at r 0) 0))
                        (s/contains (cat (at r 1) (at r 2)) "exactly 12 mbx_* exports"))))
              (progn
                (cuda-builder! "builder mbx seam"
-                 (list "--with-mbx" "--out" (sh/path-join tmp "mock_libcuda_mbx.so")))
-               (let* ((lib (open! tmp "mock_libcuda_mbx.so"))
+                 (list "--with-mbx" "--out" (sh/path-join tmp "mock_libcuda_builder_mbx.so")))
+               (let* ((lib (open! tmp "mock_libcuda_builder_mbx.so"))
                       (n (+ (check! "mbx seam export count" 12 (len names))
-                            (surface! tmp "mock_libcuda_mbx.so" lib
+                            (surface! tmp "mock_libcuda_builder_mbx.so" lib
                               (append (without (cuda-symbols)
                                         '("cuMemHostAlloc" "cuMemFreeHost") nil) names)
                               "mock_libcuda_"))))
@@ -1431,6 +1453,78 @@
         (env! "ALIEN_ML_MOCK_CUDA_LOG" "")
         (+ a (check! "reopen cycles" 1100 (reopen-cycles! path 0 1100))))))
 
+;; The state cell one mbx_ accessor hands back.
+(def- mbx-cell ((lib int) (name str)) -> int !ffi
+  (call-c-fn (c-fn () -> c-ptr) (sym lib name)))
+;; The mbx_ helpers and cells in their own DSO, so its state starts clear. The stream cell at
+;; state+8 anchors the offsets: it keeps the first stream while a second, blocking stream
+;; captures, where the capturing-stream word at +16 holds that second stream instead. The
+;; capture graph (+24), invalid flag (+36) and context fault (+44) then get checked both by
+;; their distance from the stream cell and by what live operations leave in them, since either
+;; check alone could agree with a wrong layout.
+(def- mbx! ((lib int) (p int)) -> i64 (!ffi !io)
+  (let* ((stream (mbx-cell lib "mbx_stream")) (capture (mbx-cell lib "mbx_capture"))
+         (invalid (mbx-cell lib "mbx_capture_invalid")) (fault (mbx-cell lib "mbx_ctx_fault"))
+         (buf (+ p 2048))
+         (a (check! "mbx cells start clear" '(0 0 0 0)
+              (list (rd stream 0) (rd capture 0) (ffi-read-i32 invalid 0) (ffi-read-i32 fault 0))))
+         (first (stream! lib p 1)) (blocking (stream! lib p 0))
+         (b (check! "mbx stream cell holds the first stream" first (rd stream 0)))
+         (c (check! "mbx cell offsets" '(16 28 36)
+              (list (- capture stream) (- invalid stream) (- fault stream)))))
+    (ffi-memset buf 0 64)
+    (call-c-fn (c-fn (c-ptr) -> void) (sym lib "mbx_mock_log_call") (cstr! p 512 "mbxProbe"))
+    (call-c-fn (c-fn (u64 u32 u32 u64) -> void) (sym lib "mbx_mock_memset_exec") buf 305419896 4 2)
+    (call-c-fn (c-fn (c-ptr c-ptr) -> void) (sym lib "mbx_mock_dispatch_kernel") 0 0)
+    (let ((d (check! "mbx helpers" '(0 305419896 305419896 0 90 90 0 1 1 0 0)
+               (list (call! lib "mbx_mock_memset_async" (u64 u32 u32 u64 c-ptr) (+ buf 16) 90 1 5 first)
+                     (ffi-read-u32 buf 0) (ffi-read-u32 buf 4) (ffi-read-u32 buf 8)
+                     (ffi-read-u8 buf 16) (ffi-read-u8 buf 20) (ffi-read-u8 buf 21)
+                     (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) first 0 buf 8)
+                     (call! lib "mbx_mock_enqueue_host" (c-ptr c-ptr c-ptr u64) first buf buf 161)
+                     (call! lib "mbx_mock_capturing" (c-ptr) first)
+                     (call! lib "mbx_mock_legacy_conflict" ())))))
+      (+ a b c d (mbx-capture! lib p stream capture invalid fault buf first blocking)))))
+;; Captures on the blocking stream, which separates every cell from its neighbours. A violation
+;; invalidates the first graph, the second graph replays a captured memset, and a sticky
+;; context fault comes last in this DSO because nothing can clear it.
+(def- mbx-capture! ((lib int) (p int) (stream int) (capture int) (invalid int) (fault int) (buf int) (first int) (blocking int)) -> i64 (!ffi !io)
+  (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
+  (let* ((graph (rd capture 0))
+         (a (check! "mbx open capture" (list first t 1 0 1 0)
+              (list (rd stream 0) (not (= graph 0))
+                    (call! lib "mbx_mock_capturing" (c-ptr) blocking)
+                    (call! lib "mbx_mock_capturing" (c-ptr) first)
+                    (call! lib "mbx_mock_legacy_conflict" ())
+                    (ffi-read-i32 invalid 0))))
+         (b (check! "mbx capture violation" (list 900 graph 1 0)
+              (list (call! lib "mbx_mock_capture_violation" (i32) 900) (rd capture 0)
+                    (ffi-read-i32 invalid 0) (ffi-read-i32 fault 0))))
+         (c (check! "mbx invalid capture ends" '(901 0 0 0 0)
+              (list (call! lib "cuStreamEndCapture" (c-ptr c-ptr) blocking p) (rd capture 0)
+                    (ffi-read-i32 invalid 0) (call! lib "mbx_mock_capturing" (c-ptr) blocking)
+                    (call! lib "mbx_mock_legacy_conflict" ())))))
+    (call! lib "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
+    (let* ((replay (rd capture 0))
+           (d (check! "mbx captured memset waits" '(0 0)
+                (list (call! lib "mbx_mock_memset_async" (u64 u32 u32 u64 c-ptr) (+ buf 32) 65 1 4 blocking)
+                      (ffi-read-u8 buf 32))))
+           (e (check! "mbx capture cell is the returned graph" (list 0 replay 0)
+                (list (call! lib "cuStreamEndCapture" (c-ptr c-ptr) blocking p) (rd p 0) (rd capture 0))))
+           (inst (call! lib "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p replay 0))
+           (graph-exec (rd p 0))
+           (f (check! "mbx graph replay" '(0 0 65 65 0 0 0)
+                (list inst (call! lib "cuGraphLaunch" (c-ptr c-ptr) graph-exec first)
+                      (ffi-read-u8 buf 32) (ffi-read-u8 buf 35) (ffi-read-u8 buf 36)
+                      (call! lib "cuGraphExecDestroy" (c-ptr) graph-exec)
+                      (call! lib "cuGraphDestroy" (c-ptr) replay))))
+           (g (sticky! lib p first))
+           (h (check! "mbx context fault cell" 1 (ffi-read-i32 fault 0))))
+      (+ a b c d e f g h
+         (check! "mbx stream cell clears on destroy" '(0 0 0)
+           (list (call! lib "cuStreamDestroy_v2" (c-ptr) first) (rd stream 0)
+                 (call! lib "cuStreamDestroy_v2" (c-ptr) blocking)))))))
+
 ;; Logs, which other tests match on line by line.
 (def- logs! ((tmp str)) -> i64 (!io !fs-ro)
   (let ((cuda (read-file (sh/path-join tmp "cuda.log")))
@@ -1447,7 +1541,7 @@
                (s/contains blas "cublasSgemm_v2 m=2 n=2 k=2\n")
                (s/contains blas "cublasGemmStridedBatchedEx m=2 n=2 k=2 batch=1 atype=0 btype=0 ctype=0\n")
                (s/contains blas "cublasDestroy_v2\n"))))))
-;; A sticky context fault from a batched copy with a null address. This runs last on purpose:
+;; A sticky context fault from a batched copy with a null address. This runs last on any DSO:
 ;; every later synchronization fails, and there's no way back.
 (def- sticky! ((cu int) (p int) (s int)) -> i64 (!ffi !io)
   (let* ((m (progn (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0)
@@ -1480,15 +1574,20 @@
          (variant (open! tmp "mock_libcuda_variant.so")) (p (block! 16384))
          (a (surface! tmp "mock_libcuda.so" cu (cuda-symbols) "mock_libcuda_"))
          (b (surface! tmp "libmock_cublas.so" cb (cublas-symbols) "mock_libcublas_"))
-         (c (surface! tmp "mock_libcuda_variant.so" variant
-              (without (cuda-symbols) (optional-exports) nil) "mock_variant_"))
+         (c (+ (surface! tmp "mock_libcuda_variant.so" variant
+                 (without (cuda-symbols) (optional-exports) nil) "mock_variant_")
+               (check! "production DSO leaks no mbx exports" (len (mbx-symbols))
+                 (absent cu (mbx-symbols) 0))))
          (bb (+ (builder-surfaces! tmp) (builder-guards! tmp)))
+         (mbx (open! tmp "mock_libcuda_mbx.so"))
+         (h (surface! tmp "mock_libcuda_mbx.so" mbx
+              (append (cuda-symbols) (mbx-symbols)) "mock_testonly_"))
          (s (stream! cu p 1))
          (d (+ (device! cu p) (alloc-faults! cu p) (memory! cu p s) (deferred! cu p s)
                (module! cu p s) (events! cu p s tmp) (tmap! cu p) (capture-rules! cu p s)
                (cublas-handles! cb p s) (gemms! cb p s) (memory-extras! cu p s)
                (asan! cu cb p s fake) (graph-extras! cu p s) (capture-gemms! cu cb p s)
-               (nofollow! cu cb p tmp) (exit-flush! cu p s) (bcopy-fault! variant p)))
+               (nofollow! cu cb p tmp) (exit-flush! cu p s) (bcopy-fault! variant p) (mbx! mbx p)))
          (ffi (dl/dl-open-first (list "libffi.so.8") 2))
          (e (if (eq (car ffi) 'ok)
               (let ((n (wide! cb p s (cdr ffi) abi))) (dl/dl-close (cdr ffi)) n)
@@ -1496,14 +1595,15 @@
          (f (+ (graph! cu cb p s) (logs! tmp) (sticky! cu p s))))
     (call! cu "cuStreamDestroy_v2" (c-ptr) s)
     (dl/dl-close variant)
+    (dl/dl-close mbx)
     (let ((g (dlclose-safety! tmp p fake)))
       (c-free p)
     (dl/dl-close cb)
     (dl/dl-close cu)
     (clear-envs! (mock-envs))
-    (print (cat "[PASS] mock DSO ABI: " (str (+ a b c bb d e f g)) " checks, "
-                (str (len (cuda-symbols))) " CUDA and " (str (len (cublas-symbols)))
-                " cuBLAS symbols"))
+    (print (cat "[PASS] mock DSO ABI: " (str (+ a b c bb d e f g h)) " checks, "
+                (str (len (cuda-symbols))) " CUDA, " (str (len (mbx-symbols))) " mbx and "
+                (str (len (cublas-symbols))) " cuBLAS symbols"))
       0)))
 ;; Linux LP64 only, like the mocks themselves. libffi's ABI number differs by machine:
 ;; FFI_UNIX64 on x86-64, FFI_SYSV on AArch64.
