@@ -1897,7 +1897,7 @@
                 (mc (csvopts-limit-cols opts)) (mcells (csvopts-limit-cells opts)) (mf (csvopts-limit-field-bytes opts))
                 ;; The first field can complete a BOM across a short caller prefix.
                 (bom? (if (fx= s0 0) (initial-bom? data)
-                        (and (fx< s0 3) (csvopts-strip-bom opts) (fx>= dlen 2)
+                        (and (fx< s0 3) (csvopts-strip-bom opts) (fx>= dlen (fx- 3 s0))
                              (let ((pfx (strbuf-to-str out)))
                                (and (fx= (byte pfx 0) 239)
                                     (if (fx= s0 1)
