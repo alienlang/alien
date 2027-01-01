@@ -1059,10 +1059,21 @@
   (def bridge-ensure-line ((st int) (need i64)) -> int !ffi
     (ensure-line st need))
 
+  ;; True while a live session would keep disposal from running, asked without
+  ;; retiring anything. The entry point owns disposal because only it can also
+  ;; see the data-stream registry, and neither side may go terminal alone.
+  (def bridge-dispose-blocked? () -> bool !ffi
+    (let ((r (root-load)))
+      (and (not (= r 0)) (not (= r 1)) (registry-owned? r) (registry-live? r 48))))
+
+  ;; The core half of disposal, once the entry point has cleared both registries.
+  (def bridge-dispose () -> i64 !ffi (ffi-bridge-dispose))
+
   (export bridge-registry bridge-lock bridge-unlock bridge-lookup-session bridge-usable?
           bridge-session-at bridge-status bridge-fail-outside bridge-lookup-tensor bridge-dtype-size
           bridge-upload-checked bridge-download bridge-new-tensor bridge-drop-owned
-          bridge-next-generation bridge-exec-mode bridge-ensure-line)
+          bridge-next-generation bridge-exec-mode bridge-ensure-line
+          bridge-dispose-blocked? bridge-dispose)
 
   (export-c "alien_ml_ffi_abi_version" abi-version () -> u32)
   (export-c "alien_ml_ffi_create" ffi-create ((backend c-ptr) (threads i32)) -> c-ptr)
@@ -1092,5 +1103,4 @@
   (export-c "alien_ml_dlpack_plan_run_ptrs" dlpack-plan-run-ptrs ((st c-ptr) (plan i64) (stream u64) (n-in i32) (ins c-ptr) (n-out i32) (outs c-ptr) (flags u32)) -> i32 :on-error -12)
   (export-c "alien_ml_dlpack_plan_stats" dlpack-plan-stats ((st c-ptr) (plan i64) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_dlpack_plan_patch_stats" dlpack-plan-stats ((st c-ptr) (plan i64) (out c-ptr)) -> i32 :on-error -12)
-  (export-c "alien_ml_dlpack_load_ptx" dlpack-load-ptx ((st c-ptr) (name c-ptr) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (len u64) (out c-ptr)) -> i32 :on-error -12)
-  (export-c "alien_ml_bridge_dispose" ffi-bridge-dispose () -> i32 :on-error -12))
+  (export-c "alien_ml_dlpack_load_ptx" dlpack-load-ptx ((st c-ptr) (name c-ptr) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (len u64) (out c-ptr)) -> i32 :on-error -12))

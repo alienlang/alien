@@ -1567,9 +1567,10 @@ ml-cpu-leaves: $(ML_CPU_LEAVES_OBJS)
 # other host fails there rather than quietly producing something else. ALIEN_CC, not CC, selects the
 # native driver that links the Alien objects; no C source is compiled.
 # ml-lib-pure (and so ml-runtime-pure) is supposed to fail today, and it fails closed. The bridge in
-# ext/ml/rt_aln/bridge/ doesn't define the full 93-symbol contract the builder's version script and DW
-# aliases require yet, so until the rest lands the link refuses and publishes nothing. That's the
-# cutover gate doing its job, not a broken target to work around by shrinking the export list.
+# ext/ml/rt_aln/bridge/ defines 90 of the 93 symbols the builder's version script and DW aliases
+# require; the three session data-stream entry points are what's left, so until they land the ELF
+# audit refuses and publishes nothing. That's the cutover gate doing its job, not a broken target
+# to work around by shrinking the export list.
 ML_PURE_RT_DAEMON ?= $(ML_RT_BUILD)/alien-ml-rt-pure
 ML_PURE_RT_LIB ?= $(ML_RT_BUILD)/pure-lib/libalien_ml_rt.so
 ML_PURE_RT_DIR ?= $(ML_RT_BUILD)/pure
@@ -1677,8 +1678,8 @@ ml-lib-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
 	$(SCRIPT_CACHE_SH); rc=0; $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_LIB" --kind shared || rc=$$?; \
 	if [ "$$rc" != 0 ]; then \
 		printf '%s\n' \
-			"NOTE: ml-lib-pure can't link yet. The bridge in ext/ml/rt_aln/bridge/ doesn't define the full 93-symbol contract the version script and DW aliases require, so exports are still pending." \
-			"Until those exports land, a link failure is the expected outcome and the builder publishes nothing. Its diagnostic names only the first missing alias it met." \
+			"NOTE: ml-lib-pure can't publish yet. The bridge in ext/ml/rt_aln/bridge/ defines 90 of the 93 symbols the version script and DW aliases require, so the three session data-stream exports are still pending." \
+			"Until those exports land, the ELF audit refusing with exactly those names is the expected outcome, and the builder publishes nothing." \
 			"Shrinking the export list to make this target green isn't the fix, and a diagnostic above that isn't about missing symbols is still a real failure." >&2; \
 		exit "$$rc"; \
 	fi

@@ -17,7 +17,7 @@
 ;;; context on the first close.
 (module bridge.libalien_ml_rt_dw_exports
   (import submods_dw_stream_wire :as w)
-  (export dw-bridge-dispose)
+  (export dw-bridge-dispose dw-bridge-live?)
 
   ;; Foreign binding names carry a dw- prefix, because sibling bridge modules share one entry.
   (extern-c dw-root-load "ml_dw_root_load" () -> u64)
@@ -116,6 +116,17 @@
   (def- register ((r int) (off i64) (node int)) -> nil !ffi
     (ffi-write-ptr node 0 (ffi-read-ptr r off))
     (ffi-write-ptr r off node))
+
+  ;; True while a stream or source would keep disposal from running. The entry point asks
+  ;; both registries before it retires either, since disposal is terminal on each side.
+  (def dw-bridge-live? () -> bool !ffi
+    (let ((r (registry)))
+      (if (= r 0) nil
+        (progn
+          (registry-lock r)
+          (let ((live (or (not (= (ffi-read-ptr r 8) 0)) (not (= (ffi-read-ptr r 16) 0)))))
+            (registry-unlock r)
+            live)))))
 
   ;; Releases the registry for the bridge's disposal, once no stream or source is live. The
   ;; host must quiesce callers first, as it does for the core registry. Disposal is terminal:

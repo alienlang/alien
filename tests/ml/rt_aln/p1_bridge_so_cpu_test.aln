@@ -45,11 +45,18 @@
     (checked-output
       (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c" "--hidden"
             "--out-obj" (sh/path-join wd "ml_bridge_cpu_storage.o") "--file" (cat base "cpu_storage.als")))
+    ;; The aggregate returns aren't hidden, as in the builder, since they're exports here too.
+    (checked-output
+      (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c"
+            "--out-obj" (sh/path-join wd "ml_bridge_dw_sret.o") "--file" (cat base "dw_sret.als")))
     (checked-output
       (cons alien (append flags
         (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
-              "--lib-dir" "ext/ml/rt_aln/cuda_shampoo" "--link-shared" so "--soname" "libalien_ml_rt.so"
-              "--link-dir" wd "--link-lib" ":ml_bridge_storage.o" "--link-lib" ":ml_bridge_cpu_storage.o" "--link-lib" "dl"
+              "--lib-dir" "ext/ml/rt_aln/cuda_shampoo" "--lib-dir" "ext/ml/rt_aln/submods"
+              "--lib-dir" "ext/ml/rt_aln/cuda" "--lib-dir" "ext/ml/rt_aln/cuda_ffi_abi"
+              "--lib-dir" "ext/ml/rt_aln/dist" "--link-shared" so "--soname" "libalien_ml_rt.so"
+              "--link-dir" wd "--link-lib" ":ml_bridge_storage.o" "--link-lib" ":ml_bridge_cpu_storage.o"
+              "--link-lib" ":ml_bridge_dw_sret.o" "--link-lib" "dl"
               "--link-lib" "pthread" "--link-lib" "m" "--file" (cat base "cpu_exports.aln")))))
     so))
 
@@ -67,7 +74,7 @@
     "ffi_free" "ffi_gpu_create" "ffi_gpu_is_cuda" "ffi_last_error" "ffi_live_state"
     "ffi_session_id" "ffi_stats" "ffi_upload"))
 
-;; The 44 CPU symbols this entry point adds.
+;; The 59 symbols this entry point adds, data streams and collectives included.
 (def- cpu-names () -> (list str)
   '("ffi_adam_clippy_step" "ffi_adam_clippy_v3_step" "ffi_cgraph_begin" "ffi_cgraph_end"
     "ffi_cgraph_free" "ffi_cgraph_launch_ex" "ffi_cgraph_launch_fast" "ffi_download_async"
@@ -79,7 +86,10 @@
     "ffi_swish_ln_prepare" "ffi_tensor_ptr" "ffi_tensor_view" "ffi_upload_async" "ffi_upload_direct"
     "ffi_upload_f32" "ffi_upload_f32_from_f64" "ffi_upload_multi" "ffi_upload_multi_into"
     "ffi_wgmma_grouped_gemm" "ffi_wgmma_jagged_attn_fwd" "ffi_wgmma_prepare" "ffi_write"
-    "test_shampoo_reg_stats"))
+    "test_shampoo_reg_stats" "ffi_nccl_alltoall" "ffi_nccl_alltoallv" "ffi_nccl_comm_sync"
+    "ffi_nccl_comm_wait" "dw_dense_ref" "dw_hash_ref" "dw_source_fd_open" "dw_source_file_open"
+    "dw_source_mem_open" "dw_stream_acquire_gpu_batch" "dw_stream_create" "dw_stream_destroy"
+    "dw_stream_release_gpu_batch" "dw_stream_start" "dw_uhm_ref"))
 
 ;; Defined dynamic symbol names from POSIX nm output.
 (def- collect-symbols ((lines (list str)) (acc (list str))) -> (list str)
@@ -106,27 +116,27 @@
   (if (null want) (s/sort-strings acc)
     (missing (cdr want) have (if (member (car want) have) acc (cons (car want) acc)))))
 
-;; The contract gate still wants the data-stream and collective symbols, and nothing else.
-;; That's the sibling part's surface, so this pins the gap rather than claiming the full 93.
+;; The builder aliases the eleven alien_ml_dw_* spellings here to rt_dw_* and localizes the
+;; originals, which this unscripted library can't do. So the gap against the gate is those
+;; eleven aliases plus the three session data-stream entry points nobody defines yet.
 (def- check-contract ((all (list str))) -> nil (!io !fs-ro !try)
   (match (gate/required-exports ".")
     ((res/Err msg) (error (cat "so contract gate: " msg)))
     ((res/Ok names)
      (let* ((gap (missing names all nil)) (extra (missing (filter-ml all nil) names nil)))
-       ;; The gate gained this library's three newest names after this test was written.
-       ;; Either spelling has to add up to the same 93-name contract and the same gap.
-       (check (and (fx= (fx+ (len names) (len extra)) 93) (fx= (len gap) 18)
-                   (member "alien_ml_ffi_dw_open" gap) (member "alien_ml_ffi_nccl_alltoall" gap)
-                   (member "rt_dw_stream_create" gap))
-         "contract gate: 75 of 93 contract symbols here, the 18 stream and collective ones still to come")))))
+       (check (and (fx= (len names) 93) (fx= (len gap) 14) (fx= (len extra) 11)
+                   (member "alien_ml_ffi_dw_open" gap) (member "alien_ml_ffi_dw_next_batch" gap)
+                   (member "alien_ml_ffi_dw_close" gap) (member "rt_dw_stream_create" gap)
+                   (member "alien_ml_dw_stream_create" extra))
+         "contract gate: 90 of 93 defined, eleven awaiting the builder's aliases and three still to come")))))
 
 ;; Exact dynamic surface, hidden storage, and every CPU symbol resolvable.
 (def- check-symbols ((nm str) (so str) (lib int)) -> nil (!ffi !io !exec !fs-ro !try)
   (let ((all (collect-symbols (s/split-lines (checked-output (list nm "-D" "--defined-only" "-P" so))) nil)))
-    (check (and (fx= (len (cpu-names)) 44) (fx= (len (core-names)) 31)
+    (check (and (fx= (len (cpu-names)) 59) (fx= (len (core-names)) 31)
                 (exact-ml? all (append (core-names) (cpu-names)))
                 (not (member "ml_bridge_root_load" all)) (not (member "ml_bridge_dl_deleter" all)))
-      "75 ML dynamic exports and no leaked storage or internal symbol")
+      "90 ML dynamic exports and no leaked storage or internal symbol")
     (check-contract all)
     (resolve-all lib (cpu-names))
     (print (cat "Defined dynamic symbols: " (str (len all))))
@@ -2081,8 +2091,53 @@
   (let ((lib (c-open path 2)))
     (if (= lib 0) (error (cat "dlopen: " (str (ffi-read-cstr (c-error) 4096)))) lib)))
 
+;; The standalone streams share this library, and disposal waits for them.
+;; No session exists yet here, so a live source alone has to refuse it.
+(def- check-dw-dispose ((lib int) (buf int)) -> nil (!ffi !io)
+  (let ((src (at-off buf 2048)))
+    (ffi-memset src 0 32)
+    (call-c-fn (c-fn ((b c-ptr) (n u64)) -> (c-struct "S" (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)))
+               (lookup lib "alien_ml_dw_source_mem_open") src 0 0)
+    (let ((busy (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose"))))
+      (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr src 16) (ffi-read-ptr src 24))
+      (check (and (not (= (ffi-read-ptr src 0) 0)) (fx= busy -2))
+        "a live data-stream source refuses disposal, and closing it frees the way"))))
+
+;; Local collectives copy for real, while a named group can't exist here.
+;; Arguments refuse before the session, which a closed token proves.
+(def- check-collectives ((lib int) (st int) (buf int)) -> nil (!ffi !io)
+  (let* ((a (f32-tensor lib st buf '(1.0 2.0 3.0 4.0))) (z (zero-tensor lib st buf 0 4))
+         (send (at-off buf 4096)) (recv (at-off buf 4224))
+         (a2a (lookup lib "alien_ml_ffi_nccl_alltoall"))
+         (a2av (lookup lib "alien_ml_ffi_nccl_alltoallv")))
+    (ffi-write-i64 send 0 4)
+    (ffi-write-i64 recv 0 4)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 u32) -> i32) a2a 0 -1 a z 0 4) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 u32) -> i32) a2a 0 -1 a z 0 0) -3))
+      "collective arguments refuse before a closed session does")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 u32) -> i32) a2a st -1 a z 0 0) 0)
+                (tensor-near? lib st z buf '(1.0 2.0 3.0 4.0)))
+      "a local alltoall copies the tensor exactly")
+    (check (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 u32) -> i32) a2a st -1 a z 0 2) -9)
+      "the BF16 wire needs a CUDA group a CPU session hasn't got")
+    (check (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 u32) -> i32) a2a st 3 a z 0 0) -1)
+      "a named process group reads as inactive, since no verb can create one")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 c-ptr c-ptr i32 u32) -> i32)
+                       a2av st -1 a z 1 send recv 7 1) 0)
+                (tensor-near? lib st z buf '(1.0 2.0 3.0 4.0)))
+      "a local alltoallv accepts its one exact split")
+    (ffi-write-i64 recv 0 3)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 c-ptr c-ptr i32 u32) -> i32)
+                       a2av st -1 a z 1 send recv 0 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i32 i32) -> i32)
+                       (lookup lib "alien_ml_ffi_nccl_comm_wait") st -1 0) 0)
+                (fx= (call-c-fn (c-fn (c-ptr i32) -> i32)
+                       (lookup lib "alien_ml_ffi_nccl_comm_sync") st -1) 0))
+      "a split mismatch refuses, and local wait and sync are empty")))
+
 ;; Exercise the whole CPU surface, then destroy state before runtime shutdown.
 (def- exercise ((lib int) (buf int)) -> nil (!ffi !io !fs-ro)
+  (check-dw-dispose lib buf)
   (let ((st (open-cpu lib)))
     (check (not (= st 0)) "CPU session")
     (check-io lib st buf)
@@ -2108,6 +2163,7 @@
     (check-r4 lib st buf)
     (check-r5 lib st buf)
     (check-r6 lib st buf)
+    (check-collectives lib st buf)
     (check-r2-perf lib buf)
     (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose")) 0))

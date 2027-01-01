@@ -37,9 +37,17 @@
 (def- hosted-flags ((mode str)) -> (list str)
   (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536")) ((equal mode "os") '("-Os")) (t '("-O2"))))
 
-;; Compile the hidden Typed Alien-S leaf and link the entry points as a single DSO.
-(def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str !exec
-  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so")))
+;; Compile the hidden Typed Alien-S leaf and link the entry points as a single DSO. Disposal
+;; belongs to the shipped entry point, which also sees the stream registry, so this core-only
+;; library spells it through a tiny entry that calls the core half directly.
+(def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str (!exec !fs)
+  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so"))
+         (entry (sh/path-join wd "core_entry.aln")))
+    (write-file entry
+      (cat "(module core_bridge_entry\n"
+           "  (import bridge.libalien_ml_rt_exports :as b)\n"
+           "  (def- dispose () -> i64 !ffi (b/bridge-dispose))\n"
+           "  (export-c \"alien_ml_bridge_dispose\" dispose () -> i32 :on-error -12))\n"))
     (checked-output
       (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c" "--hidden"
             "--out-obj" (sh/path-join wd "ml_bridge_storage.o") "--file" (cat base "storage.aln")))
@@ -47,7 +55,7 @@
       (cons alien (append flags
         (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
               "--link-shared" so "--soname" "libalien_ml_rt.so" "--link-dir" wd "--link-lib" ":ml_bridge_storage.o"
-              "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--file" (cat base "exports.aln")))))
+              "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--file" entry))))
     so))
 
 ;; Look up an exact exported name and reject unresolved symbols before an indirect call.
@@ -2237,7 +2245,7 @@
 ;; Build the DSO and the worker in a private directory; leave no generated source files.
 ;; The 105-byte scratch holds a 32-byte command, one guard byte, a 64-byte dst
 ;; and eight guard bytes after it.
-(def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !fs-ro !io !try)
+(def- run-in ((wd str) (alien str) (nm str) (target str) (flags (list str))) -> nil (!ffi !exec !fs !fs-ro !io !try)
   (let* ((so (build-bridge wd alien target flags)) (worker-so (sh/path-join wd "worker.so")))
     (checked-output (cons alien (append flags
       (list "--lib" "--lib-prefix" "p1_worker_" "--lib-dir" "lib" "--link-shared" worker-so
@@ -2266,7 +2274,7 @@
             "RTLD_NODELETE keeps the image mapped with no references left at all"))))))
 
 ;; Run from the repository root; the outer suite preflights the hosted compiler and nm.
-(def main () -> i64 (!ffi !io !fs-ro !exec !try)
+(def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
   (let* ((arch (s/trim (checked-output '("uname" "-m"))))
          (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (nm (sh/which "nm"))

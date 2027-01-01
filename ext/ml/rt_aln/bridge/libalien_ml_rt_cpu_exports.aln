@@ -10,6 +10,12 @@
 ;;; matmul, SwishLN, grouped GEMM, jagged attention and the FP8 GEMM follow their CPU
 ;;; reference paths: the same validation order, the same statuses, and arithmetic in the
 ;;; same precision and order, so a result doesn't depend on the host's vector width.
+;;; The entry point also carries the standalone data-stream module and binds the
+;;; collective adapters to this registry. A CPU session owns no process groups,
+;;; since the dispatcher has no distributed verbs, so a local collective copies
+;;; for real and every named group reads as inactive, exactly as the adapter
+;;; already decided. Disposal lives here for the same reason: only the entry
+;;; point can see both registries before either one goes terminal.
 ;;; [A] Bridge policy: work that only exists as a daemon verb stays unavailable, because the
 ;;; dispatcher here has no verbs beyond the control ones. Paged attention and QGEMM steps,
 ;;; compiled plans and extension batches therefore fail closed after their arguments and
@@ -18,6 +24,10 @@
 ;;; Diagnostics keep the core bridge's rule of one static text per status.
 (module bridge.libalien_ml_rt_cpu_exports
   (import bridge.libalien_ml_rt_exports :as b)
+  (import bridge.libalien_ml_rt_dw_exports :as dw)
+  (import bridge.libalien_ml_rt_ops_collectives :as col)
+  (import cuda_ffi_ops_bridge :as ops)
+  (import dist_nccl_core :as dist)
   (import cuda_shampoo_core :as sc)
   (import cuda_shampoo_math :as sm)
   (import ml.bin_codec :as bc)
@@ -2348,6 +2358,67 @@
     -> i64 !ffi
     (adam-step token w shadow g m v vm opts t))
 
+  ;; ---- Collectives ----
+  ;; The adapter in libalien_ml_rt_ops_collectives owns every refusal and the
+  ;; local copy. This binding only enters the session and resolves tensors,
+  ;; because a CPU session can't hold a process group, a CUDA stream or a
+  ;; poison flag for the adapter to thread back.
+
+  ;; One tensor in the distributed engine's terms, or nil when it's stale.
+  ;; Tensors here are owned or DLPack-imported host buffers, never mmap,
+  ;; kv-pool or read-only storage, and installation already checked the
+  ;; byte count against the allocation.
+  (def- dist-slot ((st int) (h int)) -> any !ffi
+    (let ((x (find-slot st h)))
+      (if (null x) nil
+        (dist/make-slot h (slot-dt x) (slot-n x) (slot-bytes x) nil (slot-data x) nil nil nil))))
+
+  ;; The driver the adapter calls through. The session rides the runtime
+  ;; map, where the engine threads its own state. Only tensor lookup can
+  ;; happen on a CPU session; anything else would mean a group existed.
+  (def- dist-driver ((area sym) (op sym) (args any) (rt map)) -> any !ffi
+    (if (and (eq area 'tensor) (eq op 'lookup))
+      (cons (dist-slot (get rt ':bridge-session) (car args)) rt)
+      (error "collective driver reached a non-tensor operation on a CPU session")))
+
+  ;; Runs one collective under the registry lock. Arguments refuse before
+  ;; the session does, so the binding hands the adapter its entered
+  ;; snapshot instead of refusing a closed token itself. Diagnostics keep
+  ;; the core bridge's one static text per status.
+  (defmacro collective (token &rest body)
+    `(with-registry r -12
+       (let* ((st (b/bridge-lookup-session r ,token))
+              (bind (col/make-opsbinding (if (b/bridge-usable? st nil) 0 -3) "" nil 0))
+              (rt (map ':cuda nil ':loaded nil ':poisoned nil ':owner 1 ':session 1
+                       ':bridge-session st)))
+         (b/bridge-status r (ops/opsresult-status (car (progn ,@body)))))))
+
+  ;; Local pass-through and named-group alltoall, in the adapter's order.
+  (def- ffi-nccl-alltoall ((token int) (pg i64) (in-h int) (out-h int) (slot i64) (flags i64))
+    -> i64 !ffi
+    (collective token (col/bridge-nccl-alltoall dist-driver rt bind pg in-h out-h slot flags)))
+
+  ;; Variable splits, read only as far as the chosen path needs them.
+  (def- ffi-nccl-alltoallv ((token int) (pg i64) (in-h int) (out-h int) (world i64)
+                            (send int) (recv int) (slot i64) (flags i64)) -> i64 !ffi
+    (collective token (col/bridge-nccl-alltoallv dist-driver rt bind pg in-h out-h world send recv slot flags)))
+
+  ;; A comm-stream wait, which succeeds at once without a group.
+  (def- ffi-nccl-comm-wait ((token int) (pg i64) (slot i64)) -> i64 !ffi
+    (collective token (col/bridge-nccl-comm-wait dist-driver rt bind pg slot)))
+
+  ;; The bounded comm-stream drain, likewise empty here.
+  (def- ffi-nccl-comm-sync ((token int) (pg i64)) -> i64 !ffi
+    (collective token (col/bridge-nccl-comm-sync dist-driver rt bind pg)))
+
+  ;; Disposal for the whole library. Both registries answer before either
+  ;; retires, since a live stream must not strand a disposed core and a
+  ;; live session must not strand a disposed stream registry. The host
+  ;; quiesces callers first, as each half already requires.
+  (def- ffi-bridge-dispose () -> i64 !ffi
+    (if (or (b/bridge-dispose-blocked?) (dw/dw-bridge-live?)) -2
+      (progn (dw/dw-bridge-dispose) (b/bridge-dispose))))
+
   ;; ---- The C surface ----
   ;; Signatures are rt_ffi_api.h's, in its order. A managed trap becomes the unavailable
   ;; status rather than crossing the boundary, and the registry lock comes off either way.
@@ -2394,4 +2465,9 @@
   (export-c "alien_ml_ffi_wgmma_jagged_attn_fwd" ffi-attn ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_wgmma_grouped_gemm" ffi-grouped ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_ffi_fp8_lt_prepare" ffi-prepare-n ((st c-ptr) (n i64)) -> i32 :on-error -12)
-  (export-c "alien_ml_ffi_fp8_lt_gemm_ex" ffi-fp8 ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12))
+  (export-c "alien_ml_ffi_fp8_lt_gemm_ex" ffi-fp8 ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_nccl_alltoall" ffi-nccl-alltoall ((st c-ptr) (pg i32) (in-h u64) (out-h u64) (slot i32) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_nccl_alltoallv" ffi-nccl-alltoallv ((st c-ptr) (pg i32) (in-h u64) (out-h u64) (world i32) (send c-ptr) (recv c-ptr) (slot i32) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_nccl_comm_wait" ffi-nccl-comm-wait ((st c-ptr) (pg i32) (slot i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_nccl_comm_sync" ffi-nccl-comm-sync ((st c-ptr) (pg i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_bridge_dispose" ffi-bridge-dispose () -> i32 :on-error -12))

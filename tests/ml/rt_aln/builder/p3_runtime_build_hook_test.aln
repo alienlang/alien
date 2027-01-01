@@ -151,6 +151,8 @@
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_storage.als"
         (cat "(def fixture_shampoo_stats ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> void\n"
              "  (attrs (visibility default) (link-name \"alien_ml_test_shampoo_reg_stats\"))\n  (return))\n"))
+      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als"
+        "(static-i64 cell 0 :atomic) (def fixture_dw_root () -> i64 (return (static-atomic-load-acq cell)))\n")
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln"
         (cat "(extern-c load-cell \"fixture_load\" () -> i64) (def load () -> i64 !ffi (load-cell))\n"
              "(def number () -> i64 42)\n"
@@ -249,7 +251,7 @@
           (check (cat kind ": old artifact remains visible while the compiler is paused") (at race 1))
           (check (cat kind ": two contenders reused one publication and one compile per object")
             (and (equal (at race 2) (str published)) (equal (at race 3) (str published))
-                 (fx= (len (sys-readdir witness)) (if (equal kind "shared") 4 2))))
+                 (fx= (len (sys-readdir witness)) (if (equal kind "shared") 5 2))))
           (check (cat kind ": rebuild changed the key and inode without rewriting pinned bytes")
             (and (not (equal (sub old-stamp 0 64) (sub (read-file (cat out ".pure.sha256")) 0 64)))
                  (not (equal old-ino published)) (fx= (fd-size fd) (len bytes))
@@ -645,7 +647,7 @@
 (def- stamp-fixture-files () -> (list str)
   '("ext/ml/kernels/emit_core_mods/emit_fixture.aln"
     "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln" "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_storage.als"
-    "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
+    "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als" "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
     "ext/ml/rt_aln/submods/nested/rt_fixture.aln" "ext/ml/rt_aln/wire/cli_entry.aln"
     "lib/TOPIC-FOLDERS" "lib/ptx_mods/build_fixture_lib.aln"))
 
@@ -1125,7 +1127,7 @@
       (let ((r (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=ext/ml/build/pure-lib/libalien_ml_rt.so")))
         (check "ml-lib-pure returns a non-zero status when its build fails, and says why"
           (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "alien_ml_dw_dense_ref")
-               (s/contains (at r 2) "full 93-symbol contract")
+               (s/contains (at r 2) "90 of the 93 symbols")
                (not (sh/file-p (sh/path-join root "ext/ml/build/pure-lib/libalien_ml_rt.so"))))))))
   (let* ((root (sh/path-join tmp "make-guard-linkdir")) (real (sh/path-join root "real-build"))
          (daemon (sh/path-join real "alien-ml-rt")))
