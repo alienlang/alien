@@ -4,6 +4,7 @@
 ;;;   build/alien --lib-dir lib --file tests/core/script_os_test.aln --out-elf /tmp/w1fix_os && /tmp/w1fix_os --call main
 
 (import sh :as sh)
+(import durable :as dw)
 (import bench :as bench)
 (import testkit :as tk)
 (import san_probe :as sp)
@@ -548,17 +549,17 @@
           (eq "mktemp-dir mode 0700" (if st-td (fxand (nth 2 st-td) 511) -1) 448)
           (ok "mktemp-file created" (and (stringp tf) (sh/file-p tf)))
           (eq "write-atomic ok" w1 t)
-          (eq "durable create" (sh/write-atomic-durable durable "first version" 384) 1)
-          (eq "durable replace" (sh/write-atomic-durable durable "v2" 384) 1)
-          (eq "durable rejects invalid mode" (sh/write-atomic-durable durable "bad" 512) 0)
+          (eq "durable create" (dw/write-atomic-durable durable "first version" 384) 1)
+          (eq "durable replace" (dw/write-atomic-durable durable "v2" 384) 1)
+          (eq "durable rejects invalid mode" (dw/write-atomic-durable durable "bad" 512) 0)
           (eq "durable keeps exact bytes" (sh/read-file-or durable "missing") "v2")
-          (eq "durable rejects drive path" (sh/write-atomic-durable "C:/x" "bad" 384) 0)
-          (eq "durable rejects backslash" (sh/write-atomic-durable "a\\b" "bad" 384) 0)
-          (eq "durable rejects symlink" (sh/write-atomic-durable lnk "bad" 384) 0)
-          (eq "durable rejects directory" (sh/write-atomic-durable td "bad" 384) 0)
+          (eq "durable rejects drive path" (dw/write-atomic-durable "C:/x" "bad" 384) 0)
+          (eq "durable rejects backslash" (dw/write-atomic-durable "a\\b" "bad" 384) 0)
+          (eq "durable rejects symlink" (dw/write-atomic-durable lnk "bad" 384) 0)
+          (eq "durable rejects directory" (dw/write-atomic-durable td "bad" 384) 0)
           (do (sh/chmod "300" ro-dir))
           (eq-dac dac-read-ok "durable reports failed parent sync after rename"
-                  (sh/write-atomic-durable (sh/path-join ro-dir "visible") "new" 384) -1)
+                  (dw/write-atomic-durable (sh/path-join ro-dir "visible") "new" 384) -1)
           (do (sh/chmod "755" ro-dir))
           (eq-dac dac-read-ok "renamed bytes visible after failed parent sync"
                   (sh/read-file-or (sh/path-join ro-dir "visible") "missing") "new")
@@ -956,7 +957,7 @@
 
 ;; Exercise short positional writes under the file-size limit.
 (def helper-durable-big (dir) (!io !fs !exec !try)
-  (sh/write-atomic-durable (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
+  (dw/write-atomic-durable (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
 
 ;; Builds a string of exactly n copies of 1-byte chunk by doubling.
 (def big-str (chunk n)

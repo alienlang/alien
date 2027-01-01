@@ -1,0 +1,42 @@
+;;; Durable replacement for a stable trusted directory on a slash-path filesystem.
+(module durable
+  (import sh :as sh)
+  (export write-atomic-durable)
+
+  ;; Reject drive prefixes before resolving a POSIX sibling directory.
+  (def- drive-p ((s str)) -> bool
+    (and (fx> (len s) 1) (fx= (at s 1) 58)
+         (let ((b (fxand (at s 0) 223))) (and (fx>= b 65) (fx<= b 90)))))
+
+  ;; Treat an inaccessible destination as unsafe even if the initial check succeeded.
+  (def- safe-target ((dst str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (or (sh/symlink-p dst) (sh/dir-p dst))))))
+      (and (eq (at r 0) 'ok) (not (at r 1)))))
+
+  ;; Own the sibling only after exclusive creation. Always close before publishing.
+  (def- sync-sibling ((tmp str) (body str) (mm i64)) -> bool !fs
+    (let ((fd (fd-open tmp 13 mm)))
+      (if (fx< fd 0) nil
+        (let* ((full (fx= (fd-pwrite fd body 0) (len body)))
+               (synced (and full (fx= (fd-fdatasync fd) 0))) (closed (fx= (fd-close fd) 0)))
+          (if (and synced closed) t (progn (sys-unlink tmp) nil))))))
+
+  ;; Supply explicit permission bits. Compare the result explicitly, since zero is truthy.
+  ;; 1 means synced, 0 unpublished, and -1 renamed but parent sync failed.
+  (def write-atomic-durable ((path (? str)) (body (? str)) (mode i64)) -> i64 (!fs !try)
+    (if (and (stringp path) (stringp body) (fx>= mode 0) (fx<= mode 511)
+             (fx> (len path) 0) (fx< (bytes-find-byte path 0 0) 0)
+             (not (fx= (at path (fx- (len path) 1)) 47))
+             (not (drive-p path)) (fx< (bytes-find-byte path 0 92) 0)
+             (safe-target path))
+      (let* ((parent (sh/dirname path))
+             (name (xa-try (lambda () -> str (sh/path-join parent (cat ".tmp." (sh/rand-hex 8))))))
+             (tmp (at name 1)))
+        (cond
+          ((or (not (eq (at name 0) 'ok)) (not (stringp tmp))) 0)
+          ((equal (sh/basename tmp) (sh/basename path)) 0)
+          ((not (sync-sibling tmp body mode)) 0)
+          ((or (not (safe-target path)) (not (sys-rename tmp path))) (progn (sys-unlink tmp) 0))
+          ((not (fx= (fd-fsync-dir parent) 0)) -1)
+          (t 1)))
+      0)))
