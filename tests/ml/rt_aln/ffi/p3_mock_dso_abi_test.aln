@@ -174,7 +174,7 @@
     (build-leaf! tmp "mock_libcuda_fs")
     (build-leaf! tmp "mock_libcublas_fs")
     (run-cmd! "CUDA storage"
-      (list "build/alien" (car flags) "--alien-s" "--allow-static-mut" "--hidden"
+      (list "build/alien" (car flags) "--alien-s" "--allow-static-mut" "--allow-extern-c" "--hidden"
             "--quoted-def" "xa-mock-libcuda-storage-src"
             "--out-obj" (sh/path-join tmp "mock_libcuda_storage.o") "--file" cuda))
     (build-dso! tmp flags cuda "mock_libcuda.so" "mock_libcuda_"
@@ -331,6 +331,136 @@
     (dl/dl-close host-lib)
     (dl/dl-close default-lib)
     (+ a b c d e)))
+
+;; Renames a builder must refuse before any of them can reach generated source.
+(def- bad-renames () -> (list str)
+  (list "cuInit=bad\"name" "cuInit=(error 1)" "cuInit=two words" (cat "cuInit=line" (bytes-byte 10) "break")
+        "cuInit=name;comment" "cuInit=9lives" "cuInit=has-hyphen" "cu Init=renamed"
+        "cuInit=" "=renamed" "cuInit=a=b" "cuInit=name)"))
+;; Each bad rename gets the same loud refusal, and none leaves a library behind.
+(def- rename-guards! ((dir str) (names (list str)) (n i64)) -> i64 (!exec !fs-ro !io)
+  (if (null names) n
+    (let* ((out (sh/path-join dir "injected.so"))
+           (r (cuda-builder (list "--rename" (car names) "--out" out))))
+      (rename-guards! dir (cdr names)
+        (+ n (check! (cat "rename injection refused " (str n)) '(t t t)
+               (list (not (fx= (at r 0) 0))
+                     (s/contains (cat (at r 1) (at r 2)) "--rename wants OLD=NEW with two C identifiers")
+                     (not (sh/file-p out)))))))))
+;; Rename flags for i unknown exports, built by consing so the test isn't quadratic itself.
+(def- many-renames ((i i64) (acc (list str))) -> (list str)
+  (if (fx<= i 0) acc
+    (many-renames (fx- i 1) (cons "--rename" (cons (cat "no_such_" (str i) "=renamed_" (str i)) acc)))))
+;; A stand-in build tool: it records its argv and creates whatever output it was asked for,
+;; which is enough to read the exact link line the builder spells for another host.
+(def- fake-tool-src () -> str
+  (cat "#!/bin/sh\n"
+       "printf '%s\\n' \"$0 $*\" >> \"$MOCK_BUILDER_LOG\"\n"
+       "out=''\nprev=''\n"
+       "for a in \"$@\"; do\n"
+       "  case \"$prev\" in --out-obj|-o) out=\"$a\" ;; --out-dir) out=\"$a/mock_libcuda_fs.o\" ;; esac\n"
+       "  prev=\"$a\"\ndone\n"
+       "[ -n \"$out\" ] && : > \"$out\"\nexit 0\n"))
+;; Writes one executable stand-in.
+(def- fake-tool! ((dir str) (name str) (src str)) -> str (!exec !fs)
+  (let ((path (sh/path-join dir name)))
+    (write-file path src)
+    (sh/chmod 493 path)
+    path))
+;; The Darwin link line, read from stand-in tools behind a stand-in uname. The builder has to
+;; name Alien objects by direct path there, because -l:<file> is GNU-only and ld64 refuses it.
+(def- darwin-link! ((dir str)) -> i64 (!exec !fs !fs-ro !io !ffi)
+  (let* ((bin (sh/path-join dir "fake-bin")) (out-dir (sh/path-join dir "darwin"))
+         (log (sh/path-join dir "darwin.log")))
+    (sh/mkdir-p bin)
+    (sh/mkdir-p out-dir)
+    (let ((uname (fake-tool! bin "uname" "#!/bin/sh\necho 'Darwin arm64'\n"))
+          (alien (fake-tool! bin "alien" (fake-tool-src)))
+          (runner (fake-tool! bin "alien-run" (fake-tool-src)))
+          (cc (fake-tool! bin "cc" (fake-tool-src))))
+      (env! "MOCK_BUILDER_LOG" log)
+      (let ((r (cuda-builder (list "--alien" alien "--alien-run" runner "--cc" cc "--uname" uname
+                                   "--out" (sh/path-join out-dir "libcuda.dylib")))))
+        (env! "MOCK_BUILDER_LOG" "")
+        (let ((text (if (sh/file-p log) (read-file log) "")))
+          (check! "Darwin link line" '(0 t t t t t t t)
+            (list (at r 0) (s/contains text "-dynamiclib -arch arm64 -mmacosx-version-min=14.0")
+                  (s/contains text "mock_libcuda_dso.o") (s/contains text "mock_libcuda_storage.o")
+                  (s/contains text "mock_libcuda_fs.o")
+                  (not (s/contains text "-l:")) (not (s/contains text "--link-lib"))
+                  (not (s/contains text " -shared ")))))))))
+;; Compiles the storage leaf for one target, which is where the variadic open call lives.
+(def- storage-obj! ((dir str) (target str) (name str)) -> str !exec
+  (let ((out (sh/path-join dir name)))
+    (run-cmd! name (list "build/alien" "-Os" "--target" target "--alien-s" "--allow-static-mut"
+                         "--allow-extern-c" "--hidden" "--quoted-def" "xa-mock-libcuda-storage-src"
+                         "--out-obj" out "--file" "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
+    out))
+;; The __text bytes of a Mach-O object, through its section header rather than a guessed offset.
+(def- macho-text ((path str)) -> str !fs-ro
+  (let* ((b (read-file path)) (at (string-find b "__text" 0)) (size (bytes-u64-at b (fx+ at 40)))
+         (off (bytes-u32-at b (fx+ at 48))))
+    (if (and (fx>= at 0) (fixnump size) (fx> size 0) (fx<= (fx+ off size) (len b)))
+      (sub b off (fx+ off size))
+      (error "mock DSO ABI: no Mach-O __text section"))))
+;; The mode's place in each C ABI, from disassembly. Linux AArch64 keeps it in x2, while
+;; Darwin arm64 puts every variadic argument on the stack, so the wrapper has to store it there.
+(def- open-abi! ((dir str)) -> i64 (!exec !fs !fs-ro !io)
+  (let ((linux (storage-obj! dir "aarch64-linux" "open-linux.o"))
+        (darwin (storage-obj! dir "aarch64-apple-darwin" "open-darwin.o"))
+        (od (sh/which "aarch64-linux-gnu-objdump")))
+    (if (not (stringp od))
+      (progn (print "[SKIP] mock DSO ABI open disassembly: aarch64-linux-gnu-objdump not found") 0)
+      (let* ((a (run-cmd! "linux open disassembly" (list od "-dr" linux)))
+             (at (string-find a "<mock_cuda_open>:" 0))
+             (linux-fn (if (fx>= at 0) (sub a at (len a)) ""))
+             (text (sh/path-join dir "open-darwin.text")))
+        (write-file text (macho-text darwin))
+        (let ((b (run-cmd! "darwin open disassembly" (list od "-D" "-b" "binary" "-m" "aarch64" text))))
+          (+ (check! "Linux open mode in x2" '(t t t t)
+               (list (fx>= at 0) (s/contains linux-fn "sxtw\tx2, w2")
+                     (s/contains linux-fn "R_AARCH64_CALL26\topen")
+                     (not (s/contains linux-fn "stur\tx2, [sp]"))))
+             (check! "Darwin open mode on the stack" '(t t)
+               (list (s/contains b "stur\tx2, [sp]") (s/contains (read-file darwin) "_open")))))))))
+;; Staging, overwrite and scaling guards, plus the Darwin link line and the open ABI. An
+;; unrelated storage object survives a shared build untouched and stops an object build,
+;; while the identical bytes a rerun makes are welcome.
+(def- builder-guards! ((tmp str)) -> i64 (!ffi !exec !fs !fs-ro !io)
+  (let* ((dir (sh/path-join tmp "builder-guards")) (storage (sh/path-join dir "mock_libcuda_storage.o")))
+    (sh/mkdir-p dir)
+    (sh/cp-file (sh/path-join tmp "mock_libcuda_fs.o") (sh/path-join dir "mock_libcuda_fs.o"))
+    (write-file storage "not a storage object")
+    (let ((a (rename-guards! dir (bad-renames) 0)))
+      (cuda-builder! "builder shared staging" (list "--out" (sh/path-join dir "libcuda.so")))
+      (let ((b (check! "shared build leaves unrelated files alone" '(t t t)
+                 (list (equal (read-file storage) "not a storage object")
+                       (sh/file-p (sh/path-join dir "libcuda.so"))
+                       (not (sh/file-p (sh/path-join dir "libcuda.so.dso.aln"))))))
+            (r (cuda-builder (list "--out-obj" (sh/path-join dir "mock.o")))))
+        (let ((c (check! "object build refuses an unrelated storage object" '(t t t t)
+                   (list (not (fx= (at r 0) 0))
+                         (s/contains (cat (at r 1) (at r 2)) "refusing to overwrite")
+                         (equal (read-file storage) "not a storage object")
+                         (not (sh/file-p (sh/path-join dir "mock.o")))))))
+          (let ((same (cuda-builder (list "--out-obj" storage))))
+            (check! "output can't be its own storage object" '(t t)
+              (list (not (fx= (at same 0) 0))
+                    (s/contains (cat (at same 1) (at same 2)) "can't be the storage or leaf object"))))
+          (sys-unlink storage)
+          (cuda-builder! "builder object after refusal" (list "--out-obj" (sh/path-join dir "mock.o")))
+          (cuda-builder! "builder object rerun"
+            (list "--rename" "cuInit=mock_base_cuInit" "--out-obj" (sh/path-join dir "mock2.o")))
+          (let* ((t0 (sys-time-ns))
+                 (scale (cuda-builder (append (many-renames 20000 nil)
+                                              (list "--out" (sh/path-join dir "scale.so")))))
+                 (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                 (d (check! "20000 renames stay linear" '(t t t)
+                      (list (not (fx= (at scale 0) 0))
+                            (s/contains (cat (at scale 1) (at scale 2))
+                                        "expected 20000 live exports to rename, found 0")
+                            (fx< ms 5000)))))
+            (+ a b c d (darwin-link! dir) (open-abi! dir))))))))
 
 ;; ---- Calling the wide cuBLAS entry points through libffi ----
 
@@ -1309,7 +1439,7 @@
          (b (surface! tmp "libmock_cublas.so" cb (cublas-symbols) "mock_libcublas_"))
          (c (surface! tmp "mock_libcuda_variant.so" variant
               (without (cuda-symbols) (optional-exports) nil) "mock_variant_"))
-         (bb (builder-surfaces! tmp))
+         (bb (+ (builder-surfaces! tmp) (builder-guards! tmp)))
          (s (stream! cu p 1))
          (d (+ (device! cu p) (alloc-faults! cu p) (memory! cu p s) (deferred! cu p s)
                (module! cu p s) (events! cu p s tmp) (tmap! cu p) (capture-rules! cu p s)

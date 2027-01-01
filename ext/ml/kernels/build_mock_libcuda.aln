@@ -4,12 +4,16 @@
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcuda.aln --out <lib.so>
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_mock_libcuda.aln --out-obj <mock.o>
 ;;;
-;;; Options --repo, --alien and --alien-run name the checkout and tools when the caller isn't
-;;; sitting at the repo root with build/ next to it. The shared form links the hidden
-;;; freestanding leaf, reusing mock_libcuda_fs.o beside the library when the caller already
-;;; built one there, plus the storage object that holds the DSO's state address. The object
-;;; form writes the DSO object and that storage object, because an interposing shim or a
-;;; direct probe links its own objects and the leaf beside them.
+;;; Options --repo, --alien, --alien-run, --cc and --uname name the checkout and tools when the caller
+;;; isn't sitting at the repo root with build/ next to it. The shared form stages its source
+;;; and objects in a private temporary directory, then links the DSO, storage and hidden
+;;; freestanding leaf objects by direct path. That spelling matters, since the GNU-only
+;;; -l:<file> form the Alien link step would need isn't a Darwin linker flag at all. A leaf
+;;; beside the library is reused when the caller already built one there. The object form
+;;; writes the DSO object and mock_libcuda_storage.o beside it, because an interposing shim
+;;; or a direct probe links its own objects and the leaf beside them; a storage object that's
+;;; already there has to be byte for byte the one this build made, or the build refuses rather
+;;; than silently replacing a file it doesn't own.
 ;;;
 ;;; The default surface matches the C mock's default, and that takes work: the DSO source
 ;;; exports all four optional symbols, so this builder comments out cuMemHostAlloc and
@@ -22,15 +26,17 @@
 ;;; source carries commented out; the builder refuses when it doesn't find exactly twelve, so
 ;;; a tree without the seam fails loudly instead of linking a library that's missing symbols.
 ;;;
-;;; Linux and Darwin LP64 hosts are accepted, and the DSO picks its platform constants at
-;;; runtime. Darwin linking and execution haven't been tested from this Linux work, though,
-;;; so the Darwin path shouldn't be read as runtime evidence until a Mac runs it.
+;;; Linux x86-64 and AArch64 and Darwin arm64 hosts are accepted, and the DSO picks its
+;;; platform constants at runtime. Intel Darwin isn't, because Alien has no hosted Mach-O
+;;; target for it. Darwin execution hasn't been tested from this Linux work, though, so the
+;;; Darwin link line and Mach-O objects shouldn't be read as runtime evidence until a Mac
+;;; runs them.
 
 (import sh :as sh)
 (import str :as s)
 
 ;; Command-line options: checkout, tools, exactly one output, and the export surface.
-(struct Opts (repo str) (alien str) (alien-run str) (out str) (out-obj str)
+(struct Opts (repo str) (alien str) (alien-run str) (cc str) (uname str) (out str) (out-obj str)
         (host-alloc bool) (omit-dtod bool) (omit-dtod-async bool) (mbx bool)
         (renames (list (pair str str))))
 
@@ -38,13 +44,33 @@
 (def- value! ((args (list str))) -> str
   (if (pairp (cdr args)) (nth 1 args) (error (cat "build_mock_libcuda: missing value for " (car args)))))
 
-;; One OLD=NEW rename, refusing a spelling that can't name two symbols.
+;; True when a byte may start a C identifier.
+(def- ident-head? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+;; True when every byte from i on may continue a C identifier.
+(def- ident-tail? ((text str) (i i64)) -> bool
+  (or (fx>= i (len text))
+      (let ((b (byte text i)))
+        (and (or (ident-head? b) (and (fx>= b 48) (fx<= b 57))) (ident-tail? text (fx+ i 1))))))
+
+;; True when text is exactly one C identifier, [A-Za-z_][A-Za-z0-9_]*. A rename goes into
+;; generated Alien source, so anything looser, a quote, a paren, whitespace or a delimiter,
+;; would let a command line inject source rather than name a symbol.
+(def- c-ident? ((text str)) -> bool
+  (and (fx> (len text) 0) (ident-head? (byte text 0)) (ident-tail? text 1)))
+
+;; One OLD=NEW rename, refusing a spelling that can't name two symbols. The refused text
+;; isn't echoed back, since it may hold the very control bytes that made it invalid.
 (def- rename-pair ((text str)) -> (pair str str)
   (let ((eq-at (string-find text "=" 0)))
     (if (or (fx<= eq-at 0) (fx>= (fx+ eq-at 1) (len text))
             (fx>= (string-find text "=" (fx+ eq-at 1)) 0))
-      (error (cat "build_mock_libcuda: --rename wants OLD=NEW, got " text))
-      (cons (sub text 0 eq-at) (sub text (fx+ eq-at 1) (len text))))))
+      (error "build_mock_libcuda: --rename wants OLD=NEW with two C identifiers")
+      (let ((old (sub text 0 eq-at)) (new (sub text (fx+ eq-at 1) (len text))))
+        (if (and (c-ident? old) (c-ident? new))
+          (cons old new)
+          (error "build_mock_libcuda: --rename wants OLD=NEW with two C identifiers"))))))
 
 ;; Parses the arguments after the script name, refusing anything it doesn't know.
 (def- parse ((args (list str)) (o Opts)) -> Opts
@@ -53,6 +79,8 @@
     ((equal (car args) "--repo") (parse (cdr (cdr args)) (opts-with-repo o (value! args))))
     ((equal (car args) "--alien") (parse (cdr (cdr args)) (opts-with-alien o (value! args))))
     ((equal (car args) "--alien-run") (parse (cdr (cdr args)) (opts-with-alien-run o (value! args))))
+    ((equal (car args) "--cc") (parse (cdr (cdr args)) (opts-with-cc o (value! args))))
+    ((equal (car args) "--uname") (parse (cdr (cdr args)) (opts-with-uname o (value! args))))
     ((equal (car args) "--out") (parse (cdr (cdr args)) (opts-with-out o (value! args))))
     ((or (equal (car args) "--out-obj") (equal (car args) "--obj"))
      (parse (cdr (cdr args)) (opts-with-out-obj o (value! args))))
@@ -62,7 +90,7 @@
     ((equal (car args) "--with-mbx") (parse (cdr args) (opts-with-mbx o t)))
     ((equal (car args) "--rename")
      (parse (cdr (cdr args))
-            (opts-with-renames o (append (opts-renames o) (list (rename-pair (value! args)))))))
+            (opts-with-renames o (cons (rename-pair (value! args)) (opts-renames o)))))
     (t (error (cat "build_mock_libcuda: unknown argument: " (car args))))))
 
 ;; Runs one build step. A failure names the step and shows what the tool said.
@@ -103,35 +131,47 @@
           (append (if (opts-omit-dtod o) '("cuMemcpyDtoD_v2") nil)
                   (if (opts-omit-dtod-async o) '("cuMemcpyDtoDAsync_v2") nil))))
 
-;; The new name a rename gives name, or nil when nothing renames it.
-(def- renamed ((name str) (renames (list (pair str str)))) -> (? str)
-  (cond
-    ((null renames) nil)
-    ((equal name (car (car renames))) (cdr (car renames)))
-    (t (renamed name (cdr renames)))))
+;; The surface one build asks for, indexed once so rewriting stays linear in the source
+;; plus the renames. Looking each export up in the rename list, and rebuilding that list by
+;; appending while parsing, made a long rename list quadratic in two places.
+(struct Surface (drops (map str bool)) (renames (map str str)) (mbx bool))
+
+;; Adds names to a set, one map entry each.
+(def- name-set ((names (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null names) acc (name-set (cdr names) (map-put acc (car names) t))))
+
+;; Indexes renames by their old name. A duplicate keeps one entry, so the hit count can't
+;; reach the number of renames asked for and check-hits! refuses it, as it always has.
+(def- rename-map ((renames (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null renames) acc
+    (rename-map (cdr renames) (map-put acc (car (car renames)) (cdr (car renames))))))
+
+;; The indexed surface for one build.
+(def- surface-of ((o Opts)) -> Surface
+  (make-surface (name-set (drops o) (map)) (rename-map (opts-renames o) (map)) (opts-mbx o)))
 
 ;; Counts a build makes while it rewrites the source: drops hit, renames hit, seam exports seen.
 (struct Hits (dropped i64) (renamed i64) (mbx i64))
 
 ;; One rewritten line and the counts it leaves behind. A seam export stays commented unless
 ;; the build asked for it, and a dropped or renamed name only counts when it was live.
-(def- rewrite-line ((line str) (o Opts) (h Hits)) -> (pair str Hits)
+(def- rewrite-line ((line str) (o Surface) (h Hits)) -> (pair str Hits)
   (let ((e (export-of line)))
     (if (null e)
       (cons line h)
       (let ((name (car e))
             (live (cdr e))
-            (new-name (renamed (car e) (opts-renames o))))
+            (new-name (map-get (surface-renames o) (car e))))
         (cond
           ((s/starts-with name "mbx_")
            (cons
              (cond
-               ((opts-mbx o) (uncomment line))
+               ((surface-mbx o) (uncomment line))
                (live (cat ";; " line))
                (t line))
              (make-hits (hits-dropped h) (hits-renamed h) (fx+ (hits-mbx h) 1))))
           ((not live) (cons line h))
-          ((member name (drops o))
+          ((map-has (surface-drops o) name)
            (cons (cat ";; " line)
                  (make-hits (fx+ (hits-dropped h) 1) (hits-renamed h) (hits-mbx h))))
           ((stringp new-name)
@@ -141,7 +181,7 @@
           (t (cons line h)))))))
 
 ;; Every line rewritten, with the counts the whole source leaves behind.
-(def- rewrite-lines ((lines (list str)) (o Opts) (h Hits) (acc (list str))) -> (pair (list str) Hits)
+(def- rewrite-lines ((lines (list str)) (o Surface) (h Hits) (acc (list str))) -> (pair (list str) Hits)
   (if (null lines)
     (cons (reverse acc) h)
     (let ((r (rewrite-line (car lines) o h)))
@@ -164,22 +204,38 @@
                  "; this tree doesn't carry the opt-in test seam yet")))
     (t t)))
 
-;; The DSO source for this build's surface, written beside the output under the output's own
-;; name so two variants in one directory can't overwrite each other's source.
-(def- surface-src! ((o Opts) (dir str) (out str) (src str)) -> str (!fs !fs-ro)
-  (let* ((r (rewrite-lines (s/split-lines (read-file src)) o (make-hits 0 0 0) nil))
-         (path (sh/path-join dir (cat (sh/basename out) ".dso.aln"))))
+;; The DSO source for this build's surface, in the build's private staging directory, so
+;; two builds in one output directory can't overwrite each other's source.
+(def- surface-src! ((o Opts) (stage str) (src str)) -> str (!fs !fs-ro)
+  (let* ((r (rewrite-lines (s/split-lines (read-file src)) (surface-of o) (make-hits 0 0 0) nil))
+         (path (sh/path-join stage "mock_libcuda_dso.aln")))
     (check-hits! o (cdr r))
     (write-file path (cat (string-join (car r) "\n") "\n"))
     path))
 
-;; Builds the storage object beside the output and answers its path.
-(def- storage! ((o Opts) (dir str) (src str)) -> str !exec
-  (let ((obj (sh/path-join dir "mock_libcuda_storage.o")))
+;; Builds the storage object into staging and answers its path. The leaf also owns the
+;; variadic open call, which is why this step allows extern-c; hosted Alien has no variadic
+;; form, and Darwin arm64 puts the mode on the stack where Linux keeps it in a register.
+(def- storage! ((o Opts) (stage str) (src str)) -> str !exec
+  (let ((obj (sh/path-join stage "mock_libcuda_storage.o")))
     (step! "CUDA storage object"
-      (list (tool (opts-alien o) (opts-repo o) "alien") "-Os" "--alien-s" "--allow-static-mut" "--hidden"
+      (list (tool (opts-alien o) (opts-repo o) "alien") "-Os" "--alien-s" "--allow-static-mut"
+            "--allow-extern-c" "--hidden"
             "--quoted-def" "xa-mock-libcuda-storage-src" "--out-obj" obj "--file" src))
     obj))
+
+;; Refuses a delivered storage object this build didn't make. An identical one is fine,
+;; since variants and reruns in one directory all need the same bytes.
+(def- check-storage! ((staged str) (delivered str)) -> bool !fs-ro
+  (if (or (not (sh/file-p delivered)) (equal (read-file delivered) (read-file staged)))
+    t
+    (error (cat "build_mock_libcuda: refusing to overwrite " delivered
+                "; it isn't the storage object this build made, so delete it or pick another"
+                " output directory"))))
+
+;; Delivers the storage object beside an object output, unless those exact bytes are there.
+(def- deliver-storage! ((staged str) (delivered str)) -> bool (!fs !fs-ro)
+  (if (sh/file-p delivered) t (progn (write-file delivered (read-file staged)) t)))
 
 ;; Builds the hidden leaf unless the caller already left one beside the library. Callers often
 ;; audit or link that object themselves, so rebuilding it would waste the work and could
@@ -193,32 +249,56 @@
             "--alien" (tool (opts-alien o) (opts-repo o) "alien") "--out-dir" dir
             "--leaf" "mock_libcuda_fs"))))
 
-;; Builds whichever form the caller asked for. The prefix keeps the mock's Alien lifecycle
-;; exports from interposing on the other mocks or on the ML runtime in the same process.
-(def- build! ((o Opts)) -> bool (!fs !fs-ro !exec)
-  (let* ((shared (fx> (len (opts-out o)) 0)) (out (if shared (opts-out o) (opts-out-obj o)))
-         (dir (out-dir out)) (src (sh/path-join (opts-repo o) "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
-         (alien (tool (opts-alien o) (opts-repo o) "alien")))
-    (sh/mkdir-p dir)
-    (let ((surface (surface-src! o dir out src)))
-      (if shared (leaf! o dir) t)
-      (storage! o dir src)
-      (step! (if shared "mock libcuda library" "mock libcuda object")
-        (append (list alien "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libcuda_")
-          (if shared
-            (list "--link-shared" out "--link-dir" dir "--link-lib" ":mock_libcuda_storage.o"
-                  "--link-lib" ":mock_libcuda_fs.o" "--link-lib" "dl" "--link-lib" "pthread"
-                  "--link-lib" "m" "--file" surface)
-            (list "--out-obj" out "--file" surface)))))))
+;; The shared-library link line for one host, with every Alien object named by direct path.
+;; Darwin pins the architecture and deployment target the Mach-O objects carry, exactly as
+;; the Alien link step does, and neither host gets a flag only the other linker understands.
+(def- link-argv ((os str) (cc str) (out str) (objs (list str))) -> (list str)
+  (if (equal os "Darwin arm64")
+    (append (list cc "-dynamiclib" "-arch" "arm64" "-mmacosx-version-min=14.0") objs
+            (list "-ldl" "-lpthread" "-lm" "-o" out))
+    (append (list cc "-shared") objs (list "-pthread" "-ldl" "-lpthread" "-lm" "-o" out))))
 
-;; An LP64 Linux or Darwin host, and exactly one output.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((o (parse (cdr (sys-argv)) (make-opts "." "" "" "" "" nil nil nil nil nil)))
-         (os (s/trim (at (sh/exec-cmd '("uname" "-sm") "") 1))))
+;; Compiles the DSO object. The prefix keeps the mock's Alien lifecycle exports from
+;; interposing on the other mocks or on the ML runtime in the same process.
+(def- dso-obj! ((o Opts) (surface str) (obj str)) -> bool !exec
+  (step! "mock libcuda object"
+    (list (tool (opts-alien o) (opts-repo o) "alien") "-Os" "--lib" "--caps" "all"
+          "--strict-c-abi" "--lib-prefix" "mock_libcuda_" "--out-obj" obj "--file" surface)))
+
+;; Builds whichever form the caller asked for, staging in a private temporary directory.
+;; Nothing but the requested output, a reused or freshly built leaf, and an object build's
+;; storage object ever lands in the output directory.
+(def- build! ((o Opts) (os str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((shared (fx> (len (opts-out o)) 0)) (out (if shared (opts-out o) (opts-out-obj o)))
+         (dir (out-dir out)) (src (sh/path-join (opts-repo o) "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln")))
+    (sh/mkdir-p dir)
+    (sh/with-temp-dir "mock-libcuda"
+      (lambda ((stage str))
+        (let* ((surface (surface-src! o stage src)) (storage (storage! o stage src))
+               (delivered (sh/path-join dir "mock_libcuda_storage.o")))
+          (if shared
+            (let ((obj (sh/path-join stage "mock_libcuda_dso.o")))
+              (leaf! o dir)
+              (dso-obj! o surface obj)
+              (step! "mock libcuda library"
+                (link-argv os (if (fx> (len (opts-cc o)) 0) (opts-cc o) "cc") out
+                           (list obj storage (sh/path-join dir "mock_libcuda_fs.o")))))
+            (progn (check-storage! storage delivered)
+                   (dso-obj! o surface out)
+                   (deliver-storage! storage delivered))))))))
+
+;; A host Alien has a hosted target for, and exactly one output.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (parse (cdr (sys-argv)) (make-opts "." "" "" "" "" "" "" nil nil nil nil nil)))
+         (os (s/trim (at (sh/exec-cmd (list (if (fx> (len (opts-uname o)) 0) (opts-uname o) "uname") "-sm") "") 1))))
     (cond
-      ((not (member os '("Linux x86_64" "Linux aarch64" "Darwin arm64" "Darwin x86_64")))
-       (error (cat "build_mock_libcuda: the Pure Alien mock libcuda requires LP64 Linux or Darwin, not " os)))
+      ((not (member os '("Linux x86_64" "Linux aarch64" "Darwin arm64")))
+       (error (cat "build_mock_libcuda: the Pure Alien mock libcuda requires Linux LP64 or"
+                   " Darwin arm64, not " os)))
       ((not (or (and (fx> (len (opts-out o)) 0) (fx= (len (opts-out-obj o)) 0))
                 (and (fx= (len (opts-out o)) 0) (fx> (len (opts-out-obj o)) 0))))
        (error "build_mock_libcuda: give exactly one of --out and --out-obj"))
-      (t (build! o) 0))))
+      ((member (sh/basename (if (fx> (len (opts-out o)) 0) (opts-out o) (opts-out-obj o)))
+               '("mock_libcuda_storage.o" "mock_libcuda_fs.o"))
+       (error "build_mock_libcuda: the output can't be the storage or leaf object it links"))
+      (t (build! o os) 0))))

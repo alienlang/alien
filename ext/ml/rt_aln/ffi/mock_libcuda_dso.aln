@@ -14,14 +14,16 @@
 ;;; emitted, exactly as it does for libalien_ml_rt.so:
 ;;;   build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --repo . \
 ;;;     --alien build/alien --out-dir <dir> --leaf mock_libcuda_fs
-;;;   build/alien -Os --alien-s --allow-static-mut --hidden \
+;;;   build/alien -Os --alien-s --allow-static-mut --allow-extern-c --hidden \
 ;;;     --quoted-def xa-mock-libcuda-storage-src --out-obj <dir>/mock_libcuda_storage.o \
 ;;;     --file ext/ml/rt_aln/ffi/mock_libcuda_dso.aln
 ;;;   build/alien -Os --lib --caps all --strict-c-abi --lib-prefix mock_libcuda_ \
-;;;     --link-shared <dir>/mock_libcuda.so --link-dir <dir> \
-;;;     --link-lib :mock_libcuda_storage.o --link-lib :mock_libcuda_fs.o \
-;;;     --link-lib dl --link-lib pthread --link-lib m \
-;;;     --file ext/ml/rt_aln/ffi/mock_libcuda_dso.aln
+;;;     --out-obj <dir>/mock_libcuda_dso.o --file ext/ml/rt_aln/ffi/mock_libcuda_dso.aln
+;;;   cc -shared <dir>/mock_libcuda_dso.o <dir>/mock_libcuda_storage.o \
+;;;     <dir>/mock_libcuda_fs.o -pthread -ldl -lpthread -lm -o <dir>/mock_libcuda.so
+;;; Darwin swaps -shared for -dynamiclib -arch arm64 -mmacosx-version-min=14.0, which the
+;;; builder already spells. Objects travel by direct path either way, since the GNU-only
+;;; -l:<file> form isn't a Darwin linker flag.
 ;;; The prefix matters. A process may hold this mock, the cuBLAS mock and the ML runtime at
 ;;; once, and unprefixed Alien lifecycle exports would interpose on one another.
 ;;;
@@ -53,15 +55,23 @@
 ;;; cuBLAS mock reaches it through, and a graph node is 520 bytes. The state block below holds
 ;;; what used to be file-scope statics, including the function-local fault counters.
 
-;; Returns the Typed Alien-S forms for the one mutable word this DSO needs: the state address.
-;; Hosted Alien has no writable globals, and the moving heap must not hold this pointer.
+;; Returns the Typed Alien-S forms for the one mutable word this DSO needs, the state address,
+;; plus the one variadic call it makes. Hosted Alien has no writable globals and the moving
+;; heap must not hold this pointer, and it has no variadic extern-c either. open needs one:
+;; Linux keeps the mode in a register, Darwin arm64 puts every variadic argument on the stack,
+;; and a fixed hosted signature would read the mode from the wrong place on a Mac.
 (def xa-mock-libcuda-storage-src ()
   '((static-i64 mock-cuda-root 0 :atomic)
     ;; Loads the state block a first caller published, or zero before that.
     (def mock_cuda_root_load () -> i64 (return (static-atomic-load-acq mock-cuda-root)))
     ;; Publishes the first state block without handing out a writable static address.
     (def mock_cuda_root_cas ((old i64) (new i64)) -> i64
-      (return (static-atomic-cas! mock-cuda-root old new)))))
+      (return (static-atomic-cas! mock-cuda-root old new)))
+    (extern-c c-open ((path i64) (flags i32) (mode i32)) -> i32 "open" :variadic 2)
+    ;; Opens a log file. The fixed signature stops at this leaf, so each target lays the
+    ;; variadic mode out the way its own C ABI wants it.
+    (def mock_cuda_open ((path i64) (flags i32) (mode i32)) -> i32
+      (return (c-open path flags mode)))))
 
 (extern-c root-load "mock_cuda_root_load" () -> u64)
 (extern-c root-cas "mock_cuda_root_cas" ((old u64) (new u64)) -> u64)
@@ -74,7 +84,7 @@
 (extern-c c-memset "memset" ((dst c-ptr) (val i32) (n u64)) -> c-ptr)
 (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
 (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
-(extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+(extern-c c-open "mock_cuda_open" ((path c-ptr) (flags i32) (mode i32)) -> i32)
 (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
 (extern-c c-close "close" ((fd i32)) -> i32)
 (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
