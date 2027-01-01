@@ -8,7 +8,7 @@
 ;;; Kernel pointers are #(ptr address bytes [read|write|read-write]), defaulting to read-write.
 ;;; Async work becomes visible when its timeline is drained. Kernel work is logged, not GPU execution;
 ;;; the optional batch-copy kernel is emulated. cuBLAS and NCCL implement local mock math, not transport.
-;;; Unlike mock_libcuda.c, this oracle models cuDeviceCanAccessPeer, cuCtxEnablePeerAccess,
+;;; Unlike the mock libcuda DSO, this oracle models cuDeviceCanAccessPeer, cuCtxEnablePeerAccess,
 ;;; cuCtxDisablePeerAccess and cuMemcpyPeerAsync. Peer copies can stage without peer access.
 ;;; cuEventRecordWithFlags supports EXTERNAL capture marks used by the distributed runtime.
 (module cuda_mock_driver

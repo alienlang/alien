@@ -318,19 +318,21 @@
 (def- up-const! ((sess rt/RtSession) (x f64)) -> i64 (!io !fs !fs-ro !net !try)
   (expect-ok! "upload" (rt/rt-upload-f32 sess (f32-vec-make 4096 x))))
 
-;; Builds one mock driver library (CUDA or cuBLAS) into tmp.
+;; Builds one Pure Alien mock driver library (CUDA or cuBLAS) into tmp through its shared
+;; builder, which reuses the leaf built here. The CUDA builder still needs cc to link the
+;; Alien objects, and any other name fails closed instead of guessing a source path.
 (def- build-mock! ((cc str) (tmp str) (name str)) -> str (!io !fs !exec)
-  (let* ((leaf (cat "mock_lib" name "_fs"))
-         (rl (sh/exec-cmd (list (find-bin "./build/alien-run" "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+  (let* ((leaf (cat "mock_lib" name "_fs")) (ar (find-bin "./build/alien-run" "alien-run"))
+         (rl (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                 "--out-dir" tmp "--leaf" leaf) ""))
          (_l (check! (cat "Gate 3 build " leaf ": " (at rl 2)) (fx= (at rl 0) 0)))
          (so (sh/path-join tmp (cat "mock_lib" name ".so")))
-         (builder (cond
-                    ((equal name "cublas") "ext/ml/kernels/build_mock_libcublas.aln")
-                    ((equal name "cuda") "ext/ml/kernels/build_mock_libcuda.aln")
-                    (t (error (cat "no Pure Alien mock builder for " name)))))
-         (r (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" builder "--out" so)
-                                 (if (equal builder "ext/ml/kernels/build_mock_libcuda.aln") (list "--cc" cc) nil)) "")))
+         (argv (cond ((equal name "cuda")
+                      (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln" "--out" so "--cc" cc))
+                     ((equal name "cublas")
+                      (list ar "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln" "--out" so))
+                     (t (error (cat "Gate 3: no Pure Alien mock builder for " name)))))
+         (r (sh/exec-cmd argv "")))
     (check! (cat "Gate 3 build " so ": " (at r 2)) (fx= (at r 0) 0))
     so))
 

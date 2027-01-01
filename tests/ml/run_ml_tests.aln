@@ -1636,35 +1636,34 @@
     "tests/ml/gpu/legacy_c/m13_gpu_plan_perf_legacy_c_test.aln"
     nil "xa-cli-main" "M13_GPU_PLAN_PERF_LEGACY_C_PASSED" modes gate tally))
 
-;; Builds tmp-dir/<name>.so: cuBLAS from its Pure Alien DSO, the rest from ext/ml/<name>.c with a freestanding leaf.
-;; The runner comes from resolve-alien-run, and the cuBLAS builder gets it back as --alien-run: a runner
-;; found beside a custom ALIEN_BIN or on PATH isn't the repo's build/alien-run, which is where the builder
-;; would otherwise look for the leaf build.
+;; Builds tmp-dir/<name>.so through the shared Pure Alien builder for CUDA or cuBLAS, which
+;; reuses the freestanding leaf built here. The CUDA builder still needs cc to link the Alien
+;; objects, and any other name answers nil instead of guessing a source path. The runner comes
+;; from resolve-alien-run and both builders get it back as --alien-run, since a runner found
+;; beside a custom ALIEN_BIN or on PATH isn't where they'd otherwise look.
 (def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-run (resolve-alien-run repo-dir alien))
          (so (sh/path-join tmp-dir (cat name ".so")))
          (leaf (cond
                  ((equal name "mock_libcublas") "mock_libcublas_fs")
                  ((equal name "mock_libcuda") "mock_libcuda_fs")
-                 (t "")))
-         (rf (if (fx> (len leaf) 0)
-               (sh/exec-in-dir repo-dir nil
-                 (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                       "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" leaf) "")
-               (list 0 "" ""))))
-    (if (not (fx= 0 (at rf 0)))
-      (let ((_m (print (s/rstrip-nl (cat (at rf 1) (at rf 2)))))) nil)
-      (let* ((extra (if (fx> (len leaf) 0) (list (sh/path-join tmp-dir (cat leaf ".o"))) nil))
-             (r (if (equal name "mock_libcublas")
-                    (sh/exec-in-dir repo-dir nil
-                      (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
-                            "--repo" repo-dir "--alien" alien "--alien-run" alien-run "--out" so) "")
-                    (sh/exec-in-dir repo-dir nil
-                  (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so
-                                (cat "ext/ml/" name ".c")) (append extra (list "-lm"))) ""))))
-        (if (fx= 0 (at r 0))
-          so
-          (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))))
+                 (t ""))))
+    (if (fx= (len leaf) 0)
+      (let ((_m (print (cat "no Pure Alien mock builder for " name)))) nil)
+      (let ((rf (sh/exec-in-dir repo-dir nil
+                  (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                        "--repo" repo-dir "--alien" alien "--out-dir" tmp-dir "--leaf" leaf) "")))
+        (if (not (fx= 0 (at rf 0)))
+          (let ((_m (print (s/rstrip-nl (cat (at rf 1) (at rf 2)))))) nil)
+          (let ((r (sh/exec-in-dir repo-dir nil
+                     (if (equal name "mock_libcuda")
+                       (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                             "--repo" repo-dir "--alien" alien "--alien-run" alien-run "--cc" cc "--out" so)
+                       (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcublas.aln"
+                             "--repo" repo-dir "--alien" alien "--alien-run" alien-run "--out" so)) "")))
+            (if (fx= 0 (at r 0))
+              so
+              (let ((_m (print (s/rstrip-nl (cat (at r 1) (at r 2)))))) nil))))))))
 
 ;; Inherited-mock regression for the cuda section's M13 physical gate: with CUDA hidden and the mock CUDA /
 ;; cuBLAS overrides set, the GPU-only, GPU-required run must fail on its missing GPU, without the pass marker.

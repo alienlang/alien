@@ -1,4 +1,4 @@
-;;; Fault injection in front of ext/ml/mock_libcuda.c, for tests/ml/gpu/plan/m39_plan_optim_prof_test.aln. The build renames four
+;;; Fault injection in front of the mock libcuda, for tests/ml/gpu/plan/m39_plan_optim_prof_test.aln. The build renames four
 ;;; functions of the mock to mock_base_NAME, and the ones here take their place. A fault is on while the file named by its
 ;;; environment variable exists, and the call then reports CUDA_ERROR_UNKNOWN. Handles and addresses pass through unchanged.
 ;;;   M39_FAIL_QUERY   each cuStreamQuery fails after the mock has run it

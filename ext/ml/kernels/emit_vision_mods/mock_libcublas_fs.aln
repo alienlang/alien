@@ -13,7 +13,7 @@
 ;;;     (matching baseline C aliasing semantics). Only cublasSgemm_v2 and
 ;;;     cublasGemmStridedBatchedEx opt into the hooked mock-stream enqueue path
 ;;;     (MOCK_STREAM_MAGIC + enqueue_host, covering CUDA Graph capture and explicit mock
-;;;     streams, matching baseline C and mock_libcuda.c), where the DSO snapshots *alpha_p /
+;;;     streams, matching baseline C and the mock libcuda), where the DSO snapshots *alpha_p /
 ;;;     *beta_p into alpha_v / beta_v after validation and clears alpha_p / beta_p.
 
 ;; MockGemmDesc flat layout (144 bytes, 8-byte aligned; the layout mock_libcublas_dso.aln marshals):

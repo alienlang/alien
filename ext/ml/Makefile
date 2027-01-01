@@ -51,6 +51,9 @@ test-rt-aln-pure: | rt-pure-tools
 test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.
+# The mock CUDA and cuBLAS libraries below are Pure Alien DSOs from their shared builders, so
+# CPPFLAGS/CFLAGS/LDFLAGS sanitizer flags instrument the legacy C runtime and the tests, not the mocks.
+# The pinned target passes --with-host-alloc because the runtime resolves cuMemHostAlloc from its mock.
 test-bmm-ex: cpu-leaves
 	@set -eu; \
 	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
@@ -68,8 +71,7 @@ test-bmm-ex: cpu-leaves
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
+	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcuda.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/mock_libcuda.so"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcublas.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/libmock_cublas.so"; \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_bmm_ex_ffi_test.aln \
 		--out-obj "$$d/test_rt_bmm_ex.o"; \
@@ -106,8 +108,7 @@ test-pinned-async-lt: cpu-leaves
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
-		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
+	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcuda.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --with-host-alloc --out "$$d/libmock_cuda.so"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcublas.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/mock_libcublas.so"; \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_pinned_async_lt_ffi_test.aln \
 		--out-obj "$$d/test_rt_pinned_async_lt.o"; \
@@ -133,8 +134,7 @@ test-sm90a-wgmma: cpu-leaves
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(CPU_LEAF_DEFS) -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX $(W4_FLAGS) -I"$$d" -fPIC -shared -fvisibility=hidden $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f $(CPU_LEAF_OBJS) "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
+	"$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_mock_libcuda.aln --repo ../.. --alien "$(ALIEN)" --alien-run "$(ALIEN_RUN)" --out "$$d/mock_libcuda.so"; \
 	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m17_sm90a_wgmma_cabi_test.aln \
 		--out-obj "$$d/test_rt_sm90a_wgmma.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_sm90a_wgmma.o" \

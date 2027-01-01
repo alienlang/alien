@@ -1,7 +1,8 @@
 ;;; ext/ml/kernels/mock_libcuda_fs.aln -- Zero-UND --lib --freestanding
 ;;; Pure CPU emulation of all 35 built-in alien_plan_*, alien_pr_*, alien_fp8_*,
 ;;; alien_topk_*, alien_vec_* and alien_cr9_* PTX kernels + driver state-machine
-;;; core (imported from mock_libcuda_drv_fs.aln) for ext/ml/mock_libcuda.c
+;;; core (imported from mock_libcuda_drv_fs.aln) for the Pure Alien mock libcuda in
+;;; ext/ml/rt_aln/ffi/mock_libcuda_dso.aln
 ;;; (zero GC, zero libc, zero TC, zero stack-arena boxing).
 ;;;
 ;;; ABI contract:
@@ -960,7 +961,8 @@
       0
       (tbe-ins-tb-loop ro idx bo keys sc b-dim l-lo l-hi r-lo r-hi mask i64-f ro64 bo64 0 (fx* t-dim b-dim)))))
 ;; Full-64-bit slot loop for direct mock_cu_fs_dispatch_kernel calls to alien_pr_tbe_assign
-;; (concurrent cuLaunchKernel calls route through hardware __atomic_compare_exchange_n in mock_libcuda.c).
+;; (concurrent cuLaunchKernel calls route through the atomic compare-and-swap claim in
+;; mock_libcuda_dso.aln).
 (def- tbe-asg-loop ((keys int) (vals int) (rows int) (cnt int) (claim int)
                     (cap i64) (rc-lo i64) (rc-hi i64) (h i64)) -> i64 !ffi
   (if (fx>= h cap)
