@@ -2278,6 +2278,21 @@
                       (fx= (dw-next lib st id buf 20000) 0) (fx= (destroy lib st) 0))
             "a forked child starts fresh with climbing ids, and the parent's stream still runs"))))))
 
+;; Reads this thread's alien_ml_ffi_last_error() text, "" when no error stands.
+(def- last-error-txt ((lib int)) -> str !ffi
+  (let ((p (call-c-fn (c-fn () -> c-ptr) (lookup lib "alien_ml_ffi_last_error"))))
+    (if (= p 0) "" (or (ffi-read-cstr p 256) ""))))
+
+;; A bad free records an error, then a successful destroy must clear it.
+(def- check-destroy-clears-error ((lib int)) -> nil (!ffi !io)
+  (let ((st (open-cpu lib)))
+    (check (not (= st 0)) "destroy clears: session")
+    (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (lookup lib "alien_ml_ffi_free") st 0) -7)
+                (not (equal (last-error-txt lib) "")))
+      "destroy clears: a bad free records an error")
+    (check (and (fx= (destroy lib st) 0) (equal (last-error-txt lib) ""))
+      "destroy clears: a successful destroy clears last error")))
+
 ;; Exercise the whole CPU surface, then destroy state before runtime shutdown.
 (def- exercise ((lib int) (buf int) (path str)) -> nil (!ffi !io !fs-ro)
   (check-dw-dispose lib buf)
@@ -2309,7 +2324,8 @@
     (check-collectives lib st buf)
     (check-dw lib buf path)
     (check-r2-perf lib buf)
-    (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
+    (check-destroy-clears-error lib)
+  (check (and (fx= (destroy lib st) 0) (fx= (destroy lib st) -3)
                 (fx= (call-c-fn (c-fn () -> i32) (lookup lib "alien_ml_bridge_dispose")) 0))
       "destroy cleans tensors and extension blocks, then disposal succeeds")))
 

@@ -326,6 +326,8 @@
 
   ;; Destroys a session whole: its stream first, under the same lock, then
   ;; the core teardown, and imported deleters only after the lock comes off.
+  ;; A successful destroy records status 0, like every other successful call,
+  ;; so last_error no longer reports the failure that came before it.
   (def bridge-dw-destroy ((token int)) -> i64 !ffi
     (let ((done (with-registry r -12
                   (let ((st (b/bridge-lookup-session r token)))
@@ -333,6 +335,7 @@
                       (let ((answer (ctx/dw-ffi-destroy-session-stream
                                       (read-state r st token) (make-dwdriver r st 0) token)))
                         (write-state r st (api/dwcallresult-state answer))
+                        (b/bridge-status r 0)
                         (b/bridge-destroy-entered r st token)))))))
       (if (and (fixnump done) (fx< done 0)) done
         (progn (b/bridge-finish-destroy done) 0)))))

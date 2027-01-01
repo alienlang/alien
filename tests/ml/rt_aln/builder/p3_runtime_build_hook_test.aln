@@ -873,7 +873,7 @@
     (sys-unlink (sh/path-join root "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_sret.als"))
     (let ((r (rb/build-shared root)))
       (check (cat "a hidden DW leaf fails the shared build by name: " (cdr r))
-        (and (eq (car r) 'err) (s/contains (cdr r) "dw_source_"))))))
+        (and (eq (car r) 'err) (s/contains (cdr r) "alien_ml_dw_source_fd_open"))))))
 
 ;; Redirect only the fault-injection child links, leaving normal builds on the installed driver and linker.
 (def- link-fault-tests ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !fs !fs-ro !exec !try)
