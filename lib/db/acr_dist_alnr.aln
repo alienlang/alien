@@ -321,8 +321,10 @@ done")
           (if (and (fx>= n 2) (fx<= n 4194304)) n 0)))))
 
   ;; Spawn one node in its own process group under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
-  ;; A shell reports the group and then execs the timeout wrapper, which leaves the wrapper exactly where it was: our
-  ;; own child, the leader, and the only process proc-wait can reap. Without that number a kill could wait for the
+  ;; A shell reports its own /proc/self/stat first field (its pid as the mounted /proc counts it, so the number stays
+  ;; right even in a nested PID namespace whose /proc is inherited, where the shell's own $$ would be a different
+  ;; number; $$ is the fallback when that first field can't be read at all) and then execs the timeout wrapper, which
+  ;; leaves the wrapper exactly where it was: our own child, the leader, and the only process proc-wait can reap. Without that number a kill could wait for the
   ;; wrapper alone, because the node is a grandchild whose reported pid isn't to be trusted. One xa-try guards the
   ;; banner read, its line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on any
   ;; failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
@@ -331,7 +333,7 @@ done")
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (match (res/from-try (xa-try (lambda () -> i64
-                                      (proc-spawn-pgrp (append (list "env" (node-workers) "/bin/sh" "-c" "echo \"GROUP $$\"; exec \"$@\"" "sh"
+                                      (proc-spawn-pgrp (append (list "env" (node-workers) "/bin/sh" "-c" "g=; { IFS=' ' read -r g _ < /proc/self/stat; } 2>/dev/null; [ -n \"$g\" ] || g=$$; echo \"GROUP $g\"; exec \"$@\"" "sh"
                                                                      "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args)))))
          ((res/Err e) (res/Err e))
          ((res/Ok h)

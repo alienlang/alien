@@ -1555,9 +1555,15 @@
          (_c (if (fx< fd 0) 0 (fd-close fd))))
     (if (and stopped held (fx= (cdr k) 137)) lk -999)))
 
-;; How many of n such nodes still held their lock when the kill returned.
-(def- locked-many ((exe str) (base str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (if (fx>= i n) bad (locked-many exe base (fx+ i 1) n (if (fx= (locked-once exe base i) 0) bad (fx+ bad 1)))))
+;; How many of n such nodes still held their lock ((held . setup)) when the kill returned: first, runs where it was
+;; still held; second, runs where the setup or preconditions (node started and stopped, lock really held) didn't hold.
+(def- locked-many ((exe str) (base str) (i i64) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!fs !fs-ro !io !actors !try !exec)
+  (if (fx>= i n) acc
+    (let ((r (locked-once exe base i)))
+      (locked-many exe base (fx+ i 1) n
+        (cond ((fx= r 0) acc)
+              ((fx= r -11) (cons (fx+ (car acc) 1) (cdr acc)))
+              (t (cons (car acc) (fx+ (cdr acc) 1))))))))
 
 ;; dist-alnr-kill9 returns only when the node's files are closed, which is what opening its data directory needs. The
 ;; end of stdout and the wrapper's status don't say that: without the group wait this found the lock still taken in
@@ -1567,10 +1573,10 @@
   (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0))
     (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lock after kill -9: flock not found") (cons t t))
     (let* ((exe (cat base "/locked-node"))
-           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\necho READY $$ 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
+           (_w (write-file exe "#!/bin/sh\nexec 9>\"$0.lock\"\nflock -x 9 || exit 1\nIFS=' ' read -r p _ < /proc/self/stat || p=$$\necho READY \"$p\" 40000\nexec 1>&-\nkill -STOP $$\nread x\n"))
            (_c (sh-run (list "chmod" "700" exe)))
-           (bad (locked-many exe base 0 40 0)))
-      (cons (check (cat "kill -9 returns when the node's lock is free: " (str bad) " of 40 still held it") (fx= bad 0)) nil))))
+           (bad (locked-many exe base 0 40 (cons 0 0))))
+      (cons (check (cat "kill -9 returns when the node's lock is free: " (str (car bad)) " of 40 still held it, " (str (cdr bad)) " setup failures") (and (fx= (car bad) 0) (fx= (cdr bad) 0))) nil))))
 
 ;; Fault every page of the 512 MiB mapping h, so the kernel has resident pages to tear down when the process exits.
 (def- touch-pages ((h i64) (off i64) (end i64)) -> bool !fs-ro
@@ -1582,9 +1588,8 @@
 ;; exclusive lock on <dir>/LOCK the way the storage layer does, maps a 512 MiB file and faults every page in, prints
 ;; READY, closes stdout and waits for stdin. Invoked as a node (see mt-phase) by a relay script that hands the shard
 ;; arguments here after dropping --call main -- --dan-node.
-(def mt-node-main () -> i64 (!fs !fs-ro !io)
-  (let* ((args (cli-args))
-         (dir (nth 2 args))
+(def- mt-node-main ((args (list str))) -> i64 (!fs !fs-ro !io)
+  (let* ((dir (nth 2 args))
          (lk-fd (fd-open (cat dir "/LOCK") 6 420))
          (_lk (if (and (fx>= lk-fd 0) (fx= (fd-flock lk-fd 6) 0)) 0 (error "mt node: cannot take the lock")))
          (mfd (fd-open (cat dir "/mtmap") 6 420))
@@ -1621,22 +1626,27 @@
          (_c (if (fx< fd 0) 0 (fd-close fd))))
     (if (and mt-ok (fx= (cdr k) 137)) lk -997)))
 
-;; How many of n such multi-threaded nodes still held their lock when the kill returned.
-(def- mt-locked-many ((exe str) (base str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (if (fx>= i n) bad (mt-locked-many exe base (fx+ i 1) n (if (fx= (mt-locked-once exe base i) 0) bad (fx+ bad 1)))))
+;; How many of n such multi-threaded nodes still held their lock ((held . setup)) when the kill returned: first, runs
+;; where it was still held; second, runs where the setup or preconditions (node started, at least four threads, lock
+;; really held) didn't hold.
+(def- mt-locked-many ((exe str) (base str) (i i64) (n i64) (acc (pair i64 i64))) -> (pair i64 i64) (!fs !fs-ro !io !actors !try !exec)
+  (if (fx>= i n) acc
+    (let ((r (mt-locked-once exe base i)))
+      (mt-locked-many exe base (fx+ i 1) n
+        (cond ((fx= r 0) acc)
+              ((fx= r -11) (cons (fx+ (car acc) 1) (cdr acc)))
+              (t (cons (car acc) (fx+ (cdr acc) 1))))))))
 
 ;; The kill waits for every thread of the node, not just its leader: a node is a multi-threaded process, and its
 ;; leader can be a zombie while a sibling thread is still tearing down a 512 MiB mapping with the lock on its files.
 ;; Ten such nodes still show the lock taken when the wait only reads /proc/<pid>/stat, and none of them after it also
-;; reads /proc/<pid>/task/[0-9]*/stat. Returns (ok . skipped).
+;; reads /proc/<pid>/task/[0-9]*/stat. Only built-in locks: no flock binary is needed. Returns (ok . skipped).
 (def- mt-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
-  (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v flock") "") 0) 0))
-    (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lock after kill -9 (multi-threaded): flock not found") (cons t t))
-    (let* ((relay (cat base "/mt-node"))
-           (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec \"" exe "\" --call mt-node-main -- \"$@\"\n")))
-           (_c (sh-run (list "chmod" "700" relay)))
-           (bad (mt-locked-many relay base 0 10 0)))
-      (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str bad) " of 10 still held it") (fx= bad 0)) nil))))
+  (let* ((relay (cat base "/mt-node"))
+         (_w (write-file relay (cat "#!/bin/sh\nshift 4\nexec \"" exe "\" --call main -- --mt-node \"$@\"\n")))
+         (_c (sh-run (list "chmod" "700" relay)))
+         (bad (mt-locked-many relay base 0 10 (cons 0 0))))
+    (cons (check (cat "kill -9 returns when the multi-threaded node's lock is free: " (str (car bad)) " of 10 still held it, " (str (cdr bad)) " setup failures") (and (fx= (car bad) 0) (fx= (cdr bad) 0))) nil)))
 
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
@@ -1706,6 +1716,7 @@
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
     (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
+          ((and (not (null args)) (equal (car args) "--mt-node")) (mt-node-main (cdr args)))
           ((and (fx= (len args) 2) (equal (car args) "--dir-fresh"))
            (dir-fresh-child (sys-readlink "/proc/self/exe") (nth 1 args)))
           ((and (fx= (len args) 1) (equal (car args) "--chattr-dash"))
