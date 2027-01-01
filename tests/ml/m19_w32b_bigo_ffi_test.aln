@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m19_w32b_bigo_ffi_test.aln
 ;;; Standalone Pure-Alien FFI runner for tests/ml/ffi/m19_w32b_bigo_cabi_test.aln.
-;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o), mock_libcuda.so, and ext/ml/alien_ml_rt_lib.c
+;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o), the Pure Alien mock_libcuda.so, and ext/ml/alien_ml_rt_lib.c
 ;;; itself with its test hooks and DWARF 4 debug information, then compiles, links and runs the suite, which covers all 7 retired
 ;;; W32B/parity families. No C describes the runtime's private state or stands between it and the suite: ml_rt_whitebox.aln makes
 ;;; the private functions that the suite imports callable, tests/ml/w31_pure_drivers/bridge_table.aln reads struct offsets, field
@@ -88,14 +88,12 @@
                                     (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                           "--out-dir" tmp "--only" "ptx")))
                   (leaf! "mock_libcuda_fs.o" (list "--leaf" "mock_libcuda_fs"))
+                  ;; The mock is the uninstrumented Pure Alien DSO: cf (including any -fsanitize* flags of a sanitizer run) no
+                  ;; longer reaches it, which drops -fsanitize=function signature checking for the mock rather than replacing it.
                   (ch/run-step! "build mock_libcuda.so"
-                                (append cc-cmd
-                                        (append cf
-                                                (append (list "-std=c11" "-fPIC" sh-flag "-Iext/ml" "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
-                                                        (append ldf
-                                                                (append (list "ext/ml/mock_libcuda.c" (in-tmp "mock_libcuda_fs.o")
-                                                                              "-o" (in-tmp "mock_libcuda.so") "-ldl" "-lm")
-                                                                        ldlibs))))))))
+                                (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                      "--out" (in-tmp "mock_libcuda.so") "--with-host-alloc"
+                                      "--alien" alien "--alien-run" alien-run "--cc" (car cc-cmd)))))
          (built (if ok (rb/emit-ptx-overlays-into "." tmp "w2+w4") (cons 'ok nil))))
     (cond ((not ok) nil)
           ((not (eq (car built) 'ok)) (error (cat "W2+W4 leaf build failed: " (str (cdr built)))))

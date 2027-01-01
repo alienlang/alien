@@ -5,12 +5,14 @@
 ;;;   tests/ml/m20_rt_cpu_ws_cabi_test.aln    (cuBLASLt graph-workspace lease, PR1 invariants, ZERO_ONCE, BF16 workspace)
 ;;;   tests/ml/ffi/m20_rt_cpu_sess_cabi_test.aln  (multi-session concurrency, scratch OOM, small stacks, fork/ext ownership)
 ;;; Builds the freestanding Alien-S rt_lib leaves (including rt_hopper_soc_leaves.o and every W2 / W3 / W4 / W5A leaf object, with each -D macro
-;;; the leaf builder reports forwarded to the runtime's compile), compiles mock_libcuda.so, and builds ext/ml/alien_ml_rt_lib.c itself with
+;;; the leaf builder reports forwarded to the runtime's compile), builds the Pure Alien mock_libcuda.so, and builds ext/ml/alien_ml_rt_lib.c itself with
 ;;; its test hooks (ALIEN_ML_RT_FFI_SELFTEST) and DWARF 4 debug information. No C describes the runtime's private state or stands between
 ;;; it and the suites: ml_rt_whitebox.aln makes the private functions they import callable, tests/ml/w31_pure_drivers/bridge_table.aln reads
 ;;; struct offsets, field sizes, constants and addresses by name from each linked suite, and m20_hooks.als there holds the fake driver
 ;;; calls and thread bodies, which only record raw observations or inject the faults a check arms. Every test loop, expected value, and
-;;; assertion is in the Pure-Alien suites. Sanitizers instrument the runtime and the CUDA mock, which are C, but not the Alien objects.
+;;; assertion is in the Pure-Alien suites. Sanitizers instrument the runtime and alien_ml_rt_lib.c, which are C, but not the Alien
+;;; objects. The CUDA mock is the uninstrumented Pure Alien DSO, so a sanitizer run doesn't instrument it either, and
+;;; -fsanitize=function signature checking is dropped for it rather than replaced.
 ;;; Environment: M20_CC / M20_CPPFLAGS / M20_CFLAGS / M20_LDFLAGS / M20_LDLIBS (compiler and flags; sanitizer runs pass
 ;;; their -fsanitize flags through M20_CFLAGS and M20_LDFLAGS), M20_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with
 ;;; --errors-for-leak-kinds=definite,indirect,possible), M20_TIMEOUT_SEC (per-suite run timeout), M20_PTX_DIR (reuse pre-emitted
@@ -172,16 +174,16 @@
                           (ch/run-step! "emit Pure-Alien PTX overlay headers"
                                         (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                               "--out-dir" tmp "--only" "ptx")))))
-         (sh-flag (if (darwin?) "-dynamiclib" "-shared"))
-         (cc! (lambda ((what str) (args (list str))) -> bool (ch/run-step! (cat "build " what) (append cc-cmd (append cppf (append eff-cf args))))))
          (cublas-o (sh/path-join tmp "mock_libcublas.o"))
          (ok-mocks (and ok-ptx
                         (leaf! "mock_libcuda_fs.o" (list "--leaf" "mock_libcuda_fs"))
-                        (cc! "mock_libcuda.so"
-                             (append (list "-std=c11" "-fPIC" sh-flag "-Iext/ml" "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
-                                     (append ldf (append (list "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")
-                                                               "-o" (sh/path-join tmp "mock_libcuda.so") "-ldl" "-lm")
-                                                         ldlibs))))
+                        ;; The mock is the uninstrumented Pure Alien DSO: eff-cf (including any -fsanitize* flags of a sanitizer run)
+                        ;; no longer reaches it, which drops -fsanitize=function signature checking for the mock rather than replacing it.
+                        ;; The builder picks -dynamiclib or -shared for the host itself, so Darwin needs nothing special here.
+                        (ch/run-step! "build mock_libcuda.so"
+                                      (list alien-run "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                            "--out" (sh/path-join tmp "mock_libcuda.so") "--with-host-alloc"
+                                            "--alien" alien "--alien-run" alien-run "--cc" (car cc-cmd)))
                         (if (darwin?)
                           (progn (print "[SKIP] m20_rt_cpu_selftest: mock cuBLAS object: the Pure Alien mock cuBLAS requires Linux LP64") t)
                           (ch/run-step! "build mock_libcublas.o"

@@ -3,7 +3,7 @@
 ;;; ring_attn_8gpu.aln and cp_train_8gpu.aln (mock-CUDA fault injection + 2-rank last-slot boundary).
 ;;;
 ;;; Verifies on both CPU-only and GPU hosts (zero physical GPU required):
-;;;   1. Partial-ring construction rollback (24 cases via mock_libcuda.c fault injection):
+;;;   1. Partial-ring construction rollback (24 cases via Pure Alien mock fault injection):
 ;;;      8 ring events, 7 mid-ring allocs, 4 SHM-CP extra points, G1-sync-fail, G1-pop-fail,
 ;;;      G1-ev-free-fail, G1-multi-ev-pop-fail (accumulates all 3 event-destroy + epoch-pop errs),
 ;;;      and G1-live-rb-inc (exact LIFO destroy, PT_RESOURCES=0, clean vs ring-rollback-incomplete:).
@@ -123,9 +123,8 @@
          (r1fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                   "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
          (r1 (if (fx= (at r1fs 0) 0)
-               (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c"
-                                  (sh/path-join tmpdir "mock_libcuda_fs.o")) "")
+               (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_mock_libcuda.aln"
+                                  "--out" cu-so "--cc" cc) "")
                r1fs))
          (r2fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                   "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))

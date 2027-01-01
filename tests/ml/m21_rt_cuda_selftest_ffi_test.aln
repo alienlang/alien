@@ -16,7 +16,7 @@
 ;;; m21_hooks.als / m21_driver_hooks.aln hold the driver mimics, SIGBUS handlers and thread bodies, which only record raw
 ;;; observations or inject the faults a check arms. Every expected value and assertion is in the Pure-Alien suites. Before any of
 ;;; them, bridge_selftest.aln and bridge_access_selftest.aln check that these tools reject bad input.
-;;; Sanitizers instrument the runtime and ext/ml/mock_libcuda.c, which are C, but not the Alien suites, hooks, leaves and context shim.
+;;; Sanitizers instrument the runtime and ext/ml/alien_ml_rt_lib.c, which are C, but not the Alien suites, hooks, leaves and context shim. The CUDA mock is the uninstrumented Pure Alien DSO, so a sanitizer run doesn't instrument it either, and -fsanitize=function signature checking is dropped for it rather than replaced.
 ;;; Environment: M21_CC / M21_CPPFLAGS / M21_CFLAGS / M21_LDFLAGS / M21_LDLIBS (compiler and flags; sanitizer runs pass their
 ;;; -fsanitize flags through M21_CFLAGS and M21_LDFLAGS; the CUDA mock is built with the same compiler and sanitizer flags),
 ;;; M21_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with --errors-for-leak-kinds=definite,indirect,possible), M21_TIMEOUT_SEC
@@ -256,16 +256,11 @@
     ((or (s/starts-with (car cf) "-fsanitize") (s/starts-with (car cf) "-fno-sanitize")) (cons (car cf) (san-flags (cdr cf))))
     (t (san-flags (cdr cf)))))
 
-;; C flags for the context-tracking CUDA mock: -O2, plus -g -fno-omit-frame-pointer and every active sanitizer flag of the
-;; suites' effective C flags, so the dlopen'ed mock driver is instrumented by the same sanitizers as the runtime.
-(def- mock-cflags ((eff-cf (list str))) -> (list str)
-  (let ((sf (san-flags eff-cf)))
-    (if (null sf) (list "-O2") (append (list "-O2" "-g" "-fno-omit-frame-pointer") sf))))
-
-;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) and mock-cflags (compile and shared-object link).
-(def- build-mock! ((cc-cmd (list str)) (alien str) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) as the link driver; the mock itself is the
+;; uninstrumented Pure Alien DSO, so the suites' sanitizer flags get no role here and fn signature checking is dropped for it.
+(def- build-mock! ((cc-cmd (list str)) (alien str) (alien-run str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((sh-flag (if (darwin?) "-dynamiclib" "-shared"))
-         (r (cm/build-ctx-mock cc-cmd (mock-cflags eff-cf) sh-flag alien alien-run tmp)))
+         (r (cm/build-ctx-mock cc-cmd sh-flag alien alien-run tmp)))
     (if (at r 0)
       t
       (progn (print-err (cat "[FAIL] build context-tracking CUDA mock:\n" (at r 2))) nil))))
@@ -418,7 +413,7 @@
          (mac (darwin?))
          (ovl (if mac (cons (cons "-DALIEN_ML_NO_GEN_MSL=1" (car ovl0)) (cdr ovl0)) ovl0))
          (metal (if (and mac ok-leaves) (metal-link! cc-cmd (car ovl0) tmp) nil))
-         (ok-mock (and ok-leaves (build-mock! cc-cmd alien alien-run eff-cf tmp)))
+         (ok-mock (and ok-leaves (build-mock! cc-cmd alien alien-run tmp)))
          (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (append (cdr ovl) metal)))
          (hooks (if ok-mock (hook-link! alien tmp) nil))
          (tools-ok (and hooks (bridge-selftests! cc-cmd alien alien-run (car hooks) tmp)))
