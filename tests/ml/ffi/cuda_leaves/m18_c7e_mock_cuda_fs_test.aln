@@ -1038,8 +1038,8 @@
       (e2e-cb cublas "(extern-c cb-sstm \"cublasSetStream_v2\" ((h c-ptr) (s c-ptr)) -> i32)")
       (e2e-cb cublas "(extern-c cb-sgemm \"cublasSgemm_v2\" ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (pa c-ptr) (lda i32) (pb c-ptr) (ldb i32) (be c-ptr) (pc c-ptr) (ldc i32)) -> i32)")
       (e2e-cb cublas "(extern-c cb-dst \"cublasDestroy_v2\" ((h c-ptr)) -> i32)")
-      "(extern-c nc-uid \"ncclGetUniqueId\" ((u c-ptr)) -> i32)"
-      "(extern-c nc-dst \"ncclCommDestroy\" ((c c-ptr)) -> i32)"
+      (e2e-cb nccl "(extern-c nc-uid \"ncclGetUniqueId\" ((u c-ptr)) -> i32)")
+      (e2e-cb nccl "(extern-c nc-dst \"ncclCommDestroy\" ((c c-ptr)) -> i32)")
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
       "(def- wcs! ((p int) (s str) (i i64) (n i64)) -> int !ffi"
       "  (if (fx>= i n) (progn (ffi-write-u8 p n 0) p) (progn (ffi-write-u8 p i (byte s i)) (wcs! p s (fx+ i 1) n))))"
@@ -1090,7 +1090,7 @@
       "    (chk! \"tmap prefill 128B 0xAA\" (all-u8-eq! tmap 170 0 128))"
       "    (chk! \"cuTensorMapEncodeTiled C memset 128B\" (and (fx= (cu-tmap tmap 0 2 buf gd 0 bd es 0 0 0 0) 0)"
       "                                                      (all-u8-eq! tmap 0 0 128)))"
-      "    (chk! \"ncclGetUniqueId\" (and (fx= (nc-uid uid) 0) (fx= (nc-dst 0) 0)))"
+      (e2e-cb nccl "    (chk! \"ncclGetUniqueId\" (and (fx= (nc-uid uid) 0) (fx= (nc-dst 0) 0)))")
       "    (cu-gedst (ffi-read-ptr gep 0)) (cu-gdst (ffi-read-ptr gp 0))"
       (e2e-cb cublas "    (cb-dst (ffi-read-ptr h 0))")
       "    (cu-sdst (ffi-read-ptr stp 0)) (cu-munl (ffi-read-ptr modp 0))"
@@ -1164,15 +1164,12 @@
 
 ;; Builds the Pure-Alien mock NCCL DSO: alien emits the DSO object and cc-cmd links it with
 ;; the hidden freestanding leaf. The object takes its name from out-so, so the probe, the
-;; per-compiler send checks and the E2E library never share one. mock-so-argv picks
-;; -dynamiclib or -shared for the host, and only an ELF host gets the -Wl,-z guards, because
-;; ld64 doesn't take them at all; Darwin asks for -undefined error instead, which is the part
-;; of -z defs that matters here. Returns out-so.
+;; per-compiler send checks and the E2E library never share one. Nobody calls this on Darwin:
+;; the DSO is Linux LP64 as written, so Darwin linker flags would only dress a library whose
+;; uname fields, open flags and nodelete pin are all Linux. Returns out-so.
 (def- build-nccl-dso! ((alien str) (cc-cmd (list str)) (leaf-o str) (out-so str)) -> str (!io !fs-ro !exec)
   (let* ((obj (cat out-so ".dso.o"))
-         (guards (if (equal (ch/host-target) "aarch64-apple-darwin")
-                   (list "-Wl,-undefined,error" "-pthread")
-                   (list "-Wl,-z,nodelete" "-Wl,-z,defs" "-pthread")))
+         (guards (list "-Wl,-z,nodelete" "-Wl,-z,defs" "-pthread"))
          (r (sh/exec-cmd (list alien "-Os" "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_libnccl_"
                                "--out-obj" obj "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln") "")))
     (check! (cat "compile mock_libnccl_dso: " (at r 2)) (fx= (at r 0) 0))
@@ -1286,7 +1283,10 @@
          (x1 (sh/exec-cmd (list drv-bin) ""))
          (_p1 (if (fx> (len (at x1 1)) 0) (print (s/trim-right (at x1 1))) nil))
          (_k3 (check! (cat "run leaf drv: " (at x1 2)) (fx= (at x1 0) 0)))
-         ;; 2. Regression: GCC and Clang mock_libnccl ncclSend first=ab verification
+         ;; 2. Regression: GCC and Clang mock_libnccl ncclSend first=ab verification. Darwin skips
+         ;; the NCCL DSO outright: the leaf audits and differential above already covered its
+         ;; Mach-O object, and the DSO beside it is Linux LP64 as written.
+         (nccl (not (equal target "aarch64-apple-darwin")))
          (gcc-bin (sh/which "gcc"))
          (clang-bin (sh/which "clang"))
          (drv-o (nccl-driver-obj! alien tmp))
@@ -1305,12 +1305,12 @@
          (e2e-aln (sh/path-join tmp "c7e_ubsan_e2e.aln"))
          (e2e-o (sh/path-join tmp "c7e_ubsan_e2e.o"))
          (e2e-bin (sh/path-join tmp "c7e_ubsan_e2e"))
-         (_w2 (write-file e2e-aln (ubsan-e2e-src cublas)))
+         (_w2 (write-file e2e-aln (ubsan-e2e-src cublas nccl)))
          (c2 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" e2e-aln "--out-obj" e2e-o) ""))
          (_k4 (check! (cat "compile ubsan e2e: " (at c2 2)) (fx= (at c2 0) 0)))
          (l2 (sh/exec-cmd (append ub-cc (append (list "-O2" e2e-o cu-so)
-                                                (append (if cublas (list cb-so) nil)
-                                                        (list nc-so (cat "-Wl,-rpath," tmp)
+                                                (append (append (if cublas (list cb-so) nil) (if nccl (list nc-so) nil))
+                                                        (list (cat "-Wl,-rpath," tmp)
                                                               "-lpthread" "-ldl" "-lm" "-o" e2e-bin)))) ""))
          (_k5 (check! (cat "link ubsan e2e: " (at l2 2)) (fx= (at l2 0) 0)))
          (x2 (sh/exec-env (list (cons "LD_LIBRARY_PATH" tmp) (cons "DYLD_LIBRARY_PATH" tmp)) (list e2e-bin) ""))

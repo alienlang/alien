@@ -7,7 +7,9 @@
 ;;; would otherwise link, rather than a hand-made file that might fail for some other reason.
 ;;; The case that matters most is the localized leaf: its symbols keep their sections and
 ;;; names, so a check that read only st_shndx would pass it and leave the DSO's imports
-;;; undefined. A weak leaf is the other side of that line, and it has to keep building.
+;;; undefined. A weak leaf is the other side of that line, and it has to keep building. One
+;;; crafted object joins the real ones, because thousands of symbols sharing one long
+;;; string-table suffix is how a validator that extracts every name turns quadratic.
 ;;;
 ;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs this. To run it alone from
 ;;; the repo root: build/alien-run --lib-dir lib tests/ml/rt_aln/builder/p3_mock_cublas_builder_test.aln
@@ -99,6 +101,29 @@
         (list (cons (+ e 6) 0) (cons (+ e 7) 0)))
       nil)))
 
+;; Little-endian fields for the one crafted object.
+(def- w16 ((v i64)) -> str (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+(def- w32 ((v i64)) -> str (bytes-concat (list (w16 (fxand v 65535)) (w16 (fxand (fxshr v 16) 65535)))))
+(def- w64 ((v i64)) -> str (bytes-concat (list (w32 v) (w32 0))))
+;; n zero bytes.
+(def- zeros ((n i64)) -> str (s/repeat (bytes-byte 0) n))
+;; One ELF64 section header of type ty over [off, off+size), linking link with entry size ent.
+(def- shdr ((ty i64) (off i64) (size i64) (link i64) (ent i64)) -> str
+  (bytes-concat (list (w32 0) (w32 ty) (w64 0) (w64 0) (w64 off) (w64 size)
+                      (w32 link) (w32 0) (w64 8) (w64 ent))))
+;; A relocatable for machine whose 8,192 global symbols all name the same 128K string-table
+;; suffix and define none of the leaf. Reading whole names here costs symbols times suffix;
+;; the bounded check answers in one pass, and this suite's own timeout is what would catch it.
+(def- shared-suffix ((machine i64)) -> str
+  (let* ((n 8192) (tab 256) (strs (+ tab (* n 24))) (slen 131074)
+         (entry (bytes-concat (list (w32 1) (bytes-byte 18) (bytes-byte 0) (w16 1) (w64 0) (w64 0)))))
+    (bytes-concat
+      (list (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros 9)
+                                (w16 1) (w16 machine) (w32 1) (w64 0) (w64 0) (w64 64) (w32 0)
+                                (w16 64) (w16 0) (w16 0) (w16 64) (w16 3) (w16 2)))
+            (zeros 64) (shdr 2 tab (* n 24) 2 24) (shdr 3 strs slen 0 0)
+            (s/repeat entry n) (bytes-byte 0) (s/repeat "x" 131072) (bytes-byte 0)))))
+
 ;; Puts leaf bytes in a directory of their own and asks for a library beside them.
 (def- leaf-case! ((c Ctx) (name str) (bytes str) (needle str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((dir (sh/path-join (ctx-tmp c) name)) (out (sh/path-join dir "libmock_cublas.so")))
@@ -131,7 +156,9 @@
                    "with global or weak binding, so the DSO could not bind to them")
        ;; The localized leaf keeps every section and every name, so only the binding gives it away.
        (leaf-case! c "local-only" (patched v (binding-patches v 0))
-                   "with global or weak binding, so the DSO could not bind to them"))))
+                   "with global or weak binding, so the DSO could not bind to them")
+       (leaf-case! c "shared-suffix" (shared-suffix (le v 18 2))
+                   "it doesn't define mock_cublas_fs_validate"))))
 
 ;; Asks for a library in dir with extra builder arguments, for the cases a leaf's bytes can't make.
 (def- dir-case! ((c Ctx) (dir str) (args (list str)) (label str) (needle str)) -> i64 (!io !fs-ro !exec)

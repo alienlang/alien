@@ -248,12 +248,19 @@
     (cond
       ((fx>= rc 0) rc)
       (t
-       (let* ((s (if allow-capture (rd (rd d 80) 0) 0))
+       ;; The handle and the stream it names get the same touch the matrices do, before
+       ;; either is read through: an instrumented C shim would have reported a handle or a
+       ;; stream that runs into a redzone, and the leaf only checked the handle wasn't null.
+       ;; A stream is flags, magic and hook, which is the 24 bytes this reads.
+       (let* ((check (asan-poisoned))
+              (_h (if allow-capture (asan-touch check (rd d 80) 8) nil))
+              (s (if allow-capture (rd (rd d 80) 0) 0))
+              (_s (asan-touch check s 24))
               (hook (if (and (not (= s 0)) (= (rd s 8) 5570745254880236081)) (rd s 16) 0)))
          (cond
            ((= hook 0) (gemm-host d) 0)
            (t
-            (let ((check (asan-poisoned)) (ssz (if (fx= (r32 d 48) 70) 8 4)))
+            (let ((ssz (if (fx= (r32 d 48) 70) 8 4)))
               (asan-touch check (rd d 88) ssz)
               (asan-touch check (rd d 96) ssz))
             (fs-snapshot d)
