@@ -851,7 +851,7 @@
 
 ;; Checks exact long ties, integer conversion, and the minimum fixnum exponent.
 (def- dec-integer-checks ((fails (list str))) -> (list str)
-  (let* ((cx (ctx 1 "ROUND_HALF_EVEN")) (rnd (d/dec-ctx-rounding cx)) (lim (d/dec-limits-default))
+  (let* ((cx (ctx 1 "ROUND_HALF_EVEN")) (rnd (d/dec-ctx-rounding cx)) (lim (d/dec-limits-default)) (one (d/dec-limits 1 1 64))
          (tiny (mk 0 1 -1152921504606846976)) (p (ten 101))
          (even-tie (+ (* 2 p) (* 5 (ten 100)))) (odd-tie (+ even-tie p)))
     (->> fails
@@ -864,6 +864,17 @@
                   (equal (dshow (d/dec-plus cx (mk 0 odd-tie -101))) "4")
                   (equal (dshow (d/dec-plus cx (mk 0 (+ even-tie 1) -101))) "3"))
              "half-even rounding with 101 dropped digits")
+      (check (and (match (d/dec-to-int (d/dec-limits 2 2 64) (dx "99.5") rnd)
+                    ((r/Err e) (equal e "decimal: limit: integer too large")) ((r/Ok _v) nil))
+                  (match (d/dec-to-int (d/dec-limits 2 2 64) (dx "99.4") rnd)
+                    ((r/Ok v) (= v 99)) ((r/Err _e) nil)))
+             "dec-to-int rejects a carry across two digits")
+      (check (and (match (d/dec-to-int one (dx "9.5") rnd)
+                    ((r/Err e) (equal e "decimal: limit: integer too large")) ((r/Ok _v) nil))
+                  (match (d/dec-to-int one (dx "-9.5") rnd)
+                    ((r/Err e) (equal e "decimal: limit: integer too large")) ((r/Ok _v) nil))
+                  (match (d/dec-to-int one (dx "9.4") rnd) ((r/Ok v) (= v 9)) ((r/Err _e) nil)))
+             "dec-to-int enforces the digit limit after rounding")
       (check (and (match (d/dec-to-int lim (dx "-2.5") rnd) ((r/Ok v) (= v -2)) ((r/Err _e) nil))
                   (match (d/dec-to-int lim (dx "1234567890123456789012345678901234567890.6") rnd)
                     ((r/Ok v) (= v 1234567890123456789012345678901234567891)) ((r/Err _e) nil))
