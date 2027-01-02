@@ -483,12 +483,16 @@
   (let ((r (xa-try (lambda () (sys-exec (self-args exe (list "echo-len" arg)) "")))))
     (if (eq (at r 0) 'ok) (progn (check "echo-len status" (fx= (nth 0 (at r 1)) 0)) (string-to-number (s/trim (nth 1 (at r 1))))) -1)))
 
-;; The limit is 32,767 UTF-16 units with the terminator. No part contains a space, so no quotes are added.
+;; The limit is 32,767 UTF-16 units with the terminator. CR and LF also consume two surrounding quote units.
 (def- limit-check ((exe str)) -> bool (!exec !try)
   (let* ((cjk (bytes-concat (list (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))) (wide (repeat-to cjk 73728))
          (room (fx- 32766 (fx+ (len exe) (len " -- echo-len ")))) (x "xxxxxxxxxxxxxxxx"))
     (check "no space in the executable path" (fx< (string-find exe " " 0) 0))
     (check "24,576 characters in 73,728 bytes" (fx= (echo-len exe wide) 73728))
+    (let ((body (sub (repeat-to x (fx+ room 16)) 0 (fx- room 2))))
+      (check "LF fits with quotes" (fx= (echo-len exe (cat "\n" (sub body 1 (len body)))) (fx- room 2)))
+      (check "LF quotes exceed limit" (fx= (echo-len exe (cat "\n" body)) -1))
+      (check "CR quotes exceed limit" (fx= (echo-len exe (cat "\r" body)) -1)))
     (check "longest command line" (fx= (echo-len exe (sub (repeat-to x (fx+ room 16)) 0 room)) room))
     (check "one unit too long" (fx= (echo-len exe (sub (repeat-to x (fx+ room 17)) 0 (fx+ room 1))) -1))))
 
