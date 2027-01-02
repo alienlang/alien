@@ -15,7 +15,7 @@
 
 (module json
   (export parse json-parse
-          stringify json-stringify try-stringify-at-depth
+          stringify json-stringify try-stringify-at-depth normalize-unique
           get-str json-get-str
           get-int json-get-int
           get-bool json-get-bool
@@ -1716,4 +1716,10 @@
 
   ;; Cold helper converting prefix vector vs into reversed list for obj-arr-end (0 hot-path alloc/code).
   (def- (vec-to-rev-list v) ((vs (vec v)) (i i64) (n i64) (acc (list v))) -> (list v)
-    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc)))))
+    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc))))
+
+  ;; Normalize JSON in map key order and reject duplicate decoded keys at every depth.
+  ;; Fractions and exponents use binary64. This does not implement RFC 8785.
+  (def normalize-unique ((s str)) -> (pair bool str)
+    (let ((parsed (parse-unique s)))
+      (if (car parsed) (try-stringify-at-depth (cdr parsed) 0) (cons nil (json-node (cdr parsed)))))))
