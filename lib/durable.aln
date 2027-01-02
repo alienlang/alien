@@ -1,0 +1,51 @@
+;;; Publish to a missing path or replace a regular file in a stable, trusted POSIX directory.
+;;; The sibling is created with the requested mode filtered by umask or a default ACL.
+;;; Replacement installs the new inode. It does not preserve the old permissions or owner.
+(module durable
+  (import sh :as sh)
+  (export write-atomic-durable)
+
+  ;; Reject drive prefixes before resolving a POSIX sibling directory.
+  (def- drive-p ((s str)) -> bool
+    (and (fx> (len s) 1) (fx= (at s 1) 58)
+         (let ((b (fxand (at s 0) 223))) (and (fx>= b 65) (fx<= b 90)))))
+
+  ;; Use lstat to reject even dangling links, special files and lookup errors.
+  (def- safe-target ((dst str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool
+               (let ((st (sys-lstat dst)))
+                 (or (null st) (fx= (fxand (nth 2 st) 61440) 32768)))))))
+      (and (eq (at r 0) 'ok) (at r 1))))
+
+  ;; Always close the owned descriptor before publishing. Remove only our own sibling.
+  (def- sync-sibling ((tmp str) (body str) (fd i64)) -> bool !fs
+    (let* ((full (fx= (fd-pwrite fd body 0) (len body)))
+           (synced (and full (fx= (fd-fdatasync fd) 0)))
+           (closed (fx= (fd-close fd) 0)))
+      (if (and synced closed) t (progn (sys-unlink tmp) nil))))
+
+  ;; Retry a name collision with a fresh sibling. Other open errors fail immediately.
+  (def- publish ((path str) (parent str) (body str) (mode i64) (left i64)) -> i64 (!fs !try)
+    (if (fx<= left 0) 0
+      (let* ((name (xa-try (lambda () -> str (sh/path-join parent (cat ".tmp." (sh/rand-hex 8))))))
+             (tmp (at name 1)))
+        (if (or (not (eq (at name 0) 'ok)) (not (stringp tmp))) 0
+          (let ((fd (if (equal (sh/basename tmp) (sh/basename path)) -17 (fd-open tmp 13 mode))))
+            (cond
+              ((fx= fd -17) (publish path parent body mode (fx- left 1)))
+              ((fx< fd 0) 0)
+              ((not (sync-sibling tmp body fd)) 0)
+              ((or (not (safe-target path)) (not (sys-rename tmp path))) (progn (sys-unlink tmp) 0))
+              ((not (fx= (fd-fsync-dir parent) 0)) -1)
+              (t 1)))))))
+
+  ;; Request permission bits 0..511 and try at most eight exclusive sibling names.
+  ;; Compare explicitly. 1 means synced, 0 unpublished, and -1 renamed but parent sync failed.
+  (def write-atomic-durable ((path (? str)) (body (? str)) (mode i64)) -> i64 (!fs !try)
+    (if (and (stringp path) (stringp body) (fx>= mode 0) (fx<= mode 511)
+             (fx> (len path) 0) (fx< (bytes-find-byte path 0 0) 0)
+             (not (fx= (at path (fx- (len path) 1)) 47))
+             (not (drive-p path)) (fx< (bytes-find-byte path 0 92) 0)
+             (safe-target path))
+      (publish path (sh/dirname path) body mode 8)
+      0)))
