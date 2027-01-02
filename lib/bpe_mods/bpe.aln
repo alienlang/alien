@@ -300,10 +300,10 @@
   ;; scr[191]=used for pieces up to 190 bytes, or in scr[200..200+cnt-1] with scr[191]=-1 and scr[195]=cnt above 190.
   ;; Lane 194 turns negative on a byte that an explicit-rule vocabulary lacks. The first miss of a text allocates scr.
   (def- solve-miss ((b BpeModel) (s str) (i i64) (j i64) (scr0 !i32-vec)) -> !i32-vec
-    (let* ((width (fx- j i)) ((scr !i32-vec) (if (fx> (i32-vec-len scr0) 0) scr0 (i32-vec-make 196 0))))
-      (if (fx<= width 48)
-        (if (fx= (m/bpemodel-mode b) 0) (merge/flat-solve-ctx! b s i j scr) (merge/encode-flat! b s i j scr))
-        (merge/encode-long-scr! b s i j scr))))
+    (if (fx<= (fx- j i) 48)
+      (let (((scr !i32-vec) (if (fx> (i32-vec-len scr0) 0) scr0 (i32-vec-make 196 0))))
+        (if (fx= (m/bpemodel-mode b) 0) (merge/flat-solve-ctx! b s i j scr) (merge/encode-flat! b s i j scr)))
+      (merge/encode-long-scr! b s i j scr0)))
 
   ;; Starts the cache on a short, cacheable piece and sizes it by the document length.
   (def- pc-start ((pc !i64-vec) (slen i64) (width i64)) -> !i64-vec
