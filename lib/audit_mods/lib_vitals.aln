@@ -1,0 +1,322 @@
+;;; Deterministic SemVer content-hash drift gate, immutable pin spec codec, and library vitals SLA evaluator.
+(module lib_vitals
+  (export LV-OK-UNCHANGED LV-OK-BUMPED-PATCH LV-OK-BUMPED-MINOR LV-OK-BUMPED-MAJOR
+          LV-BLOCK-HASH-DRIFT-WITHOUT-BUMP LV-BLOCK-VERSION-REGRESSION
+          LV-GRADE-BLOCK LV-GRADE-B LV-GRADE-A LV-GRADE-A-PLUS
+          LV-MIN-PIT-BPS LV-MAX-PIT-BPS LV-MAX-REGRESSION-BPS LV-MAX-METRIC
+          LV-ALERT-NONE LV-ALERT-SPEED-REGRESSION LV-ALERT-RSS-REGRESSION
+          LV-ALERT-PIT-DROP LV-ALERT-INVALID-INPUT
+          PinSpec make-PinSpec PinSpec-valid PinSpec-name
+          PinSpec-major PinSpec-minor PinSpec-patch PinSpec-sha256
+          VitalsSample make-VitalsSample
+          VitalsSample-speed-ns-op VitalsSample-scaling-ratio-bps
+          VitalsSample-peak-rss-kib VitalsSample-gc64k-pass
+          VitalsSample-pit-bps VitalsSample-unviable VitalsSample-caps-none
+          VitalsBudget make-VitalsBudget
+          VitalsBudget-max-ns-op VitalsBudget-max-scaling-bps VitalsBudget-max-rss-kib
+          DeltaAlert make-DeltaAlert
+          DeltaAlert-ok DeltaAlert-speed-delta-bps DeltaAlert-rss-delta-bps
+          DeltaAlert-pit-delta-bps DeltaAlert-flags
+          lv-check-semver-drift lv-drift-ok? lv-drift-verdict-name
+          lv-valid-pkg-name? lv-valid-sha256? lv-parse-semver-packed
+          lv-parse-pin-spec lv-valid-pin-spec? lv-format-pin-spec
+          lv-evaluate-vitals lv-grade-name lv-eval-version-delta)
+
+  ;; Verdict code when neither SemVer nor content hash changed.
+  (def LV-OK-UNCHANGED () -> i64 0)
+  ;; Verdict code when patch version increased cleanly.
+  (def LV-OK-BUMPED-PATCH () -> i64 1)
+  ;; Verdict code when minor version increased cleanly.
+  (def LV-OK-BUMPED-MINOR () -> i64 2)
+  ;; Verdict code when major version increased cleanly.
+  (def LV-OK-BUMPED-MAJOR () -> i64 3)
+  ;; Blocking verdict when content hash changed without bumping SemVer.
+  (def LV-BLOCK-HASH-DRIFT-WITHOUT-BUMP () -> i64 4)
+  ;; Blocking verdict when SemVer moved backward or carries out-of-range components.
+  (def LV-BLOCK-VERSION-REGRESSION () -> i64 5)
+
+  ;; Blocking SLA grade when any budget, GC, capability, or mutation floor fails.
+  (def LV-GRADE-BLOCK () -> i64 0)
+  ;; Passing baseline SLA grade meeting all hard budgets and the 9000 bps mutation floor.
+  (def LV-GRADE-B () -> i64 1)
+  ;; Strong SLA grade requiring >= 9200 bps mutation score and <= 8192 KiB peak RSS.
+  (def LV-GRADE-A () -> i64 2)
+  ;; Top SLA grade requiring >= 9500 bps mutation score, 2x latency headroom, and <= 4096 KiB peak RSS.
+  (def LV-GRADE-A-PLUS () -> i64 3)
+
+  ;; Minimum acceptable mutation score floor in basis points (90.00%).
+  (def LV-MIN-PIT-BPS () -> i64 9000)
+  ;; Full mutation score ceiling in basis points (100.00%).
+  (def LV-MAX-PIT-BPS () -> i64 10000)
+  ;; Maximum tolerated version-over-version speed or RSS regression in basis points (+10.00%).
+  (def LV-MAX-REGRESSION-BPS () -> i64 1000)
+  ;; Upper bound on latency or RSS metrics so 10000x basis-point scaling cannot overflow 61-bit fixnums.
+  (def LV-MAX-METRIC () -> i64 100000000000000)
+
+  ;; Empty alert bitmask when version-over-version metrics stay within regression thresholds.
+  (def LV-ALERT-NONE () -> i64 0)
+  ;; Alert bit set when latency per operation regresses by more than 1000 bps.
+  (def LV-ALERT-SPEED-REGRESSION () -> i64 1)
+  ;; Alert bit set when peak RSS regresses by more than 1000 bps.
+  (def LV-ALERT-RSS-REGRESSION () -> i64 2)
+  ;; Alert bit set when mutation score drops below the previous release.
+  (def LV-ALERT-PIT-DROP () -> i64 4)
+  ;; Alert bit set when any baseline or candidate metric is negative, zero, or out of range.
+  (def LV-ALERT-INVALID-INPUT () -> i64 8)
+
+  (struct PinSpec
+    (valid bool)
+    (name str)
+    (major i64)
+    (minor i64)
+    (patch i64)
+    (sha256 str))
+
+  (struct VitalsSample
+    (speed-ns-op i64)
+    (scaling-ratio-bps i64)
+    (peak-rss-kib i64)
+    (gc64k-pass i64)
+    (pit-bps i64)
+    (unviable i64)
+    (caps-none i64))
+
+  (struct VitalsBudget
+    (max-ns-op i64)
+    (max-scaling-bps i64)
+    (max-rss-kib i64))
+
+  (struct DeltaAlert
+    (ok bool)
+    (speed-delta-bps i64)
+    (rss-delta-bps i64)
+    (pit-delta-bps i64)
+    (flags i64))
+
+  ;; Bounds each SemVer component to 0..9999 so packed arithmetic stays exact.
+  (def- valid-ver-comp? ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v 9999)))
+
+  ;; Classifies a SemVer transition against whether the module content hash changed.
+  (def lv-check-semver-drift ((prev-maj i64) (prev-min i64) (prev-pat i64)
+                              (curr-maj i64) (curr-min i64) (curr-pat i64)
+                              (source-hash-changed bool)) -> i64
+    (cond
+      ((not (and (valid-ver-comp? prev-maj)
+                 (valid-ver-comp? prev-min)
+                 (valid-ver-comp? prev-pat)
+                 (valid-ver-comp? curr-maj)
+                 (valid-ver-comp? curr-min)
+                 (valid-ver-comp? curr-pat)))
+       (LV-BLOCK-VERSION-REGRESSION))
+      ((fx< curr-maj prev-maj) (LV-BLOCK-VERSION-REGRESSION))
+      ((fx> curr-maj prev-maj) (LV-OK-BUMPED-MAJOR))
+      ((fx< curr-min prev-min) (LV-BLOCK-VERSION-REGRESSION))
+      ((fx> curr-min prev-min) (LV-OK-BUMPED-MINOR))
+      ((fx< curr-pat prev-pat) (LV-BLOCK-VERSION-REGRESSION))
+      ((fx> curr-pat prev-pat) (LV-OK-BUMPED-PATCH))
+      (source-hash-changed (LV-BLOCK-HASH-DRIFT-WITHOUT-BUMP))
+      (t (LV-OK-UNCHANGED))))
+
+  ;; Returns true when a SemVer drift verdict permits publication.
+  (def lv-drift-ok? ((verdict i64)) -> bool
+    (and (fx>= verdict 0) (fx<= verdict 3)))
+
+  ;; Renders a stable ASCII diagnostic label for each SemVer drift verdict code.
+  (def lv-drift-verdict-name ((verdict i64)) -> str
+    (cond
+      ((fx= verdict 0) "OK_UNCHANGED")
+      ((fx= verdict 1) "OK_BUMPED_PATCH")
+      ((fx= verdict 2) "OK_BUMPED_MINOR")
+      ((fx= verdict 3) "OK_BUMPED_MAJOR")
+      ((fx= verdict 4) "BLOCK_HASH_DRIFT_WITHOUT_BUMP")
+      (t "BLOCK_VERSION_REGRESSION")))
+
+  ;; True for ASCII lowercase letters a..z.
+  (def- lower-alpha? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+  ;; True for ASCII decimal digits 0..9.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; True for allowed package identifier continuation bytes (a..z, 0..9, '-', '_').
+  (def- name-rest? ((b i64)) -> bool
+    (or (lower-alpha? b) (digit? b) (fx= b 45) (fx= b 95)))
+
+  ;; Scans package identifier bytes after the leading lowercase letter.
+  (def- name-rest-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((name-rest? (byte s i)) (name-rest-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Checks canonical package names matching ^[a-z][a-z0-9_-]{0,31}$.
+  (def lv-valid-pkg-name? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1)
+           (fx<= n 32)
+           (lower-alpha? (byte s 0))
+           (name-rest-loop s 1 n))))
+
+  ;; True for lowercase hexadecimal digits 0..9 and a..f.
+  (def- hex-lower? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Verifies every byte in s[i..n) is lowercase hexadecimal.
+  (def- hex-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((hex-lower? (byte s i)) (hex-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validates a canonical 64-character lowercase hexadecimal SHA-256 digest.
+  (def lv-valid-sha256? ((s str)) -> bool
+    (and (fx= (len s) 64) (hex-loop s 0 64)))
+
+  ;; Parses 1..4 decimal digits without leading zeros up to stop-byte (46='.' or -1=end).
+  (def- parse-comp-loop ((s str) (i i64) (n i64) (stop i64) (digits i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx= stop -1) (fx>= digits 1))
+        (fx+ (fxshl acc 6) i)
+        -1)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b stop)
+           (if (fx>= digits 1) (fx+ (fxshl acc 6) (fx+ i 1)) -1))
+          ((and (digit? b) (fx< digits 4))
+           (if (and (fx= digits 1) (fx= acc 0))
+             -1
+             (parse-comp-loop s (fx+ i 1) n stop (fx+ digits 1) (fx+ (fx* acc 10) (fx- b 48)))))
+          (t -1)))))
+
+  ;; Packs MAJOR.MINOR.PATCH into major*100000000 + minor*10000 + patch, or -1 when malformed.
+  (def lv-parse-semver-packed ((s str)) -> i64
+    (let* ((n (len s))
+           (r1 (parse-comp-loop s 0 n 46 0 0)))
+      (if (fx= r1 -1)
+        -1
+        (let* ((maj (fxshr r1 6))
+               (i1 (fxand r1 63))
+               (r2 (parse-comp-loop s i1 n 46 0 0)))
+          (if (fx= r2 -1)
+            -1
+            (let* ((minv (fxshr r2 6))
+                   (i2 (fxand r2 63))
+                   (r3 (parse-comp-loop s i2 n -1 0 0)))
+              (if (fx= r3 -1)
+                -1
+                (let ((pat (fxshr r3 6)))
+                  (fx+ (fx* maj 100000000) (fx+ (fx* minv 10000) pat))))))))))
+
+  ;; Finds the first index of byte target in s[i..n), or -1 when absent.
+  (def- find-byte ((s str) (target i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) target) i)
+      (t (find-byte s target (fx+ i 1) n))))
+
+  ;; Constructs the canonical invalid PinSpec sentinel.
+  (def- invalid-pin () -> PinSpec
+    (make-PinSpec nil "" -1 -1 -1 ""))
+
+  ;; Parses an immutable pin spec of shape <name>@<major>.<minor>.<patch>#sha256:<64-lower-hex>.
+  (def lv-parse-pin-spec ((spec str)) -> PinSpec
+    (let* ((n (len spec))
+           (at-idx (find-byte spec 64 0 n)))
+      (if (fx< at-idx 0)
+        (invalid-pin)
+        (let ((hash-idx (find-byte spec 35 (fx+ at-idx 1) n)))
+          (if (or (fx< hash-idx 0) (fx> (fx+ hash-idx 8) n))
+            (invalid-pin)
+            (let* ((nm (sub spec 0 at-idx))
+                   (ver-str (sub spec (fx+ at-idx 1) hash-idx))
+                   (tag (sub spec hash-idx (fx+ hash-idx 8)))
+                   (sha (sub spec (fx+ hash-idx 8) n))
+                   (packed (lv-parse-semver-packed ver-str)))
+              (if (and (lv-valid-pkg-name? nm)
+                       (fx>= packed 0)
+                       (equal tag "#sha256:")
+                       (lv-valid-sha256? sha))
+                (let* ((maj (fx/ packed 100000000))
+                       (rem (fx- packed (fx* maj 100000000)))
+                       (minv (fx/ rem 10000))
+                       (pat (fx- rem (fx* minv 10000))))
+                  (make-PinSpec t nm maj minv pat sha))
+                (invalid-pin))))))))
+
+  ;; Returns true when spec is a syntactically and semantically valid immutable pin string.
+  (def lv-valid-pin-spec? ((spec str)) -> bool
+    (PinSpec-valid (lv-parse-pin-spec spec)))
+
+  ;; Formats a validated <name>@<ver>#sha256:<sha256> pin string, or returns "" on invalid input.
+  (def lv-format-pin-spec ((name str) (ver str) (sha256 str)) -> str
+    (if (and (lv-valid-pkg-name? name)
+             (fx>= (lv-parse-semver-packed ver) 0)
+             (lv-valid-sha256? sha256))
+      (cat name "@" ver "#sha256:" sha256)
+      ""))
+
+  ;; Grades a library vitals sample against hard latency, scaling, RSS, GC64K, capability, and PIT gates.
+  (def lv-evaluate-vitals ((s VitalsSample) (b VitalsBudget)) -> i64
+    (let ((ns (VitalsSample-speed-ns-op s))
+          (sc (VitalsSample-scaling-ratio-bps s))
+          (rss (VitalsSample-peak-rss-kib s))
+          (gc (VitalsSample-gc64k-pass s))
+          (pit (VitalsSample-pit-bps s))
+          (unv (VitalsSample-unviable s))
+          (caps (VitalsSample-caps-none s))
+          (max-ns (VitalsBudget-max-ns-op b))
+          (max-sc (VitalsBudget-max-scaling-bps b))
+          (max-rss (VitalsBudget-max-rss-kib b)))
+      (cond
+        ((or (fx<= max-ns 0)
+             (fx< ns 0)
+             (fx> ns max-ns)
+             (fx<= sc 0)
+             (fx> sc max-sc)
+             (fx<= rss 0)
+             (fx> rss max-rss)
+             (not (fx= gc 1))
+             (fx< pit (LV-MIN-PIT-BPS))
+             (fx> pit (LV-MAX-PIT-BPS))
+             (not (fx= unv 0))
+             (not (fx= caps 1)))
+         (LV-GRADE-BLOCK))
+        ((and (fx>= pit 9500)
+              (fx<= ns (fxshr max-ns 1))
+              (fx<= rss 4096))
+         (LV-GRADE-A-PLUS))
+        ((and (fx>= pit 9200)
+              (fx<= rss 8192))
+         (LV-GRADE-A))
+        (t (LV-GRADE-B)))))
+
+  ;; Maps a numeric SLA grade code to its stable ASCII grade label.
+  (def lv-grade-name ((grade i64)) -> str
+    (cond
+      ((fx= grade 3) "A_PLUS")
+      ((fx= grade 2) "A")
+      ((fx= grade 1) "B")
+      (t "BLOCK")))
+
+  ;; Computes basis-point deltas between releases and flags >1000 bps latency/RSS regressions or PIT drops.
+  (def lv-eval-version-delta ((prev-ns i64) (curr-ns i64)
+                              (prev-rss i64) (curr-rss i64)
+                              (prev-pit i64) (curr-pit i64)) -> DeltaAlert
+    (if (or (fx<= prev-ns 0)
+            (fx> prev-ns (LV-MAX-METRIC))
+            (fx< curr-ns 0)
+            (fx> curr-ns (LV-MAX-METRIC))
+            (fx<= prev-rss 0)
+            (fx> prev-rss (LV-MAX-METRIC))
+            (fx< curr-rss 0)
+            (fx> curr-rss (LV-MAX-METRIC))
+            (fx< prev-pit 0)
+            (fx> prev-pit (LV-MAX-PIT-BPS))
+            (fx< curr-pit 0)
+            (fx> curr-pit (LV-MAX-PIT-BPS)))
+      (make-DeltaAlert nil 0 0 0 (LV-ALERT-INVALID-INPUT))
+      (let* ((s-delta (fx/ (fx* (fx- curr-ns prev-ns) 10000) prev-ns))
+             (r-delta (fx/ (fx* (fx- curr-rss prev-rss) 10000) prev-rss))
+             (p-delta (fx- curr-pit prev-pit))
+             (f0 (if (fx> s-delta (LV-MAX-REGRESSION-BPS)) (LV-ALERT-SPEED-REGRESSION) 0))
+             (f1 (if (fx> r-delta (LV-MAX-REGRESSION-BPS)) (fxor f0 (LV-ALERT-RSS-REGRESSION)) f0))
+             (f2 (if (fx< p-delta 0) (fxor f1 (LV-ALERT-PIT-DROP)) f1)))
+        (make-DeltaAlert (fx= f2 0) s-delta r-delta p-delta f2)))))

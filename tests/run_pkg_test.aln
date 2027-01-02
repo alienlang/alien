@@ -11296,8 +11296,10 @@
       (rat run-caps-a64 "binfmt_r83_lookup" "tests/stdlib/codec/binfmt_r83_lookup_time.aln" "io")
       (rat run-skippable-oracle "binfmt_oracle" "tests/stdlib/codec/binfmt_oracle_test.aln" "binfmt_oracle vs readelf/nm/addr2line" "BINFMT_ORACLE_SKIP"
         "BINFMT_ORACLE_OK" (o1 o2 o1gc o2gc))))
-    ;; Section stack_depth: zero-caps strict checks of lib/stack_depth*.aln + CLI tool, and full stack_depth suite across modes.
+    ;; Section stack_depth: zero-caps strict checks of lib/stack_depth*.aln + lib_vitals.aln + CLI tool, and full stack_depth suite across modes.
     (sec "stack_depth" '((ra run-modes "shard_plan" "tests/tooling/shard_plan_test.aln" strict "SHARD_PLAN_OK" all)
+      (r run-marker-check "lib_vitals --caps none --strict-types --check-only"
+        (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/audit_mods/lib_vitals.aln") nil nil)
       (r run-marker-check "stack_depth_x64 --caps none --strict-types --check-only"
                            (alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "lib/audit_mods/stack_depth_x64.aln") nil nil)
       (r run-marker-check "stack_depth_cfg --caps none --strict-types --check-only"

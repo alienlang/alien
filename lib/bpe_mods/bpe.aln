@@ -85,10 +85,7 @@
                                                  (pc-pack pc slot key scr1 used (strbuf-len out)))))
                            (encode-range b split max-piece initial mode s j end n code matches (merge/flat-emit! scr1 out) scr1 pc1)))
                         (t
-                         (match (merge/encode-long-piece b s i j)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok ids)
-                            (encode-range b split max-piece initial mode s j end n code matches (strbuf-push-str! out ids) scr1 pc))))))))))))))))
+                         (encode-range b split max-piece initial mode s j end n code matches (merge/long-emit! scr1 out) scr1 pc))))))))))))))
 
   ;; Finds the first recorded match still at or after the unconsumed input.
   (def- first-match ((matches i32-vec) (i i64) (n i64)) -> i64
@@ -299,24 +296,14 @@
   (def- cl-end ((s str) (end i64) (i i64)) -> i64
     (if (fx< end 0) (cl-end s 0 i) (fast-cl100k-next s end i)))
 
-  ;; Copies n packed IDs into scr and stores the count in lane 191.
-  (def- unpack-ids ((scr !i32-vec) (ids str) (i i64) (n i64)) -> !i32-vec
-    (if (fx= i n) (i32-vec-set scr 191 n)
-      (unpack-ids (i32-vec-set scr i (bytes-u32-at ids (fxshl i 2))) ids (fx+ i 1) n)))
-
-  ;; Solves a piece with no whole-piece rank for both encode loops. Leaves the IDs in scr[0..] and their count in
-  ;; scr[191], or scr[191]=-1 when a piece over 96 bytes needs its own output string. Lane 194 turns negative on a
-  ;; byte that an explicit-rule vocabulary lacks. The first miss of a text allocates scr.
+  ;; Solves a piece with no whole-piece rank for both encode loops. Leaves solved IDs in scr[0..used-1] with
+  ;; scr[191]=used for pieces up to 190 bytes, or in scr[200..200+cnt-1] with scr[191]=-1 and scr[195]=cnt above 190.
+  ;; Lane 194 turns negative on a byte that an explicit-rule vocabulary lacks. The first miss of a text allocates scr.
   (def- solve-miss ((b BpeModel) (s str) (i i64) (j i64) (scr0 !i32-vec)) -> !i32-vec
     (let* ((width (fx- j i)) ((scr !i32-vec) (if (fx> (i32-vec-len scr0) 0) scr0 (i32-vec-make 196 0))))
-      (cond
-        ((fx<= width 48)
-         (if (fx= (m/bpemodel-mode b) 0) (merge/flat-solve-ctx! b s i j scr) (merge/encode-flat! b s i j scr)))
-        ((fx<= width 96)
-         (match (merge/encode-long-piece b s i j)
-           ((res/Err _) (i32-vec-set scr 194 -1))
-           ((res/Ok ids) (unpack-ids scr ids 0 (fxshr (len ids) 2)))))
-        (t (i32-vec-set scr 191 -1)))))
+      (if (fx<= width 48)
+        (if (fx= (m/bpemodel-mode b) 0) (merge/flat-solve-ctx! b s i j scr) (merge/encode-flat! b s i j scr))
+        (merge/encode-long-scr! b s i j scr))))
 
   ;; Starts the cache on a short, cacheable piece and sizes it by the document length.
   (def- pc-start ((pc !i64-vec) (slen i64) (width i64)) -> !i64-vec
@@ -372,9 +359,7 @@
                                                  (pc-pack pc slot key scr1 used (strbuf-len out))))
                                ((o1 !strbuf) (merge/flat-emit! scr1 out)))
                           (encode-cl100k-fast b initial p2 s35 m35 max-piece slen o1 s j pc1 scr1))
-                        (match (merge/encode-long-piece b s i j)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok ids) (encode-cl100k-fast b initial p2 s35 m35 max-piece slen (strbuf-push-str! out ids) s j pc scr1)))))))))))))))
+                        (encode-cl100k-fast b initial p2 s35 m35 max-piece slen (merge/long-emit! scr1 out) s j pc scr1)))))))))))))
 
   ;; Grows packed output on demand. Long whole-piece hits can emit far fewer bytes than the input.
   (def- out-cap ((n i64)) -> i64
@@ -436,11 +421,28 @@
       (let ((n (len (at v i))))
         (and (fx<= n left) (fx<= n input) (batch-ok? v (fx+ i 1) (fx- left n) input)))))
 
-  ;; Validates the leftmost failing row first and converts the checked results without copying byte payloads.
-  (def- finish-batch ((v (vec (res/Result i32-vec str))) (i i64) (out (list i32-vec))) -> (res/Result (vec i32-vec) str)
-    (if (fx= i (len v)) (res/Ok (apply vec (reverse out)))
+  ;; Finds the leftmost failing batch index, or -1 when all rows succeeded.
+  (def- first-batch-err ((v (vec (res/Result i32-vec str))) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
       (match (at v i)
-        ((res/Err e) (res/Err e)) ((res/Ok ids) (finish-batch v (fx+ i 1) (cons ids out))))))
+        ((res/Err _) i)
+        ((res/Ok _) (first-batch-err v (fx+ i 1) n)))))
+
+  ;; Populates the pre-sized batch output vector in place without intermediate cons or reverse lists.
+  (def- fill-batch! ((v (vec (res/Result i32-vec str))) (i i64) (n i64) (out (!vec i32-vec))) -> (vec i32-vec)
+    (if (fx>= i n) out
+      (match (at v i)
+        ((res/Ok ids) (fill-batch! v (fx+ i 1) n (vec-set out i ids)))
+        ((res/Err _) out))))
+
+  ;; Validates the leftmost failing row first and converts checked results without copying byte payloads.
+  (def- finish-batch ((v (vec (res/Result i32-vec str)))) -> (res/Result (vec i32-vec) str)
+    (let* ((n (len v)) (bad (first-batch-err v 0 n)))
+      (if (fx>= bad 0)
+        (match (at v bad)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _) (res/Err "bpe: batch exceeds limit")))
+        (res/Ok (fill-batch! v 0 n (vec-make n (i32-vec-make 0 0)))))))
 
   ;; Encodes independent strings with pmap-vec, preserving input order and not splitting a text across workers.
   (def bpe-encode-batch ((b BpeModel) (strings (vec str)) (p SpecialPolicy)) -> (res/Result (vec i32-vec) str)
@@ -448,7 +450,7 @@
       (if (or (fx> (len strings) 65536) (not (batch-ok? strings 0 (m/bpelimits-batch l) (m/bpelimits-input l))))
         (res/Err "bpe: batch exceeds limit")
         (finish-batch
-          (pmap-vec (lambda ((s str)) -> (res/Result i32-vec str) (bpe-encode-with-special b s p)) strings) 0 nil))))
+          (pmap-vec (lambda ((s str)) -> (res/Result i32-vec str) (bpe-encode-with-special b s p)) strings)))))
 
   ;; Samples 64 evenly-spaced token IDs in O(1) time to size the initial output buffer closely across token lengths.
   ;; @opt-hot

@@ -1,51 +1,101 @@
 ;;; Piece-level BPE. Affine buffers keep heap and linked-list updates in place.
 (module bpe_merge
-  (export encode-piece encode-long-piece encode-flat! flat-result flat-solve-ctx! flat-emit! packed-to-ids)
+  (export encode-piece encode-long-piece encode-long-scr! long-emit! long-result
+          encode-flat! flat-result flat-solve-ctx! flat-emit! packed-to-ids)
   (import result :as res)
   (import bpe_model :as m)
 
-  ;; Positions are one-based; heap lane zero carries the active size.
-  ;; @opt-hot
-  (def- sift-up ((h !i64-vec) (i i64) (key i64)) -> !i64-vec
-    (if (fx= i 1) (i64-vec-set h i key)
-      (let* ((p (fxshr i 1)) (v (i64-vec-ref h p)))
-        (if (fx<= v key) (i64-vec-set h i key)
-          (sift-up (i64-vec-set h i v) p key)))))
+  ;; All valid ranks fit in 20 bits. Masking a -1 miss gives a rank above them.
+  (defmacro flat-inf () 2097151)
 
-  ;; Appends one packed candidate key at h[0]+1 and restores the heap invariant. The key keeps only the
-  ;; 20-bit rank above a 28-bit position, since the rank alone identifies the merge and n stays below 2^28.
-  (defmacro enqueue (h p i)
-    `(let (((h# !i64-vec) ,h) (p# ,p))
-       (if (fx< p# 0) h#
-         (let ((nx# (fx+ (i64-vec-ref h# 0) 1)))
-           (sift-up (i64-vec-set h# 0 nx#) nx# (fxor (fxshl (fxshr p# 20) 28) ,i))))))
+  ;; Probes the first short35 slot. Collisions and high IDs need the full lookup.
+  (defmacro flat-probe35 (table mask k)
+    `(let* ((k# ,k) (h# (fx* (fxxor k# (fxshr k# 27)) 2654435761))
+            (entry# (i64-vec-ref ,table (fxand (fxxor h# (fxshr h# 23)) ,mask)))
+            (rank# (fxshr entry# 42)))
+       (cond ((fx= entry# 0) (flat-inf))
+             ((and (fx= (fxand entry# 4398046511103) k#) (fx< rank# 262143)) (fx- rank# 1))
+             (t -1))))
 
-  ;; Restores the lower heap after removing the root; n is the last live lane.
+  ;; Grows caller-owned scratch geometrically when a long piece exceeds its current capacity.
+  (def- arena-ensure! ((scr !i32-vec) (need i64)) -> !i32-vec
+    (let ((cur (i32-vec-len scr)))
+      (if (fx>= cur need) scr
+        (let* ((dbl (fxshl cur 1)) (c0 (if (fx> dbl 1024) dbl 1024)))
+          (i32-vec-make (if (fx> need c0) need c0) 0)))))
+
+  ;; Packs a two-lane (rank, pos) heap entry from scr[slot..slot+1] into a 48-bit fixnum key.
+  (defmacro arena-hkey (scr slot)
+    `(let ((sl# ,slot))
+       (fxor (fxshl (i32-vec-ref ,scr sl#) 28) (i32-vec-ref ,scr (fx+ sl# 1)))))
+
+  ;; Writes a 48-bit packed (rank << 28 | pos) heap key into scr[slot..slot+1].
+  (defmacro arena-hset (scr slot key)
+    `(let ((sl# ,slot) (k# ,key))
+       (i32-vec-set (i32-vec-set ,scr sl# (fxshr k# 28)) (fx+ sl# 1) (fxand k# 268435455))))
+
+  ;; Restores min-heap order upward from 1-based entry i inside the shared i32 arena.
   ;; @opt-hot
-  (def- sift-down ((h !i64-vec) (i i64) (n i64) (key i64)) -> !i64-vec
-    (let* ((a (fxshl i 1)) (b (fx+ a 1)))
-      (if (fx> a n) (i64-vec-set h i key)
-        (let* ((x (i64-vec-ref h a)) (y (if (fx<= b n) (i64-vec-ref h b) x))
+  (def- arena-sift-up ((scr !i32-vec) (hbase i64) (i i64) (key i64)) -> !i32-vec
+    (let ((slot (fx+ hbase (fxshl i 1))))
+      (if (fx= i 1) (arena-hset scr slot key)
+        (let* ((p (fxshr i 1)) (pslot (fx+ hbase (fxshl p 1))) (v (arena-hkey scr pslot)))
+          (if (fx<= v key) (arena-hset scr slot key)
+            (arena-sift-up (arena-hset scr slot v) hbase p key))))))
+
+  ;; Appends one live candidate key at scr[196]+1 inside the shared i32 arena.
+  (defmacro arena-enqueue (scr hbase p i)
+    `(let (((sc# !i32-vec) ,scr) (p# ,p))
+       (if (fx< p# 0) sc#
+         (let ((nx# (fx+ (i32-vec-ref sc# 196) 1)))
+           (arena-sift-up (i32-vec-set sc# 196 nx#) ,hbase nx# (fxor (fxshl (fxshr p# 20) 28) ,i))))))
+
+  ;; Restores min-heap order downward after removing the root; n is the last live entry.
+  ;; @opt-hot
+  (def- arena-sift-down ((scr !i32-vec) (hbase i64) (i i64) (n i64) (key i64)) -> !i32-vec
+    (let* ((slot (fx+ hbase (fxshl i 1))) (a (fxshl i 1)) (b (fx+ a 1)))
+      (if (fx> a n) (arena-hset scr slot key)
+        (let* ((aslot (fx+ hbase (fxshl a 1))) (x (arena-hkey scr aslot))
+               (y (if (fx<= b n) (arena-hkey scr (fx+ aslot 2)) x))
                (j (if (fx< y x) b a)) (v (if (fx< y x) y x)))
-          (if (fx>= v key) (i64-vec-set h i key)
-            (sift-down (i64-vec-set h i v) j n key))))))
+          (if (fx>= v key) (arena-hset scr slot key)
+            (arena-sift-down (arena-hset scr slot v) hbase j n key))))))
 
   ;; Looks up the rank of the exact bounded concatenation, or an explicit pair of IDs via the flat rule table.
   (def- priority ((model m/BpeModel) (s str) (start i64) (end i64) (a i64) (b i64)) -> i64
     (cond
       ((fx= (m/bpemodel-mode model) 0)
-       (let ((id (m/rank-at-fast model s (string-length s) start end)))
+       (let* ((span (fx- end start)) (slen (string-length s))
+              (p2 (m/bpemodel-pair2 model)) (s35 (m/bpemodel-hot35 model)) (mask (fx- (i64-vec-len s35) 1))
+              (id (cond
+                    ((and (fx= span 2) (fx> (i32-vec-len p2) 0))
+                     (i32-vec-ref p2 (bytes-u16-at s start)))
+                    ((and (fx>= span 3) (fx<= span 5) (fx>= mask 0) (fx<= (fx+ start 7) slen))
+                     (let* ((raw (fxand (bytes-u56-at s start) (fx- (fxshl 1 (fxshl span 3)) 1)))
+                            (r0 (flat-probe35 s35 mask (fxor (fxshl (fx- span 3) 40) raw))))
+                       (cond ((fx= r0 (flat-inf)) -1)
+                             ((fx>= r0 0) r0)
+                             (t (m/rank-at-fast model s slen start end)))))
+                    (t (m/rank-at-fast model s slen start end)))))
          (if (fx< id 0) -1 (fxor (fxshl id 20) id))))
       ((fx< (fxor a b) 0) -1)
       (t (m/rule-at model a b))))
 
-  ;; Borrows only lanes of the affine vectors; rank lookup never receives a buffer alias (caller ensures ci >= 0).
-  (def- candidate ((model m/BpeModel) (s str) (off i64) (n i64) (nodes &i32-vec) (ci i64)) -> i64
-    (let* ((li (fx* ci 3)) (r (i32-vec-ref nodes (fx+ li 1))))
+  ;; Evaluates merge priority for live node ci stored at arena base 200 in scr.
+  (def- arena-candidate ((model m/BpeModel) (s str) (off i64) (n i64) (scr &i32-vec) (ci i64)) -> i64
+    (let* ((li (fx+ 200 (fx* ci 3))) (r (i32-vec-ref scr (fx+ li 1))))
       (if (or (fx< r 0) (fx= r n)) -1
-        (let ((rl (fx* r 3)))
-          (priority model s (fx+ off ci) (fx+ off (i32-vec-ref nodes (fx+ rl 1)))
-            (i32-vec-ref nodes (fx+ li 2)) (i32-vec-ref nodes (fx+ rl 2)))))))
+        (let ((rl (fx+ 200 (fx* r 3))))
+          (priority model s (fx+ off ci) (fx+ off (i32-vec-ref scr (fx+ rl 1)))
+            (i32-vec-ref scr (fx+ li 2)) (i32-vec-ref scr (fx+ rl 2)))))))
+
+  ;; Scans for the first mergeable adjacent byte pair using the direct 65,536-entry pair2 table.
+  ;; @opt-hot
+  (def- first-pair-p2 ((s str) (p2 i32-vec) (i i64) (last i64)) -> i64
+    (cond
+      ((fx>= i last) last)
+      ((fx< (i32-vec-ref p2 (bytes-u16-at s i)) 0) (first-pair-p2 s p2 (fx+ i 1) last))
+      (t i)))
 
   ;; Finds the first byte of s[i .. last] that merges with the next one, or returns last when none does.
   ;; @opt-hot
@@ -57,83 +107,83 @@
        (first-pair model s initial (fx+ i 1) last mode))
       (t i)))
 
-  ;; Packs the initial IDs of piece, which has no mergeable pair, from byte i up.
-  (def- pack-bytes ((out !strbuf) (initial i32-vec) (piece str) (i i64)) -> (res/Result str str)
-    (if (fx= i (len piece)) (res/Ok (strbuf-to-str out))
-      (let ((id (i32-vec-ref initial (byte piece i))))
-        (if (fx< id 0) (res/Err "bpe: byte is absent from the vocabulary")
-          (pack-bytes (strbuf-push-u32! out id) initial piece (fx+ i 1))))))
+  ;; Copies initial IDs of an unmergeable piece directly into scr; dl packs (dst << 30) | remaining.
+  (def- arena-pack-raw ((scr !i32-vec) (initial i32-vec) (s str) (pos i64) (dl i64)) -> !i32-vec
+    (if (fx= (fxand dl 1073741823) 0) scr
+      (let ((id (i32-vec-ref initial (byte s pos))))
+        (if (fx< id 0) (i32-vec-set (i32-vec-set scr 194 -1) 191 -1)
+          (arena-pack-raw (i32-vec-set scr (fxshr dl 30) id) initial s (fx+ pos 1) (fx+ dl 1073741823))))))
 
-  ;; Seeds the heap with every mergeable adjacent pair of the fresh nodes from i up.
-  (def- seed ((model m/BpeModel) (s str) (nodes &i32-vec) (off i64) (i i64) (h !i64-vec)) -> !i64-vec
-    (let ((lane (fx* 3 i)))
-      (if (fx>= (fx+ lane 3) (i32-vec-len nodes)) h
-        (let* ((pos (fx+ off i))
-               (p (priority model s pos (fx+ pos 2) (i32-vec-ref nodes (fx+ lane 2)) (i32-vec-ref nodes (fx+ lane 5)))))
-          (seed model s nodes off (fx+ i 1) (enqueue h p i))))))
+  ;; Seeds initial mergeable pairs from byte i..n-2 using the direct pair2 table into the shared arena heap.
+  (def- arena-seed-p2 ((scr !i32-vec) (s str) (p2 i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= (fx+ i 1) n) scr
+      (let* ((id (i32-vec-ref p2 (bytes-u16-at s (fx+ off i))))
+             (hbase (fx+ 200 (fx* 3 n)))
+             ((s1 !i32-vec) (if (fx< id 0) scr
+                              (let ((nx (fx+ (i32-vec-ref scr 196) 1)))
+                                (arena-sift-up (i32-vec-set scr 196 nx) hbase nx (fxor (fxshl id 28) i))))))
+        (arena-seed-p2 s1 s p2 off (fx+ i 1) n))))
 
-  ;; Fills lanes (prev, next, token-id) of bytes i down to 0, then seeds from byte first and merges. The last next link
-  ;; is n, and -1 marks a removed node. The base case recovers n from the 3n lanes with a multiply-shift that is exact
-  ;; for n < 2^28.
-  (def- make-nodes ((nodes !i32-vec) (model m/BpeModel) (s str) (initial i32-vec) (off i64) (i i64) (first i64)) -> i32-vec
-    (if (fx< i 0)
-      (let* ((n (fxshr (fx* (i32-vec-len nodes) 1431655766) 32))
-             ((h !i64-vec) (seed model s nodes off first (i64-vec-make (fx+ 1 (fxshl n 1)) 0))))
-        (if (fx= (i64-vec-ref h 0) 0) nodes (merge-loop model s off n nodes h)))
-      (let* ((lane (fx* 3 i))
-             ((a !i32-vec) (i32-vec-set nodes lane (fx- i 1)))
-             ((b !i32-vec) (i32-vec-set a (fx+ lane 1) (fx+ i 1))))
-        (make-nodes (i32-vec-set b (fx+ lane 2) (i32-vec-ref initial (byte s (fx+ off i)))) model s initial off (fx- i 1) first))))
+  ;; Seeds initial mergeable pairs from byte i..n-2 for sparse rank or explicit-rule models.
+  (def- arena-seed ((scr !i32-vec) (model m/BpeModel) (s str) (off i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= (fx+ i 1) n) scr
+      (let* ((lane (fx+ 200 (fx* 3 i))) (pos (fx+ off i)) (hbase (fx+ 200 (fx* 3 n)))
+             (p (priority model s pos (fx+ pos 2) (i32-vec-ref scr (fx+ lane 2)) (i32-vec-ref scr (fx+ lane 5)))))
+        (arena-seed (arena-enqueue scr hbase p i) model s off (fx+ i 1) n))))
 
-  ;; Pops candidates lazily; only merges whose priority still describes the same pair remain live. Each merge consumes one entry and creates at most two, so peak heap size is below 2*n.
+  ;; Fills doubly-linked node triples (prev, next, id) at scr[200..200+3n-1], aborting early on missing bytes.
+  (def- arena-fill-nodes ((scr !i32-vec) (initial i32-vec) (s str) (pos i64) (i i64)) -> !i32-vec
+    (if (fx< i 0) scr
+      (let ((id (i32-vec-ref initial (byte s pos))))
+        (if (fx< id 0) (i32-vec-set (i32-vec-set scr 194 -1) 191 -1)
+          (let* ((lane (fx+ 200 (fx* 3 i)))
+                 ((a !i32-vec) (i32-vec-set scr lane (fx- i 1)))
+                 ((b !i32-vec) (i32-vec-set a (fx+ lane 1) (fx+ i 1))))
+            (arena-fill-nodes (i32-vec-set b (fx+ lane 2) id) initial s (fx- pos 1) (fx- i 1)))))))
+
+  ;; Pops candidates lazily in place with scr in param-0 PTW position; peak heap size stays below 2*n entries.
   ;; @opt-hot
-  (def- merge-loop ((model m/BpeModel) (s str) (off i64) (n i64) (nodes !i32-vec)
-                    (h !i64-vec)) -> i32-vec
-    (let ((size (i64-vec-ref h 0)))
-      (if (fx= size 0) nodes
-        (let* ((key (i64-vec-ref h 1)) (i (fxand key 268435455)) (rank (fxshr key 28))
-               (p (candidate model s off n nodes i)) (left (fx- size 1))
-               ((root !i64-vec) (if (fx= left 0) h (let ((last (i64-vec-ref h size))) (sift-down h 1 left last))))
-               ((hh !i64-vec) (i64-vec-set root 0 left)))
+  (def- arena-merge-loop ((scr !i32-vec) (model m/BpeModel) (s str) (off i64) (n i64)) -> !i32-vec
+    (let ((size (i32-vec-ref scr 196)))
+      (if (fx= size 0) scr
+        (let* ((hbase (fx+ 200 (fx* 3 n)))
+               (key (arena-hkey scr (fx+ hbase 2)))
+               (i (fxand key 268435455)) (rank (fxshr key 28))
+               (p (arena-candidate model s off n scr i)) (left (fx- size 1))
+               ((root !i32-vec) (if (fx= left 0) scr
+                                  (let ((last (arena-hkey scr (fx+ hbase (fxshl size 1)))))
+                                    (arena-sift-down scr hbase 1 left last))))
+               ((sc !i32-vec) (i32-vec-set root 196 left)))
           (if (or (fx< p 0) (not (fx= (fxshr p 20) rank)))
-            (merge-loop model s off n nodes hh)
-            (let* ((lane (fx* i 3)) (j (fx+ lane 1)) (prev (i32-vec-ref nodes lane))
-                   (right (i32-vec-ref nodes j)) (right-next (fx+ (fx* right 3) 1))
-                   (after (i32-vec-ref nodes right-next))
-                   ((a !i32-vec) (i32-vec-set nodes j after))
+            (arena-merge-loop sc model s off n)
+            (let* ((lane (fx+ 200 (fx* i 3))) (j (fx+ lane 1)) (prev (i32-vec-ref sc lane))
+                   (right (i32-vec-ref sc j)) (right-next (fx+ 201 (fx* right 3)))
+                   (after (i32-vec-ref sc right-next))
+                   ((a !i32-vec) (i32-vec-set sc j after))
                    ((b !i32-vec) (i32-vec-set a (fx+ lane 2) (fxand p 1048575)))
                    ((c !i32-vec) (i32-vec-set b right-next -1))
-                   ((merged !i32-vec) (if (fx= after n) c (i32-vec-set c (fx* after 3) i)))
-                   (p1 (if (fx< prev 0) -1 (candidate model s off n merged prev)))
-                   (p2 (if (fx= after n) -1 (candidate model s off n merged i)))
-                   ((h1 !i64-vec) (enqueue hh p1 prev))
-                   ((h2 !i64-vec) (enqueue h1 p2 i)))
-              (merge-loop model s off n merged h2)))))))
+                   ((merged !i32-vec) (if (fx= after n) c (i32-vec-set c (fx+ 200 (fx* after 3)) i)))
+                   (p1 (if (fx< prev 0) -1 (arena-candidate model s off n merged prev)))
+                   (p2 (if (fx= after n) -1 (arena-candidate model s off n merged i)))
+                   ((h1 !i32-vec) (arena-enqueue merged hbase p1 prev))
+                   ((h2 !i32-vec) (arena-enqueue h1 hbase p2 i)))
+              (arena-merge-loop h2 model s off n)))))))
 
-  ;; Walks the live chain once and reports a missing HF byte instead of emitting an invalid ID.
+  ;; Compacts surviving node IDs into scr[0..cnt-1] (n <= 190) or scr[200..200+cnt-1] (n > 190).
   ;; @opt-hot
-  (def- emit ((nodes i32-vec) (i i64) (out !strbuf)) -> (res/Result str str)
-    (let ((lane (fx* i 3)))
-      (if (fx>= lane (i32-vec-len nodes)) (res/Ok (strbuf-to-str out))
-        (let ((id (i32-vec-ref nodes (fx+ lane 2))))
-          (if (fx< id 0) (res/Err "bpe: byte is absent from the vocabulary")
-            (emit nodes (i32-vec-ref nodes (fx+ lane 1)) (strbuf-push-u32! out id)))))))
-
-  ;; All valid ranks fit in 20 bits. Masking a -1 miss gives a rank above them.
-  (defmacro flat-inf () 2097151)
+  (def- arena-pack-out ((scr !i32-vec) (k i64) (n i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k n)
+      (if (fx<= n 190) (i32-vec-set scr 191 cnt)
+        (i32-vec-set (i32-vec-set scr 195 cnt) 191 -1))
+      (let* ((lane (fx+ 200 (fx* k 3)))
+             (id (i32-vec-ref scr (fx+ lane 2)))
+             (nk (i32-vec-ref scr (fx+ lane 1)))
+             (dst (if (fx<= n 190) cnt (fx+ 200 cnt))))
+        (arena-pack-out (i32-vec-set scr dst id) nk n (fx+ cnt 1)))))
 
   ;; Converts a rank miss to the sentinel used by the flat solver.
   (def- flat-rank-inf ((model m/BpeModel) (s str) (slen i64) (lo i64) (hi i64)) -> i64
     (fxand (m/rank-at-fast model s slen lo hi) (flat-inf)))
-
-  ;; Probes the first short35 slot. Collisions and high IDs need the full lookup.
-  (defmacro flat-probe35 (table mask k)
-    `(let* ((k# ,k) (h# (fx* (fxxor k# (fxshr k# 27)) 2654435761))
-            (entry# (i64-vec-ref ,table (fxand (fxxor h# (fxshr h# 23)) ,mask)))
-            (rank# (fxshr entry# 42)))
-       (cond ((fx= entry# 0) (flat-inf))
-             ((and (fx= (fxand entry# 4398046511103) k#) (fx< rank# 262143)) (fx- rank# 1))
-             (t -1))))
 
   ;; Re-ranks a new neighbor (at least three bytes) with the short35 table.
   (defmacro flat-rank-fast (model s35 mask s slen lo hi)
@@ -408,15 +458,46 @@
         ((fx= n 3) (res/Ok (finish-rule3 model a b c (rule-key model a b) (rule-key model b c))))
         (t (res/Ok (finish-rule4 model a b c d))))))
 
-  ;; Heap-based merge path for pieces of any length, meant for those over the 48 bytes of the flat solvers. A piece
-  ;; without a mergeable pair needs neither the nodes nor the heap. The allocations stay out of encode-piece, whose
-  ;; short path would otherwise pay for a rooted frame on every call.
+  ;; Emits solved IDs for pieces wider than 190 bytes directly from scr[200..200+cnt-1] into out.
+  (def long-emit! ((scr &i32-vec) (out !strbuf)) -> !strbuf
+    (flat-emit-from! out scr 200 (fx+ 200 (i32-vec-ref scr 195))))
+
+  ;; Materializes the packed byte string or missing-byte error from a completed encode-long-scr! buffer.
+  (def long-result ((scr &i32-vec)) -> (res/Result str str)
+    (if (fx< (i32-vec-ref scr 194) 0)
+      (res/Err "bpe: byte is absent from the vocabulary")
+      (let* ((u (i32-vec-ref scr 191))
+             (base (if (fx>= u 0) 0 200))
+             (cnt (if (fx>= u 0) u (i32-vec-ref scr 195))))
+        (res/Ok (strbuf-to-str (flat-emit-from! (strbuf-new (fxshl cnt 2)) scr base (fx+ base cnt)))))))
+
+  ;; Solves a piece of any length inside caller-owned scratch scr, reusing the single i32 arena across pieces.
+  (def encode-long-scr! ((model m/BpeModel) (s str) (off i64) (end i64) (scr !i32-vec)) -> !i32-vec
+    (let* ((raw-n (fx- end off)) (n (if (fx< raw-n 0) 0 raw-n))
+           (initial (m/bpemodel-initial model)) (mode (m/bpemodel-mode model))
+           (p2 (m/bpemodel-pair2 model)) (has-p2 (and (fx= mode 0) (fx> (i32-vec-len p2) 0)))
+           (last (fx- end 1))
+           (first (if has-p2 (first-pair-p2 s p2 off last) (first-pair model s initial off last mode))))
+      (if (fx>= first last)
+        (let* ((short-out (fx<= n 190))
+               (need (if short-out 196 (fx+ 200 n)))
+               (dst (if short-out 0 200))
+               ((s0 !i32-vec) (i32-vec-set (arena-ensure! scr need) 194 0))
+               ((s1 !i32-vec) (arena-pack-raw s0 initial s off (fxor (fxshl dst 30) n))))
+          (cond ((fx< (i32-vec-ref s1 194) 0) s1)
+                (short-out (i32-vec-set s1 191 n))
+                (t (i32-vec-set (i32-vec-set s1 195 n) 191 -1))))
+        (let* (((s0 !i32-vec) (i32-vec-set (i32-vec-set (arena-ensure! scr (fx+ 202 (fx* 7 n))) 194 0) 196 0))
+               ((s1 !i32-vec) (arena-fill-nodes s0 initial s (fx+ off (fx- n 1)) (fx- n 1))))
+          (if (fx< (i32-vec-ref s1 194) 0) s1
+            (let* ((f0 (fx- first off))
+                   ((s2 !i32-vec) (if has-p2 (arena-seed-p2 s1 s p2 off f0 n) (arena-seed s1 model s off f0 n)))
+                   ((s3 !i32-vec) (if (fx= (i32-vec-ref s2 196) 0) s2 (arena-merge-loop s2 model s off n))))
+              (arena-pack-out s3 0 n 0)))))))
+
+  ;; Heap-based merge path for pieces of any length, meant for those over the 48 bytes of the flat solvers.
   (def encode-long-piece ((model m/BpeModel) (s str) (off i64) (end i64)) -> (res/Result str str)
-    (let* ((n (fx- end off)) (initial (m/bpemodel-initial model))
-           (first (first-pair model s initial off (fx- end 1) (m/bpemodel-mode model))))
-      (if (fx>= first (fx- end 1)) (pack-bytes (strbuf-new (fxshl n 2)) initial (sub s off end) 0)
-        (emit (make-nodes (i32-vec-make (fx* 3 n) 0) model s initial off (fx- n 1) (fx- first off)) 0
-          (strbuf-new (if (fx< n 32) (fxshl n 2) 128))))))
+    (long-result (encode-long-scr! model s off end (i32-vec-make 0 0))))
 
   ;; Solves one 2..48-byte piece of either mode, reusing caller-owned scratch
   ;; when it already has 196 lanes. Only explicit rules can leave a missing-byte
