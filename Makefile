@@ -2830,6 +2830,50 @@ $(ML_W7B_HSTU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_hstu_ops_leaves.al
 $(ML_HSTU_CPU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_hstu_ops.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto,--allow-fp-simd)
 
+# The Pure Alien runtime serves CPU on Linux by default, and 0 keeps the legacy C rules below as
+# the named rollback route. Pure GPU dispatch hasn't got live core or attention drivers yet, so
+# the default daemon also gets the legacy GPU companion that lib/ml/runtime_build.aln publishes
+# beside it, and the daemon execs that companion for CUDA, auto, Metal and Vulkan. Calling that
+# a pure GPU cutover would be a lie, and the split goes away with the companion. The default
+# can't be a bare 1 yet, because the builder makes native ELF for Linux only and CI still builds
+# ml-runtime on macOS. Darwin therefore defaults to 0, while an explicit 1 there refuses rather
+# than quietly keeping C. Only the selected branch defines the artifact rules.
+ML_RT_CUTOVER ?= $(if $(filter Linux,$(HOST_OS)),1,0)
+# The phony prerequisite makes make ask the builder every time, because the builder stamp
+# (<out>.pure.sha256, covering staged sources, tools, target and link settings) decides what
+# is current. A file target keyed on the tools and builder alone would miss a bridge edit, and
+# naming the stamp as a prerequisite would not help either, since only the builder can tell
+# that its inputs moved. On a cache hit the builder rewrites nothing, so make re-stats the
+# artifact, sees the same mtime, and leaves downstream consumers alone. The canonical command
+# is the only exemption from the legacy-alias refusal; --out and ML_PURE_PATH_SH still refuse
+# these paths, so the side targets cannot clobber the defaults by an override. The refusal
+# branches carry the same prerequisite, so artifacts that are already there cannot make a bad
+# value, a non-Linux host or a relocated build directory look up to date.
+.PHONY: ml-rt-cutover-force
+ml-rt-cutover-force:
+ifeq ($(ML_RT_CUTOVER),1)
+ifeq ($(HOST_OS),Linux)
+ifeq ($(ML_RT_BUILD),ext/ml/build)
+# The companion's builder owns its cache just as the pure builder owns a stamp, so make asks it
+# every time and a hit rewrites nothing. It comes first, because a daemon published before its
+# GPU half could be launched in between and would refuse CUDA instead of serving it.
+$(ML_RT_BUILD)/alien-ml-rt-legacy-gpu: $(ML_PURE_TOOLS) tools/scripts/ml_build/build-ml-legacy-gpu.aln ml-rt-cutover-force
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/ml_build/build-ml-legacy-gpu.aln --repo . --daemon $(ML_RT_BUILD)/alien-ml-rt
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER) $(ML_RT_BUILD)/alien-ml-rt-legacy-gpu ml-rt-cutover-force
+	@set -eu; $(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --canonical . daemon
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER) ml-rt-cutover-force
+	@set -eu; $(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --canonical . shared
+else
+# The canonical builder owns the fixed default paths, so a relocated build directory would name
+# targets the recipe never publishes. Refuse that combination instead of building somewhere else.
+$(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so: ml-rt-cutover-force
+	@echo "ERROR: ML_RT_CUTOVER=1 publishes the fixed ext/ml/build defaults and does not accept a relocated ML_RT_BUILD" >&2; exit 1
+endif
+else
+$(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so: ml-rt-cutover-force
+	@echo "ERROR: ML_RT_CUTOVER=1 needs a Linux host, because the builder does not make a Pure Alien build for this host yet" >&2; exit 1
+endif
+else ifeq ($(ML_RT_CUTOVER),0)
 $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_VK_DISP_LEAVES_O) $(ML_VK_DISP_MAP) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_COMMON_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_W8E_IO_CKPT_LEAVES_OBJS) $(ML_W10_HOPPER_FLASH_LEAVES_OBJS) $(ML_C7B_LEAVES_OBJS) $(ML_W8D_NCCL_TP_EP_LEAVES_OBJS) $(ML_W11_CUDA_DIST_GRAPH_LEAVES_OBJS) $(ML_W10A_PLAN_P2_LEAVES_OBJS) $(ML_W10B_PATH_CLUSTER_LEAVES_OBJS) $(ML_W10C_CUDA_ATTN_OPT_LEAVES_OBJS) $(ML_W10D_SH_CG_LEAVES_OBJS) $(ML_C8B_LEAVES_OBJS) $(ML_C1_METAL_OBJS) $(ML_C7A_RT_LIB_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
