@@ -812,6 +812,24 @@
 (def- mk ((s i64) (c int) (e int)) -> d/Dec
   (match (d/dec-from-triple (d/dec-ctx-default) s c e) ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
 
+;; Check the half-unit error bound and even ties directly, without reimplementing the rounding decision.
+(def- nearest-even-p ((s i64) (c int) (k i64)) -> bool
+  (match (d/dec-from-triple (d/dec-ctx-default) s c (- 0 k))
+    ((r/Err _e) nil)
+    ((r/Ok x) (let ((den (ten k)) (rnd (d/rnd-half-even)))
+         (match (d/dec-to-int (d/dec-limits-default) x rnd)
+           ((r/Err _e) nil)
+           ((r/Ok n)
+            (let* ((v (if (fx= s 1) (- 0 n) n)) (delta (* 2 (- c (* den v)))))
+              (and (>= v 0) (<= (- 0 den) delta) (<= delta den)
+                   (or (and (< (- 0 den) delta) (< delta den)) (= (mod v 2) 0))))))))))
+
+;; Cover all discarded suffixes at three scales, both signs and both parities of the retained digit.
+(def- nearest-grid-p ((i i64)) -> bool
+  (if (fx= i 12000) t
+    (let* ((c (mod i 2000)) (k (fx+ 1 (fxmod (fxi (/ i 2000)) 3))) (s (fxi (/ i 6000))))
+      (and (nearest-even-p s c k) (nearest-grid-p (fx+ i 1))))))
+
 ;; Digit counts at 10^k - 1 and 10^k across the power table and its multiples.
 (def- nd-loop ((k i64) (n i64) (p int)) -> bool
   (or (fx> k n) (and (fx= (d/dec-nd (mk 0 p 0)) (fx+ k 1)) (fx= (d/dec-nd (mk 0 (- p 1) 0)) k) (nd-loop (fx+ k 1) n (* p 10)))))
@@ -872,5 +890,5 @@
 
 ;; Runs every deterministic + hostile check; returns DECIMAL_RATIONAL_OK or failure list.
 (def main () -> str
-  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-wide-checks) (dec-integer-checks) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks) (rat-elim-and-f64-checks))))
+  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-wide-checks) (check (nearest-grid-p 0) "half-even error bound and even ties") (dec-integer-checks) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks) (rat-elim-and-f64-checks))))
     (if (null fails) "DECIMAL_RATIONAL_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_FAIL: " (string-join fails ", ")))))
